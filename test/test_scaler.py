@@ -15,6 +15,7 @@
 """Unit tests for Scaler."""
 
 import os
+import pathlib
 from unittest.mock import patch
 
 import dask
@@ -570,3 +571,18 @@ def test_scaler_load_from_file_raises_error_for_zero_scale(tmp_scaler_dir):
         ValueError, match='Zero scale values found for features:'
     ):
         Scaler(scaler_dir=tmp_scaler_dir, calculate_scaler=False, dataset=None)
+
+
+def test_check_zero_scale_allows_zero_std_with_custom_scale(
+    tmp_scaler_dir: pathlib.Path,
+) -> None:
+    """A constant feature with a fixed non-zero scale override is accepted."""
+    zero_std_scaler = Scaler(
+        scaler_dir=tmp_scaler_dir, calculate_scaler=True, dataset=None
+    )
+    # 'frac_snow' is constant (std 0) but custom_normalization fixed scale 1.
+    zero_std_scaler.scaler = xr.Dataset(
+        {'frac_snow': (('parameter',), np.array([0.0, 1.0, 0.0, 0.0]))},
+        coords={'parameter': ['center', 'scale', 'mean', 'std']},
+    )
+    zero_std_scaler.check_zero_scale()  # Must not raise.

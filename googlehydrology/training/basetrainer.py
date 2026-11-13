@@ -48,6 +48,21 @@ from googlehydrology.utils.tqdm import AutoRefreshTqdm as tqdm
 LOGGER = logging.getLogger(__name__)
 
 
+def _check_nonzero_target_std(
+    target_variables: list[str], target_stds: list[float]
+) -> None:
+    """Raise if a target has zero std, the divisor in the target noise."""
+    zero_std = [
+        name
+        for name, std in zip(target_variables, target_stds, strict=True)
+        if std == 0
+    ]
+    if zero_std:
+        raise ValueError(
+            f'target_noise_std needs a non-zero std for targets: {zero_std}'
+        )
+
+
 class BaseTrainer(object):
     """Default class to train a model.
 
@@ -295,6 +310,7 @@ class BaseTrainer(object):
                 ds.scaler.scaler.sel(parameter='std')[feature].item()
                 for feature in self.cfg.target_variables
             ]
+            _check_nonzero_target_std(self.cfg.target_variables, target_stds)
             self._target_std = torch.tensor(target_stds).to(self.device)
 
     def _create_lr_scheduler(self):
