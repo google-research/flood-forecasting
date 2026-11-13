@@ -18,6 +18,7 @@ from typing import Hashable, Iterator
 
 import dask
 import dask.array
+import numpy as np
 import pandas as pd
 import xarray as xr
 
@@ -232,9 +233,19 @@ class Scaler:
             raise ValueError(
                 f'Requesting to scale variables that are not part of the scaler: {missing_features}'
             )
-        return (
-            dataset - self.scaler.sel(parameter='center')
-        ) / self.scaler.sel(parameter='scale')
+        # Match each feature's float dtype. Parameters can be float64 (a 'none'
+        # constant, a median, or a scaler file saved with float64 parameters),
+        # which would otherwise promote float32 features to float64.
+        params = self.scaler.assign(
+            {
+                name: self.scaler[name].astype(data.dtype)
+                for name, data in dataset.data_vars.items()
+                if np.issubdtype(data.dtype, np.floating)
+            }
+        )
+        return (dataset - params.sel(parameter='center')) / params.sel(
+            parameter='scale'
+        )
 
     def unscale(self, dataset: xr.Dataset) -> xr.Dataset:
         """Un-scale a data set with a precalculated scaler.
