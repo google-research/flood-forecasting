@@ -281,6 +281,7 @@ class BaseTester(object):
         basins = self.basins
         if (
             self.period == 'validation'
+            and self.cfg.validate_n_random_basins >= 1
             and len(basins) > self.cfg.validate_n_random_basins
         ):
             basins = random.sample(basins, k=self.cfg.validate_n_random_basins)
@@ -308,11 +309,10 @@ class BaseTester(object):
             pin_memory=True,  # avoid 1 of 2 mem copies to gpu
         )
 
-        max_figures = min(
-            self.cfg.validate_n_random_basins,
-            self.cfg.log_n_figures,
-            len(basins),
-        )
+        # validate_n_random_basins < 1 means all basins, so it sets no limit
+        max_figures = min(self.cfg.log_n_figures, len(basins))
+        if self.cfg.validate_n_random_basins >= 1:
+            max_figures = min(max_figures, self.cfg.validate_n_random_basins)
         basins_for_figures = random.sample(list(basins), k=max_figures)
 
         eval_data_it = self._evaluate(
