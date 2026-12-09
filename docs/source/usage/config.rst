@@ -158,7 +158,7 @@ Data settings
 -  ``lead_time``: Forecast lead time (integer). See `Temporal alignment of forecasts`_ below.
 -  ``predict_last_n``: Number of time steps (counted backwards) used for loss calculation.
 -  ``timestep_counter``: True/False. Adds a counting integer sequence as input for forecasts.
--  ``nan_handling_method``: ``masked_mean``, ``input_replacing``, or ``attention``. Strategy for handling missing input data.
+-  ``nan_handling_method``: ``masked_mean``, ``input_replacing``, ``attention``, or ``unioning`` (default ``None``). Strategy for handling missing dynamic inputs. When ``hindcast_inputs`` and ``forecast_inputs`` are grouped by product, ``masked_mean`` and ``attention`` keep a day valid if at least one product group has all of its variables non-``NaN`` (across all lead times for 3D forecast products; when shared groups and forecast-only groups are mixed, at least one shared group must be complete over the forecast horizon), whereas ``unioning`` requires every product group to have at least one non-``NaN`` variable. Leaving it unset (``None``) requires all dynamic inputs to be non-``NaN``. Static attributes always require all values to be non-``NaN``.
 -  ``nan_handling_pos_encoding_size``: Size of positional encoding for NaN handling methods.
 -  ``lazy_load``: Whether to access data lazily rather than load all in-memory. Each batch is loaded dynamically. Default: `False`.
 

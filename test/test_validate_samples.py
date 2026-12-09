@@ -1335,3 +1335,318 @@ def test_validate_samples_windows_account_for_min_lead_time():
         list(range(2, 11)),
     )
 
+
+@pytest.mark.unit
+def test_validate_samples_per_product_groups_masked_mean_and_strict() -> None:
+    """Verify per-product hindcast and forecast group NaN handling."""
+    basins = ['basin_A']
+    dates = pd.date_range('2020-01-01', periods=8, freq='D')
+    lead_times = [1, 2]
+
+    # Hindcast product 1: 2 bands, valid on all dates except date index 4.
+    g1_b1 = np.ones((1, 8))
+    g1_b2 = np.ones((1, 8))
+    g1_b1[0, 4] = np.nan
+    g1_b2[0, 4] = np.nan
+
+    # Hindcast product 2: partial-band NaN on date 1, all-NaN on date 4.
+    g2_b1 = np.ones((1, 8))
+    g2_b2 = np.ones((1, 8))
+    g2_b1[0, 1] = np.nan
+    g2_b1[0, 4] = np.nan
+    g2_b2[0, 4] = np.nan
+
+    # Forecast product 1: valid everywhere.
+    f1_b1 = np.ones((1, 8, 2))
+    f1_b2 = np.ones((1, 8, 2))
+
+    # Forecast product 2: completely NaN across all dates and lead times.
+    f2_b1 = np.full((1, 8, 2), np.nan)
+
+    dataset = xr.Dataset(
+        {
+            'g1_b1': (('basin', 'date'), g1_b1),
+            'g1_b2': (('basin', 'date'), g1_b2),
+            'g2_b1': (('basin', 'date'), g2_b1),
+            'g2_b2': (('basin', 'date'), g2_b2),
+            'f1_b1': (('basin', 'date', 'lead_time'), f1_b1),
+            'f1_b2': (('basin', 'date', 'lead_time'), f1_b2),
+            'f2_b1': (('basin', 'date', 'lead_time'), f2_b1),
+        },
+        coords={'basin': basins, 'date': dates, 'lead_time': lead_times},
+    )
+    hindcast_features = ['g1_b1', 'g1_b2', 'g2_b1', 'g2_b2']
+    forecast_features = ['f1_b1', 'f1_b2', 'f2_b1']
+    hindcast_groups = [['g1_b1', 'g1_b2'], ['g2_b1', 'g2_b2']]
+    forecast_groups = [['f1_b1', 'f1_b2'], ['f2_b1']]
+
+    # Under masked_mean / MASKED_MEAN / attention:
+    # - date 1 stays valid via Product 1 despite partial NaN in Product 2,
+    # - all-NaN forecast Product 2 is tolerated via valid forecast Product 1
+    #   (for both forecasts and forecast_overlap),
+    # - date 4 has BOTH hindcast groups NaN, dropping windows D=5 and D=6.
+    for method in ('masked_mean', 'MASKED_MEAN', 'attention'):
+        valid_mask, _ = validate_samples(
+            is_train=False,
+            dataset=dataset,
+            sample_dates=dates,
+            nan_handling_method=method,
+            feature_groups=[hindcast_groups, forecast_groups],
+            hindcast_features=hindcast_features,
+            forecast_features=forecast_features,
+            seq_length=2,
+            forecast_overlap=2,
+            lead_time=2,
+            min_lead_time=1,
+        )
+        np.testing.assert_array_equal(
+            np.flatnonzero(valid_mask.sel(basin='basin_A').values),
+            [2, 3, 4, 7],
+        )
+
+    # Under nan_handling_method=None, missing forecast Product 2 drops all
+    # dates for the basin.
+    valid_strict, _ = validate_samples(
+        is_train=False,
+        dataset=dataset,
+        sample_dates=dates,
+        nan_handling_method=None,
+        feature_groups=[hindcast_groups, forecast_groups],
+        hindcast_features=hindcast_features,
+        forecast_features=forecast_features,
+        seq_length=2,
+        forecast_overlap=2,
+        lead_time=2,
+        min_lead_time=1,
+    )
+    assert not valid_strict.sel(basin='basin_A').any()
+
+    # Under unioning (all_any_group), every group needs >= 1 valid band:
+    # forecast Product 2 has 0 valid bands so all dates are invalid; when only
+    # forecast Product 1 is configured, date 1 passes (g2_b2 valid) while date 4
+    # drops D=5,6.
+    valid_union, _ = validate_samples(
+        is_train=False,
+        dataset=dataset,
+        sample_dates=dates,
+        nan_handling_method='unioning',
+        hindcast_groups=hindcast_groups,
+        forecast_groups=[['f1_b1', 'f1_b2']],
+        hindcast_features=hindcast_features,
+        forecast_features=['f1_b1', 'f1_b2'],
+        seq_length=2,
+        lead_time=2,
+        min_lead_time=1,
+    )
+    np.testing.assert_array_equal(
+        np.flatnonzero(valid_union.sel(basin='basin_A').values),
+        [2, 3, 4, 7],
+    )
+
+
+@pytest.mark.unit
+def test_validate_samples_static_nan_drops_basin_under_masked_mean() -> None:
+    """Any NaN static attribute drops that basin even with masked_mean."""
+    basins = ['basin_valid', 'basin_missing_static']
+    dates = pd.date_range('2020-01-01', periods=5, freq='D')
+    dataset = xr.Dataset(
+        {
+            's1': (('basin',), np.array([1.0, 2.0])),
+            's2': (('basin',), np.array([3.0, np.nan])),
+            'g1_p': (('basin', 'date'), np.ones((2, 5))),
+            'g2_p': (('basin', 'date'), np.full((2, 5), np.nan)),
+        },
+        coords={'basin': basins, 'date': dates},
+    )
+    valid_mask, _ = validate_samples(
+        is_train=False,
+        dataset=dataset,
+        sample_dates=dates,
+        nan_handling_method='masked_mean',
+        hindcast_groups=[['g1_p'], ['g2_p']],
+        hindcast_features=['g1_p', 'g2_p'],
+        static_features=['s1', 's2'],
+        seq_length=2,
+    )
+    assert valid_mask.sel(basin='basin_valid').any()
+    assert not valid_mask.sel(basin='basin_missing_static').any()
+
+
+@pytest.mark.unit
+def test_validate_samples_invalid_or_empty_feature_groups_fail_loudly(
+    basins_fixture: list[str],
+    sample_dates_fixture: pd.DatetimeIndex,
+) -> None:
+    """Missing, empty, or non-subset feature groups raise ValueError loudly."""
+    dummy_dataset = create_test_dataset(
+        {
+            'h1': np.ones((len(basins_fixture), len(sample_dates_fixture))),
+            'h2': np.ones((len(basins_fixture), len(sample_dates_fixture))),
+        },
+        basins_fixture,
+        sample_dates_fixture,
+    )
+    with pytest.raises(ValueError, match='not a subset'):
+        validate_samples(
+            is_train=False,
+            dataset=dummy_dataset,
+            sample_dates=sample_dates_fixture,
+            nan_handling_method='masked_mean',
+            feature_groups=[['h1', 'unknown_feature']],
+            hindcast_features=['h1', 'h2'],
+            seq_length=2,
+        )
+    with pytest.raises(ValueError, match='not a subset'):
+        validate_samples(
+            is_train=False,
+            dataset=dummy_dataset,
+            sample_dates=sample_dates_fixture,
+            nan_handling_method='masked_mean',
+            feature_groups=[[['unknown_feature']], []],
+            hindcast_features=['h1', 'h2'],
+            seq_length=2,
+        )
+    for method in ('masked_mean', 'MASKED_MEAN', 'attention', 'unioning'):
+        with pytest.raises(ValueError, match='Feature groups is empty'):
+            validate_samples(
+                is_train=False,
+                dataset=dummy_dataset,
+                sample_dates=sample_dates_fixture,
+                nan_handling_method=method,
+                feature_groups=[],
+                hindcast_features=['h1', 'h2'],
+                seq_length=2,
+            )
+    with pytest.raises(ValueError, match='non-empty lists of feature names'):
+        validate_samples(
+            is_train=False,
+            dataset=dummy_dataset,
+            sample_dates=sample_dates_fixture,
+            nan_handling_method='masked_mean',
+            hindcast_groups=[[], ['h1']],
+            hindcast_features=['h1', 'h2'],
+            seq_length=2,
+        )
+    with pytest.raises(ValueError, match='non-empty lists of feature names'):
+        validate_samples(
+            is_train=False,
+            dataset=dummy_dataset,
+            sample_dates=sample_dates_fixture,
+            nan_handling_method=None,
+            feature_groups=[[], []],
+            hindcast_features=['h1', 'h2'],
+            seq_length=2,
+        )
+    with pytest.raises(ValueError, match='non-empty lists of feature names'):
+        validate_samples(
+            is_train=False,
+            dataset=dummy_dataset,
+            sample_dates=sample_dates_fixture,
+            nan_handling_method='masked_mean',
+            feature_groups=[[['h1'], 'bad'], []],
+            hindcast_features=['h1', 'h2'],
+            seq_length=2,
+        )
+    with pytest.raises(ValueError, match='non-empty lists of feature names'):
+        validate_samples_any_all_group(dummy_dataset, [[], ['h1']])
+    with pytest.raises(ValueError, match='non-empty lists of feature names'):
+        validate_samples_all_any_group(dummy_dataset, [[], ['h1']])
+    with pytest.raises(ValueError, match='do not cover'):
+        validate_samples(
+            is_train=False,
+            dataset=dummy_dataset,
+            sample_dates=sample_dates_fixture,
+            nan_handling_method='masked_mean',
+            hindcast_groups=[['h1']],
+            hindcast_features=['h1', 'h2'],
+            seq_length=2,
+        )
+    with pytest.raises(ValueError, match='not both'):
+        validate_samples(
+            is_train=False,
+            dataset=dummy_dataset,
+            sample_dates=sample_dates_fixture,
+            nan_handling_method='masked_mean',
+            feature_groups=[['h1'], ['h2']],
+            hindcast_groups=[['h1'], ['h2']],
+            hindcast_features=['h1', 'h2'],
+            seq_length=2,
+        )
+    with pytest.raises(ValueError, match='Ambiguous flat feature_groups'):
+        validate_samples(
+            is_train=False,
+            dataset=dummy_dataset,
+            sample_dates=sample_dates_fixture,
+            nan_handling_method='masked_mean',
+            feature_groups=[['h1', 'h2'], ['h1']],
+            hindcast_features=['h1', 'h2'],
+            forecast_features=['h1'],
+            seq_length=2,
+        )
+    with pytest.raises(ValueError, match='cannot be non-empty'):
+        validate_samples(
+            is_train=False,
+            dataset=dummy_dataset,
+            sample_dates=sample_dates_fixture,
+            nan_handling_method=None,
+            feature_groups=[['h1']],
+            static_features=['h1'],
+        )
+    for invalid_method in (123, True):
+        with pytest.raises(TypeError, match='Unrecognized NaN-handling method'):
+            validate_samples(
+                is_train=False,
+                dataset=dummy_dataset,
+                sample_dates=sample_dates_fixture,
+                nan_handling_method=invalid_method,  # type: ignore[arg-type]
+                hindcast_features=['h1'],
+                seq_length=2,
+            )
+
+
+@pytest.mark.unit
+def test_validate_samples_shared_group_horizon_invariant() -> None:
+    """Mixed shared + forecast-only groups require a valid shared horizon."""
+    basins = ['basin_A']
+    dates = pd.date_range('2020-01-01', periods=8, freq='D')
+    lead_times = [1, 2]
+
+    h_only = np.ones((1, 8))
+    shared = np.ones((1, 8, 2))
+    f_only = np.ones((1, 8, 2))
+
+    # On date 3, shared is NaN at lead_time=1: D=3 has horizon on date 3 so it
+    # must be dropped, while D=4,5 only touch date 3 in overlap [D-2, D-1]
+    # (covered by h_only + f_only) and have valid shared horizons on dates 4,5.
+    shared[0, 3, 0] = np.nan
+    # On date 6, shared is NaN at lead_time=2 (horizon for D=6 -> drops D=6;
+    # lead_time=1 is still valid so overlap for D=7 is unaffected).
+    shared[0, 6, 1] = np.nan
+
+    dataset = xr.Dataset(
+        {
+            'h_only': (('basin', 'date'), h_only),
+            'shared': (('basin', 'date', 'lead_time'), shared),
+            'f_only': (('basin', 'date', 'lead_time'), f_only),
+        },
+        coords={'basin': basins, 'date': dates, 'lead_time': lead_times},
+    )
+    valid_mask, _ = validate_samples(
+        is_train=False,
+        dataset=dataset,
+        sample_dates=dates,
+        nan_handling_method='masked_mean',
+        hindcast_groups=[['h_only'], ['shared']],
+        forecast_groups=[['shared'], ['f_only']],
+        hindcast_features=['h_only', 'shared'],
+        forecast_features=['shared', 'f_only'],
+        seq_length=2,
+        forecast_overlap=2,
+        lead_time=2,
+        min_lead_time=1,
+    )
+    # D=0,1 lack lookback; D=3,6 lack valid shared horizon; D=2,4,5,7 are valid.
+    np.testing.assert_array_equal(
+        np.flatnonzero(valid_mask.sel(basin='basin_A').to_numpy()),
+        [2, 4, 5, 7],
+    )

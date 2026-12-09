@@ -140,6 +140,7 @@ target_variables:
 # Defines the structure of the neural network.
 
 model: mean_embedding_forecast_lstm
+nan_handling_method: masked_mean
 
 # Size of the hidden state vector in the LSTM layers.
 hidden_size: 512

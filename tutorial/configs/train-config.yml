@@ -144,6 +144,7 @@ target_variables:
 # 'mean_embedding_forecast_lstm' uses separate LSTMs for past and future,
 # averaging embeddings from multiple weather products.
 model: mean_embedding_forecast_lstm
+nan_handling_method: masked_mean
 
 # Size of the hidden state vector in the LSTM layers. Higher = more capacity but
 # higher risk of overfitting.

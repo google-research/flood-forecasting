@@ -12,18 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import pytest
-import numpy as np
-import pandas as pd
-import xarray as xr
+import logging
 import re
 from pathlib import Path
-from unittest.mock import patch, MagicMock
 from typing import Callable
+from unittest.mock import MagicMock, patch
 
-from googlehydrology.datasetzoo.multimet import Multimet
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+import xarray as xr
+
+from googlehydrology.datasetzoo.multimet import Multimet, MultimetDataLoader
+from googlehydrology.modelzoo.mean_embedding_forecast_lstm import (
+    MeanEmbeddingForecastLSTM,
+)
+from googlehydrology.training.loss import MaskedMSELoss
 from googlehydrology.utils.config import Config
-from googlehydrology.utils.errors import NoTrainDataError, NoEvaluationDataError
+from googlehydrology.utils.errors import NoEvaluationDataError, NoTrainDataError
 
 
 # --- Helper for Config attributes ---
@@ -1206,3 +1213,432 @@ def test_multimet_rejects_unexpected_minimum_lead_time(
 
     with pytest.raises(ValueError, match='minimum forecast lead time'):
         Multimet(cfg=cfg, is_train=True, period='train')
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ('hindcast_inputs', 'forecast_inputs', 'nan_method'),
+    [
+        (
+            {
+                'era5land': ['era5land_2d'],
+                'cpc': ['cpc_precip'],
+                'hres': ['hres_3d'],
+            },
+            {'hres': ['hres_3d'], 'graphcast': ['graphcast_3d']},
+            'masked_mean',
+        ),
+        (
+            [['era5land_2d'], ['cpc_precip'], ['hres_3d']],
+            [['hres_3d'], ['graphcast_3d']],
+            'MASKED_MEAN',
+        ),
+    ],
+)
+def test_multimet_masked_mean_retains_basin_when_one_product_missing(
+    tmp_path: Path,
+    get_config: Callable[[str], Config],
+    hindcast_inputs: dict[str, list[str]] | list[list[str]],
+    forecast_inputs: dict[str, list[str]] | list[list[str]],
+    nan_method: str,
+) -> None:
+    """Missing one product in a basin must not drop it under masked_mean."""
+    basins = ['basin_complete', 'basin_missing_products']
+    expected_dates = 5
+    dates = pd.date_range('1999-12-25', '2000-01-10', freq='D')
+    lead_times = [np.timedelta64(1, 'D'), np.timedelta64(2, 'D')]
+    base_ds = _day_offset_dataset(basins, dates, lead_times)
+
+    # Second hindcast product (cpc) and second forecast product (graphcast) are
+    # completely NaN for basin_missing_products, while era5land and hres exist.
+    cpc_vals = base_ds['era5land_2d'].to_numpy().copy()
+    cpc_vals[1, :] = np.nan
+    graphcast_vals = base_ds['hres_3d'].to_numpy().copy()
+    graphcast_vals[1, :, :] = np.nan
+
+    def _write_two_product_stores(store_root: Path, run_cfg: Config) -> None:
+        _write_multimet_stores(store_root, run_cfg, base_ds, basins)
+        xr.Dataset(
+            {'cpc_precip': (('basin', 'date'), cpc_vals)},
+            coords={'basin': basins, 'date': dates},
+        ).to_zarr(store_root / 'dynamics' / 'CPC' / 'timeseries.zarr', mode='w')
+        xr.Dataset(
+            {'graphcast_3d': (('basin', 'date', 'lead_time'), graphcast_vals)},
+            coords={'basin': basins, 'date': dates, 'lead_time': lead_times},
+        ).to_zarr(
+            store_root / 'dynamics' / 'GRAPHCAST' / 'timeseries.zarr', mode='w'
+        )
+
+    cfg = get_config('default')
+    _write_two_product_stores(tmp_path / 'stores', cfg)
+
+    common_updates = {
+        'seq_length': 3,
+        'lead_time': 2,
+        'forecast_overlap': 3,
+        'predict_last_n': 2,
+        'timestep_counter': True,
+        'hindcast_inputs': hindcast_inputs,
+        'forecast_inputs': forecast_inputs,
+        'train_start_date': ['01/01/2000'],
+        'train_end_date': ['05/01/2000'],
+        'model': 'mean_embedding_forecast_lstm',
+        'hidden_size': 8,
+        'head': 'regression',
+        'output_activation': 'linear',
+        'output_dropout': 0.0,
+        'statics_embedding': {'type': 'fc', 'hiddens': [4]},
+        'hindcast_embedding': {'type': 'fc', 'hiddens': [4]},
+        'forecast_embedding': {'type': 'fc', 'hiddens': [4]},
+    }
+    cfg.update_config({**common_updates, 'nan_handling_method': nan_method})
+
+    dataset = Multimet(cfg=cfg, is_train=True, period='train')
+    assert len(dataset) == expected_dates * len(basins)
+
+    loader = MultimetDataLoader(
+        dataset,
+        batch_size=len(dataset),
+        shuffle=False,
+        lazy_load=False,
+        logging_level=logging.WARNING,
+        collate_fn=dataset.collate_fn,
+    )
+    batch = next(iter(loader))
+    assert set(batch['basin_index'].tolist()) == {0, 1}
+
+    # Verify MeanEmbeddingForecastLSTM produces finite predictions and finite
+    # gradients on a sample from basin_missing_products (containing NaN inputs).
+    missing_mask = batch['basin_index'] == 1
+    assert torch.isnan(batch['x_d_hindcast']['cpc_precip'][missing_mask]).all()
+    assert torch.isnan(
+        batch['x_d_forecast']['graphcast_3d'][missing_mask]
+    ).all()
+
+    model = MeanEmbeddingForecastLSTM(cfg)
+    loss_fn = MaskedMSELoss(cfg)
+    predictions = model(batch)
+    assert torch.isfinite(predictions['y_hat']).all()
+    loss, _ = loss_fn(predictions, batch)
+    assert torch.isfinite(loss)
+    loss.backward()
+    for param in model.parameters():
+        if param.grad is not None:
+            assert torch.isfinite(param.grad).all()
+
+    # Contrast: under nan_handling_method=None, basin_missing_products drops.
+    cfg_strict = get_config('default')
+    _write_two_product_stores(tmp_path / 'stores_strict', cfg_strict)
+    cfg_strict.update_config({**common_updates, 'nan_handling_method': None})
+    dataset_strict = Multimet(cfg=cfg_strict, is_train=True, period='train')
+    strict_loader = MultimetDataLoader(
+        dataset_strict,
+        batch_size=len(dataset_strict),
+        shuffle=False,
+        lazy_load=False,
+        logging_level=logging.WARNING,
+        collate_fn=dataset_strict.collate_fn,
+    )
+    strict_batch = next(iter(strict_loader))
+    assert set(strict_batch['basin_index'].tolist()) == {0}
+    assert len(dataset_strict) == expected_dates
+
+
+@pytest.mark.unit
+def test_multimet_rejects_empty_malformed_or_uppercase_flat_groups(
+    get_config: Callable[[str], Config],
+) -> None:
+    """Validate group structure checks including case-insensitive methods."""
+    cfg_upper = get_config('default')
+    cfg_upper.update_config(
+        {
+            'hindcast_inputs': ['single_feature'],
+            'forecast_inputs': [],
+            'nan_handling_method': 'MASKED_MEAN',
+        }
+    )
+    with pytest.raises(
+        ValueError, match='Feature groups are required for MASKED_MEAN'
+    ):
+        Multimet(cfg=cfg_upper, is_train=True, period='train')
+
+    cfg_empty_dict_group = get_config('default')
+    cfg_empty_dict_group.update_config(
+        {
+            'hindcast_inputs': {'era5land': []},
+            'forecast_inputs': [],
+            'nan_handling_method': 'masked_mean',
+        }
+    )
+    with pytest.raises(ValueError, match='must be a non-empty list'):
+        Multimet(cfg=cfg_empty_dict_group, is_train=True, period='train')
+
+    cfg_empty_list_group = get_config('default')
+    cfg_empty_list_group.update_config(
+        {
+            'hindcast_inputs': [['era5land_2d'], []],
+            'forecast_inputs': [],
+            'nan_handling_method': 'masked_mean',
+        }
+    )
+    with pytest.raises(ValueError, match='must be non-empty lists'):
+        Multimet(cfg=cfg_empty_list_group, is_train=True, period='train')
+
+    for bad_hindcast in ({'era5land': None}, {'era5land': 'era5land_2d'}):
+        cfg_bad = get_config('default')
+        cfg_bad.update_config(
+            {
+                'hindcast_inputs': bad_hindcast,
+                'forecast_inputs': [],
+                'nan_handling_method': 'masked_mean',
+            }
+        )
+        with pytest.raises(ValueError, match='must be a non-empty list'):
+            Multimet(cfg=cfg_bad, is_train=True, period='train')
+
+    # Mixed grouped + flat inputs must fail for group-based NaN methods.
+    for h_in, f_in in (
+        ({'era5land': ['era5land_2d']}, ['hres_3d']),
+        (['era5land_2d'], {'hres': ['hres_3d']}),
+    ):
+        cfg_mixed = get_config('default')
+        cfg_mixed.update_config(
+            {
+                'hindcast_inputs': h_in,
+                'forecast_inputs': f_in,
+                'nan_handling_method': 'masked_mean',
+            }
+        )
+        with pytest.raises(ValueError, match='Feature groups are required'):
+            Multimet(cfg=cfg_mixed, is_train=True, period='train')
+
+    # Invalid nan_handling_method fails eagerly before data loading.
+    for bad_method in (123, True):
+        cfg_bad_type = get_config('default')
+        cfg_bad_type.update_config(
+            {
+                'hindcast_inputs': {'era5land': ['era5land_2d']},
+                'forecast_inputs': [],
+                'nan_handling_method': bad_method,
+            }
+        )
+        with pytest.raises(TypeError, match='Unrecognized NaN-handling method'):
+            Multimet(cfg=cfg_bad_type, is_train=True, period='train')
+
+    cfg_typo = get_config('default')
+    cfg_typo.update_config(
+        {
+            'hindcast_inputs': {'era5land': ['era5land_2d']},
+            'forecast_inputs': [],
+            'nan_handling_method': 'masked-mean',
+        }
+    )
+    with pytest.raises(ValueError, match='Unrecognized NaN-handling method'):
+        Multimet(cfg=cfg_typo, is_train=True, period='train')
+
+
+@pytest.mark.unit
+def test_multimet_shared_group_horizon_prevents_nan_loss(
+    tmp_path: Path,
+    get_config: Callable[[str], Config],
+) -> None:
+    """Missing sole shared group drops unusable horizon samples cleanly."""
+    basins = ['basin_complete', 'basin_missing_hres']
+    expected_dates = 5
+    dates = pd.date_range('1999-12-25', '2000-01-10', freq='D')
+    lead_times = [np.timedelta64(1, 'D'), np.timedelta64(2, 'D')]
+    base_ds = _day_offset_dataset(basins, dates, lead_times)
+
+    # Make hres_3d (the sole shared group in the asymmetric layout) all-NaN for
+    # basin_missing_hres, while graphcast_3d (forecast-only) and era5land_2d
+    # (hindcast-only) remain completely finite.
+    graphcast_vals = base_ds['hres_3d'].to_numpy().copy()
+    hres_vals = base_ds['hres_3d'].to_numpy().copy()
+    hres_vals[1, :, :] = np.nan
+    base_ds['hres_3d'] = (('basin', 'date', 'lead_time'), hres_vals)
+
+    def _write_stores(store_root: Path, run_cfg: Config) -> None:
+        _write_multimet_stores(store_root, run_cfg, base_ds, basins)
+        xr.Dataset(
+            {'graphcast_3d': (('basin', 'date', 'lead_time'), graphcast_vals)},
+            coords={'basin': basins, 'date': dates, 'lead_time': lead_times},
+        ).to_zarr(
+            store_root / 'dynamics' / 'GRAPHCAST' / 'timeseries.zarr', mode='w'
+        )
+
+    base_updates = {
+        'seq_length': 3,
+        'lead_time': 2,
+        'forecast_overlap': 3,
+        'predict_last_n': 2,
+        'timestep_counter': True,
+        'train_start_date': ['01/01/2000'],
+        'train_end_date': ['05/01/2000'],
+        'model': 'mean_embedding_forecast_lstm',
+        'nan_handling_method': 'masked_mean',
+        'hidden_size': 8,
+        'head': 'regression',
+        'output_activation': 'linear',
+        'output_dropout': 0.0,
+        'statics_embedding': {'type': 'fc', 'hiddens': [4]},
+        'hindcast_embedding': {'type': 'fc', 'hiddens': [4]},
+        'forecast_embedding': {'type': 'fc', 'hiddens': [4]},
+    }
+
+    # Asymmetric layout (hres shared, graphcast forecast-only): basin 1 cannot
+    # produce finite forecasts and must be excluded so batch loss stays finite.
+    cfg_asym = get_config('default')
+    _write_stores(tmp_path / 'asym', cfg_asym)
+    cfg_asym.update_config(
+        {
+            **base_updates,
+            'hindcast_inputs': {
+                'era5land': ['era5land_2d'],
+                'hres': ['hres_3d'],
+            },
+            'forecast_inputs': {
+                'hres': ['hres_3d'],
+                'graphcast': ['graphcast_3d'],
+            },
+        }
+    )
+    ds_asym = Multimet(cfg=cfg_asym, is_train=True, period='train')
+    assert len(ds_asym) == expected_dates
+    batch_asym = next(
+        iter(
+            MultimetDataLoader(
+                ds_asym,
+                batch_size=len(ds_asym),
+                shuffle=False,
+                lazy_load=False,
+                logging_level=logging.WARNING,
+                collate_fn=ds_asym.collate_fn,
+            )
+        )
+    )
+    assert set(batch_asym['basin_index'].tolist()) == {0}
+    model_asym = MeanEmbeddingForecastLSTM(cfg_asym)
+    preds_asym = model_asym(batch_asym)
+    assert torch.isfinite(preds_asym['y_hat']).all()
+    loss_asym, _ = MaskedMSELoss(cfg_asym)(preds_asym, batch_asym)
+    assert torch.isfinite(loss_asym)
+
+    # Symmetric FloodHub layout (both hres and graphcast shared): missing hres
+    # still leaves graphcast valid across the horizon, so both basins stay.
+    cfg_sym = get_config('default')
+    _write_stores(tmp_path / 'sym', cfg_sym)
+    cfg_sym.update_config(
+        {
+            **base_updates,
+            'hindcast_inputs': {
+                'era5land': ['era5land_2d'],
+                'hres': ['hres_3d'],
+                'graphcast': ['graphcast_3d'],
+            },
+            'forecast_inputs': {
+                'hres': ['hres_3d'],
+                'graphcast': ['graphcast_3d'],
+            },
+        }
+    )
+    ds_sym = Multimet(cfg=cfg_sym, is_train=True, period='train')
+    assert len(ds_sym) == expected_dates * len(basins)
+    batch_sym = next(
+        iter(
+            MultimetDataLoader(
+                ds_sym,
+                batch_size=len(ds_sym),
+                shuffle=False,
+                lazy_load=False,
+                logging_level=logging.WARNING,
+                collate_fn=ds_sym.collate_fn,
+            )
+        )
+    )
+    assert set(batch_sym['basin_index'].tolist()) == {0, 1}
+    model_sym = MeanEmbeddingForecastLSTM(cfg_sym)
+    preds_sym = model_sym(batch_sym)
+    assert torch.isfinite(preds_sym['y_hat']).all()
+    loss_sym, _ = MaskedMSELoss(cfg_sym)(preds_sym, batch_sym)
+    assert torch.isfinite(loss_sym)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('lazy_load', [False, True])
+def test_multimet_hindcast_only_masked_mean_and_lazy_load(
+    tmp_path: Path,
+    get_config: Callable[[str], Config],
+    *,
+    lazy_load: bool,
+) -> None:
+    """Hindcast-only (forecast_inputs=[]) works under masked_mean and lazy."""
+    basins = ['basin_complete', 'basin_missing_cpc']
+    expected_dates = 5
+    dates = pd.date_range('1999-12-25', '2000-01-10', freq='D')
+    lead_times = [np.timedelta64(1, 'D'), np.timedelta64(2, 'D')]
+    base_ds = _day_offset_dataset(basins, dates, lead_times)
+    cpc_vals = base_ds['era5land_2d'].to_numpy().copy()
+    cpc_vals[1, :] = np.nan
+
+    cfg = get_config('default')
+    store_root = tmp_path / f'hindcast_only_{lazy_load}'
+    _write_multimet_stores(store_root, cfg, base_ds, basins)
+    xr.Dataset(
+        {'cpc_precip': (('basin', 'date'), cpc_vals)},
+        coords={'basin': basins, 'date': dates},
+    ).to_zarr(store_root / 'dynamics' / 'CPC' / 'timeseries.zarr', mode='w')
+
+    cfg.update_config(
+        {
+            'seq_length': 3,
+            'lead_time': 0,
+            'forecast_overlap': 0,
+            'predict_last_n': 1,
+            'hindcast_inputs': {
+                'era5land': ['era5land_2d'],
+                'cpc': ['cpc_precip'],
+            },
+            'forecast_inputs': [],
+            'nan_handling_method': 'masked_mean',
+            'lazy_load': lazy_load,
+            'train_start_date': ['01/01/2000'],
+            'train_end_date': ['05/01/2000'],
+        }
+    )
+    dataset = Multimet(cfg=cfg, is_train=True, period='train')
+    assert len(dataset) == expected_dates * len(basins)
+    batch = next(
+        iter(
+            MultimetDataLoader(
+                dataset,
+                batch_size=len(dataset),
+                shuffle=False,
+                lazy_load=lazy_load,
+                logging_level=logging.WARNING,
+                collate_fn=dataset.collate_fn,
+            )
+        )
+    )
+    assert set(batch['basin_index'].tolist()) == {0, 1}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    'config_relpath',
+    [
+        'example-configs/floodhub-settings-config.yml',
+        'example-configs/camels-multimet-mean-embedding-forecast-lstm-config.yml',
+        'example-configs/camels-multimet-mean-embedding-forecast-lstm-assimilation-config.yml',
+        'tutorial/configs/train-config.yml',
+    ],
+)
+def test_mean_embedding_example_configs_enable_masked_mean(
+    config_relpath: str,
+) -> None:
+    """FloodHub / MeanEmbedding example configs use masked_mean with groups."""
+    repo_root = Path(__file__).parents[1]
+    cfg = Config(repo_root / config_relpath)
+    assert cfg.model == 'mean_embedding_forecast_lstm'
+    assert cfg.nan_handling_method == 'masked_mean'
+    assert isinstance(cfg.hindcast_inputs, dict)
+    assert isinstance(cfg.forecast_inputs, dict)

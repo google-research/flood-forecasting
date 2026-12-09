@@ -239,6 +239,10 @@ target_variables:
 # averaging embeddings from multiple weather products.
 model: mean_embedding_forecast_lstm
 
+# Validate samples per weather-product group so a missing product does not drop
+# timesteps or basins as long as at least one product group is complete.
+nan_handling_method: masked_mean
+
 # Size of the hidden state vector in the LSTM layers. Higher = more capacity but
 # higher risk of overfitting.
 hidden_size: 512
