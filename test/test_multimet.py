@@ -25,9 +25,15 @@ import torch
 import xarray as xr
 
 from googlehydrology.datasetzoo.multimet import Multimet, MultimetDataLoader
+from googlehydrology.datautils.validate_samples import (
+    validate_model_nan_handling,
+)
+from googlehydrology.evaluation.tester import RegressionTester
+from googlehydrology.modelzoo.handoff_forecast_lstm import HandoffForecastLSTM
 from googlehydrology.modelzoo.mean_embedding_forecast_lstm import (
     MeanEmbeddingForecastLSTM,
 )
+from googlehydrology.training.basetrainer import BaseTrainer
 from googlehydrology.training.loss import MaskedMSELoss
 from googlehydrology.utils.config import Config
 from googlehydrology.utils.errors import NoEvaluationDataError, NoTrainDataError
@@ -1315,6 +1321,7 @@ def test_multimet_masked_mean_retains_basin_when_one_product_missing(
         batch['x_d_forecast']['graphcast_3d'][missing_mask]
     ).all()
 
+    torch.manual_seed(0)
     model = MeanEmbeddingForecastLSTM(cfg)
     loss_fn = MaskedMSELoss(cfg)
     predictions = model(batch)
@@ -1322,9 +1329,9 @@ def test_multimet_masked_mean_retains_basin_when_one_product_missing(
     loss, _ = loss_fn(predictions, batch)
     assert torch.isfinite(loss)
     loss.backward()
-    for param in model.parameters():
-        if param.grad is not None:
-            assert torch.isfinite(param.grad).all()
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    assert grads
+    assert all(torch.isfinite(grad).all() for grad in grads)
 
     # Contrast: under nan_handling_method=None, basin_missing_products drops.
     cfg_strict = get_config('default')
@@ -1425,6 +1432,31 @@ def test_multimet_rejects_empty_malformed_or_uppercase_flat_groups(
         with pytest.raises(TypeError, match='Unrecognized NaN-handling method'):
             Multimet(cfg=cfg_bad_type, is_train=True, period='train')
 
+    for bad_forecast in ({'hres': []}, ['hres_3d', ['graphcast_3d']]):
+        cfg_bad_f = get_config('default')
+        cfg_bad_f.update_config(
+            {
+                'hindcast_inputs': {'era5land': ['era5land_2d']},
+                'forecast_inputs': bad_forecast,
+                'nan_handling_method': 'masked_mean',
+            }
+        )
+        with pytest.raises(ValueError, match='forecast_inputs'):
+            Multimet(cfg=cfg_bad_f, is_train=True, period='train')
+
+    # Duplicate prefixes in nested lists collide in group_features_list and
+    # must fail loudly instead of silently diverging from the model.
+    cfg_dup_prefix = get_config('default')
+    cfg_dup_prefix.update_config(
+        {
+            'hindcast_inputs': [['hres_t2m'], ['hres_tp'], ['cpc_precip']],
+            'forecast_inputs': [],
+            'nan_handling_method': 'masked_mean',
+        }
+    )
+    with pytest.raises(ValueError, match='Duplicate product group prefix'):
+        Multimet(cfg=cfg_dup_prefix, is_train=True, period='train')
+
     cfg_typo = get_config('default')
     cfg_typo.update_config(
         {
@@ -1517,11 +1549,16 @@ def test_multimet_shared_group_horizon_prevents_nan_loss(
         )
     )
     assert set(batch_asym['basin_index'].tolist()) == {0}
+    torch.manual_seed(0)
     model_asym = MeanEmbeddingForecastLSTM(cfg_asym)
     preds_asym = model_asym(batch_asym)
     assert torch.isfinite(preds_asym['y_hat']).all()
     loss_asym, _ = MaskedMSELoss(cfg_asym)(preds_asym, batch_asym)
     assert torch.isfinite(loss_asym)
+    loss_asym.backward()
+    asym_grads = [p.grad for p in model_asym.parameters() if p.grad is not None]
+    assert asym_grads
+    assert all(torch.isfinite(grad).all() for grad in asym_grads)
 
     # Symmetric FloodHub layout (both hres and graphcast shared): missing hres
     # still leaves graphcast valid across the horizon, so both basins stay.
@@ -1556,11 +1593,206 @@ def test_multimet_shared_group_horizon_prevents_nan_loss(
         )
     )
     assert set(batch_sym['basin_index'].tolist()) == {0, 1}
+    torch.manual_seed(0)
     model_sym = MeanEmbeddingForecastLSTM(cfg_sym)
     preds_sym = model_sym(batch_sym)
     assert torch.isfinite(preds_sym['y_hat']).all()
     loss_sym, _ = MaskedMSELoss(cfg_sym)(preds_sym, batch_sym)
     assert torch.isfinite(loss_sym)
+    loss_sym.backward()
+    sym_grads = [p.grad for p in model_sym.parameters() if p.grad is not None]
+    assert sym_grads
+    assert all(torch.isfinite(grad).all() for grad in sym_grads)
+
+
+@pytest.mark.unit
+def test_multimet_multiband_partial_nan_union_mapping_and_modes(
+    tmp_path: Path,
+    get_config: Callable[[str], Config],
+) -> None:
+    """Exercise 2-band partial NaNs, union_mapping, attention, and lazy_load."""
+    basins = ['basin_complete', 'basin_partial_hres']
+    expected_dates = 5
+    dates = pd.date_range('1999-12-25', '2000-01-10', freq='D')
+    lead_times = [np.timedelta64(1, 'D'), np.timedelta64(2, 'D')]
+    base_ds = _day_offset_dataset(basins, dates, lead_times)
+
+    era5_temp = base_ds['era5land_2d'].to_numpy().copy()
+    hres_b1 = base_ds['hres_3d'].to_numpy().copy()
+    hres_b2 = base_ds['hres_3d'].to_numpy().copy()
+    # Basin 1 has a partial-band NaN in 2-band hres (b1 valid, b2 NaN).
+    hres_b2[1, :, :] = np.nan
+    gc_b1 = base_ds['hres_3d'].to_numpy().copy()
+    gc_b2 = base_ds['hres_3d'].to_numpy().copy()
+
+    def _write_multiband_stores(store_root: Path, run_cfg: Config) -> None:
+        _write_multimet_stores(store_root, run_cfg, base_ds, basins)
+        xr.Dataset(
+            {
+                'era5land_2d': (('basin', 'date'), era5_temp),
+                'era5land_temp': (('basin', 'date'), era5_temp),
+            },
+            coords={'basin': basins, 'date': dates},
+        ).to_zarr(
+            store_root / 'dynamics' / 'ERA5_LAND' / 'timeseries.zarr', mode='w'
+        )
+        xr.Dataset(
+            {
+                'hres_b1': (('basin', 'date', 'lead_time'), hres_b1),
+                'hres_b2': (('basin', 'date', 'lead_time'), hres_b2),
+            },
+            coords={'basin': basins, 'date': dates, 'lead_time': lead_times},
+        ).to_zarr(
+            store_root / 'dynamics' / 'HRES' / 'timeseries.zarr', mode='w'
+        )
+        xr.Dataset(
+            {
+                'graphcast_b1': (('basin', 'date', 'lead_time'), gc_b1),
+                'graphcast_b2': (('basin', 'date', 'lead_time'), gc_b2),
+            },
+            coords={'basin': basins, 'date': dates, 'lead_time': lead_times},
+        ).to_zarr(
+            store_root / 'dynamics' / 'GRAPHCAST' / 'timeseries.zarr', mode='w'
+        )
+
+    base_updates = {
+        'seq_length': 3,
+        'lead_time': 2,
+        'forecast_overlap': 3,
+        'predict_last_n': 2,
+        'timestep_counter': True,
+        'train_start_date': ['01/01/2000'],
+        'train_end_date': ['05/01/2000'],
+        'model': 'mean_embedding_forecast_lstm',
+        'hidden_size': 8,
+        'head': 'regression',
+        'output_activation': 'linear',
+        'output_dropout': 0.0,
+        'statics_embedding': {'type': 'fc', 'hiddens': [4]},
+        'hindcast_embedding': {'type': 'fc', 'hiddens': [4]},
+        'forecast_embedding': {'type': 'fc', 'hiddens': [4]},
+    }
+
+    # 1) Single 2-band product group with partial-band NaN MUST drop basin 1
+    # (proving Multimet enforces ALL-within-group, not ANY-feature).
+    cfg_sole = get_config('default')
+    _write_multiband_stores(tmp_path / 'sole_group', cfg_sole)
+    cfg_sole.update_config(
+        {
+            **base_updates,
+            'hindcast_inputs': {'hres': ['hres_b1', 'hres_b2']},
+            'forecast_inputs': {'hres': ['hres_b1', 'hres_b2']},
+            'nan_handling_method': 'masked_mean',
+        }
+    )
+    ds_sole = Multimet(cfg=cfg_sole, is_train=True, period='train')
+    assert len(ds_sole) == expected_dates
+
+    # 2) Two 2-band product groups with lazy_load=True + attention: complete
+    # graphcast retains basin 1 with finite predictions and gradients.
+    cfg_two = get_config('default')
+    _write_multiband_stores(tmp_path / 'two_groups_lazy', cfg_two)
+    cfg_two.update_config(
+        {
+            **base_updates,
+            'hindcast_inputs': {
+                'hres': ['hres_b1', 'hres_b2'],
+                'graphcast': ['graphcast_b1', 'graphcast_b2'],
+            },
+            'forecast_inputs': {
+                'hres': ['hres_b1', 'hres_b2'],
+                'graphcast': ['graphcast_b1', 'graphcast_b2'],
+            },
+            'nan_handling_method': 'attention',
+            'lazy_load': True,
+        }
+    )
+    ds_two = Multimet(cfg=cfg_two, is_train=True, period='train')
+    assert len(ds_two) == expected_dates * len(basins)
+    batch_two = next(
+        iter(
+            MultimetDataLoader(
+                ds_two,
+                batch_size=len(ds_two),
+                shuffle=False,
+                lazy_load=True,
+                logging_level=logging.WARNING,
+                collate_fn=ds_two.collate_fn,
+            )
+        )
+    )
+    assert set(batch_two['basin_index'].tolist()) == {0, 1}
+    torch.manual_seed(0)
+    model_two = MeanEmbeddingForecastLSTM(cfg_two)
+    preds_two = model_two(batch_two)
+    assert torch.isfinite(preds_two['y_hat']).all()
+    loss_two, _ = MaskedMSELoss(cfg_two)(preds_two, batch_two)
+    assert torch.isfinite(loss_two)
+    loss_two.backward()
+    two_grads = [p.grad for p in model_two.parameters() if p.grad is not None]
+    assert two_grads
+    assert all(torch.isfinite(grad).all() for grad in two_grads)
+
+    # 3) union_mapping + masked_mean: filling hres_b2 from era5land_temp
+    # recovers basin 1 even when hres is the sole configured product group.
+    cfg_union = get_config('default')
+    _write_multiband_stores(tmp_path / 'union_masked_mean', cfg_union)
+    cfg_union.update_config(
+        {
+            **base_updates,
+            'hindcast_inputs': {'hres': ['hres_b1', 'hres_b2']},
+            'forecast_inputs': {'hres': ['hres_b1', 'hres_b2']},
+            'union_mapping': {'hres_b2': 'era5land_temp'},
+            'nan_handling_method': 'masked_mean',
+        }
+    )
+    ds_union = Multimet(cfg=cfg_union, is_train=True, period='train')
+    assert len(ds_union) == expected_dates * len(basins)
+
+
+@pytest.mark.unit
+def test_model_nan_handling_compatibility_guards(
+    tmp_path: Path,
+    get_config: Callable[[str], Config],
+) -> None:
+    """Trainer and tester reject unsupported model + nan_handling_method."""
+    validate_model_nan_handling(MeanEmbeddingForecastLSTM, 'masked_mean')
+    validate_model_nan_handling(MeanEmbeddingForecastLSTM, 'attention')
+    validate_model_nan_handling(HandoffForecastLSTM, None)
+    validate_model_nan_handling(HandoffForecastLSTM, 'none')
+
+    with pytest.raises(ValueError, match='HandoffForecastLSTM'):
+        validate_model_nan_handling(HandoffForecastLSTM, 'masked_mean')
+    with pytest.raises(ValueError, match='MeanEmbeddingForecastLSTM'):
+        validate_model_nan_handling(MeanEmbeddingForecastLSTM, 'unioning')
+
+    # BaseTrainer.initialize_training fails before loading datasets.
+    cfg_handoff = get_config('default')
+    cfg_handoff.train_basin_file.write_text('basin_01\n')
+    cfg_handoff.update_config(
+        {
+            'model': 'handoff_forecast_lstm',
+            'nan_handling_method': 'masked_mean',
+            'run_dir': tmp_path / 'handoff_train',
+        }
+    )
+    trainer = BaseTrainer(cfg_handoff)
+    with pytest.raises(ValueError, match='HandoffForecastLSTM'):
+        trainer.initialize_training()
+
+    # BaseTester.__init__ also rejects unsupported model + nan_handling_method.
+    eval_dir = tmp_path / 'handoff_eval'
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    cfg_eval = get_config('default')
+    cfg_eval.update_config(
+        {
+            'model': 'handoff_forecast_lstm',
+            'nan_handling_method': 'masked_mean',
+            'run_dir': eval_dir,
+        }
+    )
+    with pytest.raises(ValueError, match='HandoffForecastLSTM'):
+        RegressionTester(cfg_eval, run_dir=eval_dir, period='test')
 
 
 @pytest.mark.unit

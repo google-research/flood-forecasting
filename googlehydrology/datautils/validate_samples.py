@@ -26,10 +26,31 @@ VALID_NAN_HANDLING_METHODS = frozenset(
 _SPLIT_GROUP_PAIR_LEN = 2
 
 
+FeatureGroupsInput = dict[str, list[str]] | list[list[str]]
+
+
 def normalize_nan_handling_method(
     nan_handling_method: str | None,
 ) -> str | None:
-    """Validate and lowercase the NaN-handling method name."""
+    """Validate and lowercase the NaN-handling method name.
+
+    Parameters
+    ----------
+    nan_handling_method : str | None
+        Configured NaN-handling method name, or ``None``.
+
+    Returns
+    -------
+    str | None
+        Lowercased method name, or ``None`` when unset.
+
+    Raises
+    ------
+    TypeError
+        If ``nan_handling_method`` is neither ``None`` nor a ``str``.
+    ValueError
+        If ``nan_handling_method`` is not a recognized method name.
+    """
     if nan_handling_method is None:
         return None
     if not isinstance(nan_handling_method, str):
@@ -44,6 +65,44 @@ def normalize_nan_handling_method(
     return method
 
 
+def validate_model_nan_handling(
+    model_or_cls: object,
+    nan_handling_method: str | None,
+) -> None:
+    """Verify that a model supports the configured NaN-handling method.
+
+    Parameters
+    ----------
+    model_or_cls : object
+        Model class or instantiated model (compiled wrappers are unwrapped).
+    nan_handling_method : str | None
+        Configured ``nan_handling_method``.
+
+    Raises
+    ------
+    TypeError
+        If ``nan_handling_method`` is neither ``None`` nor a ``str``.
+    ValueError
+        If ``nan_handling_method`` is unrecognized or unsupported by the model.
+    """
+    method = normalize_nan_handling_method(nan_handling_method)
+    if method is None or method == 'none':
+        return
+    target = getattr(model_or_cls, '_orig_mod', model_or_cls)
+    model_name = (
+        target.__name__ if isinstance(target, type) else type(target).__name__
+    )
+    supported = getattr(target, 'supported_nan_handling_methods', frozenset())
+    if (
+        not getattr(target, 'supports_missing_inputs', False)
+        or method not in supported
+    ):
+        raise ValueError(
+            f"Model '{model_name}' does not support "
+            f'nan_handling_method={nan_handling_method!r}.'
+        )
+
+
 def _validate_non_empty_group(group: object, label: str) -> list[str]:
     """Validate that a feature group is a non-empty list of feature names."""
     if (
@@ -51,8 +110,9 @@ def _validate_non_empty_group(group: object, label: str) -> list[str]:
         or not group
         or not all(isinstance(feature, str) for feature in group)
     ):
+        prefix = f'{label} feature' if label else 'Feature'
         raise ValueError(
-            f'{label} feature groups must be non-empty lists of feature names.'
+            f'{prefix} groups must be non-empty lists of feature names.'
         )
     return group
 
@@ -106,19 +166,35 @@ def _validate_group_subsets(
 
 
 def _resolve_single_side_groups(
-    explicit_groups: list[list[str]] | None,
+    explicit_groups: FeatureGroupsInput | None,
     features: list[str] | None,
     label: str,
-) -> list[list[str]]:
+) -> tuple[list[list[str]], dict[str, list[str]] | None]:
     """Validate explicit feature groups for hindcast or forecast inputs."""
-    if explicit_groups is not None and not isinstance(explicit_groups, list):
-        raise ValueError(
-            f'{label} feature groups must be a list of feature groups.'
+    if explicit_groups is None:
+        return [], None
+    if isinstance(explicit_groups, dict):
+        named_groups: dict[str, list[str]] = {}
+        for group_name, raw_group in explicit_groups.items():
+            if not isinstance(group_name, str):
+                raise TypeError(
+                    f'{label} feature group name {group_name!r} must be a str.'
+                )
+            named_groups[group_name] = _validate_non_empty_group(
+                raw_group, label
+            )
+        groups = list(named_groups.values())
+        if groups:
+            _validate_group_subsets(groups, set(features or []), label)
+        return groups, named_groups
+    if not isinstance(explicit_groups, list):
+        raise TypeError(
+            f'{label} feature groups must be a dict or list of feature groups.'
         )
-    groups = list(explicit_groups or [])
+    groups = list(explicit_groups)
     if groups:
         _validate_group_subsets(groups, set(features or []), label)
-    return groups
+    return groups, None
 
 
 def _has_ambiguous_shared_overlap(
@@ -179,7 +255,7 @@ def _partition_flat_feature_groups(
     f_groups: list[list[str]] = []
     ambiguous_groups: list[list[str]] = []
     for raw_group in feature_groups:
-        group = _validate_non_empty_group(raw_group, 'Feature')
+        group = _validate_non_empty_group(raw_group, '')
         group_set = set(group)
         in_hind = bool(hind_set) and group_set <= hind_set
         in_fore = bool(fore_set) and group_set <= fore_set
@@ -204,8 +280,17 @@ def _partition_flat_feature_groups(
 def _shared_forecast_groups(
     hindcast_groups: list[list[str]],
     forecast_groups: list[list[str]],
+    *,
+    hindcast_named: dict[str, list[str]] | None = None,
+    forecast_named: dict[str, list[str]] | None = None,
 ) -> list[list[str]]:
-    """Return forecast groups that also appear in hindcast_groups."""
+    """Return forecast groups shared with hindcasts (by name when named)."""
+    if hindcast_named is not None and forecast_named is not None:
+        return [
+            group
+            for name, group in forecast_named.items()
+            if name in hindcast_named
+        ]
     hindcast_sets = {frozenset(group) for group in hindcast_groups}
     return [
         group for group in forecast_groups if frozenset(group) in hindcast_sets
@@ -217,9 +302,14 @@ def _resolve_feature_groups(
     hindcast_features: list[str] | None,
     forecast_features: list[str] | None,
     *,
-    hindcast_groups: list[list[str]] | None = None,
-    forecast_groups: list[list[str]] | None = None,
-) -> tuple[list[list[str]], list[list[str]]]:
+    hindcast_groups: FeatureGroupsInput | None = None,
+    forecast_groups: FeatureGroupsInput | None = None,
+) -> tuple[
+    list[list[str]],
+    list[list[str]],
+    dict[str, list[str]] | None,
+    dict[str, list[str]] | None,
+]:
     """Resolve and validate per-product hindcast and forecast feature groups."""
     has_explicit_sides = (
         hindcast_groups is not None or forecast_groups is not None
@@ -230,34 +320,33 @@ def _resolve_feature_groups(
             'not both.'
         )
     if has_explicit_sides:
-        return (
-            _resolve_single_side_groups(
-                hindcast_groups,
-                hindcast_features,
-                'Hindcast',
-            ),
-            _resolve_single_side_groups(
-                forecast_groups,
-                forecast_features,
-                'Forecast',
-            ),
+        h_list, h_named = _resolve_single_side_groups(
+            hindcast_groups, hindcast_features, 'Hindcast'
         )
+        f_list, f_named = _resolve_single_side_groups(
+            forecast_groups, forecast_features, 'Forecast'
+        )
+        return h_list, f_list, h_named, f_named
 
     if feature_groups is not None and not isinstance(feature_groups, list):
         raise ValueError('feature_groups must be a list of feature groups.')
 
     if _is_split_group_pair(feature_groups):
         raw_h, raw_f = feature_groups  # type: ignore[misc]
-        return (
-            _resolve_single_side_groups(raw_h, hindcast_features, 'Hindcast'),
-            _resolve_single_side_groups(raw_f, forecast_features, 'Forecast'),
+        h_list, _ = _resolve_single_side_groups(
+            raw_h, hindcast_features, 'Hindcast'
         )
+        f_list, _ = _resolve_single_side_groups(
+            raw_f, forecast_features, 'Forecast'
+        )
+        return h_list, f_list, None, None
 
-    return _partition_flat_feature_groups(
+    h_list, f_list = _partition_flat_feature_groups(
         list(feature_groups or []),  # type: ignore[arg-type]
         hindcast_features,
         forecast_features,
     )
+    return h_list, f_list, None, None
 
 
 def validate_samples(
@@ -277,10 +366,18 @@ def validate_samples(
     static_features: list[str] | None = None,
     allzero_samples_are_invalid: bool = False,
     *,
-    hindcast_groups: list[list[str]] | None = None,
-    forecast_groups: list[list[str]] | None = None,
+    hindcast_groups: FeatureGroupsInput | None = None,
+    forecast_groups: FeatureGroupsInput | None = None,
 ) -> tuple[xr.DataArray, list[xr.DataArray]]:
     """Validate samples based on the NaN-handling method.
+
+    Under ``masked_mean`` and ``attention``, hindcast windows, forecast
+    overlaps, and forecast horizons are validated per product group. When a
+    configuration mixes shared groups (present in both hindcasts and forecasts,
+    matched by group name when dicts are supplied or by feature set for lists)
+    with forecast-only groups, the forecast horizon requires at least one
+    shared group to be complete across all lead times so hindcast encoders with
+    NaN-padded horizons remain finite.
 
     Parameters
     ----------
@@ -322,9 +419,9 @@ def validate_samples(
         List of static features to validate. Defaults to None. At least one feature list is required.
     allzero_samples_are_invalid : bool
         Whether to skip all-zero samples (via a mask).
-    hindcast_groups : list[list[str]] | None, optional
+    hindcast_groups : dict[str, list[str]] | list[list[str]] | None, optional
         Explicit per-product feature groups for hindcast validation.
-    forecast_groups : list[list[str]] | None, optional
+    forecast_groups : dict[str, list[str]] | list[list[str]] | None, optional
         Explicit per-product feature groups for forecast validation.
 
     Returns
@@ -335,12 +432,16 @@ def validate_samples(
 
     Raises
     -------
-    ValueError if no feature lists are provided.
+    TypeError if ``nan_handling_method`` is neither ``None`` nor ``str``.
+    ValueError if no feature lists are provided or ``nan_handling_method`` is
+        unrecognized.
     ValueError if a sequence length (`seq_length`) is not provided for hindcasts.
     ValueError if a forecast overlap sequence length (`forecast_overlap`) is provided
         without a minimum lead time (`min_lead_time`).
     ValueError if a target sequence length (`predict_last_n`) is not provided for targets.
-    ValueError if a feature group is empty or outside configured features.
+    ValueError if feature groups are empty, malformed, incomplete, ambiguous,
+        outside configured features, or mix ``feature_groups`` with explicit
+        ``hindcast_groups``/``forecast_groups``.
     """
     if (
         forecast_features is None
@@ -364,20 +465,43 @@ def validate_samples(
         )
 
     method = normalize_nan_handling_method(nan_handling_method)
-    raw_hindcast_groups, raw_forecast_groups = _resolve_feature_groups(
-        feature_groups=feature_groups,
-        hindcast_features=hindcast_features,
-        forecast_features=forecast_features,
-        hindcast_groups=hindcast_groups,
-        forecast_groups=forecast_groups,
+    uses_groups = method in GROUP_NAN_HANDLING_METHODS
+    has_explicit_sides = (
+        hindcast_groups is not None or forecast_groups is not None
     )
-    allow_default_group = method not in GROUP_NAN_HANDLING_METHODS
-    resolved_hindcast_groups = raw_hindcast_groups or (
-        [hindcast_features] if allow_default_group and hindcast_features else []
-    )
-    resolved_forecast_groups = raw_forecast_groups or (
-        [forecast_features] if allow_default_group and forecast_features else []
-    )
+    if uses_groups or has_explicit_sides:
+        (
+            raw_hindcast_groups,
+            raw_forecast_groups,
+            hindcast_named,
+            forecast_named,
+        ) = _resolve_feature_groups(
+            feature_groups=feature_groups,
+            hindcast_features=hindcast_features,
+            forecast_features=forecast_features,
+            hindcast_groups=hindcast_groups,
+            forecast_groups=forecast_groups,
+        )
+        allow_default_group = not uses_groups
+        resolved_hindcast_groups = raw_hindcast_groups or (
+            [hindcast_features]
+            if allow_default_group and hindcast_features
+            else []
+        )
+        resolved_forecast_groups = raw_forecast_groups or (
+            [forecast_features]
+            if allow_default_group and forecast_features
+            else []
+        )
+    else:
+        hindcast_named = None
+        forecast_named = None
+        resolved_hindcast_groups = (
+            [hindcast_features] if hindcast_features else []
+        )
+        resolved_forecast_groups = (
+            [forecast_features] if forecast_features else []
+        )
 
     # Hindcasts must pass a check that depends on the NaN-handling.
     if hindcast_features:
@@ -407,7 +531,10 @@ def validate_samples(
         forecast_horizon_groups = resolved_forecast_groups
         if method in ('masked_mean', 'attention') and resolved_hindcast_groups:
             shared_groups = _shared_forecast_groups(
-                resolved_hindcast_groups, resolved_forecast_groups
+                resolved_hindcast_groups,
+                resolved_forecast_groups,
+                hindcast_named=hindcast_named,
+                forecast_named=forecast_named,
             )
             if 0 < len(shared_groups) < len(resolved_forecast_groups):
                 forecast_horizon_groups = shared_groups
@@ -567,7 +694,7 @@ def validate_samples_any_all_group(
         raise ValueError('No feature groups provided.')
     group_masks = []
     for idx, raw_group in enumerate(feature_groups):
-        group = _validate_non_empty_group(raw_group, 'Feature')
+        group = _validate_non_empty_group(raw_group, '')
         group_masks.append(
             validate_samples_all(dataset[group]).rename(str(idx))
         )
@@ -577,7 +704,7 @@ def validate_samples_any_all_group(
 def validate_samples_all_any_group(
     dataset: xr.Dataset, feature_groups: list[list[str]]
 ) -> xr.DataArray:
-    """Validates samples using an ALL-valid / ANY-valid criteria over groups.
+    """Validate samples using an ALL-valid / ANY-valid criteria over groups.
 
     A sample is valid if ALL groups pass an ANY NaN check.
 
@@ -597,7 +724,7 @@ def validate_samples_all_any_group(
         raise ValueError('No feature groups provided.')
     group_masks = []
     for idx, raw_group in enumerate(feature_groups):
-        group = _validate_non_empty_group(raw_group, 'Feature')
+        group = _validate_non_empty_group(raw_group, '')
         group_masks.append(
             validate_samples_any(dataset[group]).rename(str(idx))
         )

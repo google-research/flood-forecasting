@@ -29,6 +29,10 @@ from torch.utils.data import Dataset
 from googlehydrology.datasetzoo import get_dataset
 from googlehydrology.datasetzoo.multimet import MultimetDataLoader
 from googlehydrology.datautils.utils import load_basin_file
+from googlehydrology.datautils.validate_samples import (
+    normalize_nan_handling_method,
+    validate_model_nan_handling,
+)
 from googlehydrology.evaluation import get_tester
 from googlehydrology.evaluation.tester import BaseTester
 from googlehydrology.modelzoo import get_model, get_model_class
@@ -193,7 +197,15 @@ class BaseTrainer(object):
         tensorboard logging, and Tester class.
         If called in a ``continue_training`` context, this model will also restore the model and optimizer state.
         """
-        # Validate input dropout config & model support before loading datasets.
+        # Validate model compatibility with NaN-handling and input dropout
+        # before loading datasets.
+        if normalize_nan_handling_method(self.cfg.nan_handling_method) not in (
+            None,
+            'none',
+        ):
+            validate_model_nan_handling(
+                get_model_class(self.cfg), self.cfg.nan_handling_method
+            )
         input_dropout = InputDropout.from_config(self.cfg)
         if input_dropout.enabled:
             model_cls = get_model_class(self.cfg)
@@ -212,6 +224,7 @@ class BaseTrainer(object):
 
         LOGGER.debug('init model')
         self.model = self._get_model().to(self.device)
+        validate_model_nan_handling(self.model, self.cfg.nan_handling_method)
 
         if input_dropout.enabled:
             target_model = getattr(self.model, '_orig_mod', self.model)

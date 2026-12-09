@@ -89,6 +89,10 @@ class BaseModel(nn.Module):
     # that were already all-NaN in the source data remain NaN.
     supports_missing_inputs: ClassVar[bool] = False
 
+    # Sample-filtering `nan_handling_method` values whose admitted NaN patterns
+    # this model can safely consume (empty means only strict `None` / `'none'`).
+    supported_nan_handling_methods: ClassVar[frozenset[str]] = frozenset()
+
     def __init__(self, cfg: Config):
         super(BaseModel, self).__init__()
         self.cfg = cfg
