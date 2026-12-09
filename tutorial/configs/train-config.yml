@@ -145,6 +145,10 @@ target_variables:
 # averaging embeddings from multiple weather products.
 model: mean_embedding_forecast_lstm
 
+# Filter samples per weather-product group (note: hres is the sole shared group
+# over the forecast horizon, while imerg, cpc, and graphcast may be missing).
+nan_handling_method: masked_mean
+
 # Size of the hidden state vector in the LSTM layers. Higher = more capacity but
 # higher risk of overfitting.
 hidden_size: 16

@@ -141,6 +141,9 @@ target_variables:
 
 model: mean_embedding_forecast_lstm
 
+# Filter samples per weather-product group (requires grouped inputs above).
+nan_handling_method: masked_mean
+
 # Size of the hidden state vector in the LSTM layers.
 hidden_size: 512
 
