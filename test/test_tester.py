@@ -800,3 +800,119 @@ def test_config_metrics_type_hints_are_valid_and_consistent() -> None:
         str | Sequence[str] | Mapping[str, str | Sequence[str]] | None
     )
     assert eval_hints['metrics'] == expected_eval
+
+
+_VALIDATION_BASINS = ['basin_A', 'basin_B', 'basin_C']
+
+
+def _validation_basins_evaluated(n_random: int) -> list[str]:
+    """Return the basins evaluate() passes on for the validation period."""
+    from unittest.mock import MagicMock, patch
+
+    from googlehydrology.evaluation.tester import RegressionTester
+
+    class _StopError(Exception):
+        pass
+
+    tester = object.__new__(RegressionTester)
+    tester.cfg = MagicMock(validate_n_random_basins=n_random, assimilate=False)
+    tester.period = 'validation'
+    tester.basins = list(_VALIDATION_BASINS)
+    tester.dataset = MagicMock()
+    tester.assimilation = None
+
+    seen = {}
+
+    def _capture(_all_basins: list[str], samples: list[str]) -> None:
+        seen['samples'] = list(samples)
+        raise _StopError
+
+    with (
+        patch(
+            'googlehydrology.evaluation.tester.get_samples_indexes',
+            side_effect=_capture,
+        ),
+        pytest.raises(_StopError),
+    ):
+        tester.evaluate(model=MagicMock(), save_results=False)
+
+    return seen['samples']
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('n_random', [0, -1])
+def test_evaluate_validation_uses_all_basins_when_n_random_below_one(
+    n_random: int,
+) -> None:
+    """validate_n_random_basins < 1 means the whole validation set."""
+    samples = _validation_basins_evaluated(n_random)
+
+    assert sorted(samples) == _VALIDATION_BASINS
+
+
+@pytest.mark.unit
+def test_evaluate_validation_samples_n_random_basins() -> None:
+    """validate_n_random_basins >= 1 evaluates that many distinct basins."""
+    n_random = 2
+    samples = _validation_basins_evaluated(n_random)
+
+    assert len(samples) == n_random
+    assert len(set(samples)) == n_random
+    assert set(samples) <= set(_VALIDATION_BASINS)
+
+
+def _figure_sample_sizes(n_random: int, log_n_figures: int) -> list[int]:
+    """Return the k of each random.sample() call made by evaluate()."""
+    import random
+    from unittest.mock import MagicMock, patch
+
+    from googlehydrology.evaluation.tester import RegressionTester
+
+    class _StopError(Exception):
+        pass
+
+    tester = object.__new__(RegressionTester)
+    tester.cfg = MagicMock(
+        validate_n_random_basins=n_random,
+        log_n_figures=log_n_figures,
+        assimilate=False,
+    )
+    tester.period = 'validation'
+    tester.basins = list(_VALIDATION_BASINS)
+    tester.dataset = MagicMock()
+    tester.assimilation = None
+    tester._evaluate = MagicMock(side_effect=_StopError)
+
+    sizes = []
+    real_sample = random.sample
+
+    def _record(population: list[str], k: int) -> list[str]:
+        sizes.append(k)
+        return real_sample(population, k=k)
+
+    with (
+        patch('googlehydrology.evaluation.tester.get_samples_indexes'),
+        patch('googlehydrology.evaluation.tester.BasinBatchSampler'),
+        patch('googlehydrology.evaluation.tester.MultimetDataLoader'),
+        patch('googlehydrology.evaluation.tester.random.sample', _record),
+        pytest.raises(_StopError),
+    ):
+        tester.evaluate(model=MagicMock(), save_results=False)
+
+    return sizes
+
+
+@pytest.mark.unit
+def test_evaluate_figures_when_n_random_below_one() -> None:
+    """validate_n_random_basins < 1 must not cap the number of figures."""
+    sizes = _figure_sample_sizes(n_random=0, log_n_figures=2)
+
+    assert sizes[-1] == 2
+
+
+@pytest.mark.unit
+def test_evaluate_figures_capped_by_n_random_basins() -> None:
+    """validate_n_random_basins >= 1 still caps the number of figures."""
+    sizes = _figure_sample_sizes(n_random=1, log_n_figures=2)
+
+    assert sizes[-1] == 1
