@@ -25,6 +25,7 @@ from googlehydrology.training import (
     get_optimizer,
     get_regularization_obj,
 )
+from googlehydrology.training.basetrainer import _check_nonzero_target_std
 from googlehydrology.training.loss import (
     MaskedCMALLoss,
     MaskedMSELoss,
@@ -99,3 +100,16 @@ def test_get_regularization_obj():
     cfg_invalid = MagicMock(regularization=['invalid_reg'])
     with pytest.raises(NotImplementedError, match='not implemented'):
         get_regularization_obj(cfg_invalid)
+
+
+@pytest.mark.unit
+def test_check_nonzero_target_std_raises_for_zero_std() -> None:
+    """A zero target std is rejected, naming the target."""
+    with pytest.raises(ValueError, match=r"non-zero std for targets: \['q'\]"):
+        _check_nonzero_target_std(['q', 'swe'], [0.0, 2.0])
+
+
+@pytest.mark.unit
+def test_check_nonzero_target_std_accepts_nonzero_std() -> None:
+    """Non-zero target stds pass."""
+    _check_nonzero_target_std(['q', 'swe'], [1.5, 2.0])
