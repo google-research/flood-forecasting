@@ -336,10 +336,88 @@ def load_caravan_timeseries_together(
             dss, desc='Read', unit='file', leave=False, disable=bar_off, total=n
         )
 
+    def date_step(basin: str, ds: xarray.Dataset) -> pd.Timedelta | None:
+        """Return the most common timestep of a basin, capped at one day.
+
+        Raises ValueError if the dates are not a strictly increasing datetime
+        index. Raises if timestamps are off the most common step or missing.
+        """
+        min_dates = 2  # a step needs two dates
+        index = ds.indexes['date']
+        if not isinstance(index, pd.DatetimeIndex):
+            raise ValueError(  # noqa: TRY004 (bad data, not a bad argument)
+                f'Basin {basin}: the date coordinate must be datetimes, got '
+                f'{index.dtype}. Check that the time axis is decoded.'
+            )
+        if not index.is_unique:
+            raise ValueError(f'Basin {basin}: the dates contain duplicates.')
+        if not index.is_monotonic_increasing:
+            raise ValueError(f'Basin {basin}: the dates are not sorted.')
+        if len(index) < min_dates:
+            return None
+        diffs = pd.Series(np.diff(index.to_numpy()))
+        counts = diffs.value_counts()
+        step = min(counts[counts == counts.max()].index)  # smallest on a tie
+        # Monthly or coarser data stays on a daily grid.
+        common = pd.Timedelta(step)
+        step = min(common, pd.Timedelta(days=1))
+        irregular = int((diffs % step != pd.Timedelta(0)).sum())
+        if irregular:
+            raise ValueError(
+                f'Basin {basin}: the dates are not on a constant step. The '
+                f'most common step is {step_name(step)}, and {irregular} '
+                'steps are not a whole number of it. Use one timestep '
+                'throughout the record.'
+            )
+        gaps = diffs[(diffs > common) & (diffs % common == pd.Timedelta(0))]
+        if len(gaps):
+            raise ValueError(
+                f'Basin {basin}: the record has {len(gaps)} gaps '
+                f'({int((gaps // common - 1).sum())} missing steps of '
+                f'{step_name(common)}, largest {step_name(gaps.max())}). '
+                'Provide a continuous time index and mark missing values '
+                'as NaN.'
+            )
+        return step
+
+    def step_name(step: pd.Timedelta) -> str:
+        days, remainder = divmod(step, pd.Timedelta(days=1))
+        if not remainder:
+            return f'{days}D'
+        name = pd.tseries.frequencies.to_offset(step).freqstr
+        return name if name[0].isdigit() else f'1{name}'
+
     def process_batch(batch_paths: Iterable[Path]) -> xarray.Dataset:
+        names = [p.stem for p in batch_paths]
         datasets, starts, ends = zip(*open_datasets(batch_paths))
         start, end = min(starts), max(ends)
-        date = pd.date_range(start=start, end=end, freq='D', name='date')
+        steps = {
+            n: date_step(n, ds) for n, ds in zip(names, datasets, strict=True)
+        }
+        known = {n: s for n, s in steps.items() if s is not None}
+        if len(set(known.values())) > 1:
+            listing = ', '.join(
+                f'{n}: {step_name(s)}' for n, s in known.items()
+            )
+            raise ValueError(
+                f'Basins in one batch have different timesteps ({listing}). '
+                'Use one timestep for all basins.'
+            )
+        # A batch of single-timestep files has no step and defaults to daily.
+        freq = next(iter(known.values()), pd.Timedelta(days=1))
+        date = pd.date_range(start=start, end=end, freq=freq, name='date')
+        for name, ds in zip(names, datasets, strict=True):
+            off_grid = ds.isel(date=~ds.indexes['date'].isin(date))
+            dropped = sum(
+                int(off_grid[v].notnull().sum())  # noqa: PD004 (xarray)
+                for v in off_grid
+            )
+            if dropped:
+                raise ValueError(
+                    f'Basin {name}: {dropped} values have timestamps that '
+                    f'are not on the {step_name(freq)} grid of the batch. '
+                    'Align the timestamps of all basins.'
+                )
         datasets = [ds.reindex(date=date) for ds in datasets]
         return combine(datasets, join='override')
 
