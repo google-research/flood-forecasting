@@ -219,6 +219,17 @@ def test_fdc_empty_series():
 
 
 @pytest.mark.unit
+def test_missed_peaks_without_paired_values() -> None:
+    """Disjoint valid dates leave no data for peak detection."""
+    dates = pd.date_range('2020-01-01', periods=4, freq='D')
+    obs = xr.DataArray([1.0, np.nan, 2.0, np.nan], coords={'date': dates})
+    sim = xr.DataArray([np.nan, 1.0, np.nan, 2.0], coords={'date': dates})
+
+    result = metrics.calculate_metrics(obs, sim, ['Missed-Peaks'])
+    assert np.isnan(result['Missed-Peaks'])
+
+
+@pytest.mark.unit
 def test_peak_metrics_timing_and_missed():
     dates = pd.date_range('2020-01-01', periods=500, freq='D')
     # Generate signal with peaks spaced > 100 days apart
