@@ -22,24 +22,24 @@ This repository contains implementations of the core models used in Google's pro
 
 ### **Mean-Embedding-Forecast-LSTM**
 
-The [Mean Embedding Forecast LSTM](https://github.com/google-research/flood-forecasting/blob/main/googlehydrology/modelzoo/mean_embedding_forecast_lstm.py) is a forecasting model that uses separate embedding networks for hindcast and forecast inputs. It aggregates these inputs using masked means before passing them into respective LSTMs for the hindcast and forecast periods.
+The [Mean Embedding Forecast LSTM](https://github.com/google-research/flood-forecasting/blob/main/openhydronet/model/modelzoo/mean_embedding_forecast_lstm.py) is a forecasting model that uses separate embedding networks for hindcast and forecast inputs. It aggregates these inputs using masked means before passing them into respective LSTMs for the hindcast and forecast periods.
 
 * **Status:** **Current production model** (as of December 2025\) for [Google FloodHub](https://sites.research.google/floods/).  
 * **Reference:** Gauch, Martin, et al. "[How to deal with missing input data](https://hess.copernicus.org/articles/29/6221/2025/)." *Hydrology and Earth System Sciences* (2025).
 
 ### **Handoff-Forecast-LSTM**
 
-The [State Handoff Forecast LSTM](https://github.com/google-research/flood-forecasting/blob/main/googlehydrology/modelzoo/handoff_forecast_lstm.py) is a forecasting model that uses a state-handoff to transition from a hindcast sequence (LSTM) model to a forecast sequence (LSTM) model. The hindcast model runs from the past up to the present (the issue time of the forecast) and then passes the cell state and hidden state of the LSTM into a (nonlinear) handoff network, which is used to initialize a new LSTM that rolls out over the forecast period.
+The [State Handoff Forecast LSTM](https://github.com/google-research/flood-forecasting/blob/main/openhydronet/model/modelzoo/handoff_forecast_lstm.py) is a forecasting model that uses a state-handoff to transition from a hindcast sequence (LSTM) model to a forecast sequence (LSTM) model. The hindcast model runs from the past up to the present (the issue time of the forecast) and then passes the cell state and hidden state of the LSTM into a (nonlinear) handoff network, which is used to initialize a new LSTM that rolls out over the forecast period.
 
 * **Status:** Former production model for [Google FloodHub](https://sites.research.google/floods/).  
 * **Reference:** Nearing, Grey, et al. "[Global prediction of extreme floods in ungauged watersheds](https://www.nature.com/articles/s41586-024-07145-1)." *Nature* (2024).
 
 ### **Data Assimilation**
 
-[Data assimilation (DA)](https://github.com/google-research/flood-forecasting/blob/main/googlehydrology/evaluation/assimilation.py) is an optional step during `evaluate` / `infer` that corrects a trained model with recent streamflow observations. For every forecast issue date, selected latent components of the model (the static and dynamic embeddings) are treated as free variables and adjusted by gradient descent so that the model's output matches the observations in a window of recent time steps ending at the issue date. A background (regularization) term keeps the components close to their unassimilated values. The model weights are never changed, and no new model is created.
+[Data assimilation (DA)](https://github.com/google-research/flood-forecasting/blob/main/openhydronet/model/evaluation/assimilation.py) is an optional step during `evaluate` / `infer` that corrects a trained model with recent streamflow observations. For every forecast issue date, selected latent components of the model (the static and dynamic embeddings) are treated as free variables and adjusted by gradient descent so that the model's output matches the observations in a window of recent time steps ending at the issue date. A background (regularization) term keeps the components close to their unassimilated values. The model weights are never changed, and no new model is created.
 
 * **Supported model:** `mean_embedding_forecast_lstm` only (components `static_embedding`, `hindcast_embedding`, `forecast_embedding`). The Handoff-Forecast-LSTM does not support DA.
-* **Configuration:** the `assimilation_config` block, validated by [`AssimilationConfig`](https://github.com/google-research/flood-forecasting/blob/main/googlehydrology/utils/assimilationconfig.py); see [Configuration](#configuration) below.
+* **Configuration:** the `assimilation_config` block, validated by [`AssimilationConfig`](https://github.com/google-research/flood-forecasting/blob/main/openhydronet/model/utils/assimilationconfig.py); see [Configuration](#configuration) below.
 
 ## **Installation**
 
@@ -53,16 +53,16 @@ We recommend using **Conda** to manage dependencies like PyTorch and CUDA.
    conda env create -f environments/conda.yml
 
    # Activate the environment (MANDATORY)  
-   conda activate googlehydrology  
+   conda activate openhydronet  
    ```
     
-3. Install the Package:  
-   Install in editable mode so that changes to the source code are reflected immediately:  
+2. **Install the Package:**
+   Install in editable mode so that changes to the source code are reflected immediately:
 
 
-   ```
-   # Run from the root of the repository  
-   pip install -e .
+   ```bash
+   # Run from the root of the repository (inside the Conda environment)
+   pip install --no-deps -e .
    ```
 
 ## **🚀 Tutorial Notebook**
@@ -71,7 +71,7 @@ The most direct way to explore this repository is through our interactive tutori
 
 **What you will learn:**
 
-* **Model Evaluation:** Load pre-trained Google Hydrology models and calculate performance metrics (NSE, KGE) on real-world basin data.  
+* **Model Evaluation:** Load pre-trained OpenHydroNet models and calculate performance metrics (NSE, KGE) on real-world basin data.  
 * **Fine-Tuning for Performance:** Learn how to fine-tune the `static_embedding_fc` layer. This is a powerful technique for improving predictions on "outlier" basins (e.g., basins with unusual sizes or geology) without retraining the entire model.
 * **Visualizing Results:** Compare model hydrographs against observed discharge data.
 
@@ -91,7 +91,7 @@ Caravan data is structured into modular Zarr stores:
 If you have downloaded the legacy Caravan NetCDF/CSV dataset from [Zenodo](https://doi.org/10.5281/zenodo.6522634), convert it to Zarr in a single step using the built-in CLI:
 
 ```bash
-run convert-caravan --caravan-dir ~/data/Caravan-nc --output-dir ~/data/Caravan-zarr
+openhydronet-run convert-caravan --caravan-dir ~/data/Caravan-nc --output-dir ~/data/Caravan-zarr
 ```
 
 ### **2. MultiMet Dynamics Data**
@@ -106,18 +106,18 @@ In addition to Zarr stores, `statics_data_dir`, `targets_data_dir`, and `dynamic
 
 If you have latitude and longitude coordinates for streamflow gauges and need their upstream watershed boundary polygons and drainage areas ($\text{km}^2$), use the `delineate-catchment` command-line tool included in this repository. It traces upstream drainage areas across 90-meter flow-direction map tiles and writes polygons in Caravan-compatible GeoParquet, GeoJSON, or Shapefile format for downstream MultiMet and static attribute extraction.
 
-* **Package Guide & CLI Reference:** [`catchment_delineation/README.md`](catchment_delineation/README.md)
+* **Package Guide & CLI Reference:** [`openhydronet/multimet/catchment_delineation/README.md`](openhydronet/multimet/catchment_delineation/README.md)
 * **Official Documentation:** [`docs/source/usage/catchment_delineation.rst`](docs/source/usage/catchment_delineation.rst)
 * **MultiMet Forcing Data:** See **MultiMet Data** above (`gs://caravan-multimet/v1.1`).
 
 ## **Usage**
 
-The package installs the run command as the primary entry point.
+The package installs the `openhydronet-run` command as the primary entry point.
 
 ### **Training a Model**
    
    ```
-   run train --config-file /path/to/your/training_config_file.yml
+   openhydronet-run train --config-file /path/to/your/training_config_file.yml
    ```
 
 ### **Evaluation**
@@ -125,7 +125,7 @@ The package installs the run command as the primary entry point.
 Calculate performance metrics (NSE, KGE) on the test set:
    
    ```
-   run evaluate --run-dir /path/to/your/model_run/
+   openhydronet-run evaluate --run-dir /path/to/your/model_run/
    ```
 
 ### **Inference**
@@ -133,7 +133,7 @@ Calculate performance metrics (NSE, KGE) on the test set:
 Generate predictions (without skipping NaN observations):
    
    ```
-   run infer --run-dir /path/to/your/model_run/
+   openhydronet-run infer --run-dir /path/to/your/model_run/
    ```
 
 ### **Evaluation / inference with data assimilation**
@@ -141,14 +141,14 @@ Generate predictions (without skipping NaN observations):
 Run `evaluate` or `infer` with the `--assimilate` flag. The run's config must contain an `assimilation_config` block (see [Configuration](#configuration)); the flag overrides `assimilate: false` in the config:
 
    ```
-   run evaluate --run-dir /path/to/your/model_run/ --assimilate
-   run infer --run-dir /path/to/your/model_run/ --assimilate
+   openhydronet-run evaluate --run-dir /path/to/your/model_run/ --assimilate
+   openhydronet-run infer --run-dir /path/to/your/model_run/ --assimilate
    ```
 
 If the run's `config.yml` has no `assimilation_config` block, add the block to a *copy* of the config and pass it together with `--run-dir`. For `evaluate` / `infer`, `--config-file` replaces the run's `config.yml` entirely (it is not merged), so the copy must keep all other settings:
 
    ```
-   run infer --run-dir /path/to/your/model_run/ --config-file /path/to/config_with_da.yml --assimilate
+   openhydronet-run infer --run-dir /path/to/your/model_run/ --config-file /path/to/config_with_da.yml --assimilate
    ```
 
 DA outputs never overwrite the regular results: all output file stems get the suffix `_data_assimilation`, i.e. `test_metrics_data_assimilation.csv` and `test_results_data_assimilation.zarr` (the Zarr store is always written when DA is on, also in `evaluate` mode). Figures and hot-start state files are suffixed in the same way.
@@ -176,7 +176,7 @@ assimilation_config:
   loss: MSE                      # MSE, NSE or CMAL; default MSE
 ```
 
-The window must satisfy `1 <= assimilation_window <= seq_length - lead_time`. The training keys `epochs`, `initial_learning_rate`, `optimizer`, `loss` and `clip_gradient_norm` are *not* inherited from the run config; the DA block sets them or the DA defaults apply. All keys are documented in [`googlehydrology/utils/assimilationconfig.py`](googlehydrology/utils/assimilationconfig.py) and in the [configuration docs](https://openhydronet.readthedocs.io/en/latest/usage/config.html).
+The window must satisfy `1 <= assimilation_window <= seq_length - lead_time`. The training keys `epochs`, `initial_learning_rate`, `optimizer`, `loss` and `clip_gradient_norm` are *not* inherited from the run config; the DA block sets them or the DA defaults apply. All keys are documented in [`openhydronet/model/utils/assimilationconfig.py`](openhydronet/model/utils/assimilationconfig.py) and in the [configuration docs](https://openhydronet.readthedocs.io/en/latest/usage/config.html).
 
 ### **Example Configurations**
 
@@ -201,13 +201,13 @@ The `~/flood-forecasting/example-configs` directory contains reference YAML file
 * **`camels-multimet-mean-embedding-forecast-lstm-assimilation-config.yml`**  
   * **Model Architecture:** `mean_embedding_forecast_lstm`  
   * **Dataset:** CAMELS-US (531 basins)  
-  * **Description:** The CAMELS-US Mean-Embedding benchmark configuration extended with a fully commented `assimilation_config` block (all three embeddings, 90-step window, NSE loss). DA stays off (`assimilate: false`) so that a plain `run evaluate` reproduces the regular forecasts; run `run evaluate --run-dir ... --assimilate` to assimilate.
+  * **Description:** The CAMELS-US Mean-Embedding benchmark configuration extended with a fully commented `assimilation_config` block (all three embeddings, 90-step window, NSE loss). DA stays off (`assimilate: false`) so that a plain `openhydronet-run evaluate` reproduces the regular forecasts; run `openhydronet-run evaluate --run-dir ... --assimilate` to assimilate.
 
 ## **Extracting Static Attributes for Your Own Watersheds**
 
 To run OpenHydroNet models on a watershed, the model needs a table of static watershed characteristics (such as area, elevation, slope, soil type, land cover, and long-term average climate). For basins in the published [Caravan](https://www.nature.com/articles/s41597-023-01975-w) dataset, these tables are already included.
 
-If you want to run models on **your own watersheds**, this repository includes a static data workflow (`multimet/static_extractor`) that takes a map file of your watershed boundaries (`.geojson`, `.shp`, or `.gpkg`) and builds a Caravan-compatible CSV table of static attributes using the community [HydroATLAS](https://www.hydrosheds.org/hydroatlas) and [ERA5-Land](https://cds.climate.copernicus.eu/) datasets.
+If you want to run models on **your own watersheds**, this repository includes a static data workflow (`openhydronet/multimet/static_extractor`) that takes a map file of your watershed boundaries (`.geojson`, `.shp`, or `.gpkg`) and builds a Caravan-compatible CSV table of static attributes using the community [HydroATLAS](https://www.hydrosheds.org/hydroatlas) and [ERA5-Land](https://cds.climate.copernicus.eu/) datasets.
 
 ```bash
 extract-caravan-static \
@@ -218,7 +218,7 @@ extract-caravan-static \
     --era5-cache-dir /path/to/era5_climate
 ```
 
-👉 **Full Usage Guide & Command-Line Flags:** See [`multimet/README.md`](multimet/README.md).
+👉 **Full Usage Guide & Command-Line Flags:** See [`openhydronet/multimet/README.md`](openhydronet/multimet/README.md).
 
 ## **Issue Reporting**
 

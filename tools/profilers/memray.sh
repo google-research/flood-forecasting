@@ -23,7 +23,7 @@ BIN_FILE="$OUT_DIR/memray_output.bin"
 HTML_FILE="$OUT_DIR/memray_flamegraph.html"
 
 echo "Profiling..."
-memray run --aggregate --native -o "$BIN_FILE" "$REPO_ROOT/googlehydrology/run.py" \
+memray run --aggregate --native -o "$BIN_FILE" "$REPO_ROOT/openhydronet/model/run.py" \
   train --config-file="$CONFIG_FILE"
 
 echo "Analyzing..."

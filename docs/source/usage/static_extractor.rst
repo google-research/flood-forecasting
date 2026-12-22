@@ -4,7 +4,7 @@ Extracting Static Attributes for Custom Watersheds
 
 To predict river flow in a watershed, OpenHydroNet needs a table of static watershed characteristics—such as area, elevation, slope, soil type, land cover, and long-term average climate.
 
-If you are working with watersheds from the published `Caravan <https://www.nature.com/articles/s41597-023-01975-w>`_ dataset, those tables are already provided. If you want to run models on **your own watersheds**, the ``multimet.static_extractor`` package takes a map file of your watershed boundaries and creates a Caravan-compatible CSV table for you.
+If you are working with watersheds from the published `Caravan <https://www.nature.com/articles/s41597-023-01975-w>`_ dataset, those tables are already provided. If you want to run models on **your own watersheds**, the ``openhydronet.multimet.static_extractor`` package takes a map file of your watershed boundaries and creates a Caravan-compatible CSV table for you.
 
 It calculates these attributes using the same community datasets and methods used by Caravan:
 
@@ -67,7 +67,7 @@ Command-Line Usage
 1. Extract Attributes for One File (``extract-caravan-static``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Use ``extract-caravan-static`` (or its alias ``extract-static-attributes``) when you have a single file of watershed polygons and want a single CSV table of attributes.
+Use ``extract-caravan-static`` when you have a single file of watershed polygons and want a single CSV table of attributes.
 
 .. code-block:: bash
 
@@ -84,18 +84,18 @@ Use ``extract-caravan-static`` (or its alias ``extract-static-attributes``) when
        --input /path/to/watershed_polygons.geojson \
        --output /path/to/extracted_caravan_attributes.csv \
        --gdb-path /path/to/BasinATLAS_v10.gdb \
-       --gcs-gdb-uri gs://your-bucket/ancillary-data/hydroatlas/BasinATLAS_v10.gdb \
+       --gcs-gdb-uri gs://<your-bucket>/ancillary-data/hydroatlas/BasinATLAS_v10.gdb \
        --era5-source hybas \
        --era5-cache-dir /path/to/era5_climate \
-       --gcs-era5-climate-uri gs://your-bucket/ancillary-data/hydroatlas/era5_climate
+       --gcs-era5-climate-uri gs://<your-bucket>/ancillary-data/hydroatlas/era5_climate
 
    # Streaming directly in memory from Google Cloud Storage without downloading to disk
    extract-caravan-static \
        --input /path/to/watershed_polygons.geojson \
        --output /path/to/extracted_caravan_attributes.csv \
-       --gcs-gdb-uri gs://your-bucket/ancillary-data/hydroatlas \
+       --gcs-gdb-uri gs://<your-bucket>/ancillary-data/hydroatlas \
        --era5-source hybas \
-       --gcs-era5-climate-uri gs://your-bucket/ancillary-data/hydroatlas/era5_climate \
+       --gcs-era5-climate-uri gs://<your-bucket>/ancillary-data/hydroatlas/era5_climate \
        --no-download
 
    # Streaming climate numbers directly from daily ERA5-Land grids on Google Cloud Storage
@@ -104,7 +104,7 @@ Use ``extract-caravan-static`` (or its alias ``extract-static-attributes``) when
        --output /path/to/extracted_caravan_attributes.csv \
        --gdb-path /path/to/BasinATLAS_v10.gdb \
        --era5-source gridded \
-       --gridded-era5-uri gs://your-bucket/gridded-data-archives/ERA5_LAND/daily_surface.zarr
+       --gridded-era5-uri gs://<your-bucket>/gridded-data-archives/ERA5_LAND/daily_surface.zarr
 
    # Specifying a custom ID column and running across 8 CPU cores
    extract-caravan-static \
@@ -187,7 +187,7 @@ All Flags for ``extract-caravan-static``
 2. Extract Attributes for Many Folders at Once (``extract-caravan-static-batch``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Use ``extract-caravan-static-batch`` (or its alias ``extract-static-attributes-batch``) when you have multiple dataset folders containing watershed boundary files and want to process all of them in a single run.
+Use ``extract-caravan-static-batch`` when you have multiple dataset folders containing watershed boundary files and want to process all of them in a single run.
 
 .. code-block:: bash
 
@@ -325,7 +325,7 @@ Extract Attributes from a File to a DataFrame and CSV
 
 .. code-block:: python
 
-   from multimet.static_extractor import StaticAttributesExtractor
+   from openhydronet.multimet.static_extractor import StaticAttributesExtractor
 
    # Using local files on disk (or pass no_download=True with gcs_gdb_uri / gcs_era5_climate_uri to stream in memory)
    extractor = StaticAttributesExtractor(
@@ -346,7 +346,7 @@ Extract Attributes for a Single Polygon in Python
 .. code-block:: python
 
    import shapely.geometry
-   from multimet.static_extractor import StaticAttributesExtractor
+   from openhydronet.multimet.static_extractor import StaticAttributesExtractor
 
    extractor = StaticAttributesExtractor(
        gdb_path="/path/to/BasinATLAS_v10.gdb",
@@ -385,16 +385,16 @@ Add Extracted Attributes to a Zarr Store
        attributes=attrs,
    )
 
---------------------------------------------------------------------------------
-Checking Results Against Published Caravan Data (``benchmark-static-extractor``)
---------------------------------------------------------------------------------
+-----------------------------------------------
+Checking Results Against Published Caravan Data
+-----------------------------------------------
 
-If you want to compare the numbers produced by this package against published Caravan values across reference basins, run ``benchmark-static-extractor``:
+If you want to compare the numbers produced by this package against published Caravan values across reference basins, run ``python -m openhydronet.multimet.static_extractor.benchmark``:
 
 .. code-block:: bash
 
    # Compare all basins in a reference dataset
-   benchmark-static-extractor \
+   python -m openhydronet.multimet.static_extractor.benchmark \
        --dataset /path/to/benchmark_basins_500.parquet \
        --gdb-path /path/to/BasinATLAS_v10.gdb \
        --era5-source hybas \
@@ -403,7 +403,7 @@ If you want to compare the numbers produced by this package against published Ca
        -o /path/to/benchmark_results/
 
    # Quick check on a sample of 50 basins
-   benchmark-static-extractor \
+   python -m openhydronet.multimet.static_extractor.benchmark \
        --dataset /path/to/benchmark_basins_500.parquet \
        --gdb-path /path/to/BasinATLAS_v10.gdb \
        --era5-source hybas \
@@ -412,7 +412,7 @@ If you want to compare the numbers produced by this package against published Ca
        --workers 8 \
        -o /path/to/benchmark_results/
 
-All Flags for ``benchmark-static-extractor``
+All Flags for the Static Extractor Benchmark
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. list-table::

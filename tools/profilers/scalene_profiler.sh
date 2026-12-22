@@ -23,6 +23,6 @@ HTML_FILE="$OUT_DIR/scalene_output.html"
 
 echo "Profiling with Scalene (generating the report after training finishes may take a moment)..."
 scalene --profile-all --stacks --html --no-browser --outfile "$HTML_FILE" \
-  "$REPO_ROOT/googlehydrology/run.py" --- train --config-file="$CONFIG_FILE"
+  "$REPO_ROOT/openhydronet/model/run.py" --- train --config-file="$CONFIG_FILE"
 
 finish_profile "Scalene profile" "$HTML_FILE"

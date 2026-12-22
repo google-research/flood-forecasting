@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # ==============================================================================
-# GoogleHydrology Fine-Tuning Configuration File
+# OpenHydroNet Fine-Tuning Configuration File
 # ==============================================================================
 # This configuration defines a fine-tuning experiment where a pre-trained
 # base model is adapted to a specific target basin.

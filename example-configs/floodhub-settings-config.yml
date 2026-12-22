@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # ==============================================================================
-# GoogleHydrology Configuration File
+# OpenHydroNet Configuration File
 # ==============================================================================
 # This YAML file defines all parameters for a training run for the Mean Embedding
 # Forecast LSTM, which as of 2025 is the operational river forecast model

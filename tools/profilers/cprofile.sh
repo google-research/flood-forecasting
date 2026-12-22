@@ -22,7 +22,7 @@ init_profile_dir "cprofile"
 PSTATS_FILE="$OUT_DIR/profile.pstats"
 PNG_FILE="$OUT_DIR/profile.png"
 
-python3 -m cProfile -o "$PSTATS_FILE" "$REPO_ROOT/googlehydrology/run.py" \
+python3 -m cProfile -o "$PSTATS_FILE" "$REPO_ROOT/openhydronet/model/run.py" \
   train --config-file="$CONFIG_FILE"
 gprof2dot -f pstats "$PSTATS_FILE" | dot -Tpng -o "$PNG_FILE"
 rm -f -- "$PSTATS_FILE"

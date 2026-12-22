@@ -17,11 +17,9 @@ You can run this tutorial interactively in your browser using Google Colab. This
 Core Concepts
 -------------
 
-The tutorial covers three main technical workflows:
-
 This tutorial is structured to provide insights into five core areas of hydrologic machine learning:
 
-1. **Train a Base Models**
+1. **Train a Base Model**
    Train a hydrological model on a (small) set of basins. This serves as a foundation for further specialization.
 
 2. **Fine-Tune for a Specific Basin**

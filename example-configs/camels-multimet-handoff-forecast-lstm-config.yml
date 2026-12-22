@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # ==============================================================================
-# GoogleHydrology State Handoff Model Configuration File
+# OpenHydroNet State Handoff Model Configuration File
 # ==============================================================================
 # DESCRIPTION:
 # This configuration runs a test for the full CAMELS-US dataset. It is intended 
