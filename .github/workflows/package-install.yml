@@ -49,6 +49,7 @@ jobs:
           assert any(n.endswith('licenses/NOTICE') for n in names), 'NOTICE missing'
           assert 'openhydronet/py.typed' in names, 'py.typed missing'
           assert 'openhydronet/multimet/static_extractor/attribute_schema.csv' in names, 'attribute_schema.csv missing'
+          assert 'openhydronet/multimet/timeseries_extractors/product_metadata.json' in names, 'product_metadata.json missing'
           bad = [n for n in names if '/tests/' in n or 'static_extractor/data' in n]
           assert not bad, f'unexpected wheel entries: {bad}'
           "
@@ -63,4 +64,4 @@ jobs:
           for mod in ('openhydronet.model', 'openhydronet.multimet', 'openhydronet.utils'):
               assert importlib.util.find_spec(mod) is not None, f'missing {mod}'
           "
-          which openhydronet-run openhydronet-schedule-runs delineate-catchment download-merit-d8-tiles slice-continental-dems extract-caravan-static extract-caravan-static-batch
+          which openhydronet-run openhydronet-schedule-runs delineate-catchment download-merit-d8-tiles slice-continental-dems extract-caravan-static extract-caravan-static-batch build-cpc-archive build-imerg-archive extract-multimet extract-multimet-dask multimet-realtime
