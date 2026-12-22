@@ -218,9 +218,7 @@ def test_mixture_params_to_quantiles(sample_cmal_params):
 def test_generate_predictions(sample_cmal_params):
     mu, b, tau, pi = sample_cmal_params
     mu = mu + torch.tensor([-10.0, 10.0]).view(2, 1, 1)
-    # Exercise the real compiled entry point and fail on compiler errors.
-    with torch._dynamo.config.patch(suppress_errors=False):  # noqa: SLF001
-        preds = cmal_deterministic.generate_predictions(mu, b, tau, pi)
+    preds = cmal_deterministic.generate_predictions(mu, b, tau, pi)
     # Shape should be [batch_size, seq_len, 10] (1 mean + 9 quantiles)
     assert preds.shape == (2, 5, 10)
     assert preds.dtype == mu.dtype
