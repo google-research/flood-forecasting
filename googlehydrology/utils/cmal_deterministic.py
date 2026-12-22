@@ -182,7 +182,7 @@ def _search_quantile(
     epsilon: float = 1e-6,  # to avoid zero values
     frac_confine: float = 0.8,  # noqa: ARG001 - retained for call compatibility
 ) -> torch.Tensor:
-    """Search for the quantile of a mixture dist via newton-raphson (NR).
+    """Find a mixture quantile using safeguarded Newton-Raphson (NR).
 
     NR works by: x_{n+1} = x_n - f(x_n) / f'(x_n)
     Need to find a root x for mixture_cdf(x) - quantile = 0
@@ -198,11 +198,17 @@ def _search_quantile(
     low = torch.min(ppfs, dim=2, keepdim=True).values
     high = torch.max(ppfs, dim=2, keepdim=True).values
 
-    k = torch.mean(ppfs, dim=2, keepdim=True)
+    k = torch.mean(ppfs, dim=2, keepdim=True).clamp(low, high)
     for _ in range(iterations):
         cdf_val, pdf_val = _mixture_cdf_and_pdf(k, mu, b, tau, pi)
-        k = k - (cdf_val - quantile) / (pdf_val + epsilon)
-        k = torch.clamp(k, low, high)
+        # Shrink each interval before stepping. Clamping an overshoot to
+        # the opposite endpoint can make Newton steps oscillate indefinitely.
+        low = torch.where(cdf_val <= quantile, k, low)
+        high = torch.where(cdf_val >= quantile, k, high)
+        proposal = k - (cdf_val - quantile) / (pdf_val + epsilon)
+        # Keep converged estimates, including steps that round back to k.
+        inside = (proposal > low) & (proposal < high)
+        k = torch.where(inside | (proposal == k), proposal, low / 2 + high / 2)
 
     return torch.squeeze(k, dim=2)
 

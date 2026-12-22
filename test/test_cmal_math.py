@@ -206,6 +206,30 @@ def test_search_quantile_frac_confine_compatibility() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+def test_search_quantile_asymmetric_mixture(dtype: torch.dtype) -> None:
+    """Recover all deciles even when Newton steps overshoot the interval."""
+    mu, b, tau, pi = (
+        torch.tensor(values, dtype=dtype).view(1, 1, 3, 1)
+        for values in (
+            [0.0, 1.0, 1.0],
+            [0.5, 1.0, 0.1],
+            [0.75, 0.15, 0.45],
+            [0.3, 0.4, 0.3],
+        )
+    )
+    q = torch.arange(1, 10, dtype=dtype).view(1, 1, 1, -1) / 10
+    values = cmal_deterministic._search_quantile(  # noqa: SLF001
+        q, mu, b, tau, pi
+    )
+    assert torch.all(torch.diff(values, dim=-1) >= 0)
+    cdf, _ = cmal_deterministic._mixture_cdf_and_pdf(  # noqa: SLF001
+        values.unsqueeze(2), mu, b, tau, pi
+    )
+    torch.testing.assert_close(cdf, q, atol=1e-6, rtol=0)
+
+
+@pytest.mark.unit
 def test_mixture_params_to_quantiles(sample_cmal_params):
     mu, b, tau, pi = sample_cmal_params
     quantiles = cmal_deterministic._mixture_params_to_quantiles(mu, b, tau, pi)
