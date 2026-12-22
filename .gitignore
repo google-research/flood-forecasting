@@ -8,8 +8,10 @@
 # folder
 build/*
 dist/*
-googlehydrology.egg-info/*
+*.egg-info/
 .vscode/*
 .idea/*
 .ipynb_checkpoints/
 docs/build/*
+docs/source/api/
+docs/source/tutorial/OpenHydroNet_Tutorial.ipynb

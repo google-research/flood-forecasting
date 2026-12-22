@@ -1,34 +1,144 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openhydronet"
+dynamic = ["version"]
+description = "Open-source deep learning flood forecasting models and hydrological tools."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.12"
+authors = [
+    { name = "Amit Markel" },
+    { name = "Frederik Kratzert" },
+    { name = "Grey Nearing" },
+    { name = "Karan Ruparell" },
+    { name = "Martin Gauch" },
+    { name = "Omri Shefi" },
+]
+maintainers = [
+    { name = "Google Research Flood Forecasting", email = "flood-forecasting-open-source@google.com" },
+]
+keywords = [
+    "deep learning",
+    "hydrology",
+    "lstm",
+    "neural network",
+    "streamflow",
+    "discharge",
+    "rainfall-runoff",
+    "flood forecasting",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Hydrology",
+]
+dependencies = [
+    "PyYAML>=6.0",
+    "cachey>=0.2",
+    "dask[array,dataframe]>=2025.1",
+    "fsspec>=2025.1",
+    "gcsfs>=2025.1",
+    "geopandas>=1.0",
+    "h5netcdf>=1.4",
+    "matplotlib>=3.9",
+    "more-itertools>=10.0",
+    "netCDF4>=1.7",
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "pyarrow>=18.0",
+    "pydantic>=2.10",
+    "pyogrio>=0.10",
+    "pyproj>=3.7",
+    "rasterio>=1.4",
+    "ruamel.yaml>=0.18",
+    "scipy>=1.14",
+    "shapely>=2.0",
+    "tensorboard>=2.18",
+    "torch>=2.10",
+    "tqdm>=4.66",
+    "xarray>=2025.1",
+    "zarr>=3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "pytest-xdist>=3.6",
+    "ruff>=0.9",
+]
+docs = [
+    "ipython",
+    "nbsphinx>=0.9",
+    "seaborn>=0.13",
+    "sphinx>=8.0",
+    "sphinx-rtd-theme>=3.0",
+]
+
+[project.urls]
+Homepage = "https://openhydronet.readthedocs.io"
+Documentation = "https://openhydronet.readthedocs.io"
+Repository = "https://github.com/google-research/flood-forecasting"
+
+[project.scripts]
+openhydronet-run = "openhydronet.model.run:_main"
+openhydronet-schedule-runs = "openhydronet.model.run_scheduler:_main"
+delineate-catchment = "openhydronet.multimet.catchment_delineation.cli:main"
+extract-caravan-static = "openhydronet.multimet.static_extractor.cli:main"
+extract-caravan-static-batch = "openhydronet.multimet.static_extractor.batch_runner:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "openhydronet.__about__.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["openhydronet*"]
+exclude = [
+    "*.tests",
+    "*.tests.*",
+    "openhydronet.multimet.static_extractor.data",
+]
+
 [tool.ruff]
 line-length = 80
 target-version = "py312"
 
-
 [tool.ruff.lint]
 select = ["ALL"]
-
 ignore = [
-  "D203",  # A blank line before class (conflicts: no-blank-line-before-class)
-  "D213",  # Summary on second line (conflicts: multi-line-summary-first-line)
+  "D203",    # A blank line before class (conflicts: no-blank-line-before-class)
+  "D213",    # Summary on second line (conflicts: multi-line-summary-first-line)
   "COM812",  # Missing trailing comma
-  "Q000",   # Bad quotes (single quotes)
-  "Q003",   # Bad quotes (avoidable escaped quote)
-  "D413",  # Missing newline after the last section in docstrings
+  "Q000",    # Bad quotes (single quotes)
+  "Q003",    # Bad quotes (avoidable escaped quote)
+  "D413",    # Missing newline after the last section in docstrings
   "ANN204",  # Missing return type for __init__ (None)
-  "S101",  # assert detected
   "TRY003",  # long messages in exceptions
-  "EM101",  # Exception must not use a string literal, assign to variable first
-  "EM102",  # Exception must not use an f-string literal, assign to variable first
+  "EM101",   # Exception must not use a string literal, assign to variable first
+  "EM102",   # Exception must not use an f-string literal, assign to variable first
 ]
 
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S101"]
 
 [tool.ruff.format]
-quote-style = 'single'
-line-ending = 'lf'
+quote-style = "single"
+line-ending = "lf"
 docstring-code-format = true
 
 [tool.pytest.ini_options]
 minversion = "7.0"
-testpaths = ["test"]
+testpaths = [
+    "openhydronet/model/tests",
+    "openhydronet/multimet/tests",
+    "openhydronet/utils/tests",
+]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
 addopts = [
@@ -41,6 +151,7 @@ markers = [
     "integration: end-to-end workflow integration tests",
     "slow: tests taking significant execution time",
     "gpu: tests requiring CUDA GPU acceleration",
+    "canary: live checks against third-party upstream feeds (network, opt-in)",
 ]
 filterwarnings = [
     "ignore:More than 20 figures have been opened:RuntimeWarning",
