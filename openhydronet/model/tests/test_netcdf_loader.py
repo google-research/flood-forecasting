@@ -32,7 +32,6 @@ from openhydronet.model.datasetzoo.multimet import (
     _is_zarr_store,
 )
 from openhydronet.model.datautils.netcdf import (
-    _is_cloud_path,
     find_product_netcdf_dir,
     has_netcdf_files,
     load_netcdf_attributes,
@@ -40,6 +39,7 @@ from openhydronet.model.datautils.netcdf import (
 )
 from openhydronet.model.run import eval_run, start_run
 from openhydronet.model.utils.config import Config
+from openhydronet.utils.file_paths import is_gcs_uri
 
 _EXPECTED_UNION_DATES = 7
 _EXPECTED_LEADS = 2
@@ -1284,10 +1284,10 @@ def test_lead_time_validation_errors(tmp_path: Path) -> None:
 @pytest.mark.unit
 def test_cloud_path_windows_and_validation_edge_cases(tmp_path: Path) -> None:
     """Verify Windows gs:// paths, local gs/ dirs, empty basins, file paths."""
-    assert _is_cloud_path('gs://caravan-multimet/v1.1')
-    assert _is_cloud_path(PureWindowsPath('gs://caravan-multimet/v1.1'))
-    assert _is_cloud_path('gs:\\caravan-multimet\\v1.1')
-    assert not _is_cloud_path('gs/local_data')
+    assert is_gcs_uri('gs://caravan-multimet/v1.1')
+    assert is_gcs_uri(PureWindowsPath('gs://caravan-multimet/v1.1'))
+    assert is_gcs_uri('gs:\\caravan-multimet\\v1.1')
+    assert not is_gcs_uri('gs/local_data')
     assert _is_zarr_store(Path('gs://caravan-multimet/v1.1/HRES'))
     assert not _is_zarr_store(tmp_path / 'missing.zarr')
 

@@ -14,16 +14,43 @@
 
 """Utilities to convert legacy Caravan NetCDF/CSV into unified Zarr format."""
 
-import itertools
 import logging
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 
+from openhydronet.model.datautils.netcdf import NETCDF_SUFFIXES
+from openhydronet.utils.file_paths import (
+    ATTRIBUTES_ZARR_NAME,
+    STREAMFLOW_ZARR_NAME,
+    validate_safe_path_segment,
+)
+
 LOGGER = logging.getLogger(__name__)
+
+
+def _check_unique_basins(index: pd.Index, where: str) -> None:
+    """Raise ValueError if ``index`` contains duplicate basin IDs."""
+    dups = index[index.duplicated()]
+    if len(dups) > 0:
+        raise ValueError(f'Duplicate basin IDs {sorted(set(dups))} {where}')
+
+
+def _require_variables(
+    available: Sequence[str] | pd.Index | set[str],
+    variables: Sequence[str],
+    source: Path,
+) -> list[str]:
+    """Validate that every requested variable exists in ``available``."""
+    missing = sorted(set(variables) - set(available))
+    if missing:
+        raise ValueError(
+            f'Requested variables {missing} not found in {source}.'
+        )
+    return list(variables)
 
 
 def convert_caravan_attributes(
@@ -50,48 +77,81 @@ def convert_caravan_attributes(
     attributes_dir = Path(attributes_dir)
     output_zarr_path = Path(output_zarr_path)
 
-    # Find all attribute CSV files
-    if subdatasets:
-        csv_files = []
-        for sub in subdatasets:
-            sub_dir = (
-                attributes_dir / sub
-                if (attributes_dir / sub).is_dir()
-                else attributes_dir
-            )
-            csv_files.extend(list(sub_dir.glob('*.csv')))
-    else:
-        csv_files = list(attributes_dir.glob('**/*.csv'))
+    if not attributes_dir.exists():
+        raise FileNotFoundError(
+            f'Attributes directory not found: {attributes_dir}'
+        )
 
-    if not csv_files:
+    # Group attribute CSV files by subdataset directory
+    if subdatasets:
+        resolved_root = attributes_dir.resolve()
+        csv_groups: list[list[Path]] = []
+        for sub in subdatasets:
+            validate_safe_path_segment(sub, label='subdataset name')
+            sub_dir = attributes_dir / sub
+            if not sub_dir.resolve().is_relative_to(resolved_root):
+                raise ValueError(
+                    f'Subdataset path {sub_dir} escapes attributes directory '
+                    f'{attributes_dir}.'
+                )
+            if not sub_dir.is_dir():
+                raise FileNotFoundError(
+                    f'Subdataset directory not found: {sub_dir}'
+                )
+            sub_csvs = sorted(sub_dir.glob('*.csv'))
+            if not sub_csvs:
+                raise FileNotFoundError(
+                    f'No attribute CSV files found in {sub_dir}'
+                )
+            csv_groups.append(sub_csvs)
+    else:
+        all_csvs = sorted(attributes_dir.glob('**/*.csv'))
+        by_parent: dict[Path, list[Path]] = {}
+        for csv_file in all_csvs:
+            by_parent.setdefault(csv_file.parent, []).append(csv_file)
+        csv_groups = list(by_parent.values())
+
+    if not csv_groups:
         raise FileNotFoundError(
             f'No attribute CSV files found in {attributes_dir}'
         )
 
-    # Process each CSV
-    dfs = []
-    for csv_file in csv_files:
-        df = pd.read_csv(csv_file)
-        if 'gauge_id' in df.columns:
-            df = df.set_index('gauge_id')
-        elif df.index.name != 'gauge_id' and 'basin' in df.columns:
-            df = df.set_index('basin')
-        df.index.name = 'basin'
+    subdataset_dfs: list[pd.DataFrame] = []
+    for group_files in csv_groups:
+        table_dfs: list[pd.DataFrame] = []
+        seen_columns: set[str] = set()
+        for csv_file in group_files:
+            df = pd.read_csv(csv_file)
+            if 'gauge_id' in df.columns:
+                df = df.set_index('gauge_id')
+            elif 'basin' in df.columns:
+                df = df.set_index('basin')
+            else:
+                raise ValueError(
+                    f"Expected 'gauge_id' or 'basin' column in {csv_file}"
+                )
+            df.index.name = 'basin'
 
-        # Cast float columns to float32
-        num_cols = df.select_dtypes(include=[np.number]).columns
-        df[num_cols] = df[num_cols].astype(np.float32)
-        dfs.append(df)
+            _check_unique_basins(df.index, f'in {csv_file}')
+            overlap = sorted(seen_columns.intersection(df.columns))
+            if overlap:
+                raise ValueError(
+                    f'Duplicate attribute columns {overlap} across CSV files '
+                    f'in {csv_file.parent}'
+                )
+            seen_columns.update(df.columns)
+            table_dfs.append(df)
 
-    if not dfs:
-        raise ValueError(
-            f'Could not extract valid attribute data from {attributes_dir}'
-        )
+        sub_df = pd.concat(table_dfs, axis=1)
+        subdataset_dfs.append(sub_df)
 
-    # Merge dataframes
-    combined_df = dfs[0]
-    for df in dfs[1:]:
-        combined_df = combined_df.combine_first(df)
+    combined_df = pd.concat(subdataset_dfs, axis=0)
+    combined_df.index.name = 'basin'
+    _check_unique_basins(
+        combined_df.index, f'across subdatasets in {attributes_dir}'
+    )
+    num_cols = combined_df.select_dtypes(include=[np.number]).columns
+    combined_df[num_cols] = combined_df[num_cols].astype(np.float32)
 
     ds = combined_df.to_xarray()
 
@@ -126,45 +186,65 @@ def convert_caravan_timeseries(
     timeseries_dir = Path(timeseries_dir)
     output_zarr_path = Path(output_zarr_path)
 
-    # Find all NC files first, then fallback to CSV files
-    nc_files = sorted(list(timeseries_dir.glob('**/*.nc')))
-    csv_files = (
-        sorted(list(timeseries_dir.glob('**/*.csv'))) if not nc_files else []
+    if not timeseries_dir.exists():
+        raise FileNotFoundError(
+            f'Timeseries directory not found: {timeseries_dir}'
+        )
+
+    # Find all visible NC (.nc / .nc4) files first, then fall back to CSV files.
+    nc_files = sorted(
+        p
+        for p in timeseries_dir.rglob('*')
+        if p.is_file()
+        and not p.name.startswith('.')
+        and p.suffix.lower() in NETCDF_SUFFIXES
     )
-    files = nc_files if nc_files else csv_files
+    csv_files = (
+        sorted(
+            p
+            for p in timeseries_dir.rglob('*.csv')
+            if p.is_file() and not p.name.startswith('.')
+        )
+        if not nc_files
+        else []
+    )
+    files = nc_files or csv_files
 
     if not files:
         raise FileNotFoundError(
-            f'No timeseries files (.nc or .csv) found in {timeseries_dir}'
+            f'No timeseries files (.nc/.nc4 or .csv) found in {timeseries_dir}'
         )
 
-    datasets = []
-    basins = []
+    datasets: list[xr.Dataset] = []
+    basins: list[str] = []
+    seen_basins: dict[str, Path] = {}
 
     for file_path in files:
         basin_id = file_path.stem
+        if basin_id in seen_basins:
+            raise ValueError(
+                f'Duplicate basin ID {basin_id!r} in {timeseries_dir}: '
+                f'{seen_basins[basin_id]} and {file_path}'
+            )
+        seen_basins[basin_id] = file_path
+
         if nc_files:
-            ds = xr.open_dataset(file_path)
-            if variables:
-                missing_vars = sorted(set(variables) - set(ds.data_vars))
-                if missing_vars:
-                    raise ValueError(
-                        f'Requested variables {missing_vars} not found in '
-                        f'{file_path}.'
-                    )
-                ds = ds[list(variables)]
+            with xr.open_dataset(file_path) as raw_ds:
+                selected = (
+                    raw_ds[
+                        _require_variables(
+                            raw_ds.data_vars, variables, file_path
+                        )
+                    ]
+                    if variables
+                    else raw_ds
+                )
+                ds = selected.load()
         else:
             df = pd.read_csv(file_path, parse_dates=['date'], index_col='date')
             if variables:
-                missing_vars = sorted(set(variables) - set(df.columns))
-                if missing_vars:
-                    raise ValueError(
-                        f'Requested variables {missing_vars} not found in '
-                        f'{file_path}.'
-                    )
-                df = df[list(variables)]
-            df = df.astype(np.float32)
-            ds = df.to_xarray()
+                df = df[_require_variables(df.columns, variables, file_path)]
+            ds = df.astype(np.float32).to_xarray()
 
         # Cast floats to float32
         for v in ds.data_vars:
@@ -210,28 +290,29 @@ def convert_caravan_to_zarr(
     """
     caravan_dir = Path(caravan_dir)
     output_dir = Path(output_dir)
+
+    if not caravan_dir.exists():
+        raise FileNotFoundError(f'Caravan directory not found: {caravan_dir}')
+
+    attr_dir = caravan_dir / 'attributes'
+    if not attr_dir.is_dir():
+        raise FileNotFoundError(
+            f'Caravan attributes directory not found: {attr_dir}'
+        )
+
+    ts_dir = caravan_dir / 'timeseries' / 'netcdf'
+    if not ts_dir.is_dir():
+        raise FileNotFoundError(
+            f'Caravan timeseries directory not found: {ts_dir}'
+        )
+
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Attributes
-    attr_dir = (
-        caravan_dir / 'attributes'
-        if (caravan_dir / 'attributes').exists()
-        else caravan_dir
-    )
     attr_ds = convert_caravan_attributes(
-        attr_dir, output_dir / 'attributes.zarr'
-    )
-
-    # Timeseries / Targets
-    ts_dir = (
-        caravan_dir / 'timeseries' / 'netcdf'
-        if (caravan_dir / 'timeseries' / 'netcdf').exists()
-        else caravan_dir / 'timeseries'
-        if (caravan_dir / 'timeseries').exists()
-        else caravan_dir
+        attr_dir, output_dir / ATTRIBUTES_ZARR_NAME
     )
     ts_ds = convert_caravan_timeseries(
-        ts_dir, output_dir / 'streamflow.zarr', variables=variables
+        ts_dir, output_dir / STREAMFLOW_ZARR_NAME, variables=variables
     )
 
     return attr_ds, ts_ds

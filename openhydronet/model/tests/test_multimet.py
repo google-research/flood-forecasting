@@ -14,29 +14,58 @@
 
 import logging
 import re
+from collections.abc import Hashable, Mapping
 from pathlib import Path
 from typing import Callable
 from unittest.mock import MagicMock, patch
 
+import dask
+import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
 import torch
 import xarray as xr
+from dask.callbacks import Callback
 
-from openhydronet.model.datasetzoo.multimet import Multimet, MultimetDataLoader
+from openhydronet.model.datasetzoo.caravan import (
+    load_caravan_attributes,
+    load_caravan_timeseries,
+)
+from openhydronet.model.datasetzoo.multimet import (
+    Multimet,
+    MultimetDataLoader,
+    _find_product_zarr_path,
+    _find_single_dynamics_zarr_path,
+    _finest_chunks,
+    _get_products_and_bands_from_feature_strings,
+    _get_products_and_bands_from_features,
+    _open_zarr,
+    rechunk,
+)
+from openhydronet.model.datautils.netcdf import load_netcdf_timeseries
 from openhydronet.model.datautils.validate_samples import (
     validate_model_nan_handling,
 )
 from openhydronet.model.evaluation.tester import RegressionTester
-from openhydronet.model.modelzoo.handoff_forecast_lstm import HandoffForecastLSTM
+from openhydronet.model.modelzoo.handoff_forecast_lstm import (
+    HandoffForecastLSTM,
+)
 from openhydronet.model.modelzoo.mean_embedding_forecast_lstm import (
     MeanEmbeddingForecastLSTM,
 )
 from openhydronet.model.training.basetrainer import BaseTrainer
+from openhydronet.model.utils.configutils import (
+    canonical_product_name,
+    normalize_product_key,
+    product_name_from_feature,
+)
 from openhydronet.model.training.loss import MaskedMSELoss
 from openhydronet.model.utils.config import Config
-from openhydronet.model.utils.errors import NoEvaluationDataError, NoTrainDataError
+from openhydronet.model.utils.errors import (
+    NoEvaluationDataError,
+    NoTrainDataError,
+)
 
 
 # --- Helper for Config attributes ---
@@ -701,34 +730,25 @@ def test_forecast_dataset_no_forecast_features_renames_key(
 
 
 def test_product_name_parsing_and_normalization():
-    from openhydronet.model.datasetzoo.multimet import (
-        _canonical_product_name,
-        _get_products_and_bands_from_feature_strings,
-        _get_products_and_bands_from_features,
-        _normalize_product_key,
-        _product_name_from_feature,
-    )
+    assert normalize_product_key('CHIRPS_GEFS') == 'chirpsgefs'
+    assert normalize_product_key('era5-land') == 'era5land'
 
-    assert _normalize_product_key('CHIRPS_GEFS') == 'chirpsgefs'
-    assert _normalize_product_key('era5-land') == 'era5land'
-
-    assert _canonical_product_name('chirps_gefs') == 'CHIRPS_GEFS'
-    assert _canonical_product_name('chirpsgefs') == 'CHIRPS_GEFS'
-    assert _canonical_product_name('ERA5_LAND') == 'ERA5_LAND'
-    assert _canonical_product_name('era5land') == 'ERA5_LAND'
-    assert _canonical_product_name('graphcast') == 'GRAPHCAST'
-    assert _canonical_product_name('custom_prod') == 'CUSTOM_PROD'
+    assert canonical_product_name('chirps_gefs') == 'CHIRPS_GEFS'
+    assert canonical_product_name('chirpsgefs') == 'CHIRPS_GEFS'
+    assert canonical_product_name('ERA5_LAND') == 'ERA5_LAND'
+    assert canonical_product_name('era5land') == 'ERA5_LAND'
+    assert canonical_product_name('graphcast') == 'GRAPHCAST'
+    assert canonical_product_name('custom_prod') == 'CUSTOM_PROD'
 
     # Feature string parsing with underscores and token-boundary safety
     assert (
-        _product_name_from_feature('chirps_gefs_precipitation')
-        == 'CHIRPS_GEFS'
+        product_name_from_feature('chirps_gefs_precipitation') == 'CHIRPS_GEFS'
     )
-    assert _product_name_from_feature('CHIRPS_GEFS_precip') == 'CHIRPS_GEFS'
-    assert _product_name_from_feature('era5_land_temperature') == 'ERA5_LAND'
-    assert _product_name_from_feature('era5land_temperature') == 'ERA5_LAND'
-    assert _product_name_from_feature('cpc_precip') == 'CPC'
-    assert _product_name_from_feature('chirps2_precip') == 'CHIRPS2'
+    assert product_name_from_feature('CHIRPS_GEFS_precip') == 'CHIRPS_GEFS'
+    assert product_name_from_feature('era5_land_temperature') == 'ERA5_LAND'
+    assert product_name_from_feature('era5land_temperature') == 'ERA5_LAND'
+    assert product_name_from_feature('cpc_precip') == 'CPC'
+    assert product_name_from_feature('chirps2_precip') == 'CHIRPS2'
 
     # Flat string feature list
     features = ['chirps_gefs_precip', 'era5_land_temperature', 'cpc_precip']
@@ -836,8 +856,12 @@ def test_multimet_dict_inputs_and_missing_band_validation(
     mock_open_zarr.side_effect = fake_open_zarr
 
     cfg = get_config('dict_inputs')
+    dynamics_dir = cfg.run_dir / 'dynamics'
+    (dynamics_dir / 'CHIRPS_GEFS' / 'timeseries.zarr').mkdir(parents=True)
+    (dynamics_dir / 'ERA5_LAND' / 'timeseries.zarr').mkdir(parents=True)
     cfg.update_config(
         {
+            'dynamics_data_dir': dynamics_dir,
             'hindcast_inputs': {
                 'chirps_gefs': ['chirps_gefs_precip'],
                 'era5_land': ['era5_land_temp'],
@@ -859,6 +883,7 @@ def test_multimet_dict_inputs_and_missing_band_validation(
     cfg_missing = get_config('dict_inputs_missing')
     cfg_missing.update_config(
         {
+            'dynamics_data_dir': dynamics_dir,
             'hindcast_inputs': {
                 'era5_land': ['era5_land_missing_var'],
             },
@@ -914,19 +939,44 @@ def _day_offset_dataset(
 
 
 def _write_multimet_stores(
-    root: Path, cfg: Config, ds: xr.Dataset, basins: list[str]
+    root: Path,
+    cfg: Config,
+    ds: xr.Dataset,
+    basins: list[str],
+    basin_chunk: int | None = None,
 ) -> None:
-    """Writes real basin and Zarr stores under `root` and updates `cfg`."""
+    """Writes real basin and Zarr stores under `root` and updates `cfg`.
+
+    When `basin_chunk` is given, the targets and dynamics stores are chunked
+    on disk with `basin_chunk` basins per chunk (like `basin=128` in
+    Caravan-MultiMet) while the attributes store keeps all basins in one
+    chunk.
+    """
     statics_dir = root / 'statics'
     targets_dir = root / 'targets'
     dynamics_dir = root / 'dynamics'
+
+    def encoding(name: str) -> dict[str, dict[str, tuple[int, ...]]]:
+        if basin_chunk is None:
+            return {}
+        shape = ds[name].shape
+        return {name: {'chunks': (basin_chunk, *shape[1:])}}
+
     ds[['static_f1']].to_zarr(statics_dir / 'attributes.zarr', mode='w')
-    ds[['target_v1']].to_zarr(targets_dir / 'targets.zarr', mode='w')
+    ds[['target_v1']].to_zarr(
+        targets_dir / 'streamflow.zarr',
+        mode='w',
+        encoding=encoding('target_v1'),
+    )
     ds[['era5land_2d']].drop_vars('lead_time', errors='ignore').to_zarr(
-        dynamics_dir / 'ERA5_LAND' / 'timeseries.zarr', mode='w'
+        dynamics_dir / 'ERA5_LAND' / 'timeseries.zarr',
+        mode='w',
+        encoding=encoding('era5land_2d'),
     )
     ds[['hres_3d']].to_zarr(
-        dynamics_dir / 'HRES' / 'timeseries.zarr', mode='w'
+        dynamics_dir / 'HRES' / 'timeseries.zarr',
+        mode='w',
+        encoding=encoding('hres_3d'),
     )
     cfg.train_basin_file.write_text('\n'.join(basins) + '\n')
     cfg.update_config(
@@ -1874,3 +1924,420 @@ def test_mean_embedding_example_configs_enable_masked_mean(
     assert cfg.nan_handling_method == 'masked_mean'
     assert isinstance(cfg.hindcast_inputs, dict)
     assert isinstance(cfg.forecast_inputs, dict)
+
+
+def _make_multimet_cfg(
+    tmp_path: Path,
+    get_config,
+    *,
+    basins: list[str] | None = None,
+    basin_chunk: int | None = None,
+    **overrides: object,
+) -> Config:
+    basins = basins or ['basin_01', 'basin_02']
+    dates = pd.date_range('1999-12-25', '2000-01-10', freq='D')
+    lead_times = [np.timedelta64(1, 'D'), np.timedelta64(2, 'D')]
+    ds = _day_offset_dataset(basins, dates, lead_times)
+    cfg = get_config('default')
+    _write_multimet_stores(
+        tmp_path / 'stores', cfg, ds, basins, basin_chunk=basin_chunk
+    )
+    cfg.update_config(
+        {
+            'seq_length': 3,
+            'lead_time': 2,
+            'forecast_overlap': 0,
+            'predict_last_n': 2,
+            'hindcast_inputs': ['era5land_2d'],
+            'forecast_inputs': ['hres_3d'],
+            'train_start_date': ['01/01/2000'],
+            'train_end_date': ['02/01/2000'],
+            **overrides,
+        }
+    )
+    return cfg
+
+
+def _single_batch(dataset: Multimet, *, lazy_load: bool) -> dict:
+    loader = MultimetDataLoader(
+        dataset,
+        lazy_load=lazy_load,
+        logging_level=dataset._cfg.logging_level,  # noqa: SLF001
+        batch_size=len(dataset),
+        shuffle=False,
+        num_workers=0,
+        collate_fn=dataset.collate_fn,
+    )
+    (batch,) = list(loader)
+    return batch
+
+
+@pytest.mark.unit
+def test_single_store_dynamics_detection_and_strict_validation(
+    tmp_path: Path,
+    get_config,
+):
+    """Single-store dynamics detection requires no sibling subdirs and strict features."""
+    basins = ['basin_01', 'basin_02']
+    dates = pd.date_range('1999-12-25', '2000-01-10', freq='D')
+    lead_times = [np.timedelta64(1, 'D'), np.timedelta64(2, 'D')]
+    ds = _day_offset_dataset(basins, dates, lead_times)
+
+    statics_dir = tmp_path / 'statics'
+    targets_dir = tmp_path / 'targets'
+    dynamics_dir = tmp_path / 'single_dynamics'
+    ds[['static_f1']].to_zarr(statics_dir / 'attributes.zarr', mode='w')
+    ds[['target_v1']].to_zarr(targets_dir / 'streamflow.zarr', mode='w')
+    ds[['era5land_2d', 'hres_3d']].to_zarr(
+        dynamics_dir / 'timeseries.zarr', mode='w'
+    )
+
+    assert (
+        _find_single_dynamics_zarr_path(dynamics_dir)
+        == dynamics_dir / 'timeseries.zarr'
+    )
+
+    cfg = get_config('single_store')
+    cfg.train_basin_file.write_text('\n'.join(basins) + '\n')
+    cfg.update_config(
+        {
+            'statics_data_dir': statics_dir,
+            'targets_data_dir': targets_dir,
+            'dynamics_data_dir': dynamics_dir,
+            'seq_length': 3,
+            'lead_time': 2,
+            'forecast_overlap': 0,
+            'predict_last_n': 1,
+            'hindcast_inputs': ['era5land_2d'],
+            'forecast_inputs': ['hres_3d'],
+            'train_start_date': ['01/01/2000'],
+            'train_end_date': ['02/01/2000'],
+        }
+    )
+
+    dataset = Multimet(cfg=cfg, is_train=True, period='train')
+    assert len(dataset) == 4
+
+    for override, match in [
+        (
+            {'hindcast_inputs': ['completely_missing_hindcast']},
+            r'Requested hindcast features.*completely_missing_hindcast.*not found',
+        ),
+        (
+            {'forecast_inputs': ['completely_missing_forecast']},
+            r'Requested forecast features.*completely_missing_forecast.*not found',
+        ),
+    ]:
+        cfg_missing = Config({**cfg.as_dict(), **override})
+        with pytest.raises(ValueError, match=match):
+            Multimet(cfg=cfg_missing, is_train=True, period='train')
+
+    (dynamics_dir / 'ERA5_LAND').mkdir(parents=True)
+    assert _find_single_dynamics_zarr_path(dynamics_dir) is None
+
+    with pytest.raises(
+        FileNotFoundError, match='Dynamics Zarr store not found'
+    ):
+        _find_single_dynamics_zarr_path(tmp_path / 'missing_store.zarr')
+    with pytest.raises(
+        FileNotFoundError, match='Dynamics data path not found'
+    ):
+        _find_single_dynamics_zarr_path(tmp_path / 'missing_dynamics_dir')
+
+    multi_dyn_dir = tmp_path / 'multi_dynamics'
+    multi_dyn_dir.mkdir()
+    with pytest.raises(
+        FileNotFoundError,
+        match=r"No Zarr store or NetCDF directory found for product 'CPC'",
+    ):
+        _find_product_zarr_path(multi_dyn_dir, 'CPC')
+
+
+@pytest.mark.unit
+def test_multimet_basin_index_consistent_int64_across_128_boundary(
+    tmp_path: Path,
+    get_config,
+) -> None:
+    """Multimet emits fixed int64 basin_index across the 128-basin boundary."""
+    num_basins = 130
+    basins = [f'basin_{idx:03d}' for idx in range(num_basins)]
+    cfg = _make_multimet_cfg(
+        tmp_path, get_config, basins=basins, forecast_overlap=1
+    )
+
+    dataset = Multimet(cfg=cfg, is_train=True, period='train')
+    assert len(dataset) == num_basins * 2
+
+    for sample_idx, expected_basin_idx in [
+        (0, 0),
+        (254, 127),
+        (256, 128),
+        (258, 129),
+    ]:
+        sample = dataset[sample_idx]
+        assert sample['basin_index'].dtype == np.int64
+        assert int(sample['basin_index']) == expected_basin_idx
+
+    batch = _single_batch(dataset, lazy_load=True)
+    assert batch['basin_index'].dtype == torch.int64
+    assert batch['basin_index'].tolist() == [
+        idx for idx in range(num_basins) for _ in range(2)
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('forecast_overlap', [0, 3])
+def test_multimet_fast_get_batch_handles_seq_length_zero_hot_start(
+    tmp_path: Path, get_config, forecast_overlap: int
+) -> None:
+    """Vectorized eager get_batch supports seq_length=0 with and without overlap."""
+    cfg = _make_multimet_cfg(
+        tmp_path,
+        get_config,
+        seq_length=0,
+        forecast_overlap=forecast_overlap,
+        lazy_load=False,
+    )
+    eager = Multimet(cfg=cfg, is_train=True, period='train')
+    lazy = Multimet(
+        cfg=Config({**cfg.as_dict(), 'lazy_load': True}),
+        is_train=True,
+        period='train',
+    )
+    batch = _single_batch(eager, lazy_load=False)
+    lazy_batch = _single_batch(lazy, lazy_load=True)
+
+    assert batch['x_d_hindcast']['era5land_2d'].shape == (len(eager), 0, 1)
+    assert batch['x_d_forecast']['hres_3d'].shape == (
+        len(eager),
+        2 + forecast_overlap,
+        1,
+    )
+    assert batch['y'].shape == lazy_batch['y'].shape == (len(eager), 0, 1)
+    assert torch.equal(
+        batch['x_d_forecast']['hres_3d'], lazy_batch['x_d_forecast']['hres_3d']
+    )
+    assert torch.equal(batch['x_s'], lazy_batch['x_s'])
+    assert torch.equal(batch['basin_index'], lazy_batch['basin_index'])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('lazy', [True, False])
+def test_multimet_integer_zarr_statics_cast_to_float32_and_stay_lazy(
+    tmp_path: Path, get_config, *, lazy: bool
+) -> None:
+    """Integer Zarr global and local statics stay float32 (never Double) and lazy."""
+    basins = ['basin_01', 'basin_02']
+    cfg = _make_multimet_cfg(tmp_path, get_config, basins=basins, seq_length=2)
+    int_attr_path = tmp_path / 'int_attrs.zarr'
+    xr.Dataset(
+        {
+            'int_global': (('basin',), np.array([50000, 60000], dtype=np.int32)),
+            'int_local': (('basin',), np.array([10, 20], dtype=np.int64)),
+        },
+        coords={'basin': basins},
+    ).to_zarr(int_attr_path, mode='w')
+
+    cfg_local = Config(
+        {
+            **cfg.as_dict(),
+            'run_dir': tmp_path / f'int_run_{lazy}',
+            'statics_data_dir': [cfg.statics_data_dir, int_attr_path],
+            'static_attributes': ['static_f1', 'int_global'],
+            'local_static_attributes': {'local_int': ['int_local']},
+            'lazy_load': lazy,
+        }
+    )
+    cfg_local.run_dir.mkdir(parents=True, exist_ok=True)
+    ds_local = Multimet(cfg=cfg_local, is_train=True, period='train')
+    assert ds_local[0]['x_s'].dtype == np.float32
+    assert ds_local[0]['x_s_local']['int_local'].dtype == np.float32
+    if lazy:
+        assert isinstance(ds_local[0]['x_s_local']['int_local'], da.Array)
+    else:
+        batch = ds_local.get_batch([0])
+        assert batch['x_s'].dtype == torch.float32
+        assert batch['x_s_local']['int_local'].dtype == torch.float32
+
+
+@pytest.mark.unit
+def test_local_zarr_reopen_not_stale_and_shared_netcdf_stays_lazy(
+    tmp_path: Path, get_config
+) -> None:
+    """Local Zarr rewrites reflect immediately and shared hindcast/forecast NC stays lazy."""
+    zarr_path = tmp_path / 'rewritable.zarr'
+    xr.Dataset(
+        {'v1': (('basin',), np.array([1.0], dtype=np.float32))},
+        coords={'basin': ['b1']},
+    ).to_zarr(zarr_path, mode='w')
+    assert 'v1' in _open_zarr(zarr_path).data_vars
+
+    xr.Dataset(
+        {'v2': (('basin',), np.array([2.0], dtype=np.float32))},
+        coords={'basin': ['b1']},
+    ).to_zarr(zarr_path, mode='w')
+    reopened = _open_zarr(zarr_path)
+    assert 'v2' in reopened.data_vars and 'v1' not in reopened.data_vars
+
+    # Shared hindcast+forecast NetCDF product opens once so xr.merge stays lazy.
+    basins = ['basin_01', 'basin_02']
+    dates = pd.date_range('1999-12-25', '2000-01-10', freq='D')
+    lead_times = [np.timedelta64(1, 'D'), np.timedelta64(2, 'D')]
+    ds = _day_offset_dataset(basins, dates, lead_times)
+    nc_dyn = tmp_path / 'nc_dyn'
+    (nc_dyn / 'HRES').mkdir(parents=True)
+    ds[['hres_3d']].to_netcdf(nc_dyn / 'HRES' / 'all.nc')
+
+    cfg = _make_multimet_cfg(
+        tmp_path,
+        get_config,
+        basins=basins,
+        dynamics_data_dir=nc_dyn,
+        hindcast_inputs=['hres_3d'],
+        forecast_inputs=['hres_3d'],
+        lazy_load=True,
+    )
+    with patch(
+        'openhydronet.model.datasetzoo.multimet.load_netcdf_timeseries',
+        wraps=load_netcdf_timeseries,
+    ) as spy_load:
+        ds_nc = Multimet(cfg=cfg, is_train=True, period='train')
+    assert spy_load.call_count == 1
+    assert isinstance(ds_nc._dataset['hres_3d'].data, da.Array)  # noqa: SLF001
+
+
+@pytest.mark.unit
+def test_rechunk_keeps_finest_basin_chunks() -> None:
+    """`rechunk` never merges the `basin` chunks of a merged dataset."""
+    basins = [f'basin_{idx:02d}' for idx in range(1, 6)]
+    dates = pd.date_range('2000-01-01', periods=20, freq='D')
+    lead_times = [np.timedelta64(1, 'D'), np.timedelta64(2, 'D')]
+    ds = _day_offset_dataset(basins, dates, lead_times)
+    statics = ds[['static_f1']].chunk({'basin': -1})
+    dynamics = ds[['hres_3d']].chunk({'basin': 2})
+    # Targets cover fewer dates than the dynamics to exercise the outer join.
+    targets = ds[['target_v1']].isel(date=slice(5, None)).chunk({'basin': 2})
+    legacy_numpy = ds[['era5land_2d']]
+    assert legacy_numpy['era5land_2d'].chunks is None
+
+    merged = xr.merge([statics, dynamics, targets, legacy_numpy], join='outer')
+    rechunked = rechunk(merged)
+
+    assert dict(rechunked.chunksizes) == {
+        'basin': (2, 2, 1),
+        'date': (20,),
+        'lead_time': (2,),
+    }
+    for name in ['static_f1', 'hres_3d', 'target_v1', 'era5land_2d']:
+        assert rechunked[name].chunksizes['basin'] == (2, 2, 1), name
+    xr.testing.assert_identical(rechunked.compute(), merged.compute())
+
+    # _finest_chunks must not collapse per-basin (chunk=1) or eager multi-dim
+    # variables into a 1D static mega-chunk.
+    for dyn_arr in (
+        da.ones((4, 10), chunks=(1, 10), dtype=np.float32),
+        np.ones((4, 10), dtype=np.float32),
+    ):
+        chunked_ds = xr.Dataset(
+            {
+                'dyn': (('basin', 'date'), dyn_arr),
+                'stat': (
+                    ('basin',),
+                    da.ones((4,), chunks=(4,), dtype=np.float32),
+                ),
+            }
+        )
+        assert _finest_chunks(chunked_ds, 'basin') is None
+
+
+class _CountZarrChunkReads(Callback):
+    """Dask callback counting executed on-disk Zarr chunk reads."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.num_reads = 0
+
+    def _pretask(
+        self, key: Hashable, _dsk: Mapping, _state: dict
+    ) -> None:
+        if isinstance(key, tuple) and str(key[0]).startswith('open_dataset-'):
+            self.num_reads += 1
+
+
+def _num_zarr_chunk_reads(sample: dict) -> int:
+    """Count the on-disk Zarr chunk reads executed to compute `sample`."""
+    counter = _CountZarrChunkReads()
+    with (
+        dask.config.set(
+            scheduler='sync', **{'optimization.fuse.active': False}
+        ),
+        counter,
+    ):
+        dask.compute(sample)
+    return counter.num_reads
+
+
+@pytest.mark.unit
+def test_multimet_lazy_load_keeps_on_disk_basin_chunks(
+    tmp_path: Path,
+    get_config,
+) -> None:
+    """Lazy samples only read the on-disk `basin` chunk of their own basin."""
+    basins = [f'basin_{idx:02d}' for idx in range(1, 6)]
+    cfg = _make_multimet_cfg(
+        tmp_path,
+        get_config,
+        basins=basins,
+        basin_chunk=2,
+        predict_last_n=1,
+        hindcast_inputs=['era5land_2d', 'hres_3d'],
+        forecast_inputs=['hres_3d'],
+        loss='NSE',
+        lazy_load=True,
+    )
+
+    dynamics = _open_zarr(cfg.dynamics_data_dir / 'HRES' / 'timeseries.zarr')
+    assert dynamics['hres_3d'].chunksizes['basin'] == (2, 2, 1)
+    targets = load_caravan_timeseries(
+        cfg.targets_data_dir, basins=basins, target_features=['target_v1']
+    )
+    assert targets['target_v1'].chunksizes['basin'] == (2, 2, 1)
+    statics = load_caravan_attributes(
+        cfg.statics_data_dir, basins=basins, features=['static_f1']
+    )
+    assert statics['static_f1'].chunksizes['basin'] == (5,)
+
+    lazy = Multimet(cfg=cfg, is_train=True, period='train')
+    assert len(lazy) == len(basins) * 2
+    assert lazy._dataset.chunksizes['basin'] == (2, 2, 1)
+    assert lazy._per_basin_target_stds is not None
+    assert lazy._per_basin_target_stds.chunks == {}
+    variables = ['static_f1', 'era5land_2d', 'hres_3d', 'target_v1']
+    for name in variables:
+        assert lazy._dataset[name].chunksizes['basin'] == (2, 2, 1), name
+
+    sample = lazy[len(lazy) - 1]
+    assert int(sample['basin_index']) == len(basins) - 1
+    assert _num_zarr_chunk_reads(sample) == len(variables)
+
+    eager = Multimet(
+        cfg=Config({**cfg.as_dict(), 'lazy_load': False}),
+        is_train=True,
+        period='train',
+    )
+    lazy_batch = _single_batch(lazy, lazy_load=True)
+    eager_batch = _single_batch(eager, lazy_load=False)
+    assert lazy_batch.keys() == eager_batch.keys()
+    np.testing.assert_array_equal(lazy_batch['date'], eager_batch['date'])
+    assert torch.equal(lazy_batch['basin_index'], eager_batch['basin_index'])
+    assert torch.equal(lazy_batch['x_s'], eager_batch['x_s'])
+    assert torch.equal(lazy_batch['y'], eager_batch['y'])
+    assert torch.equal(
+        lazy_batch['per_basin_target_stds'],
+        eager_batch['per_basin_target_stds'],
+    )
+    for group in ['x_d_hindcast', 'x_d_forecast']:
+        assert lazy_batch[group].keys() == eager_batch[group].keys()
+        for name, values in lazy_batch[group].items():
+            assert torch.equal(values, eager_batch[group][name]), (group, name)
+    assert not torch.isnan(lazy_batch['y']).any()

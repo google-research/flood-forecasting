@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import difflib
 import enum
 import logging
 import math
@@ -38,6 +39,19 @@ T = TypeVar('T')
 U = TypeVar('U')
 
 VALID_STATE_FORMATS: tuple[str, ...] = ('npz', 'csv')
+_PATH_KEY_SUFFIXES: tuple[str, ...] = ('_dir', '_path', '_file', '_files')
+_REMOVED_V1_CONFIG_HINTS: dict[str, str] = {
+    'use_frequencies': (
+        'Multi-frequency mode was removed in v2 (daily resolution only).'
+    ),
+    'no_loss_frequencies': (
+        'Multi-frequency mode was removed in v2 (daily resolution only).'
+    ),
+    'mc_dropout': (
+        'MC-Dropout sampling was removed in v2; use CMAL or deterministic '
+        'heads instead.'
+    ),
+}
 
 
 def _normalize_state_format(val: str) -> str:
@@ -95,7 +109,7 @@ class EmbeddingSpec:
 @pydantic.dataclasses.dataclass(frozen=True, kw_only=True)
 class Cache:
     enabled: bool = False
-    byte_limit: int = 2 * 10**9  # in GB
+    byte_limit: int = 2 * 10**9  # in bytes
 
 
 class Config(object):
@@ -146,7 +160,9 @@ class Config(object):
             new_name = self._format_experiment_name(
                 self._cfg['experiment_name']
             )
-            # 2. Remove curly brackets and make sure experiment name can be used as folder in Linux and Windows
+            # 2. Remove curly brackets and control/path-unsafe characters so
+            # experiment_name can be safely used as a folder name and log tag.
+            new_name = re.sub(r'[\x00-\x1f\x7f]', '', new_name)
             new_name = re.sub('{', '(', new_name)
             new_name = re.sub('}', ')', new_name)
             new_name = re.sub('"', "'", new_name)
@@ -197,6 +213,7 @@ class Config(object):
                     f'Invalid or overly wide format specifier {format_spec!r} '
                     f'in experiment_name {raw_name!r}.'
                 )
+            spec = format_spec
             if field_name == 'random_name' and field_name not in self._cfg:
                 val = create_random_name()
             elif field_name not in self._cfg:
@@ -206,12 +223,21 @@ class Config(object):
                 )
             else:
                 val = self._cfg[field_name]
-                if field_name.endswith('_date') and not format_spec:
+                if field_name.endswith('_date'):
+                    fmt = spec or '%Y-%m-%d'
                     if isinstance(val, list):
-                        val = '_'.join(elem.strftime('%Y-%m-%d') for elem in val)
+                        valid = [
+                            elem.strftime(fmt)
+                            for elem in val
+                            if pd.notna(elem)
+                        ]
+                        val = '_'.join(valid) if valid else str(val)
+                    elif pd.notna(val):
+                        val = val.strftime(fmt)
                     else:
-                        val = val.strftime('%Y-%m-%d')
-            parts.append(format(val, format_spec))
+                        val = str(val)
+                    spec = ''
+            parts.append(format(val, spec))
         return ''.join(parts)
 
     def as_dict(self) -> dict:
@@ -245,30 +271,23 @@ class Config(object):
             with yml_path.open('w') as fp:
                 temp_cfg = {}
                 for key, val in self._cfg.items():
-                    if any(
-                        [
-                            key.endswith(x)
-                            for x in ['_dir', '_path', '_file', '_files']
-                        ]
-                    ):
+                    if key.endswith(_PATH_KEY_SUFFIXES):
                         if isinstance(val, list):
-                            temp_list = []
-                            for elem in val:
-                                temp_list.append(str(elem))
-                            temp_cfg[key] = temp_list
+                            temp_cfg[key] = [str(elem) for elem in val]
                         else:
                             temp_cfg[key] = str(val)
                     elif key.endswith('_date'):
                         if isinstance(val, list):
-                            temp_list = []
-                            for elem in val:
-                                temp_list.append(
-                                    elem.strftime(format='%d/%m/%Y')
-                                )
-                            temp_cfg[key] = temp_list
-                        else:
-                            assert isinstance(val, pd.Timestamp)
+                            temp_cfg[key] = [
+                                elem.strftime(format='%d/%m/%Y')
+                                if pd.notna(elem)
+                                else None
+                                for elem in val
+                            ]
+                        elif pd.notna(val):
                             temp_cfg[key] = val.strftime(format='%d/%m/%Y')
+                        else:
+                            temp_cfg[key] = None
                     else:
                         temp_cfg[key] = val
 
@@ -340,42 +359,45 @@ class Config(object):
         property_names = [
             p for p in dir(Config) if isinstance(getattr(Config, p), property)
         ]
-
-        unknown_keys = [
-            k
-            for k in cfg.keys()
-            if k not in property_names and k not in Config._metadata_keys
-        ]
+        known_keys = sorted(set(property_names) | set(Config._metadata_keys))
+        unknown_keys = [k for k in cfg if k not in known_keys]
         if unknown_keys:
-            raise ValueError(f'{unknown_keys} are not recognized config keys.')
+            hints: list[str] = []
+            for key in unknown_keys:
+                if key in _REMOVED_V1_CONFIG_HINTS:
+                    hints.append(f'{key}: {_REMOVED_V1_CONFIG_HINTS[key]}')
+                else:
+                    matches = difflib.get_close_matches(
+                        str(key), known_keys, n=3, cutoff=0.6
+                    )
+                    if matches:
+                        hints.append(f'{key}: did you mean {matches}?')
+            hint_suffix = f" ({'; '.join(hints)})" if hints else ''
+            raise ValueError(
+                f'{unknown_keys} are not recognized config keys.{hint_suffix}'
+            )
 
     @staticmethod
     def _parse_config(cfg: dict) -> dict:
         for key, val in cfg.items():
-            # convert all path strings to PosixPath objects
-            if any(
-                [key.endswith(x) for x in ['_dir', '_path', '_file', '_files']]
-            ):
+            # convert all path strings to Path objects
+            if key.endswith(_PATH_KEY_SUFFIXES):
                 if (val is not None) and (val != 'None'):
                     if isinstance(val, list):
-                        temp_list = []
-                        for element in val:
-                            temp_list.append(Path(element).expanduser())
-                        cfg[key] = temp_list
+                        cfg[key] = [
+                            Path(element).expanduser() for element in val
+                        ]
                     else:
                         cfg[key] = Path(val).expanduser()
                 else:
                     cfg[key] = None
 
-            # convert Dates to pandas Datetime indexs
+            # convert dates to pandas Timestamps
             elif key.endswith('_date'):
                 if isinstance(val, list):
-                    temp_list = []
-                    for elem in val:
-                        temp_list.append(
-                            pd.to_datetime(elem, format='%d/%m/%Y')
-                        )
-                    cfg[key] = temp_list
+                    cfg[key] = [
+                        pd.to_datetime(elem, format='%d/%m/%Y') for elem in val
+                    ]
                 else:
                     cfg[key] = pd.to_datetime(val, format='%d/%m/%Y')
 
@@ -398,7 +420,7 @@ class Config(object):
         if yml_path.exists():
             with yml_path.open('r') as fp:
                 yaml = YAML(typ='safe')
-                cfg = yaml.load(fp)
+                cfg = yaml.load(fp) or {}
         else:
             raise FileNotFoundError(yml_path)
         cfg = Config._parse_config(cfg)
@@ -566,7 +588,10 @@ class Config(object):
             return self._cfg['experiment_name']
 
     @property
-    def finetune_modules(self) -> list[str] | dict[str, str]:
+    def finetune_modules(
+        self,
+    ) -> list[str] | dict[str, str | list[str] | bool]:
+        """Return modules configured for fine-tuning."""
         finetune_modules = self._cfg.get('finetune_modules', [])
         if finetune_modules is None:
             return []
@@ -586,7 +611,9 @@ class Config(object):
         return self._cfg.get('forecast_hidden_size', self.hidden_size)
 
     @property
-    def forecast_inputs(self) -> list[str]:
+    def forecast_inputs(
+        self,
+    ) -> list[str] | list[list[str]] | dict[str, list[str]]:
         return self._get_value_verbose('forecast_inputs')
 
     @property
@@ -594,7 +621,8 @@ class Config(object):
         return self._cfg.get('forecast_overlap', None)
 
     @property
-    def dynamics_data_dir(self) -> Path:
+    def dynamics_data_dir(self) -> Path | list[Path]:
+        """Return directory or list of directories for dynamic forcings."""
         for key in ['dynamics_data_path', 'dynamics_data_dir', 'data_dir']:
             if key in self._cfg and self._cfg[key]:
                 return self._cfg[key]
@@ -613,15 +641,17 @@ class Config(object):
         return self._get_value_verbose('head')
 
     @property
-    def hindcast_inputs(self) -> list[str]:
+    def hindcast_inputs(
+        self,
+    ) -> list[str] | list[list[str]] | dict[str, list[str]]:
         return self._get_value_verbose('hindcast_inputs')
 
     @property
-    def hidden_size(self) -> int | dict[str, int]:
+    def hidden_size(self) -> int:
         return self._get_value_verbose('hidden_size')
 
     @property
-    def hindcast_hidden_size(self) -> int | dict[str, int]:
+    def hindcast_hidden_size(self) -> int:
         return self._cfg.get('hindcast_hidden_size', self.hidden_size)
 
     @property
@@ -639,8 +669,13 @@ class Config(object):
     @property
     def weight_init_opts(self) -> set[WeightInitOpt]:
         res = set(self._as_default_list(self._cfg.get('weight_init_opts', [])))
-        bad_keys = res.difference(e.value for e in WeightInitOpt)
-        assert not bad_keys, f'unsupported weight_init_opts: {bad_keys}'
+        valid = sorted(e.value for e in WeightInitOpt)
+        bad_keys = sorted(res.difference(valid))
+        if bad_keys:
+            raise ValueError(
+                f'Unsupported weight_init_opts: {bad_keys}. '
+                f'Valid options: {valid}.'
+            )
         return res
 
     @property
@@ -719,10 +754,6 @@ class Config(object):
         return max(0, self._cfg.get('max_updates_per_epoch', 0) or 0)
 
     @property
-    def mc_dropout(self) -> bool:
-        return self._cfg.get('mc_dropout', False)
-
-    @property
     def metrics(self) -> str | list[str] | dict[str, str | list[str]]:
         """Metric specification used during validation and evaluation."""
         return self._cfg.get('metrics', [])
@@ -785,16 +816,24 @@ class Config(object):
         return validate_dropout_probability(value, key)
 
     @property
-    def negative_sample_handling(self) -> str:
+    def negative_sample_handling(self) -> str | None:
+        """Method to handle negative point prediction samples ('none', 'clip', or 'truncate').
+
+        Setting ``negative_sample_handling: 'none'`` (or omitting it / ``None``) leaves
+        CMAL draws and summary statistics completely unclipped. When
+        ``negative_sample_handling: 'clip'`` is configured, clamping at physical zero
+        (``normalized_zero``) is applied inside ``model.sample()`` (``sample_cmal`` and
+        ``sample_cmal_deterministic``). Therefore, during evaluation
+        (``BaseTester.evaluate``), evaluation metrics (``NSE``, ``KGE``, etc.) are
+        computed after clipping and sample reduction (``tester_sample_reduction``),
+        whereas losses (``cmalloss``) are computed on the raw distribution parameters
+        before sampling or clipping.
+        """
         return self._cfg.get('negative_sample_handling', None)
 
     @property
     def negative_sample_max_retries(self) -> int:
         return self._get_value_verbose('negative_sample_max_retries')
-
-    @property
-    def no_loss_frequencies(self) -> list:
-        return self._as_default_list(self._cfg.get('no_loss_frequencies', []))
 
     @property
     def num_workers(self) -> int:
@@ -833,7 +872,7 @@ class Config(object):
         return max(1, value or 1)
 
     @property
-    def predict_last_n(self) -> int | dict[str, int]:
+    def predict_last_n(self) -> int:
         return self._get_value_verbose('predict_last_n')
 
     @property
@@ -861,14 +900,15 @@ class Config(object):
         return self._cfg.get('seed', None)
 
     @property
-    def statics_data_dir(self) -> Path:
+    def statics_data_dir(self) -> Path | list[Path]:
+        """Return directory or list of directories for static attributes."""
         for key in ['statics_data_path', 'statics_data_dir', 'data_dir']:
             if key in self._cfg and self._cfg[key]:
                 return self._cfg[key]
         return self._get_value_verbose('statics_data_dir')
 
     @property
-    def statics_data_path(self) -> Path:
+    def statics_data_path(self) -> Path | list[Path]:
         return self.statics_data_dir
 
     @property
@@ -883,7 +923,7 @@ class Config(object):
         return self.targets_data_dir
 
     @property
-    def dynamics_data_path(self) -> Path:
+    def dynamics_data_path(self) -> Path | list[Path]:
         return self.dynamics_data_dir
 
     @seed.setter
@@ -896,16 +936,24 @@ class Config(object):
             )
 
     @property
-    def seq_length(self) -> int | dict[str, int]:
+    def seq_length(self) -> int:
         return self._get_value_verbose('seq_length')
 
     @seq_length.setter
-    def seq_length(self, val: int | dict[str, int]) -> None:
+    def seq_length(self, val: int) -> None:
         self._cfg['seq_length'] = val
 
     @property
     def static_attributes(self) -> list[str]:
         return self._as_default_list(self._cfg['static_attributes'])
+
+    @property
+    def local_static_attributes(self) -> list[str] | dict[str, list[str]]:
+        """Return optional local static catchment attributes or grouped attributes."""
+        val = self._cfg.get('local_static_attributes', [])
+        if isinstance(val, dict):
+            return val
+        return self._as_default_list(val)
 
     @property
     def statics_embedding(self) -> EmbeddingSpec | None:
@@ -1010,10 +1058,6 @@ class Config(object):
         )
 
     @property
-    def use_frequencies(self) -> list[str]:
-        return self._as_default_list(self._cfg.get('use_frequencies', []))
-
-    @property
     def validate_every(self) -> int:
         if (self._cfg.get('validate_every', None) is None) or (
             self._cfg['validate_every'] < 1
@@ -1028,12 +1072,15 @@ class Config(object):
 
     @property
     def validate_n_random_basins(self) -> int:
-        if (self._cfg.get('validate_n_random_basins', None) is None) or (
-            self._cfg['validate_n_random_basins'] < 1
-        ):
+        val = self._cfg.get('validate_n_random_basins', None)
+        if val is None or val == 0:
             return 0
-        else:
-            return self._cfg['validate_n_random_basins']
+        if isinstance(val, bool) or not isinstance(val, int) or val < -1:
+            raise ValueError(
+                'validate_n_random_basins must be -1 (all basins), 0 '
+                f'(disabled), or a positive integer, got {val!r}.'
+            )
+        return val
 
     @validate_n_random_basins.setter
     def validate_n_random_basins(self, n_basins: int):
@@ -1081,7 +1128,11 @@ class Config(object):
         hiddens = self._as_default_list(embedding_spec.get('hiddens', []))
         activation = embedding_spec.get('activation', 'tanh')
         if isinstance(activation, list):
-            assert len(activation) == len(hiddens)
+            if len(activation) != len(hiddens):
+                raise ValueError(
+                    f'Embedding activation list length ({len(activation)}) '
+                    f'must match hiddens length ({len(hiddens)}).'
+                )
         else:
             activation = [activation] * len(hiddens)
         return EmbeddingSpec(

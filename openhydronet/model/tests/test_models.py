@@ -14,15 +14,18 @@
 
 """Unit tests for openhydronet.model.modelzoo architectures and layers."""
 
-from unittest.mock import MagicMock
-
 import pytest
 import torch
 
+from openhydronet.model.modelzoo import (
+    MODEL_REGISTRY,
+    get_model_class,
+)
 from openhydronet.model.modelzoo.basemodel import BaseModel
 from openhydronet.model.modelzoo.fc import FC
 from openhydronet.model.modelzoo.head import get_head
 from openhydronet.model.modelzoo.positional_encoding import PositionalEncoding
+from openhydronet.model.utils.config import Config
 
 
 @pytest.mark.unit
@@ -119,11 +122,11 @@ def test_fc_activations_and_shapes():
 
 
 @pytest.mark.unit
-def test_head_regression():
-    cfg = MagicMock()
-    cfg.head = 'regression'
-    cfg.output_activation = 'linear'
-    head = get_head(cfg=cfg, n_in=32, n_out=1)
+def test_head_regression(minimal_config):
+    minimal_config.update_config(
+        {'head': 'regression', 'output_activation': 'linear'}
+    )
+    head = get_head(cfg=minimal_config, n_in=32, n_out=1)
 
     x = torch.randn(4, 10, 32)  # [batch, seq, in_features]
     out = head(x)
@@ -132,11 +135,10 @@ def test_head_regression():
 
 
 @pytest.mark.unit
-def test_head_cmal():
-    cfg = MagicMock()
-    cfg.head = 'cmal'
+def test_head_cmal(minimal_config):
+    minimal_config.update_config({'head': 'cmal'})
     # n_out for CMAL should match n_targets * 4 * n_distributions
-    head = get_head(cfg=cfg, n_in=32, n_out=12, n_hidden=50)
+    head = get_head(cfg=minimal_config, n_in=32, n_out=12, n_hidden=50)
 
     x = torch.randn(4, 10, 32)
     out = head(x)
@@ -148,41 +150,66 @@ def test_head_cmal():
     assert torch.all(out['b'] > 0)
     assert torch.all((out['tau'] > 0) & (out['tau'] < 1))
 
+    # Extreme latent values must keep tau strictly inside (0, 1) under FP32
+    # so cmal_deterministic._ppf stays finite.
+    extreme_head = get_head(cfg=minimal_config, n_in=4, n_out=12, n_hidden=8)
+    with torch.no_grad():
+        extreme_head.fc2.bias.fill_(100.0)
+    extreme_out = extreme_head(torch.ones(2, 3, 4))
+    assert torch.all(extreme_out['tau'] < 1.0)
+    assert torch.all(extreme_out['tau'] > 0.0)
+
+    # float64 model preserves float64 without crashing
+    head_f64 = get_head(
+        cfg=minimal_config, n_in=4, n_out=12, n_hidden=8
+    ).double()
+    out_f64 = head_f64(torch.randn(2, 3, 4, dtype=torch.float64))
+    assert out_f64['tau'].dtype == torch.float64
+    assert torch.all((out_f64['tau'] > 0) & (out_f64['tau'] < 1))
+
 
 @pytest.mark.unit
-def test_head_invalid_type():
-    cfg_empty = MagicMock(head='', model='lstm')
+def test_head_invalid_type(make_minimal_config):
+    cfg_empty = make_minimal_config({'head': '', 'model': 'lstm'})
     with pytest.raises(ValueError, match="No 'head' specified"):
         get_head(cfg=cfg_empty, n_in=32, n_out=1)
 
-    cfg_unsupported = MagicMock(head='unknown_head')
+    cfg_unsupported = make_minimal_config({'head': 'unknown_head'})
     with pytest.raises(NotImplementedError, match='not implemented'):
         get_head(cfg=cfg_unsupported, n_in=32, n_out=1)
 
 
 @pytest.mark.unit
-def test_base_model_methods(monkeypatch):
-    mock_sample_fn = MagicMock(return_value={'y_hat': torch.zeros(1)})
+def test_base_model_methods(monkeypatch, minimal_config):
+    sample_calls = []
+
+    def fake_sample_pointpredictions(*args, **kwargs):
+        sample_calls.append((args, kwargs))
+        return {'y_hat': torch.zeros(1)}
+
     monkeypatch.setattr(
         'openhydronet.model.modelzoo.basemodel.sample_pointpredictions',
-        mock_sample_fn,
+        fake_sample_pointpredictions,
     )
     monkeypatch.setattr(
-        'openhydronet.model.modelzoo.basemodel.Scaler', MagicMock()
+        'openhydronet.model.modelzoo.basemodel.Scaler', lambda **_kwargs: None
     )
 
-    cfg = MagicMock()
-    cfg.target_variables = ['streamflow']
-    cfg.head = 'regression'
-    cfg.base_run_dir = None
-    cfg.run_dir = None
-    cfg.is_finetuning = False
+    minimal_config.update_config(
+        {
+            'target_variables': ['streamflow'],
+            'head': 'regression',
+            'base_run_dir': None,
+            'run_dir': None,
+            'is_finetuning': False,
+        }
+    )
 
     class SimpleModel(BaseModel):
         def forward(self, data):
             return data
 
-    model = SimpleModel(cfg)
+    model = SimpleModel(minimal_config)
     data = {'x': torch.zeros(1)}
 
     # Test pre_model_hook
@@ -192,7 +219,7 @@ def test_base_model_methods(monkeypatch):
     # Test sample method
     samples = model.sample(data, n_samples=5)
     assert 'y_hat' in samples
-    mock_sample_fn.assert_called_once()
+    assert len(sample_calls) == 1
 
 
 @pytest.mark.unit
@@ -214,6 +241,9 @@ def test_load_weights_torch_compile_compatibility(
             return self.linear(x)
 
     model = DummyModel()
+    with torch.no_grad():
+        model.linear.weight.fill_(2.5)
+        model.linear.bias.fill_(-1.25)
     if save_compiled:
         model = torch.compile(model)
 
@@ -228,6 +258,10 @@ def test_load_weights_torch_compile_compatibility(
         eval_model = torch.compile(eval_model)
     tester.model = eval_model
     tester._load_weights(epoch=1)
+    eval_inner = getattr(eval_model, '_orig_mod', eval_model)
+    torch.testing.assert_close(
+        eval_inner.linear.weight, torch.full((2, 2), 2.5)
+    )
 
     trainer = BaseTrainer.__new__(BaseTrainer)
     trainer.device = 'cpu'
@@ -236,4 +270,27 @@ def test_load_weights_torch_compile_compatibility(
         train_model = torch.compile(train_model)
     trainer.model = train_model
     trainer._load_model_weights(weight_path)
+    train_inner = getattr(train_model, '_orig_mod', train_model)
+    torch.testing.assert_close(
+        train_inner.linear.bias, torch.full((2,), -1.25)
+    )
+
+
+@pytest.mark.unit
+def test_all_registered_models_expose_tunable_module_parts() -> None:
+    """Verify every registered model class declares non-empty module_parts."""
+    assert MODEL_REGISTRY, 'MODEL_REGISTRY must not be empty'
+    for model_name, model_cls in MODEL_REGISTRY.items():
+        resolved_cls = get_model_class(model_name)
+        assert resolved_cls is model_cls
+        assert get_model_class(Config({'model': model_name})) is model_cls
+        assert isinstance(model_cls.module_parts, list)
+        assert len(model_cls.module_parts) > 0, (
+            f'Model {model_name} must declare non-empty module_parts'
+        )
+
+    with pytest.raises(
+        NotImplementedError, match=r'Unknown model.*Supported models:'
+    ):
+        get_model_class('non_existent_model_name')
 

@@ -47,6 +47,10 @@ from xarray.coders import CFTimedeltaCoder
 
 from openhydronet.model.utils.configutils import normalize_product_key
 from openhydronet.model.utils.tqdm import AutoRefreshTqdm
+from openhydronet.utils.file_paths import (
+    is_gcs_uri,
+    validate_safe_path_segment,
+)
 
 __all__ = [
     'NETCDF_SUFFIXES',
@@ -62,11 +66,6 @@ LOGGER = logging.getLogger(__name__)
 NETCDF_SUFFIXES = ('.nc', '.nc4')
 _HDF5_MAGIC = b'\x89HDF\r\n\x1a\n'
 _ONE_DAY = pd.Timedelta(days=1)
-
-
-def _is_cloud_path(path: Path | str) -> bool:
-    normalized = str(path).replace('\\', '/')
-    return normalized.startswith(('gs://', 'gs:/'))
 
 
 def _is_netcdf_filename(name: str) -> bool:
@@ -165,7 +164,7 @@ def _close_all(handles: Sequence[xr.Dataset]) -> None:
 
 def list_netcdf_files(directory: Path | str) -> list[Path]:
     """Return sorted visible ``.nc`` / ``.nc4`` files directly in dir."""
-    if _is_cloud_path(directory):
+    if is_gcs_uri(directory):
         return []
     p = Path(directory)
     if not p.is_dir():
@@ -179,7 +178,7 @@ def list_netcdf_files(directory: Path | str) -> list[Path]:
 
 def has_netcdf_files(directory: Path | str) -> bool:
     """Return True if ``directory`` directly holds visible NetCDF files."""
-    if _is_cloud_path(directory):
+    if is_gcs_uri(directory):
         return False
     p = Path(directory)
     if not p.is_dir():
@@ -195,21 +194,31 @@ def find_product_netcdf_dir(
     dynamics_path: Path | str, product: str
 ) -> Path | None:
     """Find a product subfolder under ``dynamics_path`` with NetCDF files."""
-    if _is_cloud_path(dynamics_path):
+    validate_safe_path_segment(product, label='product name')
+    product_norm = normalize_product_key(product)
+    if not product_norm:
+        raise ValueError(
+            f'Invalid product name {product!r}: must contain at least one '
+            'alphanumeric character.'
+        )
+    if is_gcs_uri(dynamics_path):
         return None
     p = Path(dynamics_path)
     if not p.is_dir():
         return None
+    resolved_root = p.resolve()
 
     direct = p / product
-    if has_netcdf_files(direct):
+    if direct.resolve().is_relative_to(resolved_root) and has_netcdf_files(
+        direct
+    ):
         return direct
 
-    product_norm = normalize_product_key(product)
     for sub in sorted(p.iterdir()):
         if (
             sub.is_dir()
             and normalize_product_key(sub.name) == product_norm
+            and sub.resolve().is_relative_to(resolved_root)
             and has_netcdf_files(sub)
         ):
             return sub
@@ -680,9 +689,22 @@ def _subset_multi_basin_vars(
         one_d_vars = [
             name for name, da in ds.data_vars.items() if da.dims == ('basin',)
         ]
-        if not one_d_vars:
+        one_d_coords = (
+            [
+                name
+                for name, da in ds.coords.items()
+                if name not in ds.dims
+                and name not in ds.data_vars
+                and da.dims == ('basin',)
+            ]
+            if opts.include_coords
+            else []
+        )
+        if not one_d_vars and not one_d_coords:
             return None
-        ds = ds[one_d_vars]
+        if one_d_coords:
+            ds = ds.reset_coords(one_d_coords)
+        ds = ds[one_d_vars + one_d_coords]
 
     non_index_coords = [c for c in ds.coords if c not in ds.dims]
     if non_index_coords:

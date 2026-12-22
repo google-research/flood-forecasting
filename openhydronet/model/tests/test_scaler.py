@@ -16,6 +16,7 @@
 
 import os
 import pathlib
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import dask
@@ -25,10 +26,11 @@ import pytest
 import xarray as xr
 
 from openhydronet.model.datautils.scaler import (
-    Scaler,
     SCALER_FILE_NAME,
+    Scaler,
     _calc_stats,
     _calc_types,
+    resolve_scaler_dir,
 )
 
 # Set a fixed seed for reproducible tests
@@ -617,6 +619,7 @@ def test_scaler_load_from_file_raises_error_for_zero_scale(tmp_scaler_dir):
         Scaler(scaler_dir=tmp_scaler_dir, calculate_scaler=False, dataset=None)
 
 
+@pytest.mark.unit
 def test_check_zero_scale_allows_zero_std_with_custom_scale(
     tmp_scaler_dir: pathlib.Path,
 ) -> None:
@@ -630,3 +633,201 @@ def test_check_zero_scale_allows_zero_std_with_custom_scale(
         coords={'parameter': ['center', 'scale', 'mean', 'std']},
     )
     zero_std_scaler.check_zero_scale()  # Must not raise.
+
+
+@pytest.mark.unit
+def test_scaler_load_missing_file_raises_file_not_found(tmp_scaler_dir):
+    """Loading from a directory without scaler.zarr or scaler.nc raises FileNotFoundError."""
+    tmp_scaler_dir.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(FileNotFoundError, match=r'Scaler file not found at'):
+        Scaler(scaler_dir=tmp_scaler_dir, calculate_scaler=False, dataset=None)
+
+
+@pytest.mark.unit
+def test_scaler_load_pickle_free_netcdf_scaler(tmp_scaler_dir):
+    """Pickle-free NetCDF scaler.nc loads cleanly and is found by resolve_scaler_dir."""
+    tmp_scaler_dir.mkdir(parents=True, exist_ok=True)
+    ds = xr.Dataset(
+        {'feature_a': (('parameter',), np.array([1.0, 2.0, 1.0, 2.0]))},
+        coords={'parameter': ['center', 'scale', 'mean', 'std']},
+    )
+    ds.to_netcdf(tmp_scaler_dir / 'scaler.nc', engine='scipy')
+    loaded = Scaler(
+        scaler_dir=tmp_scaler_dir, calculate_scaler=False, dataset=None
+    )
+    assert loaded.scaler['feature_a'].sel(parameter='scale').item() == 2.0
+
+    cfg = SimpleNamespace(
+        run_dir=tmp_scaler_dir,
+        base_run_dir=tmp_scaler_dir.parent / 'base',
+        is_finetuning=True,
+    )
+    assert resolve_scaler_dir(cfg, is_train=False) == tmp_scaler_dir
+
+
+# --- NaN / Inf scaler parameters ---
+
+_NON_FINITE_MESSAGE = (
+    'NaN or Inf values found in scaler parameters for features:'
+)
+_PARAMETER_NAMES = ['center', 'scale', 'mean', 'std']
+_NON_FINITE_CASES = [
+    pytest.param('scale', np.nan, id='nan-scale'),
+    pytest.param('center', np.inf, id='inf-center'),
+    pytest.param('mean', np.nan, id='nan-mean'),
+    pytest.param('std', -np.inf, id='neg-inf-std'),
+]
+
+
+def _scaler_with_bad_parameter(parameter: str, value: float) -> xr.Dataset:
+    """Return a two-feature scaler where `feature_a` has one bad parameter."""
+    bad_values = [0.0, 2.0, 1.0, 2.0]
+    bad_values[_PARAMETER_NAMES.index(parameter)] = value
+    return xr.Dataset(
+        {
+            'feature_a': (('parameter',), np.array(bad_values)),
+            'feature_b': (('parameter',), np.array([0.0, 5.0, 1.0, 5.0])),
+        },
+        coords={'parameter': _PARAMETER_NAMES},
+    )
+
+
+@pytest.mark.parametrize(('parameter', 'value'), _NON_FINITE_CASES)
+@pytest.mark.unit
+def test_check_zero_scale_raises_for_non_finite_parameter(
+    tmp_scaler_dir, parameter: str, value: float
+) -> None:
+    """A NaN or Inf in any parameter names only the offending feature."""
+    s = Scaler(scaler_dir=tmp_scaler_dir, calculate_scaler=True, dataset=None)
+    s.scaler = _scaler_with_bad_parameter(parameter, value)
+    with pytest.raises(ValueError, match=_NON_FINITE_MESSAGE) as exc_info:
+        s.check_zero_scale()
+    assert "['feature_a']." in str(exc_info.value)
+
+
+@pytest.mark.parametrize(('parameter', 'value'), _NON_FINITE_CASES)
+@pytest.mark.unit
+def test_scaler_load_raises_for_non_finite_parameter(
+    tmp_scaler_dir, parameter: str, value: float
+) -> None:
+    """Loading a saved scaler with a NaN or Inf parameter fails loudly."""
+    tmp_scaler_dir.mkdir(parents=True, exist_ok=True)
+    _scaler_with_bad_parameter(parameter, value).to_zarr(
+        tmp_scaler_dir / SCALER_FILE_NAME, mode='w'
+    )
+    with pytest.raises(ValueError, match=_NON_FINITE_MESSAGE) as exc_info:
+        Scaler(scaler_dir=tmp_scaler_dir, calculate_scaler=False, dataset=None)
+    assert "['feature_a']." in str(exc_info.value)
+
+
+def _dataset_with_probe_feature(values: np.ndarray) -> xr.Dataset:
+    """Return a dataset with a finite `good` feature and a `probe` feature."""
+    return xr.Dataset(
+        {
+            'good': (('date', 'basin'), np.arange(8.0).reshape(4, 2)),
+            'probe': (('date', 'basin'), values),
+        },
+        coords={
+            'date': pd.date_range('2023-01-01', periods=4),
+            'basin': ['BASIN_1', 'BASIN_2'],
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    'probe_values',
+    [
+        pytest.param(np.full((4, 2), np.nan), id='all-nan'),
+        pytest.param(
+            np.array([[1.0, 2.0], [np.inf, 4.0], [5.0, 6.0], [7.0, 8.0]]),
+            id='inf-value',
+        ),
+    ],
+)
+@pytest.mark.unit
+def test_scaler_calculate_rejects_non_finite_statistics(
+    tmp_scaler_dir, probe_values: np.ndarray
+) -> None:
+    """An all-NaN or Inf-containing feature is rejected after calculation."""
+    s = Scaler(
+        scaler_dir=tmp_scaler_dir,
+        calculate_scaler=True,
+        dataset=_dataset_with_probe_feature(probe_values),
+    )
+    [s.scaler] = dask.compute(s.scaler)
+    with pytest.raises(ValueError, match=_NON_FINITE_MESSAGE) as exc_info:
+        s.check_zero_scale()
+    msg = str(exc_info.value)
+    assert "['probe']." in msg
+    assert 'probe_obs' not in msg
+    assert 'probe_sim' not in msg
+
+
+@pytest.mark.unit
+def test_scaler_handles_uppercase_custom_norm_null_and_integer_overflow(
+    tmp_scaler_dir,
+) -> None:
+    """Mixed-case methods work, null methods fail clearly, ints never overflow."""
+    ds = xr.Dataset(
+        {
+            'a': (('basin',), np.array([10.0, 20.0, 60.0], dtype=np.float32)),
+            'big_i16': (('basin',), np.array([100, 300, 500], dtype=np.int16)),
+            'big_i32': (
+                ('basin',),
+                np.array([50000, 60000, 70000], dtype=np.int32),
+            ),
+        },
+        coords={'basin': ['b1', 'b2', 'b3']},
+    )
+    s = Scaler(
+        scaler_dir=tmp_scaler_dir,
+        calculate_scaler=True,
+        custom_normalization={
+            'a': {'centering': 'MEDIAN', 'scaling': 'MINMAX'}
+        },
+        dataset=ds,
+    )
+    (s.scaler,) = dask.compute(s.scaler)
+    s.check_zero_scale()
+    assert 'quantile' not in s.scaler.coords
+    assert s.scaler['a'].sel(parameter='center').item() == pytest.approx(20.0)
+    assert s.scaler['a'].sel(parameter='scale').item() == pytest.approx(50.0)
+    assert s.scaler['big_i16'].sel(parameter='std').item() == pytest.approx(
+        np.std([100.0, 300.0, 500.0])
+    )
+    assert s.scaler['big_i32'].sel(parameter='std').item() == pytest.approx(
+        np.std([50000.0, 60000.0, 70000.0])
+    )
+    scaled = s.scale(ds)
+    assert scaled['big_i32'].dtype == np.float32
+
+    with pytest.raises(ValueError, match=r'custom_normalization'):
+        Scaler(
+            scaler_dir=tmp_scaler_dir,
+            calculate_scaler=True,
+            custom_normalization={'a': {'scaling': None}},  # type: ignore[dict-item]
+            dataset=ds,
+        )
+
+
+@pytest.mark.unit
+def test_scaler_calculate_accepts_partially_missing_feature(
+    tmp_scaler_dir,
+) -> None:
+    """NaN gaps are skipped and the remaining values give finite statistics."""
+    partial = np.array([[1.0, np.nan], [3.0, 4.0], [np.nan, 6.0], [7.0, 8.0]])
+    s = Scaler(
+        scaler_dir=tmp_scaler_dir,
+        calculate_scaler=True,
+        dataset=_dataset_with_probe_feature(partial),
+    )
+    [s.scaler] = dask.compute(s.scaler)
+    s.check_zero_scale()
+    np.testing.assert_allclose(
+        s.scaler['probe'].sel(parameter='center').item(),
+        np.nanmean(partial),
+    )
+    np.testing.assert_allclose(
+        s.scaler['probe'].sel(parameter='scale').item(),
+        np.nanstd(partial),
+    )

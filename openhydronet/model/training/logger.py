@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import logging
+import re
 from collections import defaultdict
 from pathlib import Path
 
 import matplotlib as mpl
+import matplotlib.pyplot as plt
 import numpy as np
 from torch.utils.tensorboard import SummaryWriter
 
@@ -100,7 +102,6 @@ class Logger(object):
     def log_figures(
         self,
         figures: list[mpl.figure.Figure],
-        freq: str,
         preamble: str = '',
         period: str = 'validation',
         suffix: str = '',
@@ -111,8 +112,6 @@ class Logger(object):
         ----------
         figures : list[mpl.figure.Figure]
             List of figures to save.
-        freq : str
-            Prediction frequency of the figures.
         preamble : str, optional
             Prefix to prepend to the figures' file names.
         period : str
@@ -125,7 +124,6 @@ class Logger(object):
             self._img_log_dir,
             self.epoch,
             figures,
-            freq,
             preamble,
             period,
             suffix,
@@ -305,26 +303,44 @@ class Logger(object):
         return value
 
 
+def _sanitize_figure_token(value: str) -> str:
+    """Replace path separators, traversal tokens, and unsafe chars with '_'."""
+    cleaned = re.sub(r'[^A-Za-z0-9._-]+', '_', str(value))
+    cleaned = cleaned.replace('..', '_')
+    return cleaned.strip('._')
+
+
 def do_log_figures(
     writer: SummaryWriter | None,
     img_log_dir: Path,
     epoch: int,
     figures: list[mpl.figure.Figure],
-    freq: str,
     preamble: str = '',
     period: str = 'validation',
     suffix: str = '',
 ):
     if writer is not None:
         writer.add_figure(
-            f'{period}/timeseries/{freq}', figures, global_step=epoch
+            f'{period}/timeseries', figures, global_step=epoch
+        )
+
+    img_log_dir = Path(img_log_dir)
+    resolved_dir = img_log_dir.resolve()
+    safe_preamble = _sanitize_figure_token(preamble)
+    safe_period = _sanitize_figure_token(period) or 'validation'
+    safe_suffix = _sanitize_figure_token(suffix)
+    filename = f'{safe_preamble}_{safe_period}_epoch{epoch}_{safe_suffix}'
+    if not filename.lower().endswith('.png'):
+        filename += '.png'
+    out_path = img_log_dir / filename
+    if out_path.resolve().parent != resolved_dir:
+        raise ValueError(
+            f'Figure output path {out_path} escapes img_log_dir '
+            f'{img_log_dir}.'
         )
 
     for figure in figures:
-        figure.savefig(
-            Path(
-                img_log_dir,
-                preamble + f'_{period}_freq{freq}_epoch{epoch}_{suffix}',
-            ),
-            dpi=300,
-        )
+        try:
+            figure.savefig(out_path, dpi=300)
+        finally:
+            plt.close(figure)

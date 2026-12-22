@@ -249,7 +249,9 @@ def finetune(config_file: Path = None, gpu: int = None):
 
     # extract base run dir, load base run config and combine with the finetune arguments
     config = Config(temp_config.base_run_dir / 'config.yml')
-    config.update_config({'run_dir': None, 'experiment_name': None})
+    config.update_config(
+        {'run_dir': None, 'experiment_name': None, 'checkpoint_path': None}
+    )
     config.update_config(config_file)
     config.is_finetuning = True
 

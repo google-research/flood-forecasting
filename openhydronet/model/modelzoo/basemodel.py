@@ -13,7 +13,9 @@
 # limitations under the License.
 
 
+import contextlib
 import csv
+import errno
 import math
 import os
 import re
@@ -21,15 +23,15 @@ import stat
 import uuid
 import zipfile
 import zlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import ClassVar, TextIO
+from typing import BinaryIO, ClassVar, TextIO
 
 import numpy as np
 import torch
 import torch.nn as nn
 
-from openhydronet.model.datautils.scaler import Scaler
+from openhydronet.model.datautils.scaler import Scaler, resolve_scaler_dir
 from openhydronet.model.utils.config import Config
 from openhydronet.model.utils.samplingutils import sample_pointpredictions
 
@@ -58,12 +60,80 @@ _ALLOWED_LSTM_STATE_KEYS: frozenset[str] = frozenset(
 )
 
 
+def validate_local_static_attributes_support(
+    cfg: Config, model_or_cls: object
+) -> None:
+    """Raise ValueError if ``local_static_attributes`` is set for an unsupported model."""
+    if not cfg.local_static_attributes:
+        return
+    target = getattr(model_or_cls, '_orig_mod', model_or_cls)
+    if not getattr(target, 'supports_local_static_attributes', False):
+        cls_name = (
+            target.__name__
+            if isinstance(target, type)
+            else type(target).__name__
+        )
+        raise ValueError(
+            f"Model '{cfg.model}' ({cls_name}) does not support "
+            "'local_static_attributes' (only 'mean_embedding_forecast_lstm' "
+            'supports them).'
+        )
+
+
+@contextlib.contextmanager
+def _open_regular_file_nofollow(
+    source: Path, *, binary: bool
+) -> Iterator[BinaryIO | TextIO]:
+    """Open ``source`` atomically without following symlinks on POSIX."""
+    if source.is_symlink():
+        raise ValueError(
+            f'Refusing to load hot-start state from symlink: {source}'
+        )
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(source, flags)
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f'Hot-start state file not found: {source}'
+        ) from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(
+                f'Refusing to load hot-start state from symlink: {source}'
+            ) from exc
+        if exc.errno == errno.EISDIR:
+            raise IsADirectoryError(
+                f'Hot-start state path is a directory: {source}'
+            ) from exc
+        raise
+    try:
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(mode):
+            raise IsADirectoryError(
+                f'Hot-start state path is a directory: {source}'
+            )
+        if not stat.S_ISREG(mode):
+            raise ValueError(
+                f'Hot-start state path is not a regular file: {source}'
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    if binary:
+        with os.fdopen(fd, 'rb') as handle:
+            yield handle
+    else:
+        with os.fdopen(fd, 'r', encoding='utf-8-sig', newline='') as handle:
+            yield handle
+
+
 class BaseModel(nn.Module):
     """Abstract base model class, don't use this class for model training.
 
-    Use subclasses of this class for training/evaluating different models, e.g. use `CudaLSTM` for training a standard
-    LSTM model or `EA-LSTM` for training an Entity-Aware-LSTM. Refer to  :doc:`Documentation/Modelzoo </usage/models>`
-    for a full list of available models and how to integrate a new model.
+    Use subclasses of this class for training/evaluating different models, e.g.
+    ``HandoffForecastLSTM`` or ``MeanEmbeddingForecastLSTM``. Refer to
+    :doc:`Documentation/Modelzoo </usage/models>` for a full list of available
+    models and how to integrate a new model.
 
     Parameters
     ----------
@@ -72,7 +142,11 @@ class BaseModel(nn.Module):
     """
 
     # specify submodules of the model that can later be used for finetuning. Names must match class attributes
-    module_parts = []
+    module_parts: ClassVar[list[str]] = []
+
+    # Per-product ModuleDict attribute names that may gain new product keys
+    # during fine-tuning.
+    dynamic_embedding_modules: ClassVar[tuple[str, ...]] = ()
 
     # Names of internal tensors that a data assimilation (DA) procedure may
     # read from the forward output dict and override via the keyword argument
@@ -93,17 +167,23 @@ class BaseModel(nn.Module):
     # this model can safely consume (empty means only strict `None` / `'none'`).
     supported_nan_handling_methods: ClassVar[frozenset[str]] = frozenset()
 
+    # Whether this model consumes `local_static_attributes`.
+    supports_local_static_attributes: ClassVar[bool] = False
+
     def __init__(self, cfg: Config):
-        super(BaseModel, self).__init__()
+        super().__init__()
+        validate_local_static_attributes_support(cfg, self)
         self.cfg = cfg
         self.output_size = len(cfg.target_variables)
         if cfg.head.lower() in ['cmal', 'cmal_deterministic']:
             self.output_size *= 4 * cfg.n_distributions
+        scaler_dir = resolve_scaler_dir(cfg, is_train=False)
         self._scaler = Scaler(
-            scaler_dir=(cfg.base_run_dir if cfg.is_finetuning else cfg.run_dir),
+            scaler_dir=scaler_dir,
             calculate_scaler=False,
         )
         self._preloaded_state = None
+        self.newly_initialized_embeddings: set[tuple[str, str]] = set()
 
     def sample(
         self,
@@ -124,7 +204,7 @@ class BaseModel(nn.Module):
         data : dict[str, torch.Tensor]
             Dictionary, containing input features as key-value pairs.
         n_samples : int
-            Number of point predictions that ought ot be sampled form the model.
+            Number of point predictions to sample from the model.
         outputs, optional
             Model forward result
 
@@ -326,6 +406,10 @@ class BaseModel(nn.Module):
                 f'Unsupported hot-start state file extension {target.suffix!r} '
                 f'for {target}. Expected ".npz" or ".csv".'
             )
+        if target.is_symlink() or target.parent.is_symlink():
+            raise ValueError(
+                f'Refusing to write hot-start state through symlink: {target}'
+            )
         write_target = target.resolve()
         if write_target.is_dir():
             raise IsADirectoryError(
@@ -334,11 +418,20 @@ class BaseModel(nn.Module):
         if suffix == '.csv':
             cls._validate_csv_state(state, target)
 
-        existing_mode = (
-            stat.S_IMODE(write_target.stat().st_mode)
-            if os.name == 'posix' and write_target.is_file()
-            else None
-        )
+        existing_mode: int | None = None
+        if os.name == 'posix':
+            try:
+                st = write_target.lstat()
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if stat.S_ISLNK(st.st_mode):
+                    raise ValueError(
+                        'Refusing to write hot-start state through symlink: '
+                        f'{target}'
+                    )
+                if stat.S_ISREG(st.st_mode):
+                    existing_mode = stat.S_IMODE(st.st_mode)
         tmp_path = write_target.with_name(
             f'.{write_target.name}.{uuid.uuid4().hex}.tmp'
         )
@@ -443,7 +536,7 @@ class BaseModel(nn.Module):
         entries: dict[str, dict[tuple[int, int, int], float]] = {}
         max_dims: dict[str, list[int]] = {}
         try:
-            with source.open('r', encoding='utf-8-sig', newline='') as handle:
+            with _open_regular_file_nofollow(source, binary=False) as handle:
                 reader = csv.reader(handle)
                 header = next(reader, None)
                 if header is None:
@@ -452,8 +545,8 @@ class BaseModel(nn.Module):
                     )
                 if tuple(col.strip() for col in header) != _STATE_CSV_COLUMNS:
                     raise ValueError(
-                        f'Invalid header {header!r} in hot-start state CSV '
-                        f'{source}. Expected {list(_STATE_CSV_COLUMNS)!r}.'
+                        f'Invalid header in hot-start state CSV {source}. '
+                        f'Expected {list(_STATE_CSV_COLUMNS)!r}.'
                     )
                 for row in reader:
                     if not row or (len(row) == 1 and not row[0].strip()):
@@ -488,30 +581,31 @@ class BaseModel(nn.Module):
     @staticmethod
     def _read_npz_state_file(source: Path) -> dict[str, np.ndarray]:
         """Read and validate a ``.npz`` hot-start state archive."""
-        try:
-            loaded = np.load(source, allow_pickle=False)
-        except (zipfile.BadZipFile, EOFError, OSError, ValueError) as exc:
-            raise ValueError(
-                f'Invalid or corrupted hot-start NPZ file {source}: {exc}'
-            ) from exc
-        if not hasattr(loaded, 'files'):
-            raise ValueError(
-                f'Hot-start state file {source} is not a valid NPZ archive '
-                f'(loaded {type(loaded).__name__}).'
-            )
-        try:
-            with loaded as archive:
-                arrays = {key: archive[key] for key in archive.files}
-        except (
-            zipfile.BadZipFile,
-            zlib.error,
-            EOFError,
-            OSError,
-            ValueError,
-        ) as exc:
-            raise ValueError(
-                f'Invalid or corrupted hot-start NPZ file {source}: {exc}'
-            ) from exc
+        with _open_regular_file_nofollow(source, binary=True) as handle:
+            try:
+                loaded = np.load(handle, allow_pickle=False)
+            except (zipfile.BadZipFile, EOFError, OSError, ValueError) as exc:
+                raise ValueError(
+                    f'Invalid or corrupted hot-start NPZ file {source}: {exc}'
+                ) from exc
+            if not hasattr(loaded, 'files'):
+                raise ValueError(
+                    f'Hot-start state file {source} is not a valid NPZ archive '
+                    f'(loaded {type(loaded).__name__}).'
+                )
+            try:
+                with loaded as archive:
+                    arrays = {key: archive[key] for key in archive.files}
+            except (
+                zipfile.BadZipFile,
+                zlib.error,
+                EOFError,
+                OSError,
+                ValueError,
+            ) as exc:
+                raise ValueError(
+                    f'Invalid or corrupted hot-start NPZ file {source}: {exc}'
+                ) from exc
         if not arrays:
             raise ValueError(
                 f'Hot-start state NPZ file contains no arrays: {source}'
@@ -522,6 +616,10 @@ class BaseModel(nn.Module):
     def _read_state_file(cls, path: str | Path) -> dict[str, np.ndarray]:
         """Load hot-start state arrays from a ``.npz`` or ``.csv`` file."""
         source = Path(path)
+        if source.is_symlink() or source.parent.is_symlink():
+            raise ValueError(
+                f'Refusing to load hot-start state from symlink: {source}'
+            )
         if source.is_dir():
             raise IsADirectoryError(
                 f'Hot-start state path is a directory: {source}'
@@ -591,7 +689,9 @@ class BaseModel(nn.Module):
         self, data: dict[str, torch.Tensor], is_train: bool
     ) -> dict[str, torch.Tensor]:
         """A function to execute before the model in training, validation and test.
-        The beahvior can be adapted depending on the run configuration and the provided arguments.
+
+        The behavior can be adapted depending on the run configuration and the
+        provided arguments.
 
         Parameters
         ----------

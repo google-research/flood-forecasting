@@ -23,7 +23,14 @@ When n_samples is low, this algorithm should serve as a better approximation.
 """
 
 import torch
-import torch.cuda
+
+from openhydronet.model.utils import autocast_disabled
+
+
+def _clamp_tau(tau: torch.Tensor) -> tuple[torch.Tensor, float]:
+    """Clamp asymmetry parameter ``tau`` strictly inside ``(0, 1)``."""
+    eps = max(1e-6, float(torch.finfo(tau.dtype).eps))
+    return torch.clamp(tau, min=eps, max=1.0 - eps), eps
 
 
 @torch.compile()
@@ -43,14 +50,21 @@ def generate_predictions(
     Returns:
         Summary dist where last dim has the dist mean followed by calculated quantiles.
     """
-    with torch.cuda.amp.autocast(enabled=torch.cuda.is_available()):
+    out_dtype = mu.dtype
+    with autocast_disabled(mu.device.type):
+        if out_dtype in (torch.float16, torch.bfloat16):
+            mu, b, tau, pi = (t.float() for t in (mu, b, tau, pi))
         # https://www.tandfonline.com/doi/abs/10.1080/03610920500199018 (modified)
         quantiles = _mixture_params_to_quantiles(mu, b, tau, pi)
 
         mean = mixture_mean(mu, b, tau, pi)
         # Returned tensor, in last dimension, has the distribution mean followed by
         # the calculated quantiles.
-        return torch.concat([mean, quantiles], dim=-1)
+        out = torch.concat([mean, quantiles], dim=-1)
+        if out_dtype in (torch.float16, torch.bfloat16):
+            limit = torch.finfo(out_dtype).max
+            out = out.clamp(min=-limit, max=limit).to(out_dtype)
+        return out
 
 
 class _SaturatingUpcast(torch.autograd.Function):
@@ -114,8 +128,7 @@ def mixture_mean(
     if out_dtype in (torch.float16, torch.bfloat16):
         mu, b, tau, pi = (_SaturatingUpcast.apply(t) for t in (mu, b, tau, pi))
     # Epsilon of the computation dtype (float32 after the upcast): 1e-6.
-    eps = max(1e-6, float(torch.finfo(tau.dtype).eps))
-    tau = torch.clamp(tau, min=eps, max=1.0 - eps)
+    tau, _ = _clamp_tau(tau)
     means = mu + b * (1 - 2 * tau) / (tau * (1 - tau))
     return torch.sum(pi * means, dim=-1, keepdim=True).to(out_dtype)
 
@@ -124,6 +137,8 @@ def _cdf_and_pdf(
     x: torch.Tensor, mu: torch.Tensor, b: torch.Tensor, tau: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Computes the CDF and PDF (CDF') at x for the dists."""
+    tau, eps = _clamp_tau(tau)
+    b = torch.clamp(b, min=eps)
     tau_c = 1.0 - tau
     indicator = x > mu
     z = (x - mu) / b
@@ -131,11 +146,8 @@ def _cdf_and_pdf(
     cdf = torch.where(
         indicator, 1 - tau_c * torch.exp(-tau * z), tau * torch.exp(z * tau_c)
     )
-
-    indicator = indicator.float()
-    pdf = (tau * tau_c / b) * torch.exp(
-        -indicator * tau * z - (1.0 - indicator) * tau_c * (-z)
-    )
+    exponent = torch.where(indicator, -tau * z, tau_c * z)
+    pdf = (tau * tau_c / b) * torch.exp(exponent)
 
     return cdf, pdf
 
@@ -147,7 +159,8 @@ def _ppf(
 
     PPF is inverse of CDF.
     """
-    tau_c = 1 - tau
+    tau, _ = _clamp_tau(tau)
+    tau_c = 1.0 - tau
     return torch.where(
         quantile <= tau,
         mu + (b / tau_c) * torch.log(quantile / tau),

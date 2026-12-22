@@ -58,7 +58,13 @@ def _mask_valid(obs: DataArray, sim: DataArray) -> tuple[DataArray, DataArray]:
 
 
 def _get_fdc(da: DataArray) -> np.ndarray:
-    return da.sortby(da, ascending=False).values
+    vals = np.asarray(da.values)
+    nan_mask = np.isnan(vals)
+    if nan_mask.any():
+        valid = np.sort(vals[~nan_mask])[::-1]
+        nans = np.full(int(nan_mask.sum()), np.nan, dtype=vals.dtype)
+        return np.concatenate([valid, nans])
+    return np.sort(vals)[::-1]
 
 
 def nse(obs: DataArray, sim: DataArray) -> float:
@@ -276,9 +282,11 @@ def beta_kge(obs: DataArray, sim: DataArray) -> float:
 
 
 def kge(
-    obs: DataArray, sim: DataArray, weights: list[float] = [1.0, 1.0, 1.0]
+    obs: DataArray,
+    sim: DataArray,
+    weights: list[float] | None = None,
 ) -> float:
-    r"""Calculate the Kling-Gupta Efficieny [#]_
+    r"""Calculate the Kling-Gupta Efficiency [#]_.
 
     .. math::
         \text{KGE} = 1 - \sqrt{[ s_r (r - 1)]^2 + [s_\alpha ( \alpha - 1)]^2 +
@@ -294,7 +302,7 @@ def kge(
         Observed time series.
     sim : DataArray
         Simulated time series.
-    weights : list[float]
+    weights : list[float] | None, optional
         Weighting factors of the 3 KGE parts, by default each part has a weight of 1.
 
     Returns
@@ -309,6 +317,8 @@ def kge(
         80-91.
 
     """
+    if weights is None:
+        weights = [1.0, 1.0, 1.0]
     if len(weights) != 3:
         raise ValueError('Weights of the KGE must be a list of three values')
 
@@ -578,12 +588,55 @@ def fdc_flv(obs: DataArray, sim: DataArray, l: float = 0.3) -> float:
     return flv * 100
 
 
+def _parse_positive_resolution(resolution: str) -> pd.Timedelta:
+    """Parse ``resolution`` as a strictly positive ``pd.Timedelta``."""
+    td = pd.to_timedelta(resolution)
+    if td <= pd.Timedelta(0):
+        raise ValueError(
+            f'Resolution must be a positive duration, got {resolution!r}.'
+        )
+    return td
+
+
+def _apply_by_multiindex_group(
+    obs: DataArray,
+    sim: DataArray,
+    fn: Callable[..., float],
+    *,
+    datetime_coord: str | None = None,
+    **kwargs,
+) -> float:
+    """Unstack a MultiIndex pair by its non-datetime group dim and average ``fn``."""
+    dim = obs.dims[0]
+    levels = list(obs.indexes[dim].names)
+    obs_unstacked, sim_unstacked = obs.unstack(dim), sim.unstack(dim)
+    dt_dim = datetime_coord or utils.infer_datetime_coord(obs_unstacked)
+    group_dims = [lvl for lvl in levels if lvl != dt_dim]
+    if len(group_dims) != 1:
+        raise ValueError(
+            f'Expected a single non-datetime group dimension after '
+            f'unstacking {dim!r}, got {group_dims!r}.'
+        )
+    group_dim = group_dims[0]
+    values = []
+    for i in range(obs_unstacked.sizes[group_dim]):
+        val = fn(
+            obs_unstacked.isel({group_dim: i}),
+            sim_unstacked.isel({group_dim: i}),
+            datetime_coord=datetime_coord,
+            **kwargs,
+        )
+        if np.isfinite(val):
+            values.append(val)
+    return float(np.mean(values)) if values else np.nan
+
+
 def mean_peak_timing(
     obs: DataArray,
     sim: DataArray,
-    window: int = None,
+    window: int | None = None,
     resolution: str = '1D',
-    datetime_coord: str = None,
+    datetime_coord: str | None = None,
 ) -> float:
     """Mean difference in peak flow timing.
 
@@ -625,8 +678,23 @@ def mean_peak_timing(
     # verify inputs
     _validate_inputs(obs, sim)
 
+    # Handle pooled MultiIndex arrays (e.g. across lead times) cleanly
+    if obs.dims and isinstance(obs.indexes.get(obs.dims[0]), pd.MultiIndex):
+        return _apply_by_multiindex_group(
+            obs,
+            sim,
+            mean_peak_timing,
+            datetime_coord=datetime_coord,
+            window=window,
+            resolution=resolution,
+        )
+
     # get time series with only valid observations (scipy's find_peaks doesn't guarantee correctness with NaNs)
     obs, sim = _mask_valid(obs, sim)
+    if obs.size == 0:
+        return np.nan
+
+    res_td = _parse_positive_resolution(resolution)
 
     # heuristic to get indices of peaks and their corresponding height.
     peaks, _ = signal.find_peaks(
@@ -639,7 +707,7 @@ def mean_peak_timing(
 
     if window is None:
         # infer a reasonable window size
-        window = max(int(utils.get_frequency_factor('12h', resolution)), 3)
+        window = max(int(pd.Timedelta('12h') / res_td), 3)
 
     # evaluate timing
     timing_errors = []
@@ -666,7 +734,7 @@ def mean_peak_timing(
         else:
             # define peak around idx as the max value inside of the window
             values = sim[idx - window : idx + window + 1]
-            peak_sim = values[values.argmax()]
+            peak_sim = values[int(np.argmax(values.to_numpy()))]
 
         # get xarray object of qobs peak, for getting the date and calculating the datetime offset
         peak_obs = obs[idx]
@@ -676,20 +744,20 @@ def mean_peak_timing(
             peak_obs.coords[datetime_coord] - peak_sim.coords[datetime_coord]
         )
 
-        timing_error = np.abs(delta.values / pd.to_timedelta(resolution))
+        timing_error = np.abs(delta.to_numpy() / res_td)
 
         timing_errors.append(timing_error)
 
-    return np.mean(timing_errors) if len(timing_errors) > 0 else np.nan
+    return float(np.mean(timing_errors)) if len(timing_errors) > 0 else np.nan
 
 
 def missed_peaks(
     obs: DataArray,
     sim: DataArray,
-    window: int = None,
+    window: int | None = None,
     resolution: str = '1D',
     percentile: float = 80,
-    datetime_coord: str = None,
+    datetime_coord: str | None = None,
 ) -> float:
     """Fraction of missed peaks.
 
@@ -723,11 +791,25 @@ def missed_peaks(
     # verify inputs
     _validate_inputs(obs, sim)
 
+    # Handle pooled MultiIndex arrays (e.g. across lead times) cleanly
+    if obs.dims and isinstance(obs.indexes.get(obs.dims[0]), pd.MultiIndex):
+        return _apply_by_multiindex_group(
+            obs,
+            sim,
+            missed_peaks,
+            datetime_coord=datetime_coord,
+            window=window,
+            resolution=resolution,
+            percentile=percentile,
+        )
+
     # get time series with only valid observations (scipy's find_peaks doesn't guarantee correctness with NaNs)
     obs, sim = _mask_valid(obs, sim)
 
     if obs.size == 0:
         return np.nan
+
+    res_td = _parse_positive_resolution(resolution)
 
     # minimum height of a peak, as defined by percentile, which can be passed
     min_obs_height = np.percentile(obs.values, percentile)
@@ -750,10 +832,11 @@ def missed_peaks(
 
     # infer a reasonable window size
     if window is None:
-        window = max(int(utils.get_frequency_factor('12h', resolution)), 1)
+        window = max(int(pd.Timedelta('12h') / res_td), 1)
 
     # count missed peaks
     missed_events = 0
+    valid_peaks = 0
 
     for idx in peaks_obs_times:
         # skip peaks at the start and end of the sequence and peaks around missing observations
@@ -772,19 +855,22 @@ def missed_peaks(
         ):
             continue
 
+        valid_peaks += 1
         nearby_peak_sim_index = np.where(
             np.abs(peaks_sim_times - idx) <= window
         )[0]
         if len(nearby_peak_sim_index) == 0:
             missed_events += 1
 
-    return missed_events / len(peaks_obs_times)
+    return missed_events / valid_peaks if valid_peaks > 0 else np.nan
 
 
 def mean_absolute_percentage_peak_error(
-    obs: DataArray, sim: DataArray
+    obs: DataArray,
+    sim: DataArray,
+    datetime_coord: str | None = None,
 ) -> float:
-    r"""Calculate the mean absolute percentage error (MAPE) for peaks
+    r"""Calculate the mean absolute percentage error (MAPE) for peaks.
 
     .. math:: \text{MAPE}_\text{peak} = \frac{1}{P}\sum_{p=1}^{P} \left |\frac{Q_{s,p} - Q_{o,p}}{Q_{o,p}} \right | \times 100,
 
@@ -801,6 +887,8 @@ def mean_absolute_percentage_peak_error(
         Observed time series.
     sim : DataArray
         Simulated time series.
+    datetime_coord : str, optional
+        Name of datetime coordinate when unstacking pooled MultiIndex arrays.
 
     Returns
     -------
@@ -809,6 +897,16 @@ def mean_absolute_percentage_peak_error(
     """
     # verify inputs
     _validate_inputs(obs, sim)
+
+    # Handle pooled MultiIndex arrays (e.g. across lead times) cleanly so peaks
+    # are not detected across lead-time splice boundaries.
+    if obs.dims and isinstance(obs.indexes.get(obs.dims[0]), pd.MultiIndex):
+        return _apply_by_multiindex_group(
+            obs,
+            sim,
+            mean_absolute_percentage_peak_error,
+            datetime_coord=datetime_coord,
+        )
 
     # get time series with only valid observations
     obs, sim = _mask_valid(obs, sim)
@@ -826,14 +924,21 @@ def mean_absolute_percentage_peak_error(
     if peaks.size == 0:
         return np.nan
 
-    # subset data to only peak values
-    obs = obs[peaks].values
-    sim = sim[peaks].values
+    # subset data to only non-zero peak values (avoid division by zero)
+    obs_peaks = obs[peaks].values
+    sim_peaks = sim[peaks].values
+    nonzero = obs_peaks != 0
+    if not np.any(nonzero):
+        return np.nan
 
     # calculate the mean absolute percentage peak error
-    peak_mape = np.sum(np.abs((sim - obs) / obs)) / peaks.size * 100
+    peak_mape = (
+        np.sum(np.abs((sim_peaks[nonzero] - obs_peaks[nonzero]) / obs_peaks[nonzero]))
+        / np.count_nonzero(nonzero)
+        * 100
+    )
 
-    return peak_mape
+    return float(peak_mape)
 
 
 # Keep discovery, explicit selection, and the all-metrics path in sync.
@@ -947,7 +1052,10 @@ def resolve_metric_names(metrics: str | Iterable[str]) -> list[str]:
             continue
         canonical = _CANONICAL_METRIC_NAMES.get(metric.lower())
         if canonical is None:
-            raise RuntimeError(f'Unknown metric {metric}')
+            raise RuntimeError(
+                f'Unknown metric {metric}. Available metrics: '
+                f"{get_available_metrics()} (or 'all')."
+            )
         if canonical not in seen:
             seen.add(canonical)
             resolved.append(canonical)
@@ -1003,13 +1111,15 @@ def calculate_metrics(
             values[name] = function(
                 obs, sim, resolution=resolution, datetime_coord=datetime_coord
             )
+        elif function is mean_absolute_percentage_peak_error:
+            values[name] = function(obs, sim, datetime_coord=datetime_coord)
         else:
             values[name] = function(obs, sim)
 
     return values
 
 
-def _check_all_nan(obs: DataArray, sim: DataArray):
+def _check_all_nan(obs: DataArray, sim: DataArray) -> None:
     """Check if all observations or simulations are NaN and raise an exception if this is the case.
 
     Raises
@@ -1017,11 +1127,11 @@ def _check_all_nan(obs: DataArray, sim: DataArray):
     AllNaNError
         If all observations or all simulations are NaN.
     """
-    if all(obs.isnull()):
+    if bool(np.isnan(obs.values).all()):
         raise AllNaNError(
             'All observed values are NaN, thus metrics will be NaN, too.'
         )
-    if all(sim.isnull()):
+    if bool(np.isnan(sim.values).all()):
         raise AllNaNError(
             'All simulated values are NaN, thus metrics will be NaN, too.'
         )

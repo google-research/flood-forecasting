@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Caravan-MultiMet forecast dataset, data loader, and sample indexer."""
+
 import functools
 import itertools
 import logging
-from collections.abc import Hashable, Iterable, Iterator
+from collections.abc import Hashable, Iterable, Iterator, Sequence
 from pathlib import Path
+from typing import Literal
 
 import dask
 import dask.array
@@ -33,11 +36,12 @@ from openhydronet.model.datasetzoo.caravan import (
 )
 from openhydronet.model.datautils.netcdf import (
     NETCDF_SUFFIXES,
+    _cast_numeric_to_float32,
     find_product_netcdf_dir,
     has_netcdf_files,
     load_netcdf_timeseries,
 )
-from openhydronet.model.datautils.scaler import Scaler
+from openhydronet.model.datautils.scaler import Scaler, resolve_scaler_dir
 from openhydronet.model.datautils.union_features import union_features
 from openhydronet.model.datautils.utils import load_basin_file
 from openhydronet.model.datautils.validate_samples import (
@@ -48,16 +52,28 @@ from openhydronet.model.datautils.validate_samples import (
 from openhydronet.model.utils import memory
 from openhydronet.model.utils.config import Config
 from openhydronet.model.utils.configutils import (
-    canonical_product_name as _canonical_product_name,
+    canonical_product_name,
     feature_group_prefix,
     flatten_feature_list,
-    normalize_product_key as _normalize_product_key,
-    product_name_from_feature as _product_name_from_feature,
+    normalize_product_key,
+    product_name_from_feature,
 )
-from openhydronet.model.utils.errors import NoEvaluationDataError, NoTrainDataError
-from openhydronet.model.utils.tqdm import AutoRefreshTqdm as tqdm
+from openhydronet.model.utils.errors import (
+    NoEvaluationDataError,
+    NoTrainDataError,
+)
+from openhydronet.model.utils.tqdm import AutoRefreshTqdm
+from openhydronet.utils.file_paths import (
+    SCALER_ZARR_NAME,
+    TIMESERIES_ZARR_NAME,
+    is_gcs_uri,
+    is_zarr_dir,
+    normalize_gcs_uri,
+    validate_safe_path_segment,
+)
 
 LOGGER = logging.getLogger(__name__)
+_LOCAL_STATIC_NAN_METHODS = frozenset({'masked_mean', 'attention'})
 
 
 def _extract_dict_feature_groups(
@@ -148,6 +164,7 @@ def _extract_feature_groups(
 NUMPY_VARS = ['date']
 TENSOR_VARS = [
     'x_s',
+    'x_s_local',
     'x_d',
     'x_d_hindcast',
     'x_d_forecast',
@@ -156,6 +173,7 @@ TENSOR_VARS = [
     'basin_index',
 ]
 MULTIMET_MINIMUM_LEAD_TIME = 1
+
 
 def _needs_per_basin_target_stds(cfg: Config) -> bool:
     """Whether the training loss or the data assimilation loss is NSE."""
@@ -193,14 +211,20 @@ class MultimetDataLoader(torch.utils.data.DataLoader):
         self._debug = logging_level <= logging.DEBUG
 
     def __iter__(self):
+        if (
+            not self._lazy_load
+            and isinstance(self.dataset, Multimet)
+            and self.dataset.fast_ready
+        ):
+            for indices in self.batch_sampler:
+                yield self.dataset.get_batch(indices)
+            return
+
         for indices in self.batch_sampler:
-            # TODO(future): Implement getitems (batched getitem) to save memory
-            # and runtime due to many independent dask graphs, especially in
-            # lazy mode.
-            # TODO(future): Consider using dask.Bag to stream results instead.
-            # TODO(future): Consider saving mem in non lazy mode by streaming
-            # batch samples to tensor conversion below etc.
-            batch = tqdm(
+            # Known limitations: samples are fetched one at a time (there is
+            # no batched `__getitems__`), which costs memory and runtime due to
+            # many independent dask graphs, especially in lazy mode.
+            batch = AutoRefreshTqdm(
                 (self.dataset[i] for i in indices),
                 desc='Prepare batch',
                 unit='sample',
@@ -236,8 +260,8 @@ class Multimet(Dataset):
         The run configuration.
     is_train : bool
         Defines if the dataset is used for training or evaluating. If True (training), means/stds for each feature
-        are computed and stored to the run directory. If one-hot encoding is used, the mapping for the one-hot encoding
-        is created and also stored to disk. If False, the scaler must be calculated (`compute_scaler` must be True).
+        are computed and stored to the run directory. If False, a precomputed scaler must be loaded
+        (``compute_scaler`` must be ``False``).
     period : {'train', 'validation', 'test'}
         Defines the period for which the data will be loaded
     basins : list[str], optional
@@ -259,7 +283,6 @@ class Multimet(Dataset):
         self._cfg = cfg
 
         # Sequence length parameters.
-        # TODO (future) :: Remove all old forecast functionality from basedataset.
         self.lead_time = cfg.lead_time
         self._seq_length = cfg.seq_length
         self._predict_last_n = cfg.predict_last_n
@@ -268,6 +291,17 @@ class Multimet(Dataset):
 
         # Feature lists by type.
         self._static_features = cfg.static_attributes
+        self._local_static_features = flatten_feature_list(
+            cfg.local_static_attributes
+        )
+        self._all_static_features = list(
+            dict.fromkeys(
+                [
+                    *(self._static_features or []),
+                    *self._local_static_features,
+                ]
+            )
+        )
         self._target_features = cfg.target_variables
         if not cfg.hindcast_inputs:
             raise ValueError('hindcast_inputs must be supplied.')
@@ -286,8 +320,6 @@ class Multimet(Dataset):
 
         # Validating samples depends on whether we are training or testing.
         self.is_train = is_train
-        # TODO (future) :: Necessary for tester. Remove dependency if possible.
-        self.frequencies = ['1D']
 
         self._period = period
         if period not in ['train', 'validation', 'test']:
@@ -355,8 +387,9 @@ class Multimet(Dataset):
         # the dataset for sampling, we keep all the hindcast and forecast sequence
         # data on both sides of the period dates. This would be more memory efficient
         # in `_load_data()` but that approach adds complexity to the child classes.
+        lookback = max(self._seq_length, self._forecast_overlap or 0)
         extended_start_dates = [
-            start_date - pd.Timedelta(days=self._seq_length)
+            start_date - pd.Timedelta(days=lookback)
             for start_date in start_dates
         ]
         extended_end_dates = [
@@ -376,7 +409,9 @@ class Multimet(Dataset):
         self._forecast_counter = None
         if cfg.timestep_counter:
             self._hindcast_counter = np.full((self._seq_length,), 0)
-            self._forecast_counter = self._lead_times
+            self._forecast_counter = np.asarray(
+                self._lead_times, dtype=np.int64
+            )
             if self._forecast_overlap:
                 overlap_counter = np.full(
                     (self._forecast_overlap,), self._min_lead_time
@@ -386,44 +421,12 @@ class Multimet(Dataset):
                 )
 
         # Union features to extend certain data records.
-        # Martin suggests doing this step prior to training models and then saving the unioned dataset locally.
-        # If you do that, then remove this line.
         if self._union_mapping:
             LOGGER.debug('union features')
             self._dataset = union_features(self._dataset, self._union_mapping)
 
-        # Scale the dataset AFTER cropping dates so that we do not calcualte scalers using test or eval data.
-        LOGGER.debug('init scaler')
-        self.scaler = Scaler(
-            scaler_dir=(cfg.base_run_dir if cfg.is_finetuning else cfg.run_dir),
-            calculate_scaler=compute_scaler,
-            custom_normalization=cfg.custom_normalization,
-            dataset=(self._dataset if compute_scaler else None),
-        )
-
-        # Note: dep chain to avoid multi passes on all data (lazy mode)
-        # scaler computed  1>  scale dataset  2>  create valid masks
-        # 1>  else sampling from dataset needs re-scaling on everything,
-        # 2>  else calcuation wouldn't be equivalent to as originally done.
-        # TODO(future): Invariant 2> may be unneeded.
-        # Note: keep materialized `self.scaler.scaler` as also trainer uses it.
-        # Note: in non-lazy_mode, dataset is scaled with the non-materialized
-        #       scaler, computing scaler needs going over all data, and
-        #       computing indices needs going over all data (scaled) - so -
-        #       those 3 are computed together.
-
-        LOGGER.debug('compute scaler')
-        (self.scaler.scaler,) = dask.compute(self.scaler.scaler)
-        memory.release()
-
-        LOGGER.debug('scaler check zero scale')
-        self.scaler.check_zero_scale()
-        if compute_scaler:
-            LOGGER.debug('scaler save')
-            self.scaler.save()
-
-        LOGGER.debug('scale data')
-        self._dataset = self.scaler.scale(self._dataset)
+        # Scale the dataset AFTER cropping dates.
+        self._setup_normalization(cfg, compute_scaler=compute_scaler)
 
         if not cfg.lazy_load:
             LOGGER.debug('[eager load] compute dataset')
@@ -434,21 +437,10 @@ class Multimet(Dataset):
 
         LOGGER.debug('create valid sample mask and indices plan')
         valid_sample_mask, indices = self._create_valid_sample_mask()
-        LOGGER.debug('compute indices')
-        (indices,) = dask.compute(indices)
-        memory.release()
 
-        LOGGER.debug(f'Dataset size: {sizeof(self._dataset) / 1024**2} MB')
-        LOGGER.debug(f'Dataset on disk: {self._dataset.nbytes / 1024**2} MB')
-        LOGGER.debug(f'Sample index size: {sizeof(indices) / 1024**2} MB')
-
-        # Create sample index lookup table for `__getitem__`.
-        LOGGER.debug('create sample index')
-        self._create_sample_index(valid_sample_mask, indices)
-
-        # Compute stats for NSE-based loss functions.
-        # TODO (future) :: Find a better way to decide whether to calculate these. At least keep a list of
-        # losses that require them somewhere like `training.__init__.py`. Perhaps simply always calculate.
+        # Compute stats for NSE-based loss functions alongside sample indices
+        # so lazy_load batches do not re-evaluate target .std(dim='date') per
+        # batch.
         self._per_basin_target_stds = None
         if _needs_per_basin_target_stds(cfg):
             LOGGER.debug('create per_basin_target_stds')
@@ -463,14 +455,32 @@ class Multimet(Dataset):
                 skipna=True,
             )
 
+        LOGGER.debug('compute indices')
+        indices, self._per_basin_target_stds = dask.compute(
+            indices, self._per_basin_target_stds
+        )
+        memory.release()
+
+        LOGGER.debug('Dataset size: %s MB', sizeof(self._dataset) / 1024**2)
+        LOGGER.debug('Dataset on disk: %s MB', self._dataset.nbytes / 1024**2)
+        LOGGER.debug('Sample index size: %s MB', sizeof(indices) / 1024**2)
+
+        # Create sample index lookup table for `__getitem__`.
+        LOGGER.debug('create sample index')
+        self._create_sample_index(valid_sample_mask, indices)
+
         self._data_cache: dict[str, xr.DataArray] = {}
+        self._fast_ready = False
+        if not cfg.lazy_load:
+            self._init_fast_batch_extractor()
 
         LOGGER.debug('forecast dataset init complete (%s)', self._period)
 
     def _configure_feature_groups(self, cfg: Config) -> None:
         """Validate NaN-handling configuration and build per-product groups."""
-        self._nan_handling_method = cfg.nan_handling_method
-        method = normalize_nan_handling_method(self._nan_handling_method)
+        self._nan_handling_method = normalize_nan_handling_method(
+            cfg.nan_handling_method
+        )
         hindcast_is_flat, self._hindcast_groups = _extract_feature_groups(
             cfg.hindcast_inputs, 'hindcast_inputs'
         )
@@ -479,11 +489,358 @@ class Multimet(Dataset):
         )
         if (
             hindcast_is_flat or forecast_is_flat
-        ) and method in GROUP_NAN_HANDLING_METHODS:
+        ) and self._nan_handling_method in GROUP_NAN_HANDLING_METHODS:
             raise ValueError(
                 'Feature groups are required for '
-                f'{self._nan_handling_method} NaN-handling.'
+                f'{cfg.nan_handling_method} NaN-handling.'
             )
+
+    def _extend_scaler_with_new_features(
+        self, new_vars: list[str]
+    ) -> list[xr.Dataset]:
+        """Calculate scaler stats for new fine-tune features.
+
+        Returns any temporary datasets opened for stats computation so the
+        caller can close them once ``dask.compute(self.scaler.scaler)`` runs.
+        """
+        LOGGER.info(
+            'Extending base scaler with new fine-tuning features: %s',
+            new_vars,
+        )
+
+        def _uses_no_scaling(var: str) -> bool:
+            norm = self._cfg.custom_normalization.get(var)
+            if not isinstance(norm, dict):
+                return False
+            scaling = norm.get('scaling')
+            return isinstance(scaling, str) and scaling.strip().lower() == 'none'
+
+        static_only_vars = [
+            v
+            for v in new_vars
+            if 'date' not in self._dataset[v].dims
+            and self._dataset.sizes.get('basin', 0) < 2
+            and not _uses_no_scaling(v)
+        ]
+        dyn_or_multi_vars = [v for v in new_vars if v not in static_only_vars]
+        if dyn_or_multi_vars:
+            self.scaler.calculate(self._dataset[dyn_or_multi_vars])
+        opened_tmp: list[xr.Dataset] = []
+        if static_only_vars:
+            LOGGER.warning(
+                'Fine-tuning with fewer than 2 basins; computing normalization '
+                'statistics for new static attribute(s) %s across ALL basins '
+                'present in statics_data_dir (%s). Ensure held-out evaluation '
+                '(e.g. PUB) basins are excluded from the local static store to '
+                'avoid normalization leakage.',
+                static_only_vars,
+                self._statics_data_path,
+            )
+            full_static_ds = load_caravan_attributes(
+                data_dir=self._statics_data_path,
+                basins=None,
+                features=static_only_vars,
+            )
+            opened_tmp.append(full_static_ds)
+            self.scaler.calculate(full_static_ds[static_only_vars])
+        return opened_tmp
+
+    def _setup_normalization(
+        self, cfg: Config, *, compute_scaler: bool
+    ) -> None:
+        """Initialize, extend, validate, save, and apply the dataset scaler."""
+        LOGGER.debug('init scaler')
+        scaler_dir = resolve_scaler_dir(cfg, is_train=self.is_train)
+        if scaler_dir is None:
+            raise ValueError(
+                'Cannot resolve scaler directory: cfg.run_dir (or '
+                'cfg.base_run_dir when fine-tuning) must be set.'
+            )
+        self.scaler = Scaler(
+            scaler_dir=scaler_dir,
+            calculate_scaler=compute_scaler,
+            custom_normalization=cfg.custom_normalization,
+            dataset=(self._dataset if compute_scaler else None),
+        )
+        temp_datasets: list[xr.Dataset] = []
+        try:
+            if cfg.is_finetuning and isinstance(
+                self.scaler.scaler, xr.Dataset
+            ):
+                missing_vars = [
+                    v
+                    for v in self._dataset.data_vars
+                    if v not in self.scaler.scaler.data_vars
+                ]
+                if missing_vars:
+                    if self.is_train:
+                        temp_datasets = self._extend_scaler_with_new_features(
+                            missing_vars
+                        )
+                    else:
+                        expected_scaler = (
+                            cfg.run_dir / SCALER_ZARR_NAME
+                            if cfg.run_dir is not None
+                            else Path(SCALER_ZARR_NAME)
+                        )
+                        raise ValueError(
+                            'Fine-tuning evaluation dataset contains features '
+                            f'{missing_vars} missing from scaler loaded at '
+                            f'{self.scaler.scaler_dir}. Ensure fine-tuning '
+                            'training has written the extended scaler to '
+                            f'{expected_scaler}.'
+                        )
+
+            LOGGER.debug('compute scaler')
+            (self.scaler.scaler,) = dask.compute(self.scaler.scaler)
+            memory.release()
+        finally:
+            for tmp_ds in temp_datasets:
+                tmp_ds.close()
+
+        LOGGER.debug('scaler check zero scale')
+        self.scaler.check_zero_scale()
+        if compute_scaler or (
+            cfg.is_finetuning
+            and self.is_train
+            and cfg.run_dir is not None
+            and isinstance(self.scaler.scaler, xr.Dataset)
+        ):
+            LOGGER.debug('scaler save')
+            self.scaler.scaler_dir = cfg.run_dir
+            self.scaler.save()
+
+        LOGGER.debug('scale data')
+        self._dataset = self.scaler.scale(self._dataset)
+
+    def _init_fast_batch_extractor(self) -> None:
+        """Precompute contiguous arrays and sliding window views for batching.
+
+        Builds zero-copy ``sliding_window_view`` arrays over the eager in-memory
+        ``(basin, date)`` and ``(basin, date, lead_time)`` dataset arrays so
+        that ``get_batch`` can slice a full batch of samples in a single
+        vectorized NumPy indexing step. Also supports ``seq_length == 0``
+        (hot-start).
+        """
+        swv = np.lib.stride_tricks.sliding_window_view
+        self._fast_basin_col = self._sample_index.get_column('basin').astype(
+            np.intp
+        )
+        self._fast_date_col = self._sample_index.get_column('date').astype(
+            np.intp
+        )
+        self._fast_statics = np.ascontiguousarray(
+            np.stack(
+                [
+                    self._dataset[feat].transpose('basin').data
+                    for feat in self._static_features
+                ],
+                axis=-1,
+            ),
+            dtype=np.float32,
+        )
+        self._fast_local_statics: dict[str, np.ndarray] = {
+            feat: np.ascontiguousarray(
+                self._dataset[feat].transpose('basin').data, dtype=np.float32
+            )
+            for feat in self._local_static_features
+        }
+        if self._seq_length > 0:
+            target_arr = np.stack(
+                [
+                    self._dataset[feat].transpose('basin', 'date').data
+                    for feat in self._target_features
+                ],
+                axis=-1,
+            )
+            self._fast_date_win: np.ndarray | None = swv(
+                self._dataset['date'].data, self._seq_length, axis=0
+            )
+            self._fast_target_win: np.ndarray | None = np.moveaxis(
+                swv(target_arr, self._seq_length, axis=1), -1, 2
+            )
+            self._fast_hindcast_wins: dict[str, np.ndarray] = {}
+            for feature in self._hindcast_features:
+                da = self._dataset[feature]
+                if 'lead_time' in da.dims:
+                    da = da.isel(lead_time=0)
+                self._fast_hindcast_wins[feature] = swv(
+                    da.transpose('basin', 'date').data, self._seq_length, axis=1
+                )
+        else:
+            self._fast_date_win = None
+            self._fast_target_win = None
+            self._fast_hindcast_wins = {}
+
+        if self._per_basin_target_stds is not None:
+            self._fast_stds: np.ndarray | None = np.stack(
+                [
+                    self._per_basin_target_stds[feat].transpose('basin').data
+                    for feat in self._target_features
+                ],
+                axis=-1,
+            )[:, None, :]
+        else:
+            self._fast_stds = None
+
+        self._fast_forecast_3d: dict[str, np.ndarray] = {}
+        self._fast_forecast_overlap_wins: dict[str, np.ndarray] = {}
+        for feature in self._forecast_features:
+            arr_3d = (
+                self._dataset[feature]
+                .transpose('basin', 'date', 'lead_time')
+                .data
+            )
+            self._fast_forecast_3d[feature] = arr_3d
+            if (
+                self._forecast_overlap is not None
+                and self._forecast_overlap > 0
+            ):
+                self._fast_forecast_overlap_wins[feature] = swv(
+                    arr_3d[:, :, 0], self._forecast_overlap, axis=1
+                )
+        self._fast_ready = True
+
+    @property
+    def fast_ready(self) -> bool:
+        """Whether vectorized eager batch extraction is initialized."""
+        return self._fast_ready
+
+    def _build_batch_forecast(
+        self,
+        b_idx: np.ndarray,
+        d_idx: np.ndarray,
+        h_end: np.ndarray,
+    ) -> dict[str, torch.Tensor]:
+        """Build the ``x_d_forecast`` tensor dictionary for a batch of indices."""
+        if not self._forecast_features:
+            return {}
+        has_overlap = bool(self._forecast_overlap and self._forecast_overlap > 0)
+        ov_start = h_end - self._forecast_overlap if has_overlap else None
+        batch_forecast: dict[str, torch.Tensor] = {}
+        for feature in self._forecast_features:
+            arr = self._fast_forecast_3d[feature][b_idx, d_idx, :]
+            if has_overlap:
+                arr = np.concatenate(
+                    [
+                        self._fast_forecast_overlap_wins[feature][
+                            b_idx, ov_start
+                        ],
+                        arr,
+                    ],
+                    axis=1,
+                )
+            batch_forecast[feature] = torch.from_numpy(arr).unsqueeze(-1)
+        if self._forecast_counter is not None:
+            batch_forecast['forecast_counter'] = (
+                torch.from_numpy(self._forecast_counter)
+                .view(1, -1, 1)
+                .repeat(len(b_idx), 1, 1)
+            )
+        return batch_forecast
+
+    def get_batch(
+        self, indices: Sequence[int] | np.ndarray
+    ) -> dict[str, torch.Tensor | np.ndarray | dict[str, torch.Tensor]]:
+        """Extract a collated batch of samples via vectorized indexing.
+
+        Parameters
+        ----------
+        indices : Sequence[int] | np.ndarray
+            1D sequence or NumPy array of integer sample indices.
+
+        Returns
+        -------
+        dict[str, torch.Tensor | np.ndarray | dict[str, torch.Tensor]]
+            Collated batch tensors and date arrays matching
+            ``self.collate_fn([_convert_to_tensor(self[i]) for i in indices])``.
+
+        Raises
+        ------
+        RuntimeError
+            If the dataset was initialized with ``lazy_load=True`` and fast
+            batch views are not available.
+        """
+        if not self._fast_ready:
+            raise RuntimeError(
+                'Fast batch extractor is not initialized because the dataset '
+                'was constructed with lazy_load=True.'
+            )
+        if len(indices) == 0:
+            return {}
+        idx = np.asarray(indices, dtype=np.intp)
+        b_idx = self._fast_basin_col[idx]
+        d_idx = self._fast_date_col[idx]
+        bsz = len(idx)
+
+        h_end = d_idx + 1 - self._min_lead_time
+        if self._seq_length > 0:
+            if self._fast_date_win is None or self._fast_target_win is None:
+                raise RuntimeError(
+                    'Fast batch sliding windows are not initialized.'
+                )
+            target_end = d_idx + self.lead_time - self._min_lead_time
+            target_start = target_end - (self._seq_length - 1)
+            date_end = d_idx if not self._lead_times else target_end
+            date_start = date_end - (self._seq_length - 1)
+            h_start = h_end - self._seq_length
+
+            batch_dates = self._fast_date_win[date_start]
+            batch_targets = torch.from_numpy(
+                self._fast_target_win[b_idx, target_start]
+            )
+            batch_hindcast: dict[str, torch.Tensor] = {
+                feature: torch.from_numpy(win[b_idx, h_start]).unsqueeze(-1)
+                for feature, win in self._fast_hindcast_wins.items()
+            }
+        else:
+            target_dtype = np.result_type(
+                *(self._dataset[feat].dtype for feat in self._target_features)
+            )
+            batch_dates = np.empty((bsz, 0), dtype=self._dataset['date'].dtype)
+            batch_targets = torch.from_numpy(
+                np.empty(
+                    (bsz, 0, len(self._target_features)), dtype=target_dtype
+                )
+            )
+            batch_hindcast = {
+                feature: torch.from_numpy(
+                    np.empty((bsz, 0, 1), dtype=self._dataset[feature].dtype)
+                )
+                for feature in self._hindcast_features
+            }
+        if self._hindcast_counter is not None:
+            batch_hindcast['hindcast_counter'] = (
+                torch.from_numpy(self._hindcast_counter)
+                .view(1, -1, 1)
+                .repeat(bsz, 1, 1)
+            )
+
+        batch_forecast = self._build_batch_forecast(b_idx, d_idx, h_end)
+
+        batch: dict[
+            str, torch.Tensor | np.ndarray | dict[str, torch.Tensor]
+        ] = {
+            'date': batch_dates,
+            'x_s': torch.from_numpy(self._fast_statics[b_idx]),
+            'x_d_hindcast': batch_hindcast,
+            'x_d_forecast': batch_forecast,
+            'y': batch_targets,
+        }
+        if self._fast_local_statics:
+            batch['x_s_local'] = {
+                feat: torch.from_numpy(arr[b_idx]).unsqueeze(-1)
+                for feat, arr in self._fast_local_statics.items()
+            }
+        if self._fast_stds is not None:
+            batch['per_basin_target_stds'] = torch.from_numpy(
+                self._fast_stds[b_idx]
+            )
+        if not self._forecast_features:
+            batch['x_d'] = batch.pop('x_d_hindcast')
+            _ = batch.pop('x_d_forecast')
+        batch['basin_index'] = torch.from_numpy(b_idx.astype(np.int64))
+        return batch
 
     def __len__(self) -> int:
         return self._num_samples
@@ -519,6 +876,8 @@ class Multimet(Dataset):
             'x_d_forecast': self._extract_forecasts(sample_index),
             'y': self._extract_targets(sample_index),
         }
+        if self._local_static_features:
+            sample['x_s_local'] = self._extract_local_statics(sample_index)
         if self._per_basin_target_stds is not None:
             sample['per_basin_target_stds'] = self._extract_per_basin_stds(
                 sample_index
@@ -539,16 +898,14 @@ class Multimet(Dataset):
 
         # Can't use strings. Torch does not support it in tensors.
         basin_index = sample_index['basin']
-        # Use signed type: -1 handles limits, e.g. 128 > -128 > -129 > int16.
-        min_dtype = np.min_scalar_type(-int(basin_index)  - 1)
-        sample['basin_index'] = np.array(basin_index , dtype=min_dtype)
+        sample['basin_index'] = np.array(basin_index, dtype=np.int64)
 
         return sample
 
     def _calc_date_range(
         self, sample_index: dict[str, int], *, lead: bool = False
     ) -> range:
-        date = sample_index['date']
+        date = int(sample_index['date'])
         duration = self._seq_length - 1
         if not lead and not self._lead_times:
             return range(date - duration, date + 1)
@@ -567,7 +924,22 @@ class Multimet(Dataset):
         features = self._extract_dataset(
             self._dataset, self._static_features, {'basin': basin}
         )
-        return np.stack([features[e] for e in self._static_features], axis=-1)
+        return np.stack(
+            [features[e] for e in self._static_features], axis=-1
+        ).astype(np.float32, copy=False)
+
+    def _extract_local_statics(
+        self, sample_index: dict[str, int]
+    ) -> dict[str, np.ndarray]:
+        """Extract local static attributes as trailing-dim float32 arrays."""
+        basin = sample_index['basin']
+        features = self._extract_dataset(
+            self._dataset, self._local_static_features, {'basin': basin}
+        )
+        return {
+            name: np.expand_dims(val.astype(np.float32), -1)
+            for name, val in features.items()
+        }
 
     def _extract_hindcasts(
         self, sample_index: dict[str, int]
@@ -577,7 +949,7 @@ class Multimet(Dataset):
         # before D 00:00 are therefore [D - seq_length, ..., D - 1] when
         # forecasting (_min_lead_time = 1), and [D - seq_length + 1, ..., D]
         # when hindcast-only (_min_lead_time = 0).
-        hindcast_end = sample_index['date'] + 1 - self._min_lead_time
+        hindcast_end = int(sample_index['date']) + 1 - self._min_lead_time
         hindcast_date_range = range(
             hindcast_end - self._seq_length,
             hindcast_end,
@@ -608,9 +980,6 @@ class Multimet(Dataset):
             name: np.expand_dims(feature, -1)
             for name, feature in features.items()
         }
-        # TODO (future) :: This adds a dimension to many features, as required by some models.
-        # There is no need for this except that it is how basedataset works, and everything else expects
-        # the trailing dim. Remove this dependency in the future.
 
     def _extract_forecasts(
         self, sample_index: dict[str, int]
@@ -620,12 +989,13 @@ class Multimet(Dataset):
         )
         if self._forecast_overlap is not None and self._forecast_overlap > 0:
             dim_indexes = sample_index.copy()
+            issue_date = int(dim_indexes['date'])
             dim_indexes['date'] = range(
-                dim_indexes['date']
+                issue_date
                 + 1
                 - self._min_lead_time
                 - self._forecast_overlap,
-                dim_indexes['date'] + 1 - self._min_lead_time,
+                issue_date + 1 - self._min_lead_time,
             )
             dim_indexes['lead_time'] = 0
             overlaps = self._extract_dataset(
@@ -639,9 +1009,6 @@ class Multimet(Dataset):
             name: np.expand_dims(feature, -1)
             for name, feature in features.items()
         }
-        # TODO (future) :: This adds a dimension to many features, as required by some models.
-        # There is no need for this except that it is how basedataset works, and everything else expects
-        # the trailing dim. Remove this dependency in the future.
 
     def _extract_targets(self, sample_index: dict[str, int]) -> np.ndarray:
         dim_indexes = sample_index.copy()
@@ -664,9 +1031,6 @@ class Multimet(Dataset):
             np.stack([features[e] for e in self._target_features], axis=-1),
             axis=0,
         )
-        # TODO (future) :: This adds a dimension to many features, as required by some models.
-        # There is no need for this except that it is how basedataset works, and everything else expects
-        # the trailing dim. Remove this dependency in the future.
 
     def _get_period_dates(
         self, cfg: Config
@@ -688,7 +1052,8 @@ class Multimet(Dataset):
             )
         if any(start >= end for start, end in zip(start_dates, end_dates)):
             raise ValueError(
-                f'Start dates {start_dates} are before matched end dates {end_dates}.'
+                f'Start dates {start_dates} must be strictly before matched '
+                f'end dates {end_dates}.'
             )
         return start_dates, end_dates
 
@@ -718,7 +1083,11 @@ class Multimet(Dataset):
             predict_last_n=self._predict_last_n,
             forecast_overlap=self._forecast_overlap,
             min_lead_time=self._min_lead_time,
-            static_features=self._static_features,
+            static_features=(
+                self._static_features
+                if self._nan_handling_method in _LOCAL_STATIC_NAN_METHODS
+                else self._all_static_features
+            ),
             forecast_features=self._forecast_features,
             hindcast_features=self._hindcast_features,
             target_features=self._target_features,
@@ -790,28 +1159,58 @@ class Multimet(Dataset):
             Dataset containing the loaded features with various dimensions.
         """
         datasets = []
-        if self._static_features is not None:
-            LOGGER.debug('load attributes')
-            datasets.append(self._load_static_features())
-        if self._hindcast_features is not None:
-            LOGGER.debug('load hindcast features')
-            datasets.extend(self._load_hindcast_features())
-        if self._forecast_features is not None:
-            LOGGER.debug('load forecast features')
-            datasets.extend(self._load_forecast_features())
-        if self._target_features is not None:
-            LOGGER.debug('load target features')
-            datasets.append(self._load_target_features())
-        if not datasets:
-            raise ValueError('At least one type of data must be loaded.')
+        # Share opened dynamic product datasets across hindcast and forecast
+        # loads within one `_load_data` call so shared NetCDF/Zarr products
+        # keep identical Dask task keys and avoid eager `xr.merge` evaluation.
+        self._dynamic_load_cache: dict[tuple[str, str], xr.Dataset] = {}
+        self._all_dynamic_features: list[str] = list(
+            dict.fromkeys(
+                [
+                    *(self._hindcast_features or []),
+                    *(self._union_mapping or {}).values(),
+                    *(self._forecast_features or []),
+                ]
+            )
+        )
+        self._all_product_bands: dict[str, list[str]] = {}
+        for mapping in (
+            self._hindcast_product_bands() if self._hindcast_features else {},
+            (
+                _get_products_and_bands_from_features(self._forecast_inputs)
+                if self._forecast_features
+                else {}
+            ),
+        ):
+            for prod, bands in mapping.items():
+                existing = self._all_product_bands.setdefault(prod, [])
+                for band in bands:
+                    if band not in existing:
+                        existing.append(band)
+        try:
+            if self._static_features is not None:
+                LOGGER.debug('load attributes')
+                datasets.append(self._load_static_features())
+            if self._hindcast_features is not None:
+                LOGGER.debug('load hindcast features')
+                datasets.extend(self._load_hindcast_features())
+            if self._forecast_features is not None:
+                LOGGER.debug('load forecast features')
+                datasets.extend(self._load_forecast_features())
+            if self._target_features is not None:
+                LOGGER.debug('load target features')
+                datasets.append(self._load_target_features())
+            if not datasets:
+                raise ValueError('At least one type of data must be loaded.')
 
-        LOGGER.debug('merge')
-        ds = xr.merge(datasets, join='outer')
+            LOGGER.debug('merge')
+            ds = xr.merge(datasets, join='outer', compat='no_conflicts')
+        finally:
+            self._dynamic_load_cache.clear()
+            self._all_dynamic_features = []
+            self._all_product_bands = {}
 
         LOGGER.debug('rechunk')
-        ds = rechunk(ds)
-
-        return ds
+        return rechunk(ds)
 
     def _load_netcdf_dynamics(
         self,
@@ -819,16 +1218,76 @@ class Multimet(Dataset):
         features: list[str],
         *,
         require_lead_time: bool = False,
+        product: str | None = None,
     ) -> xr.Dataset:
-        ds = load_netcdf_timeseries(
-            data_dir=data_dir,
-            basins=self._basins,
-            features=features,
-            require_lead_time=require_lead_time,
+        cache = getattr(self, '_dynamic_load_cache', None)
+        cache_key = ('nc', str(Path(data_dir).resolve()))
+        cached = cache.get(cache_key) if cache is not None else None
+        if cached is not None and all(f in cached.data_vars for f in features):
+            ds = cached
+        else:
+            if cache is not None and product is not None:
+                load_features = self._all_product_bands.get(product, features)
+            elif cache is not None and self._all_dynamic_features:
+                load_features = self._all_dynamic_features
+            else:
+                load_features = features
+            ds = load_netcdf_timeseries(
+                data_dir=data_dir,
+                basins=self._basins,
+                features=load_features,
+                require_lead_time=require_lead_time
+                and load_features == features,
+            )
+            if 'lead_time' in ds.dims:
+                ds = ds.sel(lead_time=self._lead_time_slice())
+            if cache is not None:
+                cache[cache_key] = ds
+        if require_lead_time:
+            missing_lt = [
+                f for f in features if 'lead_time' not in ds[f].dims
+            ]
+            if missing_lt:
+                raise ValueError(
+                    f'Lead times do not exist for forecast features '
+                    f'{missing_lt} in {data_dir}.'
+                )
+        return ds[features]
+
+    def _open_zarr_cached(self, path: Path | str) -> xr.Dataset:
+        cache = getattr(self, '_dynamic_load_cache', None)
+        key = (
+            'zarr',
+            normalize_gcs_uri(path) if is_gcs_uri(path) else str(path),
         )
-        if require_lead_time or 'lead_time' in ds.dims:
-            ds = ds.sel(lead_time=self._lead_time_slice())
+        if cache is not None and key in cache:
+            return cache[key]
+        ds = _open_zarr(path)
+        if cache is not None:
+            cache[key] = ds
         return ds
+
+    def _select_zarr_dynamics(
+        self,
+        ds: xr.Dataset,
+        variables: list[str],
+        *,
+        require_lead_time: bool,
+        missing_msg: str,
+        no_lt_msg: str,
+    ) -> xr.Dataset:
+        missing = sorted(set(variables) - set(ds.data_vars))
+        if missing:
+            raise ValueError(missing_msg.format(missing=missing))
+        if require_lead_time and 'lead_time' not in ds:
+            raise ValueError(no_lt_msg)
+        if 'lead_time' in ds:
+            # The same product may be used for both forecast and hindcast;
+            # keep lead_time and select lead_time=0 during hindcast sampling.
+            ds = ds.sel(basin=self._basins, lead_time=self._lead_time_slice())
+        else:
+            ds = ds.sel(basin=self._basins)
+        return ds[variables]
 
     def _hindcast_product_bands(self) -> dict[str, list[str]]:
         product_bands = _get_products_and_bands_from_features(
@@ -845,154 +1304,63 @@ class Multimet(Dataset):
                         existing_bands.append(band)
         return product_bands
 
-    def _load_hindcast_features(self) -> list[xr.Dataset]:
-        """Load Caravan-Multimet data for hindcast features.
+    def _load_dynamic_features(
+        self,
+        *,
+        kind: Literal['hindcast', 'forecast'],
+        features: list[str],
+        product_bands: dict[str, list[str]],
+        require_lead_time: bool,
+    ) -> list[xr.Dataset]:
+        """Load hindcast or forecast dynamic features from Zarr or NetCDF."""
+        if not features:
+            return []
 
-        Returns
-        -------
-        xr.Dataset
-            Dataset containing the loaded features with dimensions (date, basin).
-        """
-        dyn_path = Path(self._dynamics_data_path)
-        if dyn_path.is_file() and dyn_path.suffix.lower() in NETCDF_SUFFIXES:
-            raise ValueError(
-                f'Expected a directory containing NetCDF files, got file: '
-                f'{dyn_path}. Pass its parent directory instead.'
-            )
-        product_bands = self._hindcast_product_bands()
-        if (
-            _find_single_dynamics_zarr_path(self._dynamics_data_path) is None
-            and not _has_any_product_dynamics(
-                self._dynamics_data_path, product_bands
-            )
-            and has_netcdf_files(self._dynamics_data_path)
-        ):
-            features = list(
-                dict.fromkeys(
-                    [
-                        *self._hindcast_features,
-                        *(self._union_mapping or {}).values(),
-                    ]
-                )
-            )
-            return [
-                self._load_netcdf_dynamics(self._dynamics_data_path, features)
-            ]
-        return self._load_hindcast_as_zarr()
-
-    def _load_hindcast_as_zarr(self) -> list[xr.Dataset]:
-        """Load Caravan-Multimet data for hindcast features.
-
-        Returns
-        -------
-        list[xr.Dataset]
-            Datasets containing the loaded hindcast features.
-        """
-        # Prepare hindcast features to load, including the masks of union_mapping.
-        # dict.fromkeys (rather than a set) dedups while preserving insertion
-        # order, so the resulting `data_vars` order is stable across processes.
-        features = list(
-            dict.fromkeys(
-                [*self._hindcast_features, *(self._union_mapping or {}).values()]
-            )
+        raw_paths = (
+            self._dynamics_data_path
+            if isinstance(self._dynamics_data_path, list)
+            else [self._dynamics_data_path]
         )
+        local_roots: list[Path] = []
+        for dp in raw_paths:
+            if is_gcs_uri(dp):
+                continue
+            dyn_path = Path(dp)
+            if (
+                dyn_path.is_file()
+                and dyn_path.suffix.lower() in NETCDF_SUFFIXES
+            ):
+                raise ValueError(
+                    'Expected a directory containing NetCDF files, got file: '
+                    f'{dyn_path}. Pass its parent directory instead.'
+                )
+            local_roots.append(dyn_path)
 
-        # Check if single unified dynamics zarr store contains the features
+        # 1. Single unified dynamics Zarr store.
         single_store_path = _find_single_dynamics_zarr_path(
             self._dynamics_data_path
         )
         if single_store_path is not None:
-            ds = _open_zarr(single_store_path)
-            if any(f in ds.data_vars for f in features):
-                missing = sorted(set(features) - set(ds.data_vars))
-                if missing:
-                    raise ValueError(
-                        f'Requested hindcast features {missing} not found in '
+            ds = self._open_zarr_cached(single_store_path)
+            return [
+                self._select_zarr_dynamics(
+                    ds,
+                    features,
+                    require_lead_time=require_lead_time,
+                    missing_msg=(
+                        f'Requested {kind} features {{missing}} not found in '
                         f'{single_store_path}.'
-                    )
-                if 'lead_time' in ds:
-                    ds = ds.sel(
-                        basin=self._basins, lead_time=self._lead_time_slice()
-                    )
-                else:
-                    ds = ds.sel(basin=self._basins)
-                return [ds[features]]
-
-        # Separate products and bands for each product from the configured
-        # hindcast inputs (plus fallback variables used by union_mapping).
-        product_bands = self._hindcast_product_bands()
-
-        # Initialize storage for product/band datasets to concatenate.
-        product_dss = []
-
-        # Load data for the selected products, bands, and basins.
-        for product, bands in product_bands.items():
-            product_path = _find_product_zarr_path(
-                self._dynamics_data_path, product
-            )
-            if not _is_zarr_store(product_path):
-                product_nc_dir = find_product_netcdf_dir(
-                    self._dynamics_data_path, product
+                    ),
+                    no_lt_msg=(
+                        f'Lead times do not exist in {kind} dataset at '
+                        f'{single_store_path}.'
+                    ),
                 )
-                if product_nc_dir is not None:
-                    LOGGER.info(
-                        "Loading hindcast product '%s' from NetCDF: %s",
-                        product,
-                        bands,
-                    )
-                    product_dss.append(
-                        self._load_netcdf_dynamics(product_nc_dir, bands)
-                    )
-                    continue
-            LOGGER.info(
-                "Loading hindcast product '%s' with bands %s", product, bands
-            )
-            product_ds = _open_zarr(product_path)
+            ]
 
-            missing = sorted(set(bands) - set(product_ds.data_vars))
-            if missing:
-                raise ValueError(
-                    f"Requested features {missing} not found in product "
-                    f"'{product}'. Available variables: "
-                    f"{list(product_ds.data_vars)}"
-                )
-
-            if 'lead_time' in product_ds:
-                # The same product may be used both for forecast and hindcast
-                # features. For hindcast, we load it with the full lead_time
-                # similar to forecast, and filter minimal lead_time in sampling.
-                product_ds = product_ds.sel(
-                    basin=self._basins, lead_time=self._lead_time_slice()
-                )
-            else:
-                product_ds = product_ds.sel(basin=self._basins)
-
-            product_ds = product_ds[bands]
-            product_dss.append(product_ds)
-
-        return product_dss
-
-    def _load_forecast_features(self) -> list[xr.Dataset]:
-        """Load Caravan-Multimet data for forecast features.
-
-        Returns
-        -------
-        xr.Dataset
-            Dataset containing the loaded features with dimensions (date, lead_time, basin).
-        """
-        if not self._forecast_features:
-            return []
-        dyn_path = Path(self._dynamics_data_path)
-        if dyn_path.is_file() and dyn_path.suffix.lower() in NETCDF_SUFFIXES:
-            raise ValueError(
-                f'Expected a directory containing NetCDF files, got file: '
-                f'{dyn_path}. Pass its parent directory instead.'
-            )
-        product_bands = _get_products_and_bands_from_features(
-            self._forecast_inputs
-        )
+        # 2. Flat single-directory NetCDF layout (no per-product subdirs).
         if (
-            _find_single_dynamics_zarr_path(self._dynamics_data_path) is None
+            not isinstance(self._dynamics_data_path, list)
             and not _has_any_product_dynamics(
                 self._dynamics_data_path, product_bands
             )
@@ -1001,66 +1369,26 @@ class Multimet(Dataset):
             return [
                 self._load_netcdf_dynamics(
                     self._dynamics_data_path,
-                    self._forecast_features,
-                    require_lead_time=True,
+                    features,
+                    require_lead_time=require_lead_time,
                 )
             ]
-        return self._load_forecast_as_zarr()
 
-    def _load_forecast_as_zarr(self) -> list[xr.Dataset]:
-        """Load Caravan-Multimet data for forecast features.
-
-        Returns
-        -------
-        xr.Dataset
-            Dataset containing loaded features with dimensions
-            (date, lead_time, basin).
-        """
-        # Check if single unified dynamics zarr store contains the forecast features
-        single_store_path = _find_single_dynamics_zarr_path(
-            self._dynamics_data_path
-        )
-        if single_store_path is not None:
-            ds = _open_zarr(single_store_path)
-            if any(f in ds.data_vars for f in self._forecast_features):
-                missing = sorted(
-                    set(self._forecast_features) - set(ds.data_vars)
-                )
-                if missing:
-                    raise ValueError(
-                        f'Requested forecast features {missing} not found in '
-                        f'{single_store_path}.'
-                    )
-                if 'lead_time' not in ds:
-                    raise ValueError(
-                        f'Lead times do not exist in forecast dataset at '
-                        f'{single_store_path}.'
-                    )
-                ds = ds.sel(
-                    basin=self._basins, lead_time=self._lead_time_slice()
-                )
-                return [ds[self._forecast_features]]
-
-        # Separate products and bands for each product from configured inputs.
-        product_bands = _get_products_and_bands_from_features(
-            self._forecast_inputs
-        )
-
-        # Initialize storage for product/band datasets to concatenate.
-        product_dss = []
-
-        # Load data for the selected products, bands, and basins.
+        # 3. Per-product stores with strict precedence:
+        #    (a) local Zarr -> (b) local NetCDF -> (c) cloud gs:// Zarr.
+        product_dss: list[xr.Dataset] = []
         for product, bands in product_bands.items():
-            product_path = _find_product_zarr_path(
-                self._dynamics_data_path, product
+            product_path = _resolve_product_zarr_path(
+                self._dynamics_data_path, product, allow_cloud=False
             )
-            if not _is_zarr_store(product_path):
-                product_nc_dir = find_product_netcdf_dir(
+            if product_path is None:
+                product_nc_dir = _find_product_netcdf_dir(
                     self._dynamics_data_path, product
                 )
                 if product_nc_dir is not None:
                     LOGGER.info(
-                        "Loading forecast product '%s' from NetCDF: %s",
+                        "Loading %s product '%s' from NetCDF: %s",
+                        kind,
                         product,
                         bands,
                     )
@@ -1068,35 +1396,89 @@ class Multimet(Dataset):
                         self._load_netcdf_dynamics(
                             product_nc_dir,
                             bands,
-                            require_lead_time=True,
+                            require_lead_time=require_lead_time,
+                            product=product,
                         )
                     )
                     continue
+                product_path = _first_cloud_product_zarr_uri(
+                    self._dynamics_data_path, product
+                )
+                if product_path is None:
+                    checked = [
+                        str(Path(dp) / product / TIMESERIES_ZARR_NAME)
+                        for dp in raw_paths
+                    ]
+                    checked_str = (
+                        checked[0] if len(checked) == 1 else str(checked)
+                    )
+                    raise FileNotFoundError(
+                        f"No Zarr store or NetCDF directory found for product "
+                        f"'{product}'. Checked: {checked_str}"
+                    )
             LOGGER.info(
-                "Loading forecast product '%s' with bands %s", product, bands
+                "Loading %s product '%s' with bands %s", kind, product, bands
             )
-            product_ds = _open_zarr(product_path)
+            try:
+                product_ds = self._open_zarr_cached(product_path)
+            except Exception as err:
+                if is_gcs_uri(product_path) and local_roots:
+                    raise FileNotFoundError(
+                        f"Product '{product}' was not found in local "
+                        f'dynamics_data_dir {[str(r) for r in local_roots]} '
+                        f'and opening the GCS fallback {product_path} failed: '
+                        f'{err}'
+                    ) from err
+                raise
 
-            missing = sorted(set(bands) - set(product_ds.data_vars))
-            if missing:
-                raise ValueError(
-                    f"Requested features {missing} not found in product "
-                    f"'{product}'. Available variables: "
-                    f"{list(product_ds.data_vars)}"
+            product_dss.append(
+                self._select_zarr_dynamics(
+                    product_ds,
+                    bands,
+                    require_lead_time=require_lead_time,
+                    missing_msg=(
+                        f'Requested features {{missing}} not found in product '
+                        f"'{product}'. Available variables: "
+                        f'{list(product_ds.data_vars)}'
+                    ),
+                    no_lt_msg=(
+                        f'Lead times do not exist for forecast product '
+                        f'({product}).'
+                    ),
                 )
-
-            # If this is a forecast product, extract only leadtime 0.
-            if 'lead_time' not in product_ds:
-                raise ValueError(
-                    f'Lead times do not exist for forecast product ({product}).'
-                )
-
-            product_ds = product_ds.sel(
-                basin=self._basins, lead_time=self._lead_time_slice()
-            )[bands]
-            product_dss.append(product_ds)
+            )
 
         return product_dss
+
+    def _load_hindcast_features(self) -> list[xr.Dataset]:
+        """Load Caravan-Multimet data for hindcast features."""
+        # dict.fromkeys deduplicates while preserving insertion order so
+        # resulting `data_vars` order is stable across processes.
+        features = list(
+            dict.fromkeys(
+                [
+                    *self._hindcast_features,
+                    *(self._union_mapping or {}).values(),
+                ]
+            )
+        )
+        return self._load_dynamic_features(
+            kind='hindcast',
+            features=features,
+            product_bands=self._hindcast_product_bands(),
+            require_lead_time=False,
+        )
+
+    def _load_forecast_features(self) -> list[xr.Dataset]:
+        """Load Caravan-Multimet data for forecast features."""
+        return self._load_dynamic_features(
+            kind='forecast',
+            features=self._forecast_features,
+            product_bands=_get_products_and_bands_from_features(
+                self._forecast_inputs
+            ),
+            require_lead_time=True,
+        )
 
     def _load_target_features(self) -> xr.Dataset:
         """Load Caravan streamflow data.
@@ -1124,7 +1506,7 @@ class Multimet(Dataset):
         return load_caravan_attributes(
             data_dir=self._statics_data_path,
             basins=self._basins,
-            features=self._static_features,
+            features=self._all_static_features,
         )
 
     def _lead_time_slice(self) -> slice:
@@ -1138,9 +1520,9 @@ class Multimet(Dataset):
     @staticmethod
     def collate_fn(
         samples: list[
-            dict[str, torch.Tensor | np.ndarray, dict[str, torch.Tensor]]
+            dict[str, torch.Tensor | np.ndarray | dict[str, torch.Tensor]]
         ],
-    ) -> dict[str, torch.Tensor | np.ndarray, dict[str, torch.Tensor]]:
+    ) -> dict[str, torch.Tensor | np.ndarray | dict[str, torch.Tensor]]:
         batch = {}
         if not samples:
             return batch
@@ -1151,8 +1533,9 @@ class Multimet(Dataset):
                 batch[feature] = np.stack(
                     [sample[feature] for sample in samples], axis=0
                 )
-            elif feature.startswith('x_d'):
-                # Dynamics are stored as dictionaries with feature names as keys.
+            elif feature.startswith('x_d') or feature == 'x_s_local':
+                # Dynamics and local static attribute groups are stored as
+                # dictionaries with feature names as keys.
                 batch[feature] = {
                     k: torch.stack(
                         [sample[feature][k] for sample in samples], dim=0
@@ -1206,101 +1589,235 @@ def _convert_to_tensor(
     raise ValueError(f'Unrecognized data type: {type(value)}')
 
 
-def _is_zarr_store(path: Path) -> bool:
-    normalized = str(path).replace('\\', '/')
-    if normalized.startswith(('gs://', 'gs:/')):
+def _is_zarr_store(path: Path | str) -> bool:
+    """Return True if ``path`` is a GCS URI or an existing local Zarr store."""
+    if is_gcs_uri(path):
         return True
-    if not path.exists():
+    p = Path(path)
+    if not p.exists():
         return False
-    return (
-        path.suffix == '.zarr'
-        or (path / '.zgroup').exists()
-        or (path / 'zarr.json').exists()
-        or (path / '.zmetadata').exists()
+    return p.suffix == '.zarr' or is_zarr_dir(p)
+
+
+def _zarr_in_product_dir(product_dir: Path, resolved_root: Path) -> Path | None:
+    """Return an in-root Zarr store under ``product_dir``, or None."""
+    ts = product_dir / TIMESERIES_ZARR_NAME
+    if ts.exists() and ts.resolve().is_relative_to(resolved_root):
+        return ts
+    if _is_zarr_store(product_dir) and product_dir.resolve().is_relative_to(
+        resolved_root
+    ):
+        return product_dir
+    return None
+
+
+def _validate_product_name(product: str) -> str:
+    """Validate ``product`` as a safe path segment with a non-empty key."""
+    validate_safe_path_segment(product, label='product name')
+    product_norm = normalize_product_key(product)
+    if not product_norm:
+        raise ValueError(
+            f'Invalid product name {product!r}: must contain at least one '
+            'alphanumeric character.'
+        )
+    return product_norm
+
+
+def _first_cloud_product_zarr_uri(
+    dynamics_path: Path | str | list[Path | str], product: str
+) -> str | None:
+    """Return the first ``gs://`` fallback URI for ``product``, or None."""
+    _validate_product_name(product)
+    paths = (
+        dynamics_path if isinstance(dynamics_path, list) else [dynamics_path]
     )
+    for dp in paths:
+        if is_gcs_uri(dp):
+            return f'{normalize_gcs_uri(dp)}/{product}/{TIMESERIES_ZARR_NAME}'
+    return None
+
+
+def _find_product_netcdf_dir(
+    dynamics_path: Path | str | list[Path | str], product: str
+) -> Path | None:
+    """Return the first matching per-product NetCDF directory across paths."""
+    paths = (
+        dynamics_path if isinstance(dynamics_path, list) else [dynamics_path]
+    )
+    matches = [
+        nc_dir
+        for dp in paths
+        if (nc_dir := find_product_netcdf_dir(dp, product)) is not None
+    ]
+    if len(matches) > 1:
+        LOGGER.warning(
+            "Product '%s' NetCDF found in multiple local directories %s; "
+            'using %s',
+            product,
+            [str(m) for m in matches],
+            matches[0],
+        )
+    return matches[0] if matches else None
 
 
 def _has_any_product_dynamics(
-    dynamics_path: Path | str, products: Iterable[str]
+    dynamics_path: Path | str | list[Path | str], products: Iterable[str]
 ) -> bool:
     """Return True if any configured product has a Zarr or NetCDF subdir."""
     for product in products:
-        if _is_zarr_store(_find_product_zarr_path(dynamics_path, product)):
+        if (
+            _resolve_product_zarr_path(
+                dynamics_path, product, allow_cloud=False
+            )
+            is not None
+        ):
             return True
-        if find_product_netcdf_dir(dynamics_path, product) is not None:
+        if _find_product_netcdf_dir(dynamics_path, product) is not None:
             return True
     return False
 
 
-def _find_single_dynamics_zarr_path(dynamics_path: Path | str) -> Path | None:
-    path_str = str(dynamics_path).replace('\\', '/')
-    if path_str.startswith(('gs://', 'gs:/')):
-        if path_str.endswith('.zarr'):
-            return Path(path_str)
+def _find_single_dynamics_zarr_path(
+    dynamics_path: Path | str | list[Path | str],
+) -> Path | str | None:
+    """Return a single unified dynamics Zarr store path/URI, or None."""
+    if isinstance(dynamics_path, list):
         return None
+    if is_gcs_uri(dynamics_path):
+        uri = normalize_gcs_uri(dynamics_path)
+        return uri if uri.endswith('.zarr') else None
 
     p = Path(dynamics_path)
-    is_zarr = (
-        p.suffix == '.zarr'
-        or (p / '.zgroup').exists()
-        or (p / 'zarr.json').exists()
-        or (p / '.zmetadata').exists()
-    )
-    if is_zarr:
+    if p.suffix == '.zarr':
+        if not p.exists():
+            raise FileNotFoundError(f'Dynamics Zarr store not found: {p}')
         return p
-    has_timeseries = (p / 'timeseries.zarr').exists()
+    if p.is_file() and p.suffix.lower() in NETCDF_SUFFIXES:
+        return None
+    if not p.exists():
+        raise FileNotFoundError(f'Dynamics data path not found: {p}')
+    if is_zarr_dir(p):
+        return p
+    has_timeseries = (p / TIMESERIES_ZARR_NAME).exists()
     has_other_dirs = any(
-        sub.is_dir() for sub in p.glob('*') if sub.name != 'timeseries.zarr'
+        sub.is_dir()
+        for sub in p.glob('*')
+        if sub.name != TIMESERIES_ZARR_NAME
     )
     if has_timeseries and not has_other_dirs:
-        return p / 'timeseries.zarr'
+        return p / TIMESERIES_ZARR_NAME
     return None
 
 
-def _find_product_zarr_path(dynamics_path: Path | str, product: str) -> Path:
-    path_str = str(dynamics_path).replace('\\', '/')
-    if path_str.startswith(('gs://', 'gs:/')):
-        return Path(f"{path_str.rstrip('/')}/{product}/timeseries.zarr")
-
-    p = Path(dynamics_path)
-    product_path = p / product / 'timeseries.zarr'
-    if product_path.exists():
-        return product_path
-    if (p / product).exists() and (
-        (p / product).suffix == '.zarr'
-        or (p / product / '.zgroup').exists()
-        or (p / product / 'zarr.json').exists()
-        or (p / product / '.zmetadata').exists()
-    ):
-        return p / product
-    # Try case- and separator-insensitive matching
-    if p.is_dir():
-        product_norm = _normalize_product_key(product)
-        for sub in sorted(p.glob('*')):
-            if (
-                sub.is_dir()
-                and _normalize_product_key(sub.name) == product_norm
-            ):
-                if (sub / 'timeseries.zarr').exists():
-                    return sub / 'timeseries.zarr'
-                return sub
-    return product_path
-
-
-@functools.cache
-def _open_zarr(path: Path) -> xr.Dataset:
-    str_path = str(path)
-    if str_path.startswith('gs:') or str_path.startswith('gs/'):
-        store = path.as_posix().replace('gs:/', 'gs://')
-    else:
-        store = str_path
-    is_cloud = str_path.startswith(('gs:', 'gs/'))
-    return xr.open_zarr(
-        store=store,
-        chunks='auto',
-        decode_timedelta=True,
-        consolidated=True if is_cloud else False,
+def _resolve_product_zarr_path(
+    dynamics_path: Path | str | list[Path | str],
+    product: str,
+    *,
+    allow_cloud: bool = True,
+) -> Path | str | None:
+    """Resolve a product Zarr store across one or more roots, or return None."""
+    product_norm = _validate_product_name(product)
+    paths = (
+        dynamics_path if isinstance(dynamics_path, list) else [dynamics_path]
     )
+    local_matches: list[Path] = []
+    cloud_candidates: list[str] = []
+    for dp in paths:
+        if is_gcs_uri(dp):
+            uri = normalize_gcs_uri(dp)
+            cloud_candidates.append(f'{uri}/{product}/{TIMESERIES_ZARR_NAME}')
+            continue
+        p = Path(dp)
+        if not p.exists():
+            raise FileNotFoundError(f'Dynamics data path not found: {p}')
+        resolved_root = p.resolve()
+        candidate_dirs = [p / product]
+        if p.is_dir():
+            candidate_dirs.extend(
+                sub
+                for sub in sorted(p.iterdir())
+                if sub.is_dir()
+                and sub.name != product
+                and normalize_product_key(sub.name) == product_norm
+            )
+        for prod_dir in candidate_dirs:
+            found = _zarr_in_product_dir(prod_dir, resolved_root)
+            if found is not None:
+                local_matches.append(found)
+                break
+    if local_matches:
+        resolved = local_matches[0]
+        if len(local_matches) > 1:
+            LOGGER.warning(
+                "Product '%s' found in multiple local directories %s; using %s",
+                product,
+                [str(m) for m in local_matches],
+                resolved,
+            )
+        LOGGER.info("Resolved product '%s' Zarr store to %s", product, resolved)
+        return resolved
+    if allow_cloud and cloud_candidates:
+        resolved_uri = cloud_candidates[0]
+        LOGGER.info(
+            "Resolved product '%s' Zarr store to %s", product, resolved_uri
+        )
+        return resolved_uri
+    return None
+
+
+def _find_product_zarr_path(
+    dynamics_path: Path | str | list[Path | str], product: str
+) -> Path | str:
+    """Resolve a product Zarr store or raise FileNotFoundError."""
+    resolved = _resolve_product_zarr_path(dynamics_path, product)
+    if resolved is not None:
+        return resolved
+    paths = (
+        dynamics_path if isinstance(dynamics_path, list) else [dynamics_path]
+    )
+    checked = [str(Path(dp) / product / TIMESERIES_ZARR_NAME) for dp in paths]
+    if len(checked) == 1:
+        raise FileNotFoundError(
+            f"No Zarr store or NetCDF directory found for product '{product}'. "
+            f'Checked: {checked[0]}'
+        )
+    raise FileNotFoundError(
+        f"No Zarr store or NetCDF directory found for product '{product}'. "
+        f'Checked: {checked}'
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _open_cloud_zarr(uri: str) -> xr.Dataset:
+    """Open and cache an immutable GCS Zarr store."""
+    return _cast_numeric_to_float32(
+        xr.open_zarr(
+            store=uri,
+            chunks={},
+            decode_timedelta=True,
+            consolidated=True,
+        )
+    )
+
+
+def _open_zarr(path: Path | str) -> xr.Dataset:
+    """Open a Zarr store lazily, caching immutable cloud URIs only."""
+    if is_gcs_uri(path):
+        return _open_cloud_zarr(normalize_gcs_uri(path))
+    # `chunks={}` keeps on-disk Zarr chunks (e.g. `basin=128` in
+    # Caravan-MultiMet) so lazily loaded samples only read their own basin's
+    # chunk. Local stores are opened fresh to avoid serving stale metadata.
+    return _cast_numeric_to_float32(
+        xr.open_zarr(
+            store=str(path),
+            chunks={},
+            decode_timedelta=True,
+            consolidated=False,
+        )
+    )
+
+
+_open_zarr.cache_clear = _open_cloud_zarr.cache_clear  # type: ignore[attr-defined]
 
 
 def _get_products_and_bands_from_feature_strings(
@@ -1321,7 +1838,7 @@ def _get_products_and_bands_from_feature_strings(
     """
     product_bands: dict[str, list[str]] = {}
     for feature in features:
-        product = _product_name_from_feature(feature)
+        product = product_name_from_feature(feature)
         existing = product_bands.setdefault(product, [])
         if feature not in existing:
             existing.append(feature)
@@ -1351,7 +1868,7 @@ def _get_products_and_bands_from_features(
     if isinstance(features, dict):
         product_bands: dict[str, list[str]] = {}
         for product, bands in features.items():
-            canonical = _canonical_product_name(product)
+            canonical = canonical_product_name(product)
             existing = product_bands.setdefault(canonical, [])
             for band in bands:
                 if band not in existing:
@@ -1360,6 +1877,7 @@ def _get_products_and_bands_from_features(
 
     flat_features = flatten_feature_list(list(features))
     return _get_products_and_bands_from_feature_strings(flat_features)
+
 
 class SampleIndexer:
     """Reorg columns to rows.
@@ -1396,5 +1914,54 @@ class SampleIndexer:
     def get_column(self, dim: str):
         return next(v for (k, v) in self._aligned_indices if k == dim)
 
-def rechunk(ds: xr.Dataset | xr.DataTree) -> xr.Dataset:
-    return ds.chunk('auto').unify_chunks()
+
+def _finest_chunks(ds: xr.Dataset, dim: str) -> tuple[int, ...] | None:
+    """Return the finest multi-element chunking of ``dim`` across variables.
+
+    Prefers multi-dimensional variables (e.g., ``(basin, date)`` or
+    ``(basin, date, lead_time)`` timeseries) so that sharded 1D static
+    attribute files do not artificially split contiguous timeseries stores, and
+    never falls back to 1D static chunks when multi-dimensional variables exist
+    (which would collapse per-basin NetCDF files into one mega-chunk).
+    """
+    dim_size = ds.sizes.get(dim, 0)
+    has_multi_dim = False
+    multi_dim_boundaries: set[int] = set()
+    one_dim_boundaries: set[int] = set()
+    for variable in ds.variables.values():
+        if dim not in variable.dims:
+            continue
+        is_multi_dim = len(variable.dims) > 1
+        if is_multi_dim:
+            has_multi_dim = True
+        if variable.chunks is None:
+            continue
+        dim_chunks = variable.chunksizes[dim]
+        if not dim_chunks or (dim_size > 1 and max(dim_chunks) == 1):
+            continue
+        target = multi_dim_boundaries if is_multi_dim else one_dim_boundaries
+        target.update(itertools.accumulate(dim_chunks))
+    boundaries = multi_dim_boundaries if has_multi_dim else one_dim_boundaries
+    if not boundaries:
+        return None
+    edges = np.array([0, *sorted(boundaries)])
+    return tuple(int(size) for size in np.diff(edges))
+
+
+def rechunk(ds: xr.Dataset) -> xr.Dataset:
+    """Return ``ds`` with dask-backed variables and consistent chunks.
+
+    Every variable is coerced to a dask array. The ``basin`` dimension keeps the
+    finest chunking already present in ``ds`` (the on-disk Zarr chunks, e.g.
+    ``basin=128`` in Caravan-MultiMet), so that a lazily loaded sample only
+    reads the chunk of its own basin. All other dimensions are chunked with
+    dask's ``'auto'`` heuristic, which would otherwise also merge all basins of
+    a small dataset into a single chunk.
+    """
+    chunks: dict[Hashable, str | tuple[int, ...]] = dict.fromkeys(
+        ds.dims, 'auto'
+    )
+    basin_chunks = _finest_chunks(ds, 'basin')
+    if basin_chunks is not None:
+        chunks['basin'] = basin_chunks
+    return ds.chunk(chunks).unify_chunks()
