@@ -1,0 +1,682 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for Zarr storage and GCS utilities."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import types
+from pathlib import Path, PureWindowsPath
+
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+import zarr
+
+from openhydronet.multimet.utils import gcs as gcs_utils
+from openhydronet.multimet.utils import storage
+from openhydronet.multimet.utils.storage import (
+    is_remote_target,
+    parse_cf_time_coordinate,
+    resolve_zarr_target,
+)
+
+pytestmark = pytest.mark.unit
+
+
+def _install_fake_gcsfs(monkeypatch: pytest.MonkeyPatch, fs_cls: type) -> None:
+    """Register a stub ``gcsfs`` module providing ``GCSFileSystem``."""
+    fake_mod = types.ModuleType('gcsfs')
+    fake_mod.GCSFileSystem = fs_cls  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, 'gcsfs', fake_mod)
+
+
+def _write_2d_store(
+    target: Path, values: list[list[float]], dates: pd.DatetimeIndex
+) -> str:
+    """Write a minimal ``(time, x)`` Zarr store for resume tests."""
+    storage.write_dataset_batch_to_zarr(
+        xr.Dataset(
+            {'v': (['time', 'x'], values)},
+            coords={'time': dates, 'x': [0, 1]},
+        ),
+        str(target),
+        is_initial_write=True,
+        consolidated=False,
+    )
+    return str(target)
+
+
+class TestTargetResolution:
+    """Verify remote URI, POSIX local, and Windows target classification."""
+
+    @pytest.mark.parametrize(
+        ('raw', 'expected'),
+        [
+            (
+                'gs://example-bucket/daily.zarr',
+                ('gs://example-bucket/daily.zarr', True),
+            ),
+            ('s3://bucket/x.zarr', ('s3://bucket/x.zarr', True)),
+            ('az://c/x.zarr', ('az://c/x.zarr', True)),
+            ('/data/out/daily.zarr', ('/data/out/daily.zarr', False)),
+            ('./daily.zarr', ('./daily.zarr', False)),
+            ('../daily.zarr', ('../daily.zarr', False)),
+            ('daily.zarr', ('daily.zarr', False)),
+            ('output/daily.zarr', ('output/daily.zarr', False)),
+            ('~/daily.zarr', ('~/daily.zarr', False)),
+            ('file:///data/daily.zarr', ('/data/daily.zarr', False)),
+            (
+                r'C:\Users\runneradmin\AppData\Local\Temp\pytest-0\daily.zarr',
+                (
+                    r'C:\Users\runneradmin\AppData\Local\Temp\pytest-0\daily.zarr',
+                    False,
+                ),
+            ),
+            (
+                r'C:/Users/runneradmin/daily.zarr',
+                (r'C:/Users/runneradmin/daily.zarr', False),
+            ),
+            (r'D:\data\daily.zarr', (r'D:\data\daily.zarr', False)),
+            (
+                r'\\fileserver\share\daily.zarr',
+                (r'\\fileserver\share\daily.zarr', False),
+            ),
+            (r'.\output\daily.zarr', (r'.\output\daily.zarr', False)),
+        ],
+    )
+    def test_resolve_zarr_target(
+        self, raw: str, expected: tuple[str, bool]
+    ) -> None:
+        """Verify target resolution across remote, local, and Windows paths."""
+        assert resolve_zarr_target(raw) == expected
+
+    def test_drive_letter_is_local_and_empty_rejected(self) -> None:
+        """Verify Windows drive letters stay local and empty target fails."""
+        assert is_remote_target(r'C:\data\daily.zarr') is False
+        with pytest.raises(ValueError, match='non-empty'):
+            resolve_zarr_target('')
+
+
+class TestCFTimeCoordinateParsing:
+    """Verify CF time coordinate decoding across units, epochs, and errors."""
+
+    def test_parses_hours_and_preserves_time_of_day(self) -> None:
+        """Verify CF unit parsing preserves non-midnight epoch time-of-day."""
+        hours_idx = parse_cf_time_coordinate(
+            np.array([0, 24, 48], dtype=np.int64),
+            {'units': 'hours since 2024-01-01 00:00:00'},
+        )
+        assert list(hours_idx) == list(
+            pd.date_range('2024-01-01', '2024-01-03')
+        )
+
+        noon_idx = parse_cf_time_coordinate(
+            np.array([0, 1], dtype=np.int64),
+            {'units': 'days since 2024-01-01 12:00:00'},
+        )
+        assert list(noon_idx) == [
+            pd.Timestamp('2024-01-01 12:00:00'),
+            pd.Timestamp('2024-01-02 12:00:00'),
+        ]
+
+        sec_idx = parse_cf_time_coordinate(
+            np.array([0, 3600], dtype=np.int64),
+            {'units': 's since 2024-01-01 00:00:00'},
+        )
+        assert list(sec_idx) == [
+            pd.Timestamp('2024-01-01 00:00:00'),
+            pd.Timestamp('2024-01-01 01:00:00'),
+        ]
+
+    def test_rejects_numeric_time_without_units(self) -> None:
+        """Verify numeric time arrays without CF units raise ValueError."""
+        with pytest.raises(ValueError, match='lacks a valid CF'):
+            parse_cf_time_coordinate(np.array([0, 1, 2], dtype=np.int64), {})
+
+
+class TestZarrStorageAndResume:
+    """Verify Zarr inspection, open, batch/in-place writes, and resume."""
+
+    def test_append_preserves_and_reconsolidates_root_attrs(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify append keeps custom attrs and reconsolidates metadata."""
+        target = str(tmp_path / 'consolidated.zarr')
+
+        def _batch(date: str, title: str) -> xr.Dataset:
+            return xr.Dataset(
+                {'v': (['time'], [1.0])},
+                coords={'time': [pd.Timestamp(date)]},
+                attrs={'title': title},
+            )
+
+        storage.write_dataset_batch_to_zarr(
+            _batch('2025-01-01', 'old title'),
+            target,
+            is_initial_write=True,
+            consolidated=True,
+        )
+        root = zarr.open_group(target, mode='r+')
+        root.attrs['custom_attr'] = 'kept_on_consolidate'
+
+        storage.write_dataset_batch_to_zarr(
+            _batch('2025-01-02', 'new title'),
+            target,
+            is_initial_write=False,
+            consolidated=True,
+        )
+        with storage.open_zarr_store(target) as opened:
+            assert opened.attrs['custom_attr'] == 'kept_on_consolidate'
+            assert opened.attrs['title'] == 'new title'
+
+    def test_non_axis_zero_time_chunk_order(self, tmp_path: Path) -> None:
+        """Verify time_chunk_size applies to the time axis even when axis!=0."""
+        target = str(tmp_path / 'non_axis0.zarr')
+        ds = xr.Dataset(
+            {'v': (['x', 'time'], np.ones((4, 6), dtype=np.float32))},
+            coords={
+                'x': np.arange(4),
+                'time': pd.date_range('2025-01-01', periods=6),
+            },
+        )
+        storage.write_dataset_batch_to_zarr(
+            ds,
+            target,
+            is_initial_write=True,
+            consolidated=False,
+            time_chunk_size=2,
+        )
+        arr = zarr.open_group(target, mode='r')['v']
+        assert arr.chunks == (4, 2)
+
+    def test_plan_archive_resume_validations(self, tmp_path: Path) -> None:
+        """Verify resume rejects trailing NaNs, interior gaps, and gaps."""
+        trailing = _write_2d_store(
+            tmp_path / 'trailing_nan.zarr',
+            [[1.0, 2.0], [np.nan, np.nan]],
+            pd.date_range('2025-01-01', '2025-01-02'),
+        )
+        with pytest.raises(ValueError, match='trailing NaN'):
+            storage.plan_archive_resume(
+                trailing, pd.date_range('2025-01-01', '2025-01-03')
+            )
+
+        interior = _write_2d_store(
+            tmp_path / 'interior_gap.zarr',
+            [[1.0, 2.0], [3.0, 4.0]],
+            pd.DatetimeIndex(['2025-01-01', '2025-01-03']),
+        )
+        with pytest.raises(ValueError, match='strictly contiguous daily'):
+            storage.plan_archive_resume(
+                interior, pd.date_range('2025-01-01', '2025-01-04')
+            )
+
+        valid_store = _write_2d_store(
+            tmp_path / 'valid.zarr',
+            [[1.0, 2.0], [3.0, 4.0]],
+            pd.date_range('2025-01-01', '2025-01-02'),
+        )
+        with pytest.raises(ValueError, match='expected 2025-01-03'):
+            storage.plan_archive_resume(
+                valid_store, pd.date_range('2025-01-04', '2025-01-05')
+            )
+        with pytest.raises(ValueError, match='append_dates are not strictly'):
+            storage.plan_archive_resume(
+                valid_store,
+                pd.DatetimeIndex(['2025-01-03', '2025-01-05']),
+            )
+
+    def test_in_place_writes_empty_noop_errors_and_scale_factor(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify empty no-op, date/coord checks, and CF scale_factor."""
+        # Empty batch is a safe no-op even on a non-existent path.
+        empty_batch = xr.Dataset(
+            {'v': (['time', 'x'], np.empty((0, 2), dtype=np.float32))},
+            coords={'time': pd.DatetimeIndex([]), 'x': [0, 1]},
+        )
+        storage.write_dataset_batch_in_place(
+            empty_batch, str(tmp_path / 'never_created.zarr')
+        )
+        assert not (tmp_path / 'never_created.zarr').exists()
+
+        # CF packed int16 scale_factor is preserved across region updates.
+        packed = str(tmp_path / 'packed.zarr')
+        init_ds = xr.Dataset(
+            {
+                'v': (
+                    ['time', 'latitude', 'longitude'],
+                    np.full((2, 2, 2), 1.25, dtype=np.float32),
+                )
+            },
+            coords={
+                'time': pd.date_range('2025-01-01', periods=2),
+                'latitude': [-10.0, 10.0],
+                'longitude': [-20.0, 20.0],
+            },
+        )
+        init_ds.to_zarr(
+            packed,
+            mode='w',
+            consolidated=False,
+            encoding={
+                'v': {
+                    'dtype': 'int16',
+                    'scale_factor': 0.01,
+                    'add_offset': 0.0,
+                    '_FillValue': -9999,
+                }
+            },
+        )
+        update_ds = xr.Dataset(
+            {
+                'v': (
+                    ['time', 'latitude', 'longitude'],
+                    np.full((1, 2, 2), 3.45, dtype=np.float32),
+                )
+            },
+            coords={
+                'time': [pd.Timestamp('2025-01-02')],
+                'latitude': [-10.0, 10.0],
+                'longitude': [-20.0, 20.0],
+            },
+        )
+        storage.write_dataset_batch_in_place(update_ds, packed)
+
+        with storage.open_zarr_store(packed) as opened:
+            assert np.allclose(opened['v'].isel(time=0).to_numpy(), 1.25)
+            assert np.allclose(opened['v'].isel(time=1).to_numpy(), 3.45)
+        raw_v = zarr.open_group(packed, mode='r')['v']
+        assert raw_v.dtype == np.int16
+        assert raw_v.attrs['scale_factor'] == pytest.approx(0.01)
+
+        missing_date = update_ds.assign_coords(
+            time=[pd.Timestamp('2025-01-05')]
+        )
+        with pytest.raises(ValueError, match='Dates not found'):
+            storage.write_dataset_batch_in_place(missing_date, packed)
+
+        flipped_lat = update_ds.assign_coords(latitude=[10.0, -10.0])
+        with pytest.raises(ValueError, match='latitude'):
+            storage.write_dataset_batch_in_place(flipped_lat, packed)
+        with pytest.raises(ValueError, match='latitude'):
+            storage.write_dataset_batch_to_zarr(
+                flipped_lat, packed, is_initial_write=False, consolidated=False
+            )
+
+    def test_inspect_and_open_zarr_v2_v3_and_gcs_trailing_slash(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify v2/v3 metadata probing, missing open error, and GCS slash."""
+        v2_store = tmp_path / 'zgroup_only.zarr'
+        v2_store.mkdir()
+        (v2_store / '.zgroup').write_text(
+            '{"zarr_format": 2}', encoding='utf-8'
+        )
+        assert storage.inspect_zarr_store(str(v2_store))[1:4] == (
+            False,
+            True,
+            False,
+        )
+
+        v3_cons = tmp_path / 'v3_cons.zarr'
+        v3_cons.mkdir()
+        (v3_cons / 'zarr.json').write_text(
+            json.dumps(
+                {'zarr_format': 3, 'consolidated_metadata': {'metadata': {}}}
+            ),
+            encoding='utf-8',
+        )
+        assert storage.inspect_zarr_store(str(v3_cons))[1:4] == (
+            False,
+            True,
+            True,
+        )
+
+        v3_uncons = tmp_path / 'v3_uncons.zarr'
+        v3_uncons.mkdir()
+        (v3_uncons / 'zarr.json').write_text(
+            json.dumps({'zarr_format': 3}), encoding='utf-8'
+        )
+        assert storage.inspect_zarr_store(str(v3_uncons))[1:4] == (
+            False,
+            True,
+            False,
+        )
+
+        with pytest.raises(FileNotFoundError, match='does not exist'):
+            storage.open_zarr_store(tmp_path / 'does_not_exist.zarr')
+
+        # Trailing slash on gs:// URI must be stripped before mapper & probe.
+        mapper_paths: list[str] = []
+        probed_paths: list[str] = []
+
+        class _FakeMapper:
+            def __init__(self, fs: object, root: str) -> None:
+                self.fs = fs
+                self.root = root
+
+        class _FakeGCSFS:
+            def get_mapper(self, path: str) -> _FakeMapper:
+                mapper_paths.append(path)
+                return _FakeMapper(self, path)
+
+            def exists(self, path: str) -> bool:
+                probed_paths.append(path)
+                return path == 'example-bucket/store/zarr.json'
+
+            def cat_file(self, path: str) -> bytes:
+                assert path == 'example-bucket/store/zarr.json'
+                return json.dumps(
+                    {
+                        'zarr_format': 3,
+                        'consolidated_metadata': {'metadata': {}},
+                    }
+                ).encode('utf-8')
+
+        _install_fake_gcsfs(monkeypatch, _FakeGCSFS)
+
+        _, is_remote, exists, has_cons, _ = storage.inspect_zarr_store(
+            'gs://example-bucket/store/'
+        )
+        assert (is_remote, exists, has_cons) == (True, True, True)
+        assert mapper_paths == ['example-bucket/store']
+        assert all('//' not in p for p in probed_paths)
+
+    def test_managed_cache_dir_safety_and_root_rejection(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify non-destructive cleanup and rejection of empty/root paths."""
+        user_dir = tmp_path / 'existing_cache'
+        user_dir.mkdir()
+        preexisting = user_dir / 'keep_me.txt'
+        preexisting.write_text('important user data', encoding='utf-8')
+
+        with storage.managed_cache_dir(
+            str(user_dir), cleanup_cache=True, prefix='test_'
+        ) as cache_path:
+            (Path(cache_path) / 'downloaded.nc').write_text(
+                't', encoding='utf-8'
+            )
+            new_subdir = Path(cache_path) / 'new_subdir'
+            new_subdir.mkdir()
+            (new_subdir / 'nested.bin').write_bytes(b'123')
+
+        assert preexisting.read_text(encoding='utf-8') == 'important user data'
+        assert not (user_dir / 'downloaded.nc').exists()
+        assert not (user_dir / 'new_subdir').exists()
+
+        for bad_cache in (
+            '',
+            '   ',
+            '/',
+            str(Path.home()),
+            tempfile.gettempdir(),
+            str(Path.cwd()),
+        ):
+            with (
+                pytest.raises(ValueError, match=r'cache_dir|dangerous root'),
+                storage.managed_cache_dir(bad_cache, cleanup_cache=True),
+            ):
+                pass
+
+
+class TestGcsUtilities:
+    """Verify GCS traversal guards, wildcards, rollback, and project cfg."""
+
+    def test_gcs_slip_rejection_in_download_and_sync(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Verify '..' object keys are rejected in download and sync helpers."""
+
+        class _MaliciousGCSFS:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def exists(self, path: str) -> bool:
+                del path
+                return True
+
+            def find(self, path: str) -> list[str]:
+                del path
+                return ['example-bucket/prefix/../escape.txt']
+
+            def get_file(self, remote: str, local: str) -> None:
+                del remote
+                Path(local).write_bytes(b'pwned')
+
+        _install_fake_gcsfs(monkeypatch, _MaliciousGCSFS)
+
+        with pytest.raises(ValueError, match='Unsafe path segment'):
+            gcs_utils.download_directory_from_gcs(
+                'gs://example-bucket/prefix', tmp_path / 'dl_dest'
+            )
+        with pytest.raises(ValueError, match='Unsafe path segment'):
+            gcs_utils.sync_gcs_directory(
+                'gs://example-bucket/prefix', tmp_path / 'sync_dest'
+            )
+        assert not (tmp_path / 'escape.txt').exists()
+
+    def test_gcs_directory_download_and_sync_skip_folder_placeholders(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Verify 0-byte GCS folder placeholder objects are safely skipped."""
+
+        class _PlaceholderGCSFS:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def exists(self, path: str) -> bool:
+                del path
+                return True
+
+            def find(self, path: str) -> list[str]:
+                del path
+                return [
+                    'example-bucket/prefix',
+                    'example-bucket/prefix/subdir/',
+                    'example-bucket/prefix/subdir/data.txt',
+                ]
+
+            def get_file(self, remote: str, local: str) -> None:
+                assert remote.endswith('data.txt')
+                Path(local).write_text('ok', encoding='utf-8')
+
+        _install_fake_gcsfs(monkeypatch, _PlaceholderGCSFS)
+
+        dl_dir = gcs_utils.download_directory_from_gcs(
+            'gs://example-bucket/prefix', tmp_path / 'dl_ok'
+        )
+        assert (dl_dir / 'subdir' / 'data.txt').read_text(
+            encoding='utf-8'
+        ) == 'ok'
+
+        sync_dir = gcs_utils.sync_gcs_directory(
+            'gs://example-bucket/prefix', tmp_path / 'sync_ok'
+        )
+        assert (sync_dir / 'subdir' / 'data.txt').read_text(
+            encoding='utf-8'
+        ) == 'ok'
+
+    def test_wildcard_gcs_path_exists_and_timeout_forwarding(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Verify wildcard checks use fs.glob and timeouts forward to gcsfs."""
+        captured_kwargs: list[dict[str, object]] = []
+        glob_calls: list[str] = []
+
+        class _FakeGCSFS:
+            def __init__(self, **kwargs: object) -> None:
+                captured_kwargs.append(kwargs)
+
+            def exists(self, path: str) -> bool:
+                del path
+                return True
+
+            def glob(self, pattern: str) -> list[str]:
+                glob_calls.append(pattern)
+                return ['example-bucket/data/a.nc']
+
+            def get(self, remote: str, local: str) -> None:
+                del remote
+                Path(local).write_bytes(b'ok-bytes')
+
+        _install_fake_gcsfs(monkeypatch, _FakeGCSFS)
+
+        assert (
+            gcs_utils.gcs_path_exists('gs://example-bucket/data/*.nc') is True
+        )
+        assert glob_calls == ['example-bucket/data/*.nc']
+
+        out = gcs_utils.download_file_from_gcs(
+            'gs://example-bucket/file.txt', tmp_path / 'file.txt', timeout=42
+        )
+        assert out.read_bytes() == b'ok-bytes'
+        assert captured_kwargs[-1]['timeout'] == 42
+        assert captured_kwargs[-1]['requests_timeout'] == 42
+
+    def test_directory_download_swap_rollback_restores_original(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Verify backup-rename recovery restores dest_dir if swap fails."""
+        dest = tmp_path / 'target_dir'
+        dest.mkdir()
+        (dest / 'existing.txt').write_text('original', encoding='utf-8')
+
+        class _FakeGCSFS:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def exists(self, path: str) -> bool:
+                del path
+                return True
+
+            def find(self, path: str) -> list[str]:
+                del path
+                return ['example-bucket/dir/new.txt']
+
+            def get_file(self, remote: str, local: str) -> None:
+                del remote
+                Path(local).write_text('replacement', encoding='utf-8')
+
+        _install_fake_gcsfs(monkeypatch, _FakeGCSFS)
+
+        orig_rename = Path.rename
+
+        def _failing_rename(self: Path, target: Path) -> Path:
+            if self.name.endswith('.tmp') and target == dest:
+                raise OSError('simulated rename failure')
+            return orig_rename(self, target)
+
+        monkeypatch.setattr(Path, 'rename', _failing_rename)
+
+        with pytest.raises(OSError, match='simulated rename failure'):
+            gcs_utils.download_directory_from_gcs(
+                'gs://example-bucket/dir', dest
+            )
+        assert (dest / 'existing.txt').read_text(encoding='utf-8') == 'original'
+        assert not list(tmp_path.glob('*.tmp'))
+
+    def test_configure_gcp_project_preserves_quota_project_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify configure_gcp_project does not delete quota project env."""
+        monkeypatch.setenv('GOOGLE_CLOUD_QUOTA_PROJECT', 'quota-proj')
+        monkeypatch.delenv('GOOGLE_CLOUD_PROJECT', raising=False)
+        monkeypatch.delenv('CLOUDSDK_CORE_PROJECT', raising=False)
+
+        configured = gcs_utils.configure_gcp_project('billing-proj')
+        assert configured == 'billing-proj'
+        assert os.environ['GOOGLE_CLOUD_PROJECT'] == 'billing-proj'
+        assert os.environ['CLOUDSDK_CORE_PROJECT'] == 'billing-proj'
+        assert os.environ['GOOGLE_CLOUD_QUOTA_PROJECT'] == 'quota-proj'
+
+    def test_gcs_path_helpers_handle_windows_paths_and_backslashes(
+        self,
+    ) -> None:
+        """Verify PureWindowsPath and backslash GCS URIs normalize cleanly."""
+        win_gs = PureWindowsPath('gs://bucket/path/to/file')
+        win_gcs = PureWindowsPath('gcs://bucket/path')
+        assert gcs_utils.is_gcs_path(win_gs) is True
+        assert gcs_utils.is_gcs_path(win_gcs) is True
+        assert gcs_utils.is_gcs_path(r'gs:\bucket\path') is True
+        assert gcs_utils.is_gcs_path(r'gcs:\bucket\path') is True
+        assert gcs_utils.is_gcs_path(r'C:\Users\runner\data') is False
+
+        assert (
+            gcs_utils.normalize_gcs_path(win_gs) == 'gs://bucket/path/to/file'
+        )
+        assert gcs_utils.normalize_gcs_path(win_gcs) == 'gcs://bucket/path'
+        assert (
+            gcs_utils.normalize_gcs_path(r'gs:\bucket\path')
+            == 'gs://bucket/path'
+        )
+        assert (
+            gcs_utils.normalize_gcs_path(r'gcs:\bucket\path')
+            == 'gcs://bucket/path'
+        )
+        assert (
+            gcs_utils.normalize_gcs_path(r'C:\Users\runner\data')
+            == r'C:\Users\runner\data'
+        )
+
+    def test_cleanup_protects_descendants_of_protected_paths(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify cleanup_created_paths never deletes inside protected dirs."""
+        protected_root = tmp_path / 'protected_root'
+        protected_root.mkdir()
+        nested_target = protected_root / 'nested_staging'
+
+        with storage.cleanup_created_paths(
+            [nested_target], protected_paths=[protected_root]
+        ):
+            nested_target.mkdir()
+            (nested_target / 'keep.txt').write_text('safe', encoding='utf-8')
+
+        assert (nested_target / 'keep.txt').read_text(
+            encoding='utf-8'
+        ) == 'safe'
+
+    def test_inspect_zarr_store_refuses_bucket_root_overwrite(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify remote overwrite=True refuses deleting a GCS bucket root."""
+        rm_called: list[str] = []
+
+        class _BucketRootFS:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def exists(self, path: str) -> bool:
+                return path.endswith('/.zgroup')
+
+            def get_mapper(self, root: str) -> object:
+                return types.SimpleNamespace(fs=self, root=root)
+
+            def rm(self, path: str, *, recursive: bool = False) -> None:
+                del recursive
+                rm_called.append(path)
+
+        _install_fake_gcsfs(monkeypatch, _BucketRootFS)
+
+        with pytest.raises(ValueError, match='GCS bucket root'):
+            storage.inspect_zarr_store('gs://example-bucket', overwrite=True)
+        assert rm_called == []

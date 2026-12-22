@@ -59,6 +59,7 @@ autodoc_default_options = {
     'ignore-module-all': True,
 }
 napoleon_numpy_docstring = True
+napoleon_use_ivar = True
 nbsphinx_execute = 'never'
 
 
