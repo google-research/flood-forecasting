@@ -190,7 +190,10 @@ class Scaler:
     def check_zero_scale(self):
         _assert_computed(self.scaler)
 
-        scales_to_check = self.scaler.sel(parameter=['scale', 'std'])
+        # Only the applied scale is a divisor in scale()/unscale(). For
+        # default-scaled features scale is std, so zero-variance features
+        # are still rejected.
+        scales_to_check = self.scaler.sel(parameter=['scale'])
         is_zero = (scales_to_check == 0).any('parameter').to_dataarray()
         features = is_zero['variable'][is_zero]
         if any(features):
