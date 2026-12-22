@@ -87,9 +87,21 @@ def test_strict_mode_rejects_unknown_keys(
         values['dev_mode'] = False
     with pytest.raises(ValueError, match='hiddden_size') as error:
         Config(_input(tmp_path, source, values))
-    assert (
-        str(error.value) == "['hiddden_size'] are not recognized config keys."
-    )
+    msg = str(error.value)
+    assert msg.startswith("['hiddden_size'] are not recognized config keys.")
+    assert 'hidden_size' in msg
+
+
+@pytest.mark.unit
+def test_config_migration_hints_and_validation_hardening() -> None:
+    """Removed v1 keys show migration hints; control chars & bad basin counts fail safely."""
+    with pytest.raises(ValueError, match=r'use_frequencies.*removed in v2'):
+        Config({'use_frequencies': ['1D']})
+    cfg = Config({'experiment_name': 'run\nwith\r\x00ctrl'})
+    assert cfg.experiment_name == 'runwithctrl'
+    for bad_n in (True, -2):
+        with pytest.raises(ValueError, match='validate_n_random_basins'):
+            _ = Config({'validate_n_random_basins': bad_n}).validate_n_random_basins
 
 
 @pytest.mark.unit

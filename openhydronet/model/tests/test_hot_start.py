@@ -25,7 +25,9 @@ import pytest
 import torch
 
 from openhydronet.model.evaluation.tester import BaseTester
-from openhydronet.model.modelzoo.handoff_forecast_lstm import HandoffForecastLSTM
+from openhydronet.model.modelzoo.handoff_forecast_lstm import (
+    HandoffForecastLSTM,
+)
 from openhydronet.model.modelzoo.mean_embedding_forecast_lstm import (
     MeanEmbeddingForecastLSTM,
 )
@@ -288,6 +290,7 @@ def test_hot_start_preloading(mock_check, mock_load, tmp_path):
 
 def test_hot_start_batch_size_validation(tmp_path):
     import pytest
+
     from openhydronet.model.evaluation.tester import RegressionTester
 
     cfg_dict = get_base_cfg(tmp_path)
@@ -755,7 +758,7 @@ def test_state_file_key_validation_and_atomic_write(
     assert target_csv.read_bytes() == original_bytes
     assert not list(tmp_path.glob('*.tmp'))
 
-    # On POSIX, writes respect umask (not forced 0600) and follow symlinks.
+    # On POSIX, writes respect umask (not forced 0600) and reject symlinks.
     if os.name == 'posix':
         ref_file = tmp_path / 'umask_ref.txt'
         ref_file.write_text('x', encoding='utf-8')
@@ -769,9 +772,30 @@ def test_state_file_key_validation_and_atomic_write(
         real_target = tmp_path / 'real_state.csv'
         link_path = tmp_path / 'current_state.csv'
         link_path.symlink_to(real_target)
-        handoff._write_state_file(full_state, link_path)
-        assert link_path.is_symlink()
-        assert real_target.is_file()
+        with pytest.raises(ValueError, match=r'Refusing to write.*symlink'):
+            handoff._write_state_file(full_state, link_path)
+        assert not real_target.exists()
+
+        # Symlinked parent directory is also rejected on write and read.
+        outside_dir = tmp_path / 'outside_victim'
+        outside_dir.mkdir()
+        link_dir = tmp_path / 'linked_states_dir'
+        link_dir.symlink_to(outside_dir)
+        with pytest.raises(ValueError, match=r'Refusing to write.*symlink'):
+            handoff._write_state_file(full_state, link_dir / 'state_b1.csv')
+        assert not list(outside_dir.iterdir())
+        (outside_dir / 'state_b1.csv').write_text(
+            'state,layer,batch,unit,value\n', encoding='utf-8'
+        )
+        with pytest.raises(ValueError, match=r'Refusing to load.*symlink'):
+            handoff._read_state_file(link_dir / 'state_b1.csv')
+
+        real_target.write_text('secret-first-line\n', encoding='utf-8')
+        with pytest.raises(ValueError, match=r'Refusing to load.*symlink'):
+            handoff._read_state_file(link_path)
+        with pytest.raises(ValueError, match='Invalid header') as exc_info:
+            handoff._read_state_file(real_target)
+        assert 'secret-first-line' not in str(exc_info.value)
 
 
 @patch('openhydronet.model.datautils.scaler.Scaler.load')
@@ -869,3 +893,51 @@ def test_resolve_basin_state_path(
             tester._resolve_basin_state_path(state_dir, '0101') == prefixed_csv
         )
     assert any('preferred format: csv' in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize(
+    'bad_basin',
+    ['../escape', 'foo/bar', r'foo\bar', '..', '.', '', 'basin\x00id', 'C:foo'],
+)
+def test_hot_start_basin_id_rejects_path_traversal(
+    tmp_path: Path, bad_basin: str
+) -> None:
+    """Hot-start state resolution rejects traversal, drive-letter, and NUL IDs."""
+    tester = object.__new__(BaseTester)
+    tester.cfg = Config({'save_state_format': 'npz'})
+    state_dir = tmp_path / 'states'
+    state_dir.mkdir()
+    with pytest.raises(ValueError, match='Invalid basin ID'):
+        tester._resolve_basin_state_path(state_dir, bad_basin)
+
+
+def test_hot_start_state_dir_ignores_and_rejects_symlinks(
+    tmp_path: Path,
+) -> None:
+    """Reject symlinked state files and symlinked state directories."""
+    if os.name != 'posix':
+        pytest.skip('POSIX symlink test')
+    tester = object.__new__(BaseTester)
+    tester.cfg = Config({'save_state_format': 'csv'})
+    outside_dir = tmp_path / 'outside_states'
+    outside_dir.mkdir()
+    outside = outside_dir / 'state_basin_01.csv'
+    outside.write_text('secret\n', encoding='utf-8')
+
+    state_dir = tmp_path / 'states'
+    state_dir.mkdir()
+    link_in_dir = state_dir / 'state_basin_01.csv'
+    link_in_dir.symlink_to(outside)
+
+    assert tester._index_state_dir(state_dir) == {}
+    assert tester._resolve_basin_state_path(state_dir, 'basin_01') is None
+    with pytest.raises(ValueError, match=r'Refusing to load.*symlink'):
+        tester._resolve_basin_state_path(link_in_dir, 'basin_01')
+
+    # Symlinked state directory itself is also rejected.
+    link_dir = tmp_path / 'link_states_dir'
+    link_dir.symlink_to(outside_dir)
+    with pytest.raises(ValueError, match=r'Refusing to load.*symlink'):
+        tester._index_state_dir(link_dir)
+    with pytest.raises(ValueError, match=r'Refusing to load.*symlink'):
+        tester._resolve_basin_state_path(link_dir, 'basin_01')

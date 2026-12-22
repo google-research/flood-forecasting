@@ -13,7 +13,7 @@
 # limitations under the License.
 """Unit tests for openhydronet.utils.file_paths."""
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -69,3 +69,56 @@ def test_get_cache_root_rejects_unsafe_xdg_values(
     assert (
         file_paths.get_cache_root() == Path.home() / '.cache' / 'openhydronet'
     )
+
+
+@pytest.mark.unit
+def test_gcs_zarr_and_safe_path_segment_helpers(tmp_path: Path) -> None:
+    """Validate GCS URI normalization, Zarr detection, and segment checks."""
+    assert file_paths.is_gcs_uri('gs://bucket/path')
+    assert file_paths.is_gcs_uri(Path('gs://bucket/path'))
+    assert file_paths.is_gcs_uri(PureWindowsPath('gs://bucket/path'))
+    assert file_paths.is_gcs_uri('gs:\\bucket\\path')
+    assert not file_paths.is_gcs_uri('/local/path')
+
+    assert (
+        file_paths.normalize_gcs_uri('gs://bucket/gs:/sub/')
+        == 'gs://bucket/gs:/sub'
+    )
+    assert (
+        file_paths.normalize_gcs_uri(Path('gs://bucket/path'))
+        == 'gs://bucket/path'
+    )
+    with pytest.raises(ValueError, match='Not a GCS URI'):
+        file_paths.normalize_gcs_uri('/local/path')
+    with pytest.raises(ValueError, match='missing bucket'):
+        file_paths.normalize_gcs_uri('gs://')
+
+    zarr_dir = tmp_path / 'store'
+    zarr_dir.mkdir()
+    assert not file_paths.is_zarr_dir(zarr_dir)
+    (zarr_dir / '.zgroup').write_text('{}', encoding='utf-8')
+    assert file_paths.is_zarr_dir(zarr_dir)
+
+    assert file_paths.validate_safe_path_segment('ERA5_LAND') == 'ERA5_LAND'
+    assert file_paths.validate_safe_path_segment('basin.01-a') == 'basin.01-a'
+    for bad in (
+        '',
+        '.',
+        '..',
+        '../x',
+        'a/b',
+        r'a\b',
+        'C:foo',
+        'a\x00b',
+        'ERA5?alt=media',
+        'ERA5#frag',
+        '%2e%2e',
+        'ERA5.',
+        '.hidden',
+        'ERA5 ',
+        'CON',
+        'NUL.txt',
+        'a\nb',
+    ):
+        with pytest.raises(ValueError, match='Invalid name'):
+            file_paths.validate_safe_path_segment(bad)

@@ -288,3 +288,128 @@ def test_calculate_metrics_dispatcher(sample_timeseries):
     # Test unknown metric error
     with pytest.raises(RuntimeError, match='Unknown metric invalid_metric'):
         metrics.calculate_metrics(obs, sim, metrics=['invalid_metric'])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ('overrides', 'expected'),
+    [
+        # Peak at idx 1 (boundary) excluded -> 1/1 = 1.0 (not 1/2 = 0.5)
+        ({1: 10.0, 80: 10.0}, 1.0),
+        # Peak at idx 40 excluded by NaN gap at 41 -> 1/1 = 1.0
+        ({40: 10.0, 41: np.nan, 80: 10.0}, 1.0),
+        # All peaks near boundaries -> NaN
+        ({1: 10.0, 98: 12.0}, np.nan),
+    ],
+)
+def test_missed_peaks_excludes_boundary_and_gap_peaks_from_denominator(
+    overrides: dict[int, float], expected: float
+) -> None:
+    dates = pd.date_range('2020-01-01', periods=100, freq='D')
+    obs_vals = np.zeros(100)
+    for idx, val in overrides.items():
+        obs_vals[idx] = val
+    obs = xr.DataArray(obs_vals, coords={'date': dates}, dims=['date'])
+    sim = xr.DataArray(np.zeros(100), coords={'date': dates}, dims=['date'])
+    res = metrics.missed_peaks(obs, sim, window=3, resolution='1D', percentile=80)
+    if np.isnan(expected):
+        assert np.isnan(res)
+    else:
+        assert res == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    'level_order', [('time_step', 'datetime'), ('datetime', 'time_step')]
+)
+def test_multiindex_peak_metrics_respect_level_order(
+    level_order: tuple[str, str],
+) -> None:
+    """MultiIndex peak metrics unstack by group cleanly for any level order."""
+    dates = pd.date_range('2020-01-01', periods=200, freq='D')
+    obs_step0 = np.zeros(200)
+    obs_step0[50], obs_step0[150] = 20.0, 25.0
+    sim_step0 = np.zeros(200)
+    sim_step0[52], sim_step0[152] = 19.0, 24.0
+
+    obs_step1 = np.zeros(200)
+    obs_step1[10], obs_step1[150] = 20.0, 25.0
+    sim_step1 = np.zeros(200)
+    sim_step1[10], sim_step1[150] = 10.0, 25.0
+
+    obs_2d = xr.DataArray(
+        np.stack([obs_step0, obs_step1], axis=0),
+        coords={'time_step': [1, 2], 'datetime': dates},
+        dims=['time_step', 'datetime'],
+    )
+    sim_2d = xr.DataArray(
+        np.stack([sim_step0, sim_step1], axis=0),
+        coords={'time_step': [1, 2], 'datetime': dates},
+        dims=['time_step', 'datetime'],
+    )
+    obs_stacked = obs_2d.stack(sample=level_order)
+    sim_stacked = sim_2d.stack(sample=level_order)
+
+    for fn, kwargs in [
+        (
+            metrics.missed_peaks,
+            {'window': 5, 'resolution': '1D', 'percentile': 90},
+        ),
+        (metrics.mean_peak_timing, {'window': 5, 'resolution': '1D'}),
+        (metrics.mean_absolute_percentage_peak_error, {}),
+    ]:
+        expected = np.nanmean(
+            [
+                fn(
+                    obs_2d.isel(time_step=i, drop=True),
+                    sim_2d.isel(time_step=i, drop=True),
+                    **kwargs,
+                )
+                for i in range(2)
+            ]
+        )
+        assert fn(obs_stacked, sim_stacked, **kwargs) == pytest.approx(expected)
+
+    assert metrics.calculate_metrics(
+        obs_stacked, sim_stacked, metrics=['Peak-MAPE']
+    )['Peak-MAPE'] == pytest.approx(
+        metrics.mean_absolute_percentage_peak_error(obs_stacked, sim_stacked)
+    )
+
+
+@pytest.mark.unit
+def test_peak_metrics_empty_slice_zero_peak_and_invalid_resolution() -> None:
+    """Handle all-NaN MultiIndex slice cleanly and reject non-positive resolutions."""
+    dates = pd.date_range('2020-01-01', periods=20, freq='D')
+    obs = xr.DataArray(
+        np.full((2, 20), np.nan),
+        coords={'time_step': [1, 2], 'datetime': dates},
+        dims=['time_step', 'datetime'],
+    )
+    assert np.isnan(
+        metrics.mean_peak_timing(
+            obs.stack(sample=('time_step', 'datetime')),
+            obs.stack(sample=('time_step', 'datetime')),
+        )
+    )
+
+    valid_obs = xr.DataArray(
+        np.arange(20.0), coords={'date': dates}, dims=['date']
+    )
+    for bad_res in ('-1D', '0D'):
+        with pytest.raises(ValueError, match='positive duration'):
+            metrics.mean_peak_timing(valid_obs, valid_obs, resolution=bad_res)
+        with pytest.raises(ValueError, match='positive duration'):
+            metrics.missed_peaks(valid_obs, valid_obs, resolution=bad_res)
+
+    # Zero-valued observed peak returns NaN instead of inf.
+    neg_obs = np.full(200, -5.0)
+    neg_obs[100] = 0.0
+    neg_da = xr.DataArray(
+        neg_obs,
+        coords={'date': pd.date_range('2020-01-01', periods=200, freq='D')},
+        dims=['date'],
+    )
+    assert np.isnan(
+        metrics.mean_absolute_percentage_peak_error(neg_da, neg_da + 1.0)
+    )

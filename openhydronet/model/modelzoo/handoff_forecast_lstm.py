@@ -14,6 +14,7 @@
 
 from collections.abc import Iterable
 from pathlib import Path
+from typing import ClassVar
 
 import torch
 import torch.nn as nn
@@ -78,13 +79,14 @@ class HandoffForecastLSTM(BaseModel):
        https://www.nature.com/articles/s41586-024-07145-1
     """
     # Specify submodules of the model that can later be used for finetuning. Names must match class attributes.
-    module_parts = [
+    module_parts: ClassVar[list[str]] = [
         'hindcast_embedding_net',
         'forecast_embedding_net',
         'statics_embedding_net',
         'hindcast_lstm',
         'forecast_lstm',
         'handoff_net',
+        'handoff_linear',
         'hindcast_head',
         'forecast_head',
     ]

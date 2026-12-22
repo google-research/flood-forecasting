@@ -159,3 +159,167 @@ def test_load_caravan_timeseries_missing_file_error(mock_caravan_dir):
             target_features=['streamflow'],
             csv=False,
         )
+
+
+@pytest.mark.unit
+def test_resolve_zarr_store_and_missing_paths(mock_caravan_dir, tmp_path):
+    # GCS URI normalization
+    assert (
+        caravan._resolve_zarr_store('gs:/bucket/path', 'attributes.zarr')
+        == 'gs://bucket/path/attributes.zarr'
+    )
+    assert (
+        caravan._resolve_zarr_store(
+            'gs://bucket/path/custom.zarr/', 'attributes.zarr'
+        )
+        == 'gs://bucket/path/custom.zarr'
+    )
+
+    # Missing explicit .zarr path must raise FileNotFoundError immediately
+    # and never fall back to CSV/NetCDF even if sibling CSV/NetCDF files exist
+    with pytest.raises(FileNotFoundError, match='Zarr store not found'):
+        caravan.load_caravan_attributes(
+            data_dir=mock_caravan_dir / 'missing_attributes.zarr'
+        )
+    with pytest.raises(FileNotFoundError, match='Zarr store not found'):
+        caravan.load_caravan_timeseries(
+            data_dir=mock_caravan_dir / 'missing_streamflow.zarr',
+            basins=['camelsus_01022500'],
+            target_features=['streamflow'],
+        )
+
+    # Missing data_dir must raise FileNotFoundError immediately
+    with pytest.raises(FileNotFoundError, match='Data path not found'):
+        caravan.load_caravan_attributes(data_dir=tmp_path / 'does_not_exist')
+    with pytest.raises(FileNotFoundError, match='Data path not found'):
+        caravan.load_caravan_timeseries(
+            data_dir=tmp_path / 'does_not_exist',
+            basins=['camelsus_01022500'],
+            target_features=['streamflow'],
+        )
+
+
+@pytest.mark.unit
+def test_caravan_strict_feature_validation(mock_caravan_dir, tmp_path):
+    # Legacy CSV attributes: missing requested feature raises ValueError
+    with pytest.raises(
+        ValueError, match=r'Requested static attributes.*not found'
+    ):
+        caravan.load_caravan_attributes(
+            data_dir=mock_caravan_dir,
+            features=['area', 'nonexistent_attr'],
+        )
+
+    # Legacy NetCDF/CSV timeseries: missing target feature raises ValueError
+    for csv in (False, True):
+        with pytest.raises(
+            ValueError, match=r'Requested target features.*not found'
+        ):
+            caravan.load_caravan_timeseries(
+                data_dir=mock_caravan_dir,
+                basins=['camelsus_01022500'],
+                target_features=['streamflow', 'nonexistent_target'],
+                csv=csv,
+            )
+
+    # Zarr attributes and streamflow stores: valid load + missing feature ValueError
+    zarr_root = tmp_path / 'zarr_caravan'
+    attr_ds = xr.Dataset(
+        {'area': (('basin',), np.array([100.5], dtype=np.float32))},
+        coords={'basin': ['camelsus_01022500']},
+    )
+    attr_ds.to_zarr(zarr_root / 'attributes.zarr', mode='w')
+
+    ts_ds = xr.Dataset(
+        {
+            'streamflow': (
+                ('basin', 'date'),
+                np.ones((1, 5), dtype=np.float32),
+            )
+        },
+        coords={
+            'basin': ['camelsus_01022500'],
+            'date': pd.date_range('2020-01-01', periods=5, freq='D'),
+        },
+    )
+    ts_ds.to_zarr(zarr_root / 'streamflow.zarr', mode='w')
+
+    loaded_attr = caravan.load_caravan_attributes(
+        data_dir=zarr_root, features=['area']
+    )
+    assert 'area' in loaded_attr
+    with pytest.raises(
+        ValueError, match=r'Requested static attributes.*not found'
+    ):
+        caravan.load_caravan_attributes(
+            data_dir=zarr_root, features=['missing_attr']
+        )
+
+    loaded_ts = caravan.load_caravan_timeseries(
+        data_dir=zarr_root,
+        basins=['camelsus_01022500'],
+        target_features=['streamflow'],
+    )
+    assert 'streamflow' in loaded_ts
+    with pytest.raises(
+        ValueError, match=r'Requested target features.*not found'
+    ):
+        caravan.load_caravan_timeseries(
+            data_dir=zarr_root,
+            basins=['camelsus_01022500'],
+            target_features=['missing_target'],
+        )
+
+
+@pytest.mark.unit
+def test_multi_store_attributes_closes_handles_and_promotes_coords(
+    tmp_path,
+) -> None:
+    """Multi-store loader closes handles, promotes 1D coords, and drops extra coords."""
+    store1 = tmp_path / 's1_zarr'
+    store2 = tmp_path / 's2_nc'
+    store2.mkdir()
+    xr.Dataset(
+        {'area': (('basin',), np.array([10.0, 20.0], dtype=np.float32))},
+        coords={
+            'basin': ['b1', 'b2'],
+            'elev_coord': (('basin',), np.array([100, 200], dtype=np.int32)),
+            'lat': (('basin',), np.array([40.0, 41.0], dtype=np.float32)),
+        },
+    ).to_zarr(store1 / 'attributes.zarr', mode='w')
+    xr.Dataset(
+        {'p_mean': (('basin',), np.array([1.5, 2.5], dtype=np.float32))},
+        coords={
+            'basin': ['b1', 'b2'],
+            'slope_coord': (('basin',), np.array([0.1, 0.2], dtype=np.float32)),
+            # Conflicting unrequested coord must not trigger MergeError.
+            'lat': (('basin',), np.array([40.0001, 41.0001], dtype=np.float32)),
+        },
+    ).to_netcdf(store2 / 'attrs.nc')
+
+    merged = caravan.load_caravan_attributes(
+        data_dir=[store1, store2],
+        basins=['b1', 'b2'],
+        features=['area', 'elev_coord', 'p_mean', 'slope_coord'],
+    )
+    try:
+        assert set(merged.data_vars) == {
+            'area',
+            'elev_coord',
+            'p_mean',
+            'slope_coord',
+        }
+        assert 'lat' not in merged.coords
+        assert merged['elev_coord'].dtype == np.float32
+    finally:
+        merged.close()
+
+    with pytest.raises(
+        ValueError, match=r'Requested static attributes.*missing_attr'
+    ) as exc_info:
+        caravan.load_caravan_attributes(
+            data_dir=[store1, store2],
+            basins=['b1', 'b2'],
+            features=['area', 'missing_attr'],
+        )
+    assert 'PosixPath' not in str(exc_info.value)

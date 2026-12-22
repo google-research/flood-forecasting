@@ -97,9 +97,15 @@ def validate_model_nan_handling(
         not getattr(target, 'supports_missing_inputs', False)
         or method not in supported
     ):
+        allowed = (
+            sorted(supported)
+            if getattr(target, 'supports_missing_inputs', False) and supported
+            else ['none']
+        )
         raise ValueError(
             f"Model '{model_name}' does not support "
-            f'nan_handling_method={nan_handling_method!r}.'
+            f'nan_handling_method={nan_handling_method!r}. '
+            f'Supported methods for this model: {allowed} (or None).'
         )
 
 

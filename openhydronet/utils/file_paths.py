@@ -11,10 +11,36 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared cache path helpers for OpenHydroNet."""
+"""Shared filenames and cache path helpers for OpenHydroNet."""
 
 import os
-from pathlib import Path
+import re
+from pathlib import Path, PurePath
+
+ATTRIBUTES_ZARR_NAME = 'attributes.zarr'
+SCALER_ZARR_NAME = 'scaler.zarr'
+STREAMFLOW_ZARR_NAME = 'streamflow.zarr'
+TIMESERIES_ZARR_NAME = 'timeseries.zarr'
+
+_SAFE_SEGMENT_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        'con',
+        'prn',
+        'aux',
+        'nul',
+        *(f'com{i}' for i in range(1, 10)),
+        *(f'lpt{i}' for i in range(1, 10)),
+    }
+)
+
+
+def _to_posix(path: PurePath | str) -> str:
+    return (
+        path.as_posix()
+        if isinstance(path, PurePath)
+        else str(path).replace('\\', '/')
+    )
 
 
 def get_cache_root() -> Path:
@@ -43,4 +69,64 @@ def get_cache_root() -> Path:
     return Path.home() / '.cache' / 'openhydronet'
 
 
-__all__ = ['get_cache_root']
+def is_gcs_uri(path: PurePath | str) -> bool:
+    """Return True if ``path`` refers to a ``gs://`` URI.
+
+    Also matches ``gs:/...`` produced when ``pathlib.Path`` collapses ``//``.
+    """
+    return _to_posix(path).startswith('gs:/')
+
+
+def normalize_gcs_uri(path: PurePath | str) -> str:
+    """Normalize a ``gs://`` or Path-collapsed ``gs:/`` URI."""
+    normalized = _to_posix(path)
+    if not normalized.startswith('gs:/'):
+        msg = f'Not a GCS URI: {path!r}'
+        raise ValueError(msg)
+    rest = normalized.removeprefix('gs:/').strip('/')
+    if not rest:
+        msg = f'Invalid GCS URI (missing bucket): {path!r}'
+        raise ValueError(msg)
+    return f'gs://{rest}'
+
+
+def is_zarr_dir(path: Path) -> bool:
+    """Return True if ``path`` is an existing local Zarr store directory."""
+    return path.is_dir() and any(
+        (path / marker).exists()
+        for marker in ('.zgroup', 'zarr.json', '.zmetadata')
+    )
+
+
+def validate_safe_path_segment(name: str, *, label: str = 'name') -> str:
+    """Validate that ``name`` is a single safe path/URI component."""
+    stem = name.split('.', 1)[0].lower() if isinstance(name, str) else ''
+    if (
+        not isinstance(name, str)
+        or not _SAFE_SEGMENT_RE.fullmatch(name)
+        or name.startswith('.')
+        or name.endswith('.')
+        or '..' in name
+        or stem in _WINDOWS_RESERVED_NAMES
+        or Path(name).name != name
+    ):
+        msg = (
+            f'Invalid {label} {name!r}: must be a single path component '
+            'containing only ASCII letters, digits, ".", "_", or "-" '
+            '(no leading/trailing dots, traversal, or reserved device names).'
+        )
+        raise ValueError(msg)
+    return name
+
+
+__all__ = [
+    'ATTRIBUTES_ZARR_NAME',
+    'SCALER_ZARR_NAME',
+    'STREAMFLOW_ZARR_NAME',
+    'TIMESERIES_ZARR_NAME',
+    'get_cache_root',
+    'is_gcs_uri',
+    'is_zarr_dir',
+    'normalize_gcs_uri',
+    'validate_safe_path_segment',
+]

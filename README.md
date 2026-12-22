@@ -13,6 +13,8 @@ This repository is a fork of [NeuralHydrology](https://github.com/neuralhydrolog
 Detailed instructions on how to configure, train, and evaluate OpenHydroNet models can be found on our documentation page:
 👉 **[openhydronet.readthedocs.io](https://openhydronet.readthedocs.io/)**
 
+For pretrained global model checkpoints and fine-tuning with local inputs, see [`pretrained-models/Pretrained-Models-README.md`](pretrained-models/Pretrained-Models-README.md).
+
 Watch our high-level video introduction to the interactive tutorial on YouTube:
 [OpenHydroNet Tutorial Video](https://www.youtube.com/watch?v=431Kr3mxidU)
 
@@ -24,7 +26,7 @@ This repository contains implementations of the core models used in Google's pro
 
 The [Mean Embedding Forecast LSTM](https://github.com/google-research/flood-forecasting/blob/main/openhydronet/model/modelzoo/mean_embedding_forecast_lstm.py) is a forecasting model that uses separate embedding networks for hindcast and forecast inputs. It aggregates these inputs using masked means before passing them into respective LSTMs for the hindcast and forecast periods.
 
-* **Status:** **Current production model** (as of December 2025\) for [Google FloodHub](https://sites.research.google/floods/).  
+* **Status:** **2025 FloodHub generation** (former operational model for [Google FloodHub](https://sites.research.google/floods/), superseded by a newer release).  
 * **Reference:** Gauch, Martin, et al. "[How to deal with missing input data](https://hess.copernicus.org/articles/29/6221/2025/)." *Hydrology and Earth System Sciences* (2025).
 
 ### **Handoff-Forecast-LSTM**
@@ -185,7 +187,7 @@ The `~/flood-forecasting/example-configs` directory contains reference YAML file
 * **`floodhub-settings-config.yml`**  
   * **Model Architecture:** `mean_embedding_forecast_lstm`  
   * **Dataset:** MultiMet (Global Caravan dataset)  
-  * **Description:** This configuration is designed to replicate the training settings of the current (2025) operational FloodHub model as closely as possible within this open-source framework.  
+  * **Description:** This configuration is designed to replicate the training settings of the 2025 generation of Google FloodHub (a former operational model) as closely as possible within this open-source framework.  
 * **`handoff-forecast-lstm-config.yml`**  
   * **Model Architecture:** `handoff_forecast_lstm`  
   * **Dataset:** MultiMet (Global Caravan dataset)  

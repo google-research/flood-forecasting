@@ -15,7 +15,7 @@
 # ==============================================================================
 # OpenHydroNet Configuration File
 # ==============================================================================
-# This YAML file defines all parameters for a training run for the State Handoff
+# This YAML file is a template for hot-start inference with the State Handoff
 # Forecast LSTM, which was the operational river forecast model
 # powering the Google FloodHub through 2024. This file represents something that is
 # relatively close to replicating the training settings for the operational model.
@@ -65,10 +65,12 @@ train_basin_file: ~/flood-forecasting/example-configs/multimet-basins-list-witho
 validation_basin_file: ~/flood-forecasting/example-configs/multimet-basins-list-without-chirps.txt
 test_basin_file: ~/flood-forecasting/example-configs/multimet-basins-list-without-chirps.txt
 
-# Directory containing the target data (streamflow observations).
-targets_data_dir: Caravan-nc
-# Directory containing static catchment attributes (e.g., area, elevation).
-statics_data_dir: Caravan-nc
+# Directory containing the target data (streamflow.zarr, created by
+# `openhydronet-run convert-caravan`).
+targets_data_dir: ~/data/Caravan-zarr
+# Directory containing static catchment attributes (attributes.zarr, created by
+# `openhydronet-run convert-caravan`).
+statics_data_dir: ~/data/Caravan-zarr
 # Directory containing dynamic meteorological forcing data (rain, temp, etc.).
 # 'gs://' indicates data is streamed directly from Google Cloud Storage.
 dynamics_data_dir: gs://caravan-multimet/v1.1
@@ -89,9 +91,9 @@ validation_end_date: 31/12/2023
 
 # Test Period: A completely separate period used ONLY after training is finished.
 # It provides the final, unbiased evaluation of how well the model performs on
-# unseen future data.
-test_start_date: 
-test_end_date: 
+# unseen future data. UPDATE these placeholder dates for your target window.
+test_start_date: 01/01/2024
+test_end_date: 31/12/2024
 
 # -- Input Features (Dynamic) --
 # 'hindcast_inputs': Historical weather data the model sees to learn current state.
@@ -118,8 +120,6 @@ forecast_inputs:
 union_mapping:
   cpc_precipitation: era5land_total_precipitation
   imerg_precipitation: era5land_total_precipitation
-  graphcast_temperature_2m: era5land_temperature_2m
-  graphcast_total_precipitation: era5land_total_precipitation
   hres_surface_net_solar_radiation: era5land_surface_net_solar_radiation
   hres_surface_net_thermal_radiation: era5land_surface_net_thermal_radiation
   hres_surface_pressure: era5land_surface_pressure
@@ -318,10 +318,10 @@ max_updates_per_epoch: 2000
 
 # -- Learning Rate Scheduler --
 # Adjusts the learning rate during training to improve convergence.
-learning_rate_strategy: ReduceLROnPlateau # Lowers LR when validation loss stops improving.
+learning_rate_strategy: ReduceLROnPlateau # Lowers LR when training loss stops improving.
 initial_learning_rate: 0.001              # Starting step size for weight updates.
-learning_rate_drop_factor: 0.5            # Multiply LR by this when dropping (unused).
-learning_rate_epochs_drop: 10             # Epochs between learning rate drops.
+learning_rate_drop_factor: 0.5            # Multiply LR by this factor when dropping.
+learning_rate_epochs_drop: 10             # Patience epochs before reducing LR.
 
 # -- Regularization & Stability --
 # Prevents exploding gradients which can destabilize training.
@@ -358,9 +358,9 @@ tester_sample_reduction: median
 clip_targets_to_zero:
 - streamflow
 
-# Defines which time steps are used to calculate loss. 8 means only the last 8 days
-# of the sequence contributes to the error (focuses model on the forecast period).
-predict_last_n: 8
+# Defines how many trailing steps are predicted/scored. With seq_length: 0 and
+# lead_time: 7, hot-start inference outputs the 7 forecast lead days.
+predict_last_n: 7
 
 # If True, samples with all-zero inputs are treated as invalid data gaps.
 allzero_samples_are_invalid: False
