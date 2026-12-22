@@ -11,377 +11,577 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 """Shared Google Cloud Storage utilities for MultiMet data workflows."""
 
 from __future__ import annotations
 
+import configparser
 import contextlib
+import functools
 import logging
 import os
-from pathlib import Path
 import re
+import secrets
 import shutil
-import stat
-import subprocess
-import sys
 import tempfile
-import time
+from pathlib import Path, PurePath
+from typing import TYPE_CHECKING, Any
+
+from openhydronet.utils.file_paths import (
+    atomic_write_path,
+    is_dangerous_root,
+)
+
+if TYPE_CHECKING:
+    import gcsfs
 
 logger = logging.getLogger(__name__)
-_GCS_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$")
-_WILDCARD_CHARS = frozenset("*?[]")
+_GCS_BUCKET_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$')
+_WILDCARD_CHARS = frozenset('*?[]')
+_GCP_PROJECT_ENV_KEYS = (
+    'GOOGLE_CLOUD_PROJECT',
+    'GOOGLE_CLOUD_QUOTA_PROJECT',
+    'CLOUDSDK_CORE_PROJECT',
+    'GCP_PROJECT',
+    'GCLOUD_PROJECT',
+)
 
 
-def is_gcs_path(path: str | Path | None) -> bool:
-  """Returns whether path is a Google Cloud Storage URI."""
-  return path is not None and str(path).startswith(
-      ("gs://", "gcs://", "gs:/", "gcs:/")
-  )
+def _make_gcs_filesystem(
+    *, timeout: int | None = None, project: str | None = None
+) -> gcsfs.GCSFileSystem:
+    """Instantiate a gcsfs.GCSFileSystem with optional timeout and project."""
+    import gcsfs  # noqa: PLC0415 - lazy optional cloud dependency
+
+    kwargs: dict[str, Any] = {}
+    if timeout is not None:
+        kwargs['requests_timeout'] = timeout
+        kwargs['timeout'] = timeout
+    if project:
+        kwargs['project'] = project
+    return gcsfs.GCSFileSystem(**kwargs)
 
 
-def normalize_gcs_path(path: str | Path) -> str:
-  """Normalizes a GCS URI, restoring double slashes if Path() stripped one."""
-  if path is None:
-    raise ValueError("Cannot normalize a None path.")
-  raw = str(path).strip()
-  if not raw:
-    raise ValueError("Cannot normalize an empty path.")
-  if raw.startswith("gs:/") and not raw.startswith("gs://"):
-    return "gs://" + raw[4:]
-  if raw.startswith("gcs:/") and not raw.startswith("gcs://"):
-    return "gcs://" + raw[5:]
-  return raw
+def _coerce_gcs_candidate(path: str | PurePath) -> str:
+    """Convert a path or URI candidate to a stripped string."""
+    raw = path.as_posix() if isinstance(path, PurePath) else str(path)
+    raw = raw.strip()
+    if raw.startswith(('gs:\\', 'gcs:\\')):
+        return raw.replace('\\', '/')
+    return raw
 
 
-def _require_gcs_uri(
-    uri: str | Path, *, allow_wildcards: bool = False
+def is_gcs_path(path: str | PurePath | None) -> bool:
+    """Return whether ``path`` is a Google Cloud Storage URI."""
+    if path is None:
+        return False
+    return _coerce_gcs_candidate(path).startswith(
+        ('gs://', 'gcs://', 'gs:/', 'gcs:/')
+    )
+
+
+def normalize_gcs_path(path: str | PurePath) -> str:
+    """Normalize a GCS URI, restoring double slashes collapsed by ``Path``."""
+    if path is None:
+        raise ValueError('Cannot normalize a None path.')
+    raw = _coerce_gcs_candidate(path)
+    if not raw:
+        raise ValueError('Cannot normalize an empty path.')
+    if raw.startswith('gs:/') and not raw.startswith('gs://'):
+        return 'gs://' + raw[4:]
+    if raw.startswith('gcs:/') and not raw.startswith('gcs://'):
+        return 'gcs://' + raw[5:]
+    return raw
+
+
+def validate_gcs_uri(
+    uri: str | PurePath, *, allow_wildcards: bool = False
 ) -> str:
-  """Validates a GCS URI and normalizes gcs:// to gs:// for gcloud."""
-  normalized = normalize_gcs_path(uri)
-  if normalized.startswith("gcs://"):
-    normalized = "gs://" + normalized[6:]
-  if not normalized.startswith("gs://"):
-    raise ValueError(f"Expected a gs:// or gcs:// URI, got {str(uri)!r}.")
-  bucket, _, obj_path = normalized[5:].partition("/")
-  if not _GCS_BUCKET_RE.fullmatch(bucket):
-    raise ValueError(f"Invalid GCS bucket name in URI: {normalized!r}.")
-  if any(seg == ".." for seg in obj_path.split("/")):
-    raise ValueError(f'Path traversal ("..") not allowed in URI: {normalized!r}.')
-  if not allow_wildcards and any(ch in _WILDCARD_CHARS for ch in obj_path):
-    raise ValueError(f"Wildcards are not allowed in GCS URI: {normalized!r}.")
-  return normalized
+    """Validate a GCS URI and normalize ``gcs://`` to ``gs://``."""
+    normalized = normalize_gcs_path(uri)
+    if normalized.startswith('gcs://'):
+        normalized = 'gs://' + normalized[6:]
+    if not normalized.startswith('gs://'):
+        raise ValueError(f'Expected a gs:// or gcs:// URI, got {str(uri)!r}.')
+    bucket, _, obj_path = normalized[5:].partition('/')
+    if not _GCS_BUCKET_RE.fullmatch(bucket):
+        raise ValueError(f'Invalid GCS bucket name in URI: {normalized!r}.')
+    if any(seg == '..' for seg in obj_path.split('/')):
+        raise ValueError(
+            f'Path traversal ("..") not allowed in URI: {normalized!r}.'
+        )
+    if not allow_wildcards and any(ch in _WILDCARD_CHARS for ch in obj_path):
+        raise ValueError(
+            f'Wildcards are not allowed in GCS URI: {normalized!r}.'
+        )
+    return normalized
 
 
 def strip_gcs_prefix(gcs_uri: str) -> str:
-  """Strips the gs:// or gcs:// prefix from a GCS URI for gcsfs calls."""
-  normalized = normalize_gcs_path(gcs_uri)
-  if normalized.startswith("gs://"):
-    return normalized[5:]
-  if normalized.startswith("gcs://"):
-    return normalized[6:]
-  return normalized
+    """Strip the ``gs://`` or ``gcs://`` prefix from a GCS URI."""
+    normalized = normalize_gcs_path(gcs_uri)
+    if normalized.startswith('gs://'):
+        return normalized[5:]
+    if normalized.startswith('gcs://'):
+        return normalized[6:]
+    return normalized
 
 
-def _run_gcloud(
-    subcommand: list[str], *operands: str, timeout: int
-) -> subprocess.CompletedProcess[str] | None:
-  """Runs `gcloud <subcommand> -- <operands>` if gcloud is on PATH."""
-  gcloud_bin = shutil.which("gcloud")
-  if not gcloud_bin:
-    return None
-  return subprocess.run(
-      [gcloud_bin, *subcommand, "--", *operands],
-      capture_output=True,
-      text=True,
-      timeout=timeout,
-      check=False,
-  )
+def _open_gcs(
+    uri: str | PurePath,
+    *,
+    timeout: int | None = None,
+    allow_wildcards: bool = False,
+) -> tuple[gcsfs.GCSFileSystem, str, str]:
+    """Validate ``uri`` and return ``(fs, remote_path, normalized_uri)``."""
+    normalized = validate_gcs_uri(uri, allow_wildcards=allow_wildcards)
+    fs = _make_gcs_filesystem(timeout=timeout)
+    return fs, strip_gcs_prefix(normalized), normalized
 
 
-def _atomic_replace(src: Path, dst: Path) -> None:
-  """Replaces dst with src, tolerating Windows concurrent-replace races."""
-  try:
-    src.replace(dst)
-  except PermissionError:
-    if sys.platform != "win32":
-      raise
-    for _ in range(5):
-      with contextlib.suppress(OSError):
-        st = dst.stat()
-        if stat.S_ISREG(st.st_mode) and st.st_size > 0:
-          return
-      time.sleep(0.02)
-    raise
+def _is_unsafe_segment(part: str) -> bool:
+    """Return True if ``part`` is a traversal, empty, or Windows drive token."""
+    return (
+        part in ('', '.', '..')
+        or bool(os.path.splitdrive(part)[0])
+        or part[1:2] == ':'
+    )
 
 
-def gcs_path_exists(gcs_uri: str, timeout: int = 60) -> bool:
-  """Checks if a GCS URI exists (`timeout` in seconds applies to gcloud)."""
-  normalized = _require_gcs_uri(gcs_uri, allow_wildcards=True)
-  res = _run_gcloud(["storage", "ls"], normalized, timeout=timeout)
-  if res is not None:
-    return res.returncode == 0
+def _is_gcs_directory_placeholder(remote_obj: str, clean_src: str) -> bool:
+    """Return True if ``remote_obj`` is a safe GCS folder placeholder."""
+    obj = (
+        strip_gcs_prefix(remote_obj)
+        if is_gcs_path(remote_obj)
+        else str(remote_obj)
+    )
+    prefix = clean_src.rstrip('/')
+    if obj == prefix:
+        return True
+    if not obj.startswith(f'{prefix}/') or not obj.endswith('/'):
+        return False
+    rel = obj[len(prefix) + 1 :].rstrip('/')
+    if '\\' in rel or '\x00' in rel:
+        return False
+    if not rel:
+        return True
+    return not any(_is_unsafe_segment(part) for part in rel.split('/'))
 
-  import gcsfs
 
-  fs = gcsfs.GCSFileSystem()
-  return bool(fs.exists(strip_gcs_prefix(normalized).rstrip("/")))
+def _resolve_safe_member_path(
+    remote_obj: str,
+    clean_src: str,
+    resolved_root: Path,
+) -> Path:
+    """Resolve and validate a remote GCS member path under ``resolved_root``."""
+    obj = (
+        strip_gcs_prefix(remote_obj)
+        if is_gcs_path(remote_obj)
+        else str(remote_obj)
+    )
+    prefix = clean_src.rstrip('/')
+    if obj.startswith(f'{prefix}/'):
+        rel = obj[len(prefix) + 1 :]
+    elif obj == prefix:
+        rel = ''
+    else:
+        raise ValueError(
+            f'Remote GCS object {remote_obj!r} is outside prefix {prefix!r}.'
+        )
+    if not rel or rel.startswith('/') or '\\' in rel or '\x00' in rel:
+        raise ValueError(
+            f'Unsafe relative GCS path {rel!r} from {remote_obj!r}.'
+        )
+    parts = rel.split('/')
+    if any(_is_unsafe_segment(part) for part in parts):
+        raise ValueError(f'Unsafe path segment in GCS object {remote_obj!r}.')
+    local_dest = (resolved_root / Path(*parts)).resolve()
+    if (
+        not local_dest.is_relative_to(resolved_root)
+        or local_dest == resolved_root
+    ):
+        raise ValueError(
+            f'GCS object {remote_obj!r} resolves outside {resolved_root}.'
+        )
+    return local_dest
 
 
-def read_bytes_from_gcs(source_uri: str) -> bytes:
-  """Streams a remote GCS object directly into memory as bytes."""
-  if not source_uri:
-    raise ValueError("source_uri must be explicitly provided.")
-  import gcsfs
+def _download_directory_members(
+    fs: gcsfs.GCSFileSystem,
+    clean_src: str,
+    target_root: Path,
+) -> int:
+    """Download validated remote objects under ``clean_src`` into target dir."""
+    resolved_root = target_root.resolve()
+    count = 0
+    for remote_obj in fs.find(clean_src):
+        if _is_gcs_directory_placeholder(remote_obj, clean_src):
+            continue
+        local_dest = _resolve_safe_member_path(
+            remote_obj, clean_src, resolved_root
+        )
+        local_dest.parent.mkdir(parents=True, exist_ok=True)
+        fs.get_file(remote_obj, str(local_dest))
+        count += 1
+    return count
 
-  fs = gcsfs.GCSFileSystem()
-  normalized = _require_gcs_uri(source_uri)
-  remote_path = strip_gcs_prefix(normalized)
-  if not fs.exists(remote_path):
-    raise FileNotFoundError(f"Remote GCS object does not exist: {normalized}")
-  data = fs.cat_file(remote_path)
-  return data.encode("utf-8") if isinstance(data, str) else bytes(data)
+
+def _swap_staged_directory(stage_dir: Path, dest_path: Path) -> None:
+    """Replace ``dest_path`` with ``stage_dir`` using backup-rename recovery."""
+    backup_path: Path | None = None
+    if dest_path.exists() or dest_path.is_symlink():
+        candidate = (
+            dest_path.parent
+            / f'.{dest_path.name}.{os.getpid()}.{secrets.token_hex(6)}.bak'
+        )
+        try:
+            dest_path.rename(candidate)
+            backup_path = candidate
+        except FileNotFoundError:
+            backup_path = None
+    try:
+        stage_dir.rename(dest_path)
+    except OSError:
+        if (
+            backup_path is not None
+            and (backup_path.exists() or backup_path.is_symlink())
+            and not dest_path.exists()
+            and not dest_path.is_symlink()
+        ):
+            with contextlib.suppress(OSError):
+                backup_path.rename(dest_path)
+        raise
+    if backup_path is not None:
+        with contextlib.suppress(OSError):
+            if backup_path.is_symlink() or backup_path.is_file():
+                backup_path.unlink(missing_ok=True)
+            elif backup_path.is_dir():
+                shutil.rmtree(backup_path)
+
+
+def gcs_path_exists(gcs_uri: str, timeout: int | None = None) -> bool:
+    """Check whether a GCS URI or glob pattern matches any objects."""
+    fs, remote_path, _ = _open_gcs(
+        gcs_uri, timeout=timeout, allow_wildcards=True
+    )
+    clean_uri = remote_path.rstrip('/')
+    if any(ch in _WILDCARD_CHARS for ch in clean_uri):
+        return bool(fs.glob(clean_uri))
+    return bool(fs.exists(clean_uri))
+
+
+def read_bytes_from_gcs(source_uri: str, timeout: int | None = None) -> bytes:
+    """Read a remote GCS object directly into memory as bytes."""
+    fs, remote_path, normalized = _open_gcs(source_uri, timeout=timeout)
+    if not fs.exists(remote_path):
+        raise FileNotFoundError(
+            f'Remote GCS object does not exist: {normalized}'
+        )
+    data = fs.cat_file(remote_path)
+    if isinstance(data, str):
+        return data.encode('utf-8')
+    return bytes(data)
 
 
 def download_file_from_gcs(
-    source_uri: str, dest_path: str | Path, timeout: int = 120
+    source_uri: str,
+    dest_path: str | Path,
+    timeout: int = 120,
 ) -> Path:
-  """Atomically downloads a single GCS object to a local path."""
-  if not source_uri:
-    raise ValueError("source_uri must be explicitly provided.")
-  if not dest_path:
-    raise ValueError("dest_path must be explicitly provided.")
+    """Atomically download a single file from a GCS URI to a local path."""
+    if not dest_path:
+        raise ValueError('dest_path must be explicitly provided.')
 
-  normalized_src = _require_gcs_uri(source_uri)
-  target_file = Path(dest_path).expanduser()
-  target_file.parent.mkdir(parents=True, exist_ok=True)
-  tmp_file: Path | None = None
-
-  try:
-    with tempfile.NamedTemporaryFile(
-        dir=target_file.parent,
-        prefix=f".{target_file.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as handle:
-      tmp_file = Path(handle.name)
-
-    res = _run_gcloud(
-        ["storage", "cp"], normalized_src, str(tmp_file), timeout=timeout
-    )
-    if res is not None:
-      if res.returncode != 0:
-        detail = res.stderr.strip() or f"exit code {res.returncode}"
+    fs, remote_path, normalized_src = _open_gcs(source_uri, timeout=timeout)
+    if not fs.exists(remote_path):
         raise FileNotFoundError(
-            f"Failed to download {normalized_src} to {target_file}: {detail}"
+            f'Remote GCS file does not exist: {normalized_src}'
         )
-    else:
-      import gcsfs
-
-      fs = gcsfs.GCSFileSystem()
-      remote_path = strip_gcs_prefix(normalized_src)
-      if not fs.exists(remote_path):
-        raise FileNotFoundError(
-            f"Remote GCS file does not exist: {normalized_src}"
-        )
-      fs.get(remote_path, str(tmp_file))
-      if sys.platform != "win32":
-        with contextlib.suppress(OSError):
-          os.chmod(tmp_file, 0o644)
-
-    if tmp_file.exists() and tmp_file.stat().st_size > 0:
-      _atomic_replace(tmp_file, target_file)
-      return target_file
-    raise FileNotFoundError(
-        f"Failed to download {normalized_src} to {target_file}: "
-        "downloaded file is empty or missing."
-    )
-  finally:
-    if tmp_file is not None:
-      for candidate in (tmp_file, tmp_file.with_name(tmp_file.name + "_.gstmp")):
-        with contextlib.suppress(OSError):
-          candidate.unlink(missing_ok=True)
+    target_file = Path(dest_path).expanduser()
+    with atomic_write_path(target_file) as tmp_file:
+        fs.get(remote_path, str(tmp_file))
+        if not tmp_file.exists() or tmp_file.stat().st_size == 0:
+            raise FileNotFoundError(
+                f'Downloaded file from {normalized_src} is empty or missing.'
+            )
+    return target_file
 
 
 def download_directory_from_gcs(
-    source_uri: str, dest_dir: str | Path, timeout: int = 600
+    source_uri: str,
+    dest_dir: str | Path,
+    timeout: int = 600,
 ) -> Path:
-  """Atomically downloads a GCS directory into `dest_dir`."""
-  if not source_uri:
-    raise ValueError("source_uri must be explicitly provided.")
-  if not dest_dir:
-    raise ValueError("dest_dir must be explicitly provided.")
+    """Atomically download a validated directory from GCS into ``dest_dir``.
 
-  normalized_src = _require_gcs_uri(source_uri).rstrip("/")
-  dest_path = Path(dest_dir).expanduser()
-  dest_path.parent.mkdir(parents=True, exist_ok=True)
-  stage_dir = Path(
-      tempfile.mkdtemp(
-          prefix=f".{dest_path.name}.", suffix=".tmp", dir=dest_path.parent
-      )
-  )
-  try:
-    res = _run_gcloud(
-        ["storage", "rsync", "-r"],
-        f"{normalized_src}/",
-        str(stage_dir),
-        timeout=timeout,
-    )
-    if res is not None:
-      if res.returncode != 0 or not any(stage_dir.iterdir()):
-        detail = res.stderr.strip() or "downloaded directory is empty"
-        raise RuntimeError(
-            f"Failed to download {normalized_src} to {dest_path}: {detail}"
+    Existing contents of ``dest_dir`` are replaced once the remote directory
+    has been staged locally.
+    """
+    if not dest_dir:
+        raise ValueError('dest_dir must be explicitly provided.')
+
+    fs, remote_path, normalized = _open_gcs(source_uri, timeout=timeout)
+    normalized_src = normalized.rstrip('/')
+    clean_src = remote_path.rstrip('/')
+    dest_path = Path(dest_dir).expanduser()
+    if is_dangerous_root(dest_path):
+        raise ValueError(
+            f'Refusing to replace dangerous target directory: {dest_path}'
         )
-    else:
-      import gcsfs
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
 
-      fs = gcsfs.GCSFileSystem()
-      clean_src = strip_gcs_prefix(normalized_src).rstrip("/")
-      if not fs.exists(clean_src):
+    if not fs.exists(clean_src):
         raise FileNotFoundError(
-            f"GCS directory does not exist at {normalized_src}."
+            f'GCS directory does not exist at {normalized_src}.'
         )
-      fs.get(f"{clean_src}/", str(stage_dir), recursive=True)
 
-    if sys.platform != "win32":
-      with contextlib.suppress(OSError):
-        os.chmod(stage_dir, 0o755)
-    if dest_path.exists():
-      shutil.rmtree(dest_path)
-    stage_dir.replace(dest_path)
+    stage_dir = Path(
+        tempfile.mkdtemp(
+            prefix=f'.{dest_path.name}.', suffix='.tmp', dir=dest_path.parent
+        )
+    )
+    try:
+        _download_directory_members(fs, clean_src, stage_dir)
+        if not any(stage_dir.iterdir()):
+            raise FileNotFoundError(
+                f'GCS directory {normalized_src} contains no files.'
+            )
+        _swap_staged_directory(stage_dir, dest_path)
+    finally:
+        if stage_dir.exists():
+            with contextlib.suppress(OSError):
+                shutil.rmtree(stage_dir)
     return dest_path
-  finally:
-    if stage_dir.exists():
-      with contextlib.suppress(OSError):
-        shutil.rmtree(stage_dir)
 
 
 def download_hydroatlas_from_gcs(
-    target_dir: str | Path, source_uri: str
+    target_dir: str | Path,
+    source_uri: str,
 ) -> Path:
-  """Downloads BasinATLAS_v10.gdb from GCS to `target_dir` if missing."""
-  if not target_dir:
-    raise ValueError("target_dir must be explicitly provided.")
-  if not source_uri:
-    raise ValueError("source_uri must be explicitly provided.")
+    """Download BasinATLAS_v10.gdb from GCS into ``target_dir``."""
+    if not target_dir:
+        raise ValueError('target_dir must be explicitly provided.')
+    validate_gcs_uri(source_uri)
 
-  target_path = Path(target_dir).expanduser()
-  dest_path = (
-      target_path
-      if target_path.name.endswith(".gdb")
-      else target_path / "BasinATLAS_v10.gdb"
-  )
-  if dest_path.exists() and any(dest_path.iterdir()):
-    logger.debug("BasinATLAS GDB already exists at: %s", dest_path)
-    return dest_path
+    target_path = Path(target_dir).expanduser()
+    dest_path = (
+        target_path
+        if target_path.name.endswith('.gdb')
+        else target_path / 'BasinATLAS_v10.gdb'
+    )
 
-  logger.info(
-      "Downloading HydroATLAS GDB from %s to %s...", source_uri, dest_path
-  )
-  return download_directory_from_gcs(source_uri=source_uri, dest_dir=dest_path)
+    if dest_path.exists() and any(dest_path.iterdir()):
+        logger.debug('BasinATLAS GDB already exists at: %s', dest_path)
+        return dest_path
+
+    logger.info(
+        'Downloading HydroATLAS GDB from %s to %s...', source_uri, dest_path
+    )
+    return download_directory_from_gcs(
+        source_uri=source_uri, dest_dir=dest_path
+    )
 
 
 def sync_gcs_directory(
     gcs_uri: str, local_dest: str | Path, timeout: int = 600
 ) -> Path:
-  """Syncs a GCS directory to a local directory (`timeout` in seconds for gcloud)."""
-  if not gcs_uri:
-    raise ValueError("gcs_uri must be explicitly provided.")
-  if not local_dest:
-    raise ValueError("local_dest must be explicitly provided.")
+    """Sync validated objects from a GCS directory into a local directory."""
+    if not local_dest:
+        raise ValueError('local_dest must be explicitly provided.')
 
-  dest_path = Path(local_dest).expanduser()
-  dest_path.mkdir(parents=True, exist_ok=True)
-  normalized_uri = _require_gcs_uri(gcs_uri).rstrip("/") + "/"
-  logger.debug("Syncing %s to local directory %s...", normalized_uri, dest_path)
-
-  res = _run_gcloud(
-      ["storage", "rsync", "-r"], normalized_uri, str(dest_path), timeout=timeout
-  )
-  if res is not None:
-    if res.returncode == 0:
-      return dest_path
-    raise RuntimeError(
-        f"Failed to sync GCS URI {gcs_uri} to {dest_path}: {res.stderr.strip()}"
+    fs, remote_path, normalized = _open_gcs(gcs_uri, timeout=timeout)
+    clean_src = remote_path.rstrip('/')
+    dest_path = Path(local_dest).expanduser()
+    dest_path.mkdir(parents=True, exist_ok=True)
+    logger.debug(
+        'Syncing %s/ to local directory %s...',
+        normalized.rstrip('/'),
+        dest_path,
     )
+    if not fs.exists(clean_src):
+        raise FileNotFoundError(f'GCS directory does not exist: {gcs_uri}')
+    _download_directory_members(fs, clean_src, dest_path)
+    return dest_path
 
-  import gcsfs
 
-  fs = gcsfs.GCSFileSystem()
-  clean_src = strip_gcs_prefix(normalized_uri).rstrip("/")
-  if not fs.exists(clean_src):
-    raise FileNotFoundError(f"GCS directory does not exist: {gcs_uri}")
-  fs.get(f"{clean_src}/", str(dest_path), recursive=True)
-  return dest_path
+def _prepare_gcs_upload(
+    local_path: str | Path,
+    gcs_uri: str,
+    *,
+    require_file: bool = False,
+    timeout: int = 600,
+) -> tuple[Path, gcsfs.GCSFileSystem, str]:
+    """Validate local source path and GCS URI for upload."""
+    if not local_path:
+        raise ValueError('local_path must be explicitly provided.')
+    local_p = Path(local_path).expanduser()
+    if require_file:
+        if not local_p.is_file():
+            raise FileNotFoundError(
+                f'Local file {local_p} not found for GCS upload.'
+            )
+    elif not local_p.exists():
+        raise FileNotFoundError(
+            f'Local path {local_p} not found for GCS upload.'
+        )
+    fs, _, normalized = _open_gcs(gcs_uri, timeout=timeout)
+    return local_p, fs, normalized
 
 
 def upload_to_gcs(
     local_path: str | Path, gcs_dest_uri: str, timeout: int = 600
 ) -> None:
-  """Uploads a local file or directory to GCS (`timeout` in seconds for gcloud)."""
-  if not local_path:
-    raise ValueError("local_path must be explicitly provided.")
-  if not gcs_dest_uri:
-    raise ValueError("gcs_dest_uri must be explicitly provided.")
-
-  local_p = Path(local_path).expanduser()
-  if not local_p.exists():
-    raise FileNotFoundError(f"Local path {local_p} not found for GCS upload.")
-
-  gcs_dest_clean = _require_gcs_uri(gcs_dest_uri).rstrip("/") + "/"
-  if local_p.is_file():
-    upload_file_to_gcs(
-        local_p, f"{gcs_dest_clean}{local_p.name}", timeout=timeout
+    """Upload a local file or directory to a GCS destination directory URI."""
+    local_p, fs, normalized = _prepare_gcs_upload(
+        local_path, gcs_dest_uri, timeout=timeout
     )
-    return
-
-  logger.debug("Uploading %s to %s...", local_p, gcs_dest_clean)
-  res = _run_gcloud(
-      ["storage", "rsync", "-r"], str(local_p), gcs_dest_clean, timeout=timeout
-  )
-  if res is not None:
-    if res.returncode == 0:
-      return
-    raise RuntimeError(
-        f"Failed to upload {local_p} to {gcs_dest_clean}: {res.stderr.strip()}"
+    gcs_dest_clean = normalized.rstrip('/') + '/'
+    target_uri = (
+        f'{gcs_dest_clean}{local_p.name}'
+        if local_p.is_file()
+        else gcs_dest_clean
     )
-
-  import gcsfs
-
-  fs = gcsfs.GCSFileSystem()
-  fs.put(
-      f"{local_p.as_posix().rstrip('/')}/",
-      strip_gcs_prefix(gcs_dest_clean),
-      recursive=True,
-  )
+    logger.debug('Uploading %s to %s...', local_p, target_uri)
+    clean_target = strip_gcs_prefix(target_uri)
+    if local_p.is_file():
+        fs.put(str(local_p), clean_target)
+    else:
+        fs.put(
+            f'{local_p.as_posix().rstrip("/")}/', clean_target, recursive=True
+        )
+    logger.debug(
+        'Successfully uploaded %s to %s via gcsfs.', local_p.name, target_uri
+    )
 
 
 def upload_file_to_gcs(
     local_path: str | Path, gcs_uri: str, timeout: int = 120
 ) -> None:
-  """Uploads a single local file to a GCS object URI (`timeout` in seconds for gcloud)."""
-  if not local_path:
-    raise ValueError("local_path must be explicitly provided.")
-  if not gcs_uri:
-    raise ValueError("gcs_uri must be explicitly provided.")
+    """Upload a single local file to an explicit GCS object URI."""
+    local_p, fs, normalized = _prepare_gcs_upload(
+        local_path, gcs_uri, require_file=True, timeout=timeout
+    )
+    fs.put(str(local_p), strip_gcs_prefix(normalized))
 
-  local_p = Path(local_path).expanduser()
-  if not local_p.is_file():
-    raise FileNotFoundError(f"Local file {local_p} not found for GCS upload.")
 
-  normalized_uri = _require_gcs_uri(gcs_uri)
-  res = _run_gcloud(
-      ["storage", "cp"], str(local_p), normalized_uri, timeout=timeout
-  )
-  if res is not None:
-    if res.returncode == 0:
-      return
-    raise RuntimeError(
-        f"Failed to upload {local_p} to {normalized_uri}: {res.stderr.strip()}"
+def _resolve_gcloud_config_dir(
+    cloudsdk_config: str | None,
+    home: str | None,
+    appdata: str | None,
+) -> Path:
+    """Resolve the gcloud configuration directory from cached env inputs."""
+    if cloudsdk_config and cloudsdk_config.strip():
+        return Path(cloudsdk_config.strip())
+    home_path = Path(home) if home else Path.home()
+    if os.name == 'nt':
+        return (
+            Path(appdata) / 'gcloud'
+            if appdata
+            else home_path / 'AppData' / 'Roaming' / 'gcloud'
+        )
+    return home_path / '.config' / 'gcloud'
+
+
+@functools.lru_cache(maxsize=8)
+def _read_gcloud_default_project(
+    cloudsdk_config: str | None,
+    active_config_env: str | None,
+    home: str | None,
+    appdata: str | None,
+) -> str | None:
+    """Read the default GCP project from gcloud configuration files."""
+    cfg_dir = _resolve_gcloud_config_dir(cloudsdk_config, home, appdata)
+    if not cfg_dir.is_dir():
+        return None
+
+    active_name = (active_config_env or '').strip()
+    if not active_name:
+        active_file = cfg_dir / 'active_config'
+        try:
+            active_name = (
+                active_file.read_text(encoding='utf-8').strip()
+                if active_file.is_file()
+                else 'default'
+            ) or 'default'
+        except (OSError, UnicodeDecodeError):
+            active_name = 'default'
+
+    parser = configparser.ConfigParser()
+    for candidate in (
+        cfg_dir / 'configurations' / f'config_{active_name}',
+        cfg_dir / 'properties',
+    ):
+        if not candidate.is_file():
+            continue
+        try:
+            parser.read(candidate, encoding='utf-8')
+        except (configparser.Error, OSError, UnicodeDecodeError):
+            logger.debug('Ignoring unreadable gcloud config: %s', candidate)
+            continue
+        if parser.has_option('core', 'project'):
+            proj = parser.get('core', 'project').strip()
+            if proj and proj != '(unset)':
+                logger.debug(
+                    'Auto-detected GCP project from gcloud config: %s', proj
+                )
+                return proj
+    return None
+
+
+def _gcloud_default_project() -> str | None:
+    """Read the active gcloud configuration file for the default project."""
+    return _read_gcloud_default_project(
+        os.environ.get('CLOUDSDK_CONFIG'),
+        os.environ.get('CLOUDSDK_ACTIVE_CONFIG_NAME'),
+        os.environ.get('HOME') or os.environ.get('USERPROFILE'),
+        os.environ.get('APPDATA'),
     )
 
-  import gcsfs
 
-  fs = gcsfs.GCSFileSystem()
-  fs.put(str(local_p), strip_gcs_prefix(normalized_uri))
+def auto_detect_gcp_project(
+    explicit_project: str | None = None,
+) -> str | None:
+    """Resolve the active GCP project from argument, environment, or gcloud."""
+    if explicit_project and str(explicit_project).strip():
+        return str(explicit_project).strip()
+
+    for env_key in _GCP_PROJECT_ENV_KEYS:
+        val = os.environ.get(env_key)
+        if val and val.strip():
+            return val.strip()
+
+    return _gcloud_default_project()
+
+
+def configure_gcp_project(project: str | None = None) -> str | None:
+    """Detect and activate GCP project context across env and fsspec."""
+    detected = auto_detect_gcp_project(project)
+    if not detected:
+        return None
+
+    os.environ['GOOGLE_CLOUD_PROJECT'] = detected
+    os.environ['CLOUDSDK_CORE_PROJECT'] = detected
+
+    import fsspec.config  # noqa: PLC0415 - lazy fsspec config hook
+
+    fsspec.config.conf.setdefault('gs', {})['project'] = detected
+    fsspec.config.conf.setdefault('gcs', {})['project'] = detected
+    return detected
+
+
+__all__ = [
+    'auto_detect_gcp_project',
+    'configure_gcp_project',
+    'download_directory_from_gcs',
+    'download_file_from_gcs',
+    'download_hydroatlas_from_gcs',
+    'gcs_path_exists',
+    'is_gcs_path',
+    'normalize_gcs_path',
+    'read_bytes_from_gcs',
+    'strip_gcs_prefix',
+    'sync_gcs_directory',
+    'upload_file_to_gcs',
+    'upload_to_gcs',
+    'validate_gcs_uri',
+]
