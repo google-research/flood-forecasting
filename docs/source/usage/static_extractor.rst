@@ -9,7 +9,7 @@ If you are working with watersheds from the published `Caravan <https://www.natu
 It calculates these attributes using the same community datasets and methods used by Caravan:
 
 * `HydroATLAS <https://www.hydrosheds.org/hydroatlas>`_ (BasinATLAS v10, Level 12) for geography, elevation, slope, soil, land cover, lakes, and human footprint.
-* `ERA5-Land <https://cds.climate.copernicus.eu/>`_ (1981–2020) for long-term climate averages (precipitation, temperature, evaporation, aridity, snow fraction, and wet/dry spell frequency).
+* `ERA5-Land <https://cds.climate.copernicus.eu/>`_ (1981–2020) for long-term climate averages (precipitation, temperature, potential evaporation, aridity, moisture index, seasonality, snow fraction, and wet/dry spell frequency and duration).
 
 -----------------
 Before You Start
@@ -18,47 +18,67 @@ Before You Start
 Input File Requirements
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-* **File format:** A map file containing polygon boundaries for one or more watersheds in **GeoJSON** (``.geojson``), **Shapefile** (``.shp``), **GeoPackage** (``.gpkg``), or **GeoParquet** (``.parquet``) format.
-* **Coordinates:** A defined coordinate reference system (standard latitude and longitude ``EPSG:4326`` / WGS84, or any projected coordinate system, which will be converted to ``EPSG:4326``).
-* **Watershed ID column:** Each polygon must have a unique ID in the ``gauge_id`` column (or in the column you specify with ``--id-column <column_name>``).
+* **File format:** A map file containing polygon boundaries for one or more watersheds in **GeoJSON** (``.geojson``), **Shapefile** (``.shp``), **GeoPackage** (``.gpkg``), or **GeoParquet** (``.parquet`` / ``.geoparquet``) format.
+* **Coordinates:** A defined coordinate reference system (standard latitude and longitude ``EPSG:4326`` / WGS84, or any projected coordinate system, which is converted to ``EPSG:4326``).
+* **Watershed ID column:** Each polygon must have a unique ID in the ``gauge_id`` column (or in the column passed via ``--id-column <column_name>``).
 
 Reference Datasets
 ^^^^^^^^^^^^^^^^^^
 
-You provide the paths where your local or cloud copies of the HydroATLAS and ERA5-Land reference datasets are stored:
+You provide explicit paths or URIs for your local or cloud copies of HydroATLAS and ERA5-Land reference datasets (at least one ERA5 climate source is required):
 
-* **HydroATLAS (** ``--gdb-path`` **or** ``--gcs-gdb-uri`` **):** Local path to ``BasinATLAS_v10.gdb`` (or ``BasinATLAS_v10_lev12.shp``), downloadable from `HydroSHEDS <https://www.hydrosheds.org/hydroatlas>`_. If you host a copy in your own Google Cloud Storage bucket, pass ``--gcs-gdb-uri gs://<your-bucket>/ancillary-data/hydroatlas/BasinATLAS_v10.gdb`` and the tool will download it into ``--gdb-path`` (~4.9 GB).
-* **ERA5-Land Climate Data:**
+* **HydroATLAS** (``--gdb-path`` or ``--gcs-gdb-uri``): Local path to ``BasinATLAS_v10.gdb``, ``BasinATLAS_v10_lev12.shp``, or a GeoParquet export downloadable or derived from `HydroSHEDS <https://www.hydrosheds.org/hydroatlas>`_. If you host a copy in your own Google Cloud Storage bucket, pass ``--gcs-gdb-uri gs://<your-bucket>/ancillary-data/hydroatlas/BasinATLAS_v10.gdb`` and the tool downloads it into ``--gdb-path`` (~4.9 GB).
+* **ERA5-Land Climate Data** (provide one or more):
 
-  * When using ``--era5-source hybas``, pass ``--era5-cache-dir /path/to/era5_climate``. If you host the continental climate tables in your own GCS bucket, also pass ``--gcs-era5-climate-uri gs://<your-bucket>/ancillary-data/hydroatlas/era5_climate`` (~550 MB) to download them into ``--era5-cache-dir``.
-  * When using ``--era5-source gridded``, pass ``--gridded-era5-uri gs://<your-bucket>/gridded-data-archives/ERA5_LAND/daily_surface.zarr`` (or a local Zarr path). This streams the daily grid slices directly from the Zarr store without downloading the archive to your machine.
+  * **Pre-extracted basin timeseries** (``--era5-timeseries-zarr``): One or more local paths or ``gs://`` URIs pointing to basin-level ERA5-Land ``timeseries.zarr`` stores (checked first in ``auto`` mode when a basin ID exists in the store).
+  * **Daily gridded ERA5-Land Zarr archive** (``--gridded-era5-uri``): Local path or ``gs://`` URI to a daily gridded ERA5-Land Zarr store (for example, ``gs://<your-bucket>/gridded-data-archives/ERA5_LAND/daily_surface.zarr``). Streams daily slices directly without downloading the full archive.
+  * **Precomputed Level 12 sub-basin tables** (``--era5-cache-dir`` / ``--gcs-era5-climate-uri``): Local folder or GCS prefix containing continental ``<continent>_climate_indices.txt`` JSONL files.
 
-* **Running Without Downloading Cloud Files (** ``--no-download`` **):**
+* **Streaming Without Downloading** (``--no-download``) **and Required Parquet Layout:**
 
-  * If you host these datasets in GCS and do not want to download them to local disk, pass ``--no-download`` along with ``--gcs-gdb-uri gs://<your-bucket>/ancillary-data/hydroatlas`` and ``--gcs-era5-climate-uri gs://<your-bucket>/ancillary-data/hydroatlas/era5_climate`` (or ``--gridded-era5-uri``). The tool streams the required data directly from Google Cloud Storage in memory without saving reference files to disk.
-  * Alternatively, if you download the files to disk for a run and want them deleted automatically when the run finishes, add ``--clean-cache``.
+  * ESRI File Geodatabases (``.gdb``) are local random-access directories and **cannot be streamed directly** from Google Cloud Storage. When ``--no-download`` is set, ``--gcs-gdb-uri`` (or a local path) must point to Parquet/GeoParquet HydroATLAS data in one of two layouts:
 
-Choosing ``--era5-source`` (``hybas`` vs. ``gridded``)
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    1. **Partitioned directory layout** (e.g., ``--gcs-gdb-uri gs://<your-bucket>/ancillary-data/hydroatlas``): contains ``hydro_atlas_lev12.parquet`` (Level 12 attributes keyed by ``HYBAS_ID``) and ``subpolygons/hybas_<continent>_lev12_v1c.geoparquet`` for each continent (``af``, ``ar``, ``as``, ``au``, ``eu``, ``gr``, ``na``, ``sa``, ``si``).
+    2. **Single GeoParquet file** (e.g., ``--gcs-gdb-uri gs://<your-bucket>/ancillary-data/hydroatlas/BasinATLAS_v10_lev12.geoparquet``): converted once from the ``BasinATLAS_v10_lev12`` layer of ``BasinATLAS_v10.gdb``.
 
-Every run requires the ``--era5-source`` flag to tell the tool how to calculate climate statistics:
+  * Alternatively, if you download files into a local cache directory during a run and want only newly downloaded files removed when the run finishes, add ``--clean-cache`` (pre-existing local files are never deleted).
+
+Provenance and Schema of ``hybas`` Climate Tables
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+When using ``--era5-source hybas`` (or ``auto`` falling back to ``hybas``), the extractor reads continental newline-delimited JSON (JSONL) files named ``{af,ar,as,au,eu,gr,na,sa,si}_climate_indices.txt``. Each line is a JSON object for one HydroBASINS Level 12 sub-basin containing ``gauge_id`` (``hybas_<HYBAS_ID>``) and/or integer ``HYBAS_ID`` plus the 14 stored 1981–2020 Caravan climate indices (``p_mean``, ``pet_mean``, ``aridity``, ``moisture_index``, ``seasonality``, ``pet_mean_ERA5_LAND``, ``aridity_ERA5_LAND``, ``moisture_index_ERA5_LAND``, ``seasonality_ERA5_LAND``, ``frac_snow``, ``high_prec_freq``, ``high_prec_dur``, ``low_prec_freq``, and ``low_prec_dur``). The four ``*_FAO_PM`` columns are expanded automatically as exact aliases of the unsuffixed FAO-56 Penman–Monteith columns to yield all 18 Caravan climate columns.
+
+These continental JSONL tables are precomputed offline from 1981–2020 ERA5-Land data and are **not** bundled with OpenHydroNet. The maintenance module ``openhydronet.multimet.static_extractor.tools.regenerate_era5_climate_tables`` provides a floating-point rounding normalizer CLI for existing JSONL/CSV/Parquet climate tables along with library helpers for updating subdataset tables (it is not an end-to-end generator from raw ERA5-Land archives). External users who do not maintain precomputed Level 12 ``hybas`` tables should use ``--era5-source gridded`` with ``--gridded-era5-uri``, or ``--era5-source timeseries`` / ``auto`` with ``--era5-timeseries-zarr``.
+
+Choosing ``--era5-source``
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``--era5-source`` is optional and defaults to ``auto``. You may specify ``auto``, a single source (``timeseries``, ``hybas``, or ``gridded``), or a comma-separated priority list (for example, ``timeseries,gridded,hybas``):
 
 .. list-table::
-   :widths: 22 40 13 25
+   :widths: 22 42 12 24
    :header-rows: 1
 
    * - Option
      - How It Works
      - Speed
      - When to Use It
-   * - ``--era5-source hybas``
-     - Combines pre-calculated climate summaries from the standard HydroATLAS sub-basins that overlap your watershed. *(If you also pass* ``--gridded-era5-uri`` *, the four* ``*_ERA5_LAND`` *evaporation columns are computed from the daily weather grid).*
+   * - ``--era5-source auto`` *(default)*
+     - Resolves per catchment in order: ``timeseries`` (if the basin exists in ``--era5-timeseries-zarr``) -> ``hybas`` -> ``gridded``. Add ``--prefer-gridded-over-hybas`` to switch the order to ``timeseries`` -> ``gridded`` -> ``hybas``.
      - Fast
-     - **Recommended for most users.** Works well whenever your watersheds are roughly the size of standard river sub-basins (~100 km²) or larger.
+     - **Recommended default.** Automatically selects the fastest configured source for each watershed.
+   * - ``--era5-source timeseries``
+     - Computes all 18 1981–2020 Caravan climate indices from pre-extracted basin-level daily time series in ``--era5-timeseries-zarr``.
+     - Very fast
+     - Best when basin-level Caravan/MultiMet ERA5-Land ``timeseries.zarr`` stores already cover your gauges.
+   * - ``--era5-source hybas``
+     - Area-weights precomputed 1981–2020 climate summaries (including both FAO-56 PM and ``*_ERA5_LAND`` columns) from overlapping HydroATLAS Level 12 sub-basins.
+     - Fast
+     - Best when you have precomputed continental ``<continent>_climate_indices.txt`` tables and watersheds roughly 100 km² or larger.
    * - ``--era5-source gridded``
-     - Reads 40 years (1981–2020) of daily ERA5-Land weather grids over your exact polygon boundary and calculates every climate number from scratch.
+     - Reads 40 years (1981–2020) of daily ERA5-Land weather grids from ``--gridded-era5-uri`` over your exact polygon boundary and computes all 18 indices from scratch.
      - Slower (several seconds per basin)
-     - Use this if your watersheds are very small, have custom boundaries that do not follow natural river sub-basins, or if you want to stream climate data directly from a Zarr store without downloading continental climate tables.
+     - Best for external users without precomputed ``hybas`` tables, very small catchments, or custom non-sub-basin boundaries.
 
 ------------------
 Command-Line Usage
@@ -71,7 +91,16 @@ Use ``extract-caravan-static`` when you have a single file of watershed polygons
 
 .. code-block:: bash
 
-   # Using local HydroATLAS and pre-calculated sub-basin climate tables
+   # Default 'auto' mode with pre-extracted timeseries Zarr + daily gridded fallback
+   extract-caravan-static \
+       --input /path/to/watershed_polygons.geojson \
+       --output /path/to/extracted_caravan_attributes.csv \
+       --gdb-path /path/to/BasinATLAS_v10.gdb \
+       --era5-timeseries-zarr /path/to/ERA5_LAND/timeseries.zarr \
+       --gridded-era5-uri gs://<your-bucket>/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
+       --prefer-gridded-over-hybas
+
+   # Using local HydroATLAS and precomputed Level 12 sub-basin climate tables
    extract-caravan-static \
        --input /path/to/watershed_polygons.geojson \
        --output /path/to/extracted_caravan_attributes.csv \
@@ -79,17 +108,7 @@ Use ``extract-caravan-static`` when you have a single file of watershed polygons
        --era5-source hybas \
        --era5-cache-dir /path/to/era5_climate
 
-   # Downloading HydroATLAS and climate tables from Google Cloud Storage on first run
-   extract-caravan-static \
-       --input /path/to/watershed_polygons.geojson \
-       --output /path/to/extracted_caravan_attributes.csv \
-       --gdb-path /path/to/BasinATLAS_v10.gdb \
-       --gcs-gdb-uri gs://<your-bucket>/ancillary-data/hydroatlas/BasinATLAS_v10.gdb \
-       --era5-source hybas \
-       --era5-cache-dir /path/to/era5_climate \
-       --gcs-era5-climate-uri gs://<your-bucket>/ancillary-data/hydroatlas/era5_climate
-
-   # Streaming directly in memory from Google Cloud Storage without downloading to disk
+   # Streaming Parquet HydroATLAS and climate tables in memory from GCS
    extract-caravan-static \
        --input /path/to/watershed_polygons.geojson \
        --output /path/to/extracted_caravan_attributes.csv \
@@ -98,29 +117,123 @@ Use ``extract-caravan-static`` when you have a single file of watershed polygons
        --gcs-era5-climate-uri gs://<your-bucket>/ancillary-data/hydroatlas/era5_climate \
        --no-download
 
-   # Streaming climate numbers directly from daily ERA5-Land grids on Google Cloud Storage
-   extract-caravan-static \
-       --input /path/to/watershed_polygons.geojson \
-       --output /path/to/extracted_caravan_attributes.csv \
-       --gdb-path /path/to/BasinATLAS_v10.gdb \
-       --era5-source gridded \
-       --gridded-era5-uri gs://<your-bucket>/gridded-data-archives/ERA5_LAND/daily_surface.zarr
-
-   # Specifying a custom ID column and running across 8 CPU cores
+   # Explicit priority list, custom ID column, and 8 CPU cores
    extract-caravan-static \
        --input /path/to/basins.shp \
        --output /path/to/attributes.csv \
        --gdb-path /path/to/BasinATLAS_v10.gdb \
-       --era5-source hybas \
+       --era5-source timeseries,gridded,hybas \
+       --era5-timeseries-zarr /path/to/ERA5_LAND/timeseries.zarr \
+       --gridded-era5-uri /path/to/daily_surface.zarr \
        --era5-cache-dir /path/to/era5_climate \
        --id-column station_id \
        --workers 8
 
-All Flags for ``extract-caravan-static``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+2. Extract Attributes for Many Folders at Once (``extract-caravan-static-batch``)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use ``extract-caravan-static-batch`` when you have multiple dataset folders containing watershed boundary files and want to process all of them in a single run.
+
+.. code-block:: bash
+
+   # Process all dataset folders inside a parent folder and save combined outputs
+   extract-caravan-static-batch \
+       --parent-dir /path/to/watershed_folders/ \
+       --output-dir /path/to/output_attributes/ \
+       --gdb-path /path/to/BasinATLAS_v10.gdb \
+       --era5-source auto \
+       --era5-timeseries-zarr /path/to/ERA5_LAND/timeseries.zarr \
+       --era5-cache-dir /path/to/era5_climate \
+       --workers 16 \
+       --combine
+
+   # Process a specific list of folders using daily gridded ERA5-Land
+   extract-caravan-static-batch \
+       --input-dirs /data/shapes/camels /data/shapes/camelsaus /data/shapes/lamah \
+       --output-dir /path/to/output_attributes/ \
+       --gdb-path /path/to/BasinATLAS_v10.gdb \
+       --era5-source gridded \
+       --gridded-era5-uri /path/to/daily_surface.zarr \
+       --workers 16
+
+3. Complete CLI Reference
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Shared HydroATLAS, ERA5, GCS, and Execution Flags
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Both ``extract-caravan-static`` and ``extract-caravan-static-batch`` accept the following shared flags:
 
 .. list-table::
-   :widths: 25 18 12 45
+   :widths: 26 18 12 44
+   :header-rows: 1
+
+   * - Flag
+     - Required?
+     - Default
+     - What It Does
+   * - ``--gdb-path``, ``-g``
+     - Required unless ``--no-download``
+     - ``None``
+     - Local path to ``BasinATLAS_v10.gdb``, shapefile, or GeoParquet file.
+   * - ``--era5-source``
+     - No
+     - ``auto``
+     - ERA5 climate source or priority order: ``auto``, ``timeseries``, ``hybas``, ``gridded``, or a comma-separated list (e.g., ``timeseries,gridded,hybas``).
+   * - ``--prefer-gridded-over-hybas``
+     - No
+     - Disabled
+     - In ``auto`` mode, prioritize ``gridded`` ahead of ``hybas`` (``timeseries -> gridded -> hybas``). Requires ``--gridded-era5-uri``.
+   * - ``--era5-timeseries-zarr``
+     - Required if ``timeseries``
+     - ``None``
+     - One or more local paths or ``gs://`` URIs to pre-extracted basin-level ``ERA5_LAND/timeseries.zarr`` stores.
+   * - ``--era5-cache-dir``
+     - Required if ``hybas`` (unless ``--no-download``)
+     - ``None``
+     - Local folder where continental ERA5 climate JSONL tables (``<continent>_climate_indices.txt``) are stored.
+   * - ``--gridded-era5-uri``
+     - Required if ``gridded`` or ``--prefer-gridded-over-hybas``
+     - ``None``
+     - GCS URI or local path to the daily gridded ERA5-Land Zarr dataset.
+   * - ``--gcs-gdb-uri``
+     - Required if ``--no-download`` without ``--gdb-path``
+     - ``None``
+     - GCS URI for HydroATLAS data. Downloaded into ``--gdb-path`` by default, or streamed in memory from Parquet/GeoParquet when ``--no-download`` is set.
+   * - ``--gcs-era5-climate-uri``
+     - Required if ``hybas`` with ``--no-download``
+     - ``None``
+     - GCS URI for continental ERA5 climate tables. Downloaded into ``--era5-cache-dir`` by default, or streamed in memory when ``--no-download`` is set.
+   * - ``--no-download``
+     - No
+     - Disabled
+     - Stream Parquet/GeoParquet HydroATLAS and ERA5 data directly from GCS in memory without downloading files to local disk.
+   * - ``--id-column``, ``--id-col``
+     - No
+     - ``gauge_id``
+     - Name of the column in your input file holding the unique watershed ID.
+   * - ``--workers``, ``-w``
+     - No
+     - ``1``
+     - Number of parallel CPU worker processes.
+   * - ``--min-overlap-threshold``
+     - No
+     - ``0.0``
+     - Minimum overlap area in km² required for a sub-basin fragment to be included (unless the watershed covers more than 50% of that sub-basin).
+   * - ``--clean-cache``
+     - No
+     - Disabled
+     - Delete only files and directories newly downloaded into ``--gdb-path`` and ``--era5-cache-dir`` (plus ``--staging-dir`` in ``extract-caravan-static-batch``) during this run; pre-existing local files are preserved.
+   * - ``--verbose``, ``-v``
+     - No
+     - Disabled
+     - Print detailed debug and progress messages.
+
+Single-File Flags (``extract-caravan-static``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :widths: 26 18 12 44
    :header-rows: 1
 
    * - Flag
@@ -130,90 +243,16 @@ All Flags for ``extract-caravan-static``
    * - ``--input``, ``-i``
      - **Yes**
      - —
-     - Path to your input watershed boundary file (``.geojson``, ``.shp``, ``.gpkg``, or ``.parquet``).
+     - Path to your input watershed boundary file (``.geojson``, ``.shp``, ``.gpkg``, ``.parquet``, or ``.geoparquet``).
    * - ``--output``, ``-o``
      - **Yes**
      - —
      - Path where the output CSV file will be saved.
-   * - ``--gdb-path``, ``-g``
-     - Required unless ``--no-download``
-     - ``None``
-     - Local path to ``BasinATLAS_v10.gdb``, shapefile, or GeoParquet file.
-   * - ``--era5-source``
-     - **Yes**
-     - —
-     - How to calculate ERA5 climate numbers: ``hybas`` (from pre-calculated sub-basin tables) or ``gridded`` (from daily ERA5-Land grids).
-   * - ``--era5-cache-dir``
-     - Required if ``hybas`` (unless ``--no-download``)
-     - ``None``
-     - Local folder where continental ERA5 climate tables (``<continent>_climate_indices.txt``) are stored.
-   * - ``--gridded-era5-uri``
-     - Required if ``gridded``
-     - ``None``
-     - Google Cloud Storage (``gs://...``) URI or local folder path for the daily ERA5-Land Zarr dataset. Can also be passed with ``--era5-source hybas`` to compute the four ``*_ERA5_LAND`` columns.
-   * - ``--gcs-gdb-uri``
-     - Required if ``--no-download`` without ``--gdb-path``
-     - ``None``
-     - Google Cloud Storage (``gs://...``) URI for HydroATLAS data. Downloaded into ``--gdb-path`` by default, or streamed directly in memory when ``--no-download`` is set.
-   * - ``--gcs-era5-climate-uri``
-     - Required if ``hybas`` with ``--no-download``
-     - ``None``
-     - Google Cloud Storage (``gs://...``) URI for continental ERA5 climate tables. Downloaded into ``--era5-cache-dir`` by default, or streamed directly in memory when ``--no-download`` is set.
-   * - ``--no-download``
-     - No
-     - Disabled
-     - Stream HydroATLAS and ERA5 data directly from Google Cloud Storage in memory without downloading files to local disk.
-   * - ``--id-column``
-     - No
-     - ``gauge_id``
-     - Name of the column in your input file that holds the unique watershed ID.
-   * - ``--workers``, ``-w``
-     - No
-     - ``1``
-     - Number of CPU processes to run in parallel. Increase this (for example, ``-w 8``) when extracting many watersheds.
-   * - ``--min-overlap-threshold``
-     - No
-     - ``0.0``
-     - Minimum overlap area in km² required for a sub-basin fragment to be included (unless the watershed covers more than 50% of that sub-basin). Useful for ignoring tiny border slivers along the edge of a polygon.
-   * - ``--clean-cache``
-     - No
-     - Disabled
-     - Delete files and directories newly downloaded into ``--gdb-path`` and ``--era5-cache-dir`` during this run (pre-existing local files are preserved).
-   * - ``--verbose``, ``-v``
-     - No
-     - Disabled
-     - Print detailed progress and debugging messages while running.
 
-2. Extract Attributes for Many Folders at Once (``extract-caravan-static-batch``)
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Batch-Specific Flags (``extract-caravan-static-batch``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Use ``extract-caravan-static-batch`` when you have multiple dataset folders containing watershed boundary files and want to process all of them in a single run.
-
-.. code-block:: bash
-
-   # Process all dataset folders inside a parent folder and also save one combined CSV
-   extract-caravan-static-batch \
-       --parent-dir /path/to/watershed_folders/ \
-       --output-dir /path/to/output_attributes/ \
-       --gdb-path /path/to/BasinATLAS_v10.gdb \
-       --era5-source hybas \
-       --era5-cache-dir /path/to/era5_climate \
-       --workers 16 \
-       --combine
-
-   # Process a specific list of folders
-   extract-caravan-static-batch \
-       --input-dirs /data/shapes/camels /data/shapes/camelsaus /data/shapes/lamah \
-       --output-dir /path/to/output_attributes/ \
-       --gdb-path /path/to/BasinATLAS_v10.gdb \
-       --era5-source hybas \
-       --era5-cache-dir /path/to/era5_climate \
-       --workers 16
-
-All Flags for ``extract-caravan-static-batch``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-*You must provide at least one of* ``--parent-dir`` *,* ``--input-dirs`` *, or* ``--input-files`` *.*
+You must provide at least one of ``--parent-dir``, ``--input-dirs``, or ``--input-files``, and at least one ERA5 climate source.
 
 .. list-table::
    :widths: 26 18 12 44
@@ -226,7 +265,7 @@ All Flags for ``extract-caravan-static-batch``
    * - ``--parent-dir``, ``-p``
      - One input flag required
      - —
-     - One or more parent folders (local path or ``gs://...``) that contain dataset subfolders of watershed files.
+     - One or more parent folders (local path or ``gs://...``) containing dataset subfolders of watershed files.
    * - ``--input-dirs``, ``-d``
      - One input flag required
      - —
@@ -234,87 +273,39 @@ All Flags for ``extract-caravan-static-batch``
    * - ``--input-files``, ``-f``
      - One input flag required
      - —
-     - Space-separated list of specific polygon files (``.shp``, ``.geojson``, ``.gpkg``, ``.parquet``) to process.
+     - Space-separated list of specific polygon files (``.shp``, ``.geojson``, ``.gpkg``, ``.parquet``, ``.geoparquet``) to process.
    * - ``--output-dir``, ``-o``
      - **Yes**
      - —
-     - Local folder or Google Cloud Storage (``gs://...``) path where output files will be written.
-   * - ``--gdb-path``, ``-g``
-     - Required unless ``--no-download``
-     - ``None``
-     - Local path to ``BasinATLAS_v10.gdb``, shapefile, or GeoParquet file.
-   * - ``--era5-source``
-     - **Yes**
-     - —
-     - How to calculate ERA5 climate numbers: ``hybas`` or ``gridded``.
-   * - ``--era5-cache-dir``
-     - Required if ``hybas`` (unless ``--no-download``)
-     - ``None``
-     - Local folder where continental ERA5 climate tables are stored.
-   * - ``--gridded-era5-uri``
-     - Required if ``gridded``
-     - ``None``
-     - Google Cloud Storage (``gs://...``) URI or local path for the daily ERA5-Land Zarr dataset.
+     - Local folder or GCS (``gs://...``) path where output files will be written.
    * - ``--staging-dir``
      - Required for ``gs://`` inputs/outputs
      - ``None``
      - Local folder used to stage downloaded input shapefiles or output CSVs when reading from or writing to ``gs://`` paths.
-   * - ``--gcs-gdb-uri``
-     - Required if ``--no-download`` without ``--gdb-path``
-     - ``None``
-     - Google Cloud Storage (``gs://...``) URI for HydroATLAS data. Downloaded into ``--gdb-path`` by default, or streamed directly in memory when ``--no-download`` is set.
-   * - ``--gcs-era5-climate-uri``
-     - Required if ``hybas`` with ``--no-download``
-     - ``None``
-     - Google Cloud Storage (``gs://...``) URI for continental ERA5 climate tables. Downloaded into ``--era5-cache-dir`` by default, or streamed directly in memory when ``--no-download`` is set.
-   * - ``--no-download``
-     - No
-     - Disabled
-     - Stream HydroATLAS and ERA5 data directly from Google Cloud Storage in memory without downloading files to local disk.
-   * - ``--id-column``
-     - No
-     - ``gauge_id``
-     - Name of the column in your input files that holds the unique watershed ID.
-   * - ``--workers``, ``-w``
-     - No
-     - ``1``
-     - Number of CPU processes to run in parallel.
    * - ``--combine``
      - No
      - Disabled
-     - In addition to per-dataset files, save a single merged table (``attributes_caravan_combined.csv``) containing all watersheds across all processed folders.
+     - Also save a merged ``attributes_caravan_combined.csv`` across all processed datasets (and ``attributes_combined.parquet`` when paired with ``--partition-outputs``).
    * - ``--partition-outputs``, ``-P``
      - No
      - Disabled
-     - When enabled, writes separate HydroATLAS and Caravan climate tables (``attributes_hydroatlas_<dataset>.csv``, ``attributes_caravan_<dataset>.csv``, and ``attributes_<dataset>.parquet``) inside each dataset's output subfolder instead of a single flat CSV.
+     - Write separate HydroATLAS, Caravan climate, and Parquet tables (``attributes_hydroatlas_<dataset>.csv``, ``attributes_caravan_<dataset>.csv``, ``attributes_<dataset>.parquet``) per dataset subfolder.
    * - ``--gcs-output-uri``
      - No
      - ``None``
-     - Optional Google Cloud Storage (``gs://...``) destination where finished files should be uploaded after saving them locally in ``--output-dir``.
+     - Optional GCS destination where finished files are uploaded after saving locally in ``--output-dir``.
    * - ``--no-resume``
      - No
      - Disabled
-     - Re-run and overwrite datasets even if their output files already exist in ``--output-dir`` (by default, already finished datasets are skipped).
-   * - ``--min-overlap-threshold``
-     - No
-     - ``0.0``
-     - Minimum overlap area in km² required for a sub-basin fragment to be included.
+     - Re-run and overwrite datasets even if their output files already exist in ``--output-dir`` (by default, completed datasets are skipped).
    * - ``--clean-staging``
      - No
      - Disabled
-     - Delete files and directories newly created in ``--staging-dir`` during the batch run (pre-existing local files are preserved).
-   * - ``--clean-cache``
-     - No
-     - Disabled
-     - Delete files and directories newly downloaded or staged in ``--gdb-path``, ``--era5-cache-dir``, and ``--staging-dir`` during the batch run (pre-existing local files are preserved).
+     - Delete only files and directories newly created in ``--staging-dir`` during the batch run (pre-existing local files are preserved).
    * - ``--no-progress``
      - No
      - Disabled
      - Turn off interactive progress bars.
-   * - ``--verbose``, ``-v``
-     - No
-     - Disabled
-     - Print detailed progress and debugging messages while running.
 
 ------------------
 Using It in Python
@@ -327,11 +318,11 @@ Extract Attributes from a File to a DataFrame and CSV
 
    from openhydronet.multimet.static_extractor import StaticAttributesExtractor
 
-   # Using local files on disk (or pass no_download=True with gcs_gdb_uri / gcs_era5_climate_uri to stream in memory)
    extractor = StaticAttributesExtractor(
        gdb_path="/path/to/BasinATLAS_v10.gdb",
-       era5_source="hybas",
-       era5_cache_dir="/path/to/era5_climate",
+       era5_source="auto",
+       era5_timeseries_zarr="/path/to/ERA5_LAND/timeseries.zarr",
+       gridded_era5_uri="/path/to/daily_surface.zarr",
    )
    df = extractor.extract_attributes_from_file(
        input_path="basins.geojson",
@@ -340,18 +331,23 @@ Extract Attributes from a File to a DataFrame and CSV
    )
    print(df.head())
 
-Extract Attributes for a Single Polygon in Python
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Extract Attributes for a Single Polygon and Inspect the Registry
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. code-block:: python
 
    import shapely.geometry
-   from openhydronet.multimet.static_extractor import StaticAttributesExtractor
+   from openhydronet.multimet.static_extractor import (
+       ATTRIBUTE_REGISTRY,
+       StaticAttributesExtractor,
+       get_attribute_definition,
+       to_physical_units,
+   )
 
    extractor = StaticAttributesExtractor(
        gdb_path="/path/to/BasinATLAS_v10.gdb",
-       era5_source="hybas",
-       era5_cache_dir="/path/to/era5_climate",
+       era5_source="gridded",
+       gridded_era5_uri="/path/to/daily_surface.zarr",
    )
 
    # Polygon coordinates in (longitude, latitude)
@@ -366,16 +362,38 @@ Extract Attributes for a Single Polygon in Python
    result = extractor.extract_attributes_for_polygon(
        polygon,
        catchment_id="my_basin_01",
-       era5_source="hybas",
    )
 
-   attrs = result["caravan_attributes"]
-   print("Drainage Area (km²):", result["total_area_km2"])
+   attrs = result.attributes
+   print("Drainage Area (km²):", result.area_km2)
    print("Mean Elevation (m):", attrs["ele_mt_sav"])
-   print("Mean Precipitation (mm/yr):", attrs["pre_mm_syr"])
 
-Add Extracted Attributes to a Zarr Store
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   # Inspect explicit attribute metadata from ATTRIBUTE_REGISTRY
+   defn = get_attribute_definition("tmp_dc_syr")
+   print(defn.name, defn.native_unit, "->", defn.physical_unit, "x", defn.scale)
+   print("Registered attributes:", len(ATTRIBUTE_REGISTRY))
+
+   # Convert HydroATLAS-encoded values (e.g., °C × 10) to physical units
+   physical = to_physical_units(attrs)  # or result.physical_units()
+   print("Mean Temperature (°C):", physical["tmp_dc_syr"])
+
+Compute Climate Indices from Basin ERA5-Land Timeseries Zarr
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: python
+
+   from openhydronet.multimet.static_extractor import ERA5TimeseriesZarrLoader
+
+   loader = ERA5TimeseriesZarrLoader("/path/to/ERA5_LAND/timeseries.zarr")
+   if loader.has_basin("camels_01013500"):
+       metrics = loader.get_metrics_for_basin(
+           "camels_01013500", baseline_years=(1981, 2020)
+       )
+       print("Mean precip (mm/day):", metrics["p_mean"])
+       print("Aridity (FAO-56 PM):", metrics["aridity"])
+
+Update Static Attributes Inside a Local Zarr Store
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. code-block:: python
 
@@ -385,93 +403,18 @@ Add Extracted Attributes to a Zarr Store
        attributes=attrs,
    )
 
------------------------------------------------
-Checking Results Against Published Caravan Data
------------------------------------------------
+.. note::
+   ``append_attributes_to_zarr`` operates on an existing **local** Zarr store path (remote ``gs://`` URIs are not written directly), requires ``basin_id`` to already exist in the store's ``basin`` coordinate, and updates only the 1D ``caravan_<attr>`` static attribute arrays in-place without rewriting dynamic timeseries arrays.
 
-If you want to compare the numbers produced by this package against published Caravan values across reference basins, run ``python -m openhydronet.multimet.static_extractor.benchmark``:
+---------------------------------------
+Third-Party Data Licenses & Attribution
+---------------------------------------
 
-.. code-block:: bash
+OpenHydroNet does not bundle or redistribute third-party hydrography, elevation, meteorological, or reanalysis datasets (aside from a tiny 5-basin unit-test fixture under ``tests/test_data/``). Users must download raw datasets directly from their upstream providers and comply with their licenses:
 
-   # Compare all basins in a reference dataset
-   python -m openhydronet.multimet.static_extractor.benchmark \
-       --dataset /path/to/benchmark_basins_500.parquet \
-       --gdb-path /path/to/BasinATLAS_v10.gdb \
-       --era5-source hybas \
-       --era5-cache-dir /path/to/era5_climate \
-       --workers 14 \
-       -o /path/to/benchmark_results/
-
-   # Quick check on a sample of 50 basins
-   python -m openhydronet.multimet.static_extractor.benchmark \
-       --dataset /path/to/benchmark_basins_500.parquet \
-       --gdb-path /path/to/BasinATLAS_v10.gdb \
-       --era5-source hybas \
-       --era5-cache-dir /path/to/era5_climate \
-       --samples 50 \
-       --workers 8 \
-       -o /path/to/benchmark_results/
-
-All Flags for the Static Extractor Benchmark
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-.. list-table::
-   :widths: 25 18 12 45
-   :header-rows: 1
-
-   * - Flag
-     - Required?
-     - Default
-     - What It Does
-   * - ``--dataset``
-     - **Yes**
-     - —
-     - Path to the ``.parquet`` reference dataset file.
-   * - ``--gdb-path``
-     - Required unless ``--no-download``
-     - ``None``
-     - Local path to ``BasinATLAS_v10.gdb``, shapefile, or GeoParquet file.
-   * - ``--era5-source``
-     - **Yes**
-     - —
-     - How to calculate ERA5 climate numbers during the benchmark: ``hybas`` or ``gridded``.
-   * - ``--output-dir``, ``-o``
-     - **Yes**
-     - —
-     - Folder where the benchmark report and CSV tables are saved.
-   * - ``--era5-cache-dir``
-     - Required if ``hybas`` (unless ``--no-download``)
-     - ``None``
-     - Folder containing continental ERA5 climate tables.
-   * - ``--gridded-era5-uri``
-     - Required if ``gridded``
-     - ``None``
-     - Google Cloud Storage (``gs://...``) URI or local path for the daily ERA5-Land Zarr dataset.
-   * - ``--gcs-gdb-uri``
-     - Required if ``--no-download`` without ``--gdb-path``
-     - ``None``
-     - Google Cloud Storage (``gs://...``) URI for HydroATLAS data.
-   * - ``--gcs-era5-climate-uri``
-     - Required if ``hybas`` with ``--no-download``
-     - ``None``
-     - Google Cloud Storage (``gs://...``) URI for continental ERA5 climate tables.
-   * - ``--no-download``
-     - No
-     - Disabled
-     - Stream HydroATLAS and ERA5 data directly from Google Cloud Storage in memory without downloading files to local disk.
-   * - ``--samples``
-     - No
-     - All basins
-     - Number of basins to sample if you want a quick check instead of running all basins in ``--dataset``.
-   * - ``--regions``, ``--datasets``
-     - No
-     - All datasets
-     - Space-separated list of Caravan datasets to include (``camels``, ``camelsaus``, ``camelsbr``, ``camelscl``, ``camelsgb``, ``hysets``, ``lamah``).
-   * - ``--size-tiers``
-     - No
-     - All sizes
-     - Space-separated list of basin size groups to include (``1_micro``, ``2_small``, ``3_medium``, ``4_large``, ``5_macro``).
-   * - ``--workers``
-     - No
-     - ``8``
-     - Number of parallel CPU processes to use.
+* **HydroSHEDS / HydroBASINS / HydroRIVERS** (Lehner et al., 2008; Lehner & Grill, 2013): Freely available for scientific, educational, and commercial use under the HydroSHEDS License Agreement (and CC BY 4.0 for newer v2 products), with redistribution of raw datasets subject to the dataset terms at `hydrosheds.org <https://www.hydrosheds.org/>`_.
+* **HydroATLAS** (Linke et al., 2019): Licensed under **CC BY 4.0** (scientific, educational, and commercial use permitted with attribution). Obtain raw data directly from `hydrosheds.org/hydroatlas <https://www.hydrosheds.org/hydroatlas>`_.
+* **MERIT Hydro** (Yamazaki et al., 2019): Subject to **CC BY-NC 4.0 / ODbL 1.0** license terms. Programmatic downloads via Google Earth Engine are additionally subject to the Google Earth Engine Terms of Service.
+* **MERIT-Basins** (Lin et al., 2019): Licensed under **CC BY-NC-SA 4.0**. Obtain raw data directly from `reachhydro.org <https://www.reachhydro.org/home/params/merit-basins>`_.
+* **Copernicus ERA5-Land** (Muñoz Sabater et al., 2021): Licensed under **CC BY 4.0** (migrated by ECMWF / Copernicus Climate Data Store in July 2025; attribution required; neither the European Commission nor ECMWF is responsible for any use made of the data).
+* **Caravan & SoilGrids1km** (Kratzert et al., 2023, *Scientific Data*, **CC BY 4.0**; SoilGrids1km by Hengl et al., 2014, incorporated via HydroATLAS): Attribution required under CC BY 4.0 for Caravan; refer to `soilgrids.org <https://soilgrids.org/>`_ and the HydroATLAS documentation for SoilGrids1km source-layer terms.

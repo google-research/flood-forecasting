@@ -11,11 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared filenames and cache path helpers for OpenHydroNet."""
+"""Shared filenames, cache paths, and atomic file replacement helpers."""
 
+from __future__ import annotations
+
+import contextlib
 import os
 import re
+import stat
+import sys
+import tempfile
+import threading
+import time
 from pathlib import Path, PurePath
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 ATTRIBUTES_ZARR_NAME = 'attributes.zarr'
 SCALER_ZARR_NAME = 'scaler.zarr'
@@ -23,7 +35,7 @@ STREAMFLOW_ZARR_NAME = 'streamflow.zarr'
 TIMESERIES_ZARR_NAME = 'timeseries.zarr'
 
 _SAFE_SEGMENT_RE = re.compile(r'^[A-Za-z0-9._-]+$')
-_WINDOWS_RESERVED_NAMES = frozenset(
+WINDOWS_RESERVED_NAMES = frozenset(
     {
         'con',
         'prn',
@@ -33,6 +45,34 @@ _WINDOWS_RESERVED_NAMES = frozenset(
         *(f'lpt{i}' for i in range(1, 10)),
     }
 )
+
+_WIN_REPLACE_ATTEMPTS = 5
+_WIN_REPLACE_RETRY_DELAY_S = 0.02
+_DEFAULT_FILE_MODE = 0o666
+_UMASK_LOCK = threading.Lock()
+
+
+def _get_process_umask() -> int:
+    """Return the current process umask without mutating state on Linux."""
+    status_path = Path('/proc/self/status')
+    with contextlib.suppress(OSError, ValueError):
+        for line in status_path.read_text(encoding='utf-8').splitlines():
+            if line.startswith('Umask:'):
+                return int(line.split(':', 1)[1].strip(), 8)
+    with _UMASK_LOCK:
+        current = os.umask(0o077)
+        os.umask(current)
+    return current
+
+
+def _resolve_atomic_write_mode(dest_path: Path, mode: int | None) -> int:
+    """Return permission bits for an atomic write to ``dest_path``."""
+    if mode is not None:
+        return mode
+    if not dest_path.is_symlink() and dest_path.exists():
+        with contextlib.suppress(OSError):
+            return stat.S_IMODE(dest_path.stat().st_mode)
+    return _DEFAULT_FILE_MODE & ~_get_process_umask()
 
 
 def _to_posix(path: PurePath | str) -> str:
@@ -44,19 +84,7 @@ def _to_posix(path: PurePath | str) -> str:
 
 
 def get_cache_root() -> Path:
-    """Return user-private cache root honoring safe absolute XDG_CACHE_HOME.
-
-    Resolves ``XDG_CACHE_HOME/openhydronet`` when ``XDG_CACHE_HOME`` is a safe
-    absolute path (no NUL bytes, no ``..`` traversal, and no cross-user
-    ``~otheruser`` tilde expansion), otherwise falls back to
-    ``~/.cache/openhydronet``. Computed lazily so importing this module never
-    touches the filesystem or freezes ``HOME``.
-
-    Returns
-    -------
-    Path
-        Path to the OpenHydroNet cache root directory.
-    """
+    """Return user-private cache root honoring safe absolute XDG_CACHE_HOME."""
     xdg_cache = os.environ.get('XDG_CACHE_HOME', '').strip()
     if xdg_cache and '\x00' not in xdg_cache:
         if xdg_cache.startswith('~') and not (
@@ -67,6 +95,28 @@ def get_cache_root() -> Path:
         if candidate.is_absolute() and '..' not in candidate.parts:
             return candidate / 'openhydronet'
     return Path.home() / '.cache' / 'openhydronet'
+
+
+def is_dangerous_root(path: str | Path) -> bool:
+    """Return True if ``path`` is or contains root, home, temp, or cwd."""
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except OSError:
+        return True
+    if resolved == resolved.parent:
+        return True
+    dangerous: set[Path] = set()
+    for root in (
+        Path('/'),
+        Path.home(),
+        Path(tempfile.gettempdir()),
+        Path.cwd(),
+    ):
+        with contextlib.suppress(OSError):
+            dangerous.add(root.resolve())
+    return any(
+        root == resolved or root.is_relative_to(resolved) for root in dangerous
+    )
 
 
 def is_gcs_uri(path: PurePath | str) -> bool:
@@ -107,7 +157,7 @@ def validate_safe_path_segment(name: str, *, label: str = 'name') -> str:
         or name.startswith('.')
         or name.endswith('.')
         or '..' in name
-        or stem in _WINDOWS_RESERVED_NAMES
+        or stem in WINDOWS_RESERVED_NAMES
         or Path(name).name != name
     ):
         msg = (
@@ -119,12 +169,55 @@ def validate_safe_path_segment(name: str, *, label: str = 'name') -> str:
     return name
 
 
+def atomic_replace_file(src: Path, dst: Path) -> None:
+    """Atomically replace ``dst`` with ``src`` (retrying Win lock errors)."""
+    for attempt in range(_WIN_REPLACE_ATTEMPTS):
+        try:
+            src.replace(dst)
+        except PermissionError:
+            if sys.platform != 'win32' or attempt == _WIN_REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(_WIN_REPLACE_RETRY_DELAY_S)
+        else:
+            return
+
+
+@contextlib.contextmanager
+def atomic_write_path(
+    dest: str | Path,
+    *,
+    suffix: str = '.tmp',
+    mode: int | None = None,
+) -> Iterator[Path]:
+    """Yield an exclusive sibling temp path and atomically replace ``dest``."""
+    dest_path = Path(dest)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=dest_path.parent,
+        prefix=f'.{dest_path.name}.',
+        suffix=suffix,
+        delete=False,
+    ) as handle:
+        tmp_path = Path(handle.name)
+    try:
+        yield tmp_path
+        tmp_path.chmod(_resolve_atomic_write_mode(dest_path, mode))
+        atomic_replace_file(tmp_path, dest_path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+
+
 __all__ = [
     'ATTRIBUTES_ZARR_NAME',
     'SCALER_ZARR_NAME',
     'STREAMFLOW_ZARR_NAME',
     'TIMESERIES_ZARR_NAME',
+    'WINDOWS_RESERVED_NAMES',
+    'atomic_replace_file',
+    'atomic_write_path',
     'get_cache_root',
+    'is_dangerous_root',
     'is_gcs_uri',
     'is_zarr_dir',
     'normalize_gcs_uri',

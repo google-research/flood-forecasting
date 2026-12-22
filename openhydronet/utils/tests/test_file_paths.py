@@ -13,6 +13,9 @@
 # limitations under the License.
 """Unit tests for openhydronet.utils.file_paths."""
 
+import os
+import stat
+import tempfile
 from pathlib import Path, PureWindowsPath
 
 import pytest
@@ -122,3 +125,47 @@ def test_gcs_zarr_and_safe_path_segment_helpers(tmp_path: Path) -> None:
     ):
         with pytest.raises(ValueError, match='Invalid name'):
             file_paths.validate_safe_path_segment(bad)
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX mode bits only')
+def test_atomic_write_path_preserves_umask_and_existing_mode(
+    tmp_path: Path,
+) -> None:
+    """atomic_write_path honors umask, preserves existing mode, and mode arg."""
+    old_umask = os.umask(0o022)
+    try:
+        new_file = tmp_path / 'new.txt'
+        with file_paths.atomic_write_path(new_file) as tmp_file:
+            tmp_file.write_text('hello', encoding='utf-8')
+        assert stat.S_IMODE(new_file.stat().st_mode) == 0o644
+
+        new_file.chmod(0o640)
+        with file_paths.atomic_write_path(new_file) as tmp_file:
+            tmp_file.write_text('updated', encoding='utf-8')
+        assert stat.S_IMODE(new_file.stat().st_mode) == 0o640
+
+        private_file = tmp_path / 'private.txt'
+        with file_paths.atomic_write_path(private_file, mode=0o600) as tmp_file:
+            tmp_file.write_text('secret', encoding='utf-8')
+        assert stat.S_IMODE(private_file.stat().st_mode) == 0o600
+
+        with file_paths.atomic_write_path(new_file, mode=0o600) as tmp_file:
+            tmp_file.write_text('restricted', encoding='utf-8')
+        assert stat.S_IMODE(new_file.stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
+
+
+@pytest.mark.unit
+def test_is_dangerous_root_rejects_ancestors(tmp_path: Path) -> None:
+    """is_dangerous_root rejects root, home, temp, cwd, and their ancestors."""
+    cwd = Path.cwd().resolve()
+    assert file_paths.is_dangerous_root(Path('/')) is True
+    assert file_paths.is_dangerous_root(Path.home()) is True
+    assert file_paths.is_dangerous_root(Path(tempfile.gettempdir())) is True
+    assert file_paths.is_dangerous_root(cwd) is True
+    assert file_paths.is_dangerous_root(cwd.parent) is True
+    safe_dir = tmp_path / 'safe_subdir'
+    safe_dir.mkdir()
+    assert file_paths.is_dangerous_root(safe_dir) is False

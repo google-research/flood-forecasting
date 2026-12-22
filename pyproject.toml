@@ -45,6 +45,7 @@ dependencies = [
     "fsspec>=2025.1",
     "gcsfs>=2025.1",
     "geopandas>=1.0",
+    "google-auth>=2.0",
     "h5netcdf>=1.4",
     "matplotlib>=3.9",
     "more-itertools>=10.0",
@@ -56,6 +57,7 @@ dependencies = [
     "pyogrio>=0.10",
     "pyproj>=3.7",
     "rasterio>=1.4",
+    "requests>=2.31",
     "ruamel.yaml>=0.18",
     "scipy>=1.14",
     "shapely>=2.0",
@@ -90,6 +92,8 @@ Repository = "https://github.com/google-research/flood-forecasting"
 openhydronet-run = "openhydronet.model.run:_main"
 openhydronet-schedule-runs = "openhydronet.model.run_scheduler:_main"
 delineate-catchment = "openhydronet.multimet.catchment_delineation.cli:main"
+download-merit-d8-tiles = "openhydronet.multimet.catchment_delineation.tools.download_merit_d8_tiles:main"
+slice-continental-dems = "openhydronet.multimet.catchment_delineation.tools.slice_continental_dems:main"
 extract-caravan-static = "openhydronet.multimet.static_extractor.cli:main"
 extract-caravan-static-batch = "openhydronet.multimet.static_extractor.batch_runner:main"
 
@@ -102,10 +106,11 @@ include = ["openhydronet*"]
 exclude = [
     "*.tests",
     "*.tests.*",
-    "openhydronet.multimet.static_extractor.data",
 ]
 
 [tool.setuptools.package-data]
+"openhydronet" = ["py.typed"]
+"openhydronet.multimet.static_extractor" = ["*.csv"]
 "openhydronet.return_periods" = ["*.csv"]
 
 [tool.ruff]
@@ -129,6 +134,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/**" = ["S101", "PLR2004"]
+"docs/**" = ["INP001"]
 
 [tool.ruff.format]
 quote-style = "single"

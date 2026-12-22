@@ -13,12 +13,18 @@
 # limitations under the License.
 """Shared utility helpers for OpenHydroNet."""
 
+from __future__ import annotations
+
 from openhydronet.utils.file_paths import (
     ATTRIBUTES_ZARR_NAME,
     SCALER_ZARR_NAME,
     STREAMFLOW_ZARR_NAME,
     TIMESERIES_ZARR_NAME,
+    WINDOWS_RESERVED_NAMES,
+    atomic_replace_file,
+    atomic_write_path,
     get_cache_root,
+    is_dangerous_root,
     is_gcs_uri,
     is_zarr_dir,
     normalize_gcs_uri,
@@ -30,7 +36,11 @@ __all__ = [
     'SCALER_ZARR_NAME',
     'STREAMFLOW_ZARR_NAME',
     'TIMESERIES_ZARR_NAME',
+    'WINDOWS_RESERVED_NAMES',
+    'atomic_replace_file',
+    'atomic_write_path',
     'get_cache_root',
+    'is_dangerous_root',
     'is_gcs_uri',
     'is_zarr_dir',
     'normalize_gcs_uri',
