@@ -718,13 +718,16 @@ def missed_peaks(
     Returns
     -------
     float
-        Fraction of missed peaks.
+        Fraction of missed peaks, or NaN if no paired values remain.
     """
     # verify inputs
     _validate_inputs(obs, sim)
 
     # get time series with only valid observations (scipy's find_peaks doesn't guarantee correctness with NaNs)
     obs, sim = _mask_valid(obs, sim)
+
+    if obs.size == 0:
+        return np.nan
 
     # minimum height of a peak, as defined by percentile, which can be passed
     min_obs_height = np.percentile(obs.values, percentile)
