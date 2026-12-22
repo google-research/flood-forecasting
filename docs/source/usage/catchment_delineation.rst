@@ -283,6 +283,20 @@ Output & Utility Options
 -  ``--clean-cache`` *(flag, default: False)*: Deletes only the ``.npy`` tile files that were downloaded into ``--cache-dir`` during this run, leaving any previously existing files untouched.
 -  ``--list-tiles`` *(flag, default: False)*: Lists all ``.npy`` tile files found in ``--tiles-dir`` and exits immediately.
 
+--------------------------------------------------------------
+Benchmark CLI (``python -m benchmarks.catchment_delineation``)
+--------------------------------------------------------------
+
+The repository-only ``benchmarks/`` suite provides ``python -m benchmarks.catchment_delineation`` to measure polygon accuracy (Intersection-over-Union, Dice score, and relative area error) against a reference dataset of published gauge polygons (see :doc:`benchmarks` for full details):
+
+.. code-block:: bash
+
+   python -m benchmarks.catchment_delineation \
+     --dataset /path/to/benchmark_basins_1000.parquet \
+     --tiles-dir /path/to/tiles_5deg \
+     --workers 16 \
+     --output benchmark_results.csv
+
 ---------------------------------------
 Third-Party Data Licenses & Attribution
 ---------------------------------------

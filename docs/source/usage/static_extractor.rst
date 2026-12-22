@@ -406,6 +406,22 @@ Update Static Attributes Inside a Local Zarr Store
 .. note::
    ``append_attributes_to_zarr`` operates on an existing **local** Zarr store path (remote ``gs://`` URIs are not written directly), requires ``basin_id`` to already exist in the store's ``basin`` coordinate, and updates only the 1D ``caravan_<attr>`` static attribute arrays in-place without rewriting dynamic timeseries arrays.
 
+-------------------------------------------------------------------------------------------
+Checking Results Against Published Caravan Data (``python -m benchmarks.static_extractor``)
+-------------------------------------------------------------------------------------------
+
+To compare extracted attributes against published Caravan values across reference basins, run the repo-only benchmark module ``python -m benchmarks.static_extractor`` from a repository checkout (see :doc:`benchmarks` for all flags and output files):
+
+.. code-block:: bash
+
+   python -m benchmarks.static_extractor \
+       --dataset /path/to/benchmark_basins_500.parquet \
+       --gdb-path /path/to/BasinATLAS_v10.gdb \
+       --era5-source hybas \
+       --era5-cache-dir /path/to/era5_climate \
+       --workers 14 \
+       -o /path/to/benchmark_results/
+
 ---------------------------------------
 Third-Party Data Licenses & Attribution
 ---------------------------------------

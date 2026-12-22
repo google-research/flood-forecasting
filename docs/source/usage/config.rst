@@ -20,7 +20,9 @@ General experiment configurations
 -  ``test_end_date``: End date of the test period (``DD/MM/YYYY``).
 -  ``seed``: Fixed random seed. If empty, a random seed is generated.
 -  ``device``: Device to use, e.g., ``cuda:0``, ``cpu``, or ``mps``.
--  ``cache``: A dictionary with keys ``enabled`` (bool) and ``byte_limit`` (int) to control opportunistic caching of data.
+-  ``logging_level``: Console and log-file verbosity level (``DEBUG``, ``INFO``, ``WARNING``, ``ERROR``, or ``CRITICAL``). Default: ``INFO``.
+-  ``detect_anomaly``: True/False. If ``True``, enables PyTorch autograd anomaly detection (``torch.autograd.set_detect_anomaly(True)``) to pinpoint operations that produce ``NaN`` or ``Inf`` gradients during training. Default: ``False``.
+-  ``cache``: A dictionary with keys ``enabled`` (bool) and ``byte_limit`` (int) to control opportunistic in-memory caching of data.
 -  ``use_swap_memory``: True/False. Whether to enable ``distributed.p2p.storage.disk`` explicitly for dask.
 
 Validation settings
@@ -36,6 +38,8 @@ Evaluation settings
 
 -  ``inference_mode``: True/False. If True, saves observed data and model output to disk and does not skip dates with missing observations.
 -  ``tester_sample_reduction``: ``mean`` or ``median``. How to reduce multiple samples during evaluation. For ``head: cmal``, averages or takes the median across the drawn samples; for ``head: cmal_deterministic``, selects index ``0`` (analytical mixture mean) for ``mean`` or index ``5`` (q50 median quantile) for ``median``.
+-  ``tester_skip_obs_all_nan``: True/False. If True, skips basins whose target observations are entirely ``NaN`` over the evaluation period.
+-  ``clip_targets_to_zero``: List of target variable names (e.g., ``[streamflow]``) for which negative predictions are clipped to zero during evaluation.
 -  ``assimilate``: True/False (default False). If True, data assimilation is run before each forecast during ``evaluate`` / ``infer``. The command-line flag ``--assimilate`` sets this to True regardless of the config value. Requires ``assimilation_config``.
 -  ``assimilation_config``: Nested block with the data assimilation settings. See `Data assimilation settings`_ below.
 
@@ -155,7 +159,7 @@ Data settings
 -  ``hindcast_inputs``: Dynamic features for the hindcast period (used in forecast models). Accepts a flat list or a ``product: [features]`` mapping (required for ``masked_mean`` and ``attention``).
 -  ``target_variables``: List of target variables to predict.
 -  ``static_attributes``: List of global static attributes to use.
--  ``local_static_attributes``: Optional ``group: [attributes]`` mapping (preferred, so group names match ``finetune_modules`` explicitly) or flat list of local static catchment attributes embedded via zero-initialized residual networks (``local_static_embeddings_fc``) on ``mean_embedding_forecast_lstm``. Supported only by ``mean_embedding_forecast_lstm``.
+-  ``local_static_attributes``: Optional ``group: [attributes]`` mapping (preferred, so group names match ``finetune_modules`` explicitly) or flat list of local static catchment attributes embedded via zero-initialized residual networks (``local_static_embeddings_fc``) on ``mean_embedding_forecast_lstm`` (replacing all-``NaN`` rows of the residual with ``0.0`` so epoch-0 predictions match the pre-trained model). Supported only by ``mean_embedding_forecast_lstm``.
 -  ``seq_length``: Hindcast sequence length for forecast models.
 -  ``lead_time``: Forecast lead time (integer). See `Temporal alignment of forecasts`_ below.
 -  ``predict_last_n``: Number of time steps (counted backwards) used for loss calculation.
@@ -381,14 +385,11 @@ Finetune settings
 
 Ignored if ``mode != finetune``
 
--  ``finetune_modules``: Model parts to train during fine-tuning (all other
-   weights remain frozen). Accepts either a list of top-level ``module_parts``
-   names (e.g., ``[static_embedding_fc, head]``) or a mapping from module name
-   to ``True``/``False`` (or, for ``ModuleDict`` groups such as
-   ``hindcast_embeddings_fc``, ``forecast_embeddings_fc``,
-   ``shared_embeddings_fc``, and ``local_static_embeddings_fc``, a product key
-   or list of product keys to unfreeze selectively). Any newly added product or
-   local static embedding not present in the checkpoint must be unfrozen.
+-  ``base_run_dir``: Path to the pre-trained model run directory containing ``config.yml``, ``scaler.zarr`` (or ``scaler.nc``), and ``model_epochXXX.pt``.
+-  ``finetune_modules``: Model parts to train during fine-tuning (all other weights remain frozen). Accepts either a list of top-level ``module_parts`` names (e.g., ``[static_embedding_fc, head]``) or a mapping from module name to ``True``/``False`` (or, for ``ModuleDict`` groups such as ``hindcast_embeddings_fc``, ``forecast_embeddings_fc``, ``shared_embeddings_fc``, and ``local_static_embeddings_fc``, a product key or list of product keys to unfreeze selectively). Any newly added product or local static embedding not present in the checkpoint must be unfrozen.
+
+   -  For ``mean_embedding_forecast_lstm``: ``static_embedding_fc``, ``local_static_embeddings_fc``, ``hindcast_embeddings_fc``, ``forecast_embeddings_fc``, ``shared_embeddings_fc``, ``hindcast_lstm``, ``forecast_lstm``, ``head``.
+   -  For ``handoff_forecast_lstm``: ``hindcast_embedding_net``, ``forecast_embedding_net``, ``statics_embedding_net``, ``hindcast_lstm``, ``forecast_lstm``, ``handoff_net``, ``handoff_linear``, ``hindcast_head``, ``forecast_head``.
 
 Logger settings
 ---------------
