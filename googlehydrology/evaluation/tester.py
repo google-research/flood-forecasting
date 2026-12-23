@@ -39,6 +39,10 @@ from googlehydrology.datautils.utils import (
     load_basin_file,
     sort_frequencies,
 )
+from googlehydrology.datautils.validate_samples import (
+    normalize_nan_handling_method,
+    validate_model_nan_handling,
+)
 from googlehydrology.evaluation import plots
 from googlehydrology.evaluation.assimilation import Assimilation
 from googlehydrology.evaluation.metrics import (
@@ -50,7 +54,7 @@ from googlehydrology.evaluation.utils import (
     get_samples_indexes,
     metrics_to_dataframe,
 )
-from googlehydrology.modelzoo import get_model
+from googlehydrology.modelzoo import get_model, get_model_class
 from googlehydrology.modelzoo.basemodel import BaseModel
 from googlehydrology.training import get_loss_obj, get_regularization_obj
 from googlehydrology.training.logger import Logger, do_log_figures
@@ -117,8 +121,17 @@ class BaseTester(object):
         # determine device
         self._set_device()
 
+        if normalize_nan_handling_method(cfg.nan_handling_method) not in (
+            None,
+            'none',
+        ):
+            validate_model_nan_handling(
+                get_model_class(cfg), cfg.nan_handling_method
+            )
+
         if self.init_model:
             self.model = get_model(cfg).to(self.device)
+            validate_model_nan_handling(self.model, cfg.nan_handling_method)
 
         self._disable_pbar = cfg.verbose == 0
 
@@ -281,6 +294,7 @@ class BaseTester(object):
         basins = self.basins
         if (
             self.period == 'validation'
+            and self.cfg.validate_n_random_basins >= 1
             and len(basins) > self.cfg.validate_n_random_basins
         ):
             basins = random.sample(basins, k=self.cfg.validate_n_random_basins)
@@ -308,11 +322,10 @@ class BaseTester(object):
             pin_memory=True,  # avoid 1 of 2 mem copies to gpu
         )
 
-        max_figures = min(
-            self.cfg.validate_n_random_basins,
-            self.cfg.log_n_figures,
-            len(basins),
-        )
+        # validate_n_random_basins < 1 means all basins, so it sets no limit
+        max_figures = min(self.cfg.log_n_figures, len(basins))
+        if self.cfg.validate_n_random_basins >= 1:
+            max_figures = min(max_figures, self.cfg.validate_n_random_basins)
         basins_for_figures = random.sample(list(basins), k=max_figures)
 
         eval_data_it = self._evaluate(
@@ -717,7 +730,9 @@ class BaseTester(object):
 
         # save metrics any time this function is called, as long as they exist
         active_metrics = self.cfg.metrics if metrics is None else metrics
-        if active_metrics is not None:
+        if active_metrics is not None and (
+            not isinstance(active_metrics, Mapping) or active_metrics
+        ):
             df = metrics_to_dataframe(
                 {basin: results}, active_metrics, self.cfg.target_variables
             )

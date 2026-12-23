@@ -150,15 +150,20 @@ Data settings
 -  ``statics_data_dir``, ``dynamics_data_dir``, ``targets_data_dir``: Optional overrides for specific data types.
 -  ``load_as_csv``: True/False. Whether to force loading data from CSVs instead of binary formats (e.g., NetCDF/Zarr).
 -  ``dynamic_inputs``: List of dynamic input variables.
--  ``forecast_inputs``: Dynamic features for the forecast period (used in forecast models).
--  ``hindcast_inputs``: Dynamic features for the hindcast period (used in forecast models).
+-  ``forecast_inputs``: Dynamic features for the forecast period (used in forecast models). Accepts a flat list or a ``product: [features]`` mapping (required for ``masked_mean`` and ``attention``).
+-  ``hindcast_inputs``: Dynamic features for the hindcast period (used in forecast models). Accepts a flat list or a ``product: [features]`` mapping (required for ``masked_mean`` and ``attention``).
 -  ``target_variables``: List of target variables to predict.
 -  ``static_attributes``: List of static attributes to use.
 -  ``seq_length``: Hindcast sequence length for forecast models.
 -  ``lead_time``: Forecast lead time (integer). See `Temporal alignment of forecasts`_ below.
 -  ``predict_last_n``: Number of time steps (counted backwards) used for loss calculation.
 -  ``timestep_counter``: True/False. Adds a counting integer sequence as input for forecasts.
--  ``nan_handling_method``: ``masked_mean``, ``input_replacing``, or ``attention``. Strategy for handling missing input data.
+-  ``nan_handling_method``: Sample-filtering rule for missing dynamic inputs (default ``None``). This setting selects which samples are kept; it does not change model architecture. Static attributes always require all values to be non-``NaN``.
+
+   -  ``None`` (default): Requires every configured dynamic input to be non-``NaN`` on each day. Supported by all models.
+   -  ``masked_mean`` or ``attention``: Requires ``hindcast_inputs`` and ``forecast_inputs`` grouped by product (flat lists raise ``ValueError``) and a missing-input-capable model (``mean_embedding_forecast_lstm``; ``handoff_forecast_lstm`` only supports ``None``).
+      Each hindcast day needs at least one complete hindcast group, each ``forecast_overlap`` day needs at least one complete forecast group at the first lead time, and each forecast issue date needs at least one forecast group complete across all lead times.
+      When shared groups (present in both ``hindcast_inputs`` and ``forecast_inputs``) are mixed with forecast-only groups, at least one shared group must be complete across all forecast lead times on the issue date.
 -  ``nan_handling_pos_encoding_size``: Size of positional encoding for NaN handling methods.
 -  ``lazy_load``: Whether to access data lazily rather than load all in-memory. Each batch is loaded dynamically. Default: `False`.
 

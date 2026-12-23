@@ -15,6 +15,7 @@
 """Unit tests for Scaler."""
 
 import os
+import pathlib
 from unittest.mock import patch
 
 import dask
@@ -434,6 +435,51 @@ def test_scaler_scale_new_dataset(
     )
 
 
+@pytest.mark.parametrize(
+    'norm',
+    [{'centering': 'none', 'scaling': 'none'}, {'centering': 'median'}],
+)
+def test_scaler_scale_keeps_float32(tmp_scaler_dir, norm):
+    # A 'none' constant or a median is float64 even for float32 data.
+    dataset = xr.Dataset(
+        {
+            'static': (('basin',), np.array([0.0, 0.5, 1.0], np.float32)),
+            'area': (('basin',), np.array([1.0, 2.0, 4.0], np.float32)),
+        },
+        coords={'basin': ['BASIN_1', 'BASIN_2', 'BASIN_3']},
+    )
+    scaler = Scaler(
+        scaler_dir=tmp_scaler_dir,
+        calculate_scaler=True,
+        custom_normalization={'static': norm},
+        dataset=dataset,
+    )
+    [scaler.scaler] = dask.compute(scaler.scaler)
+
+    scaled_ds = scaler.scale(dataset)
+
+    assert scaled_ds['static'].dtype == np.float32
+    assert scaled_ds['area'].dtype == np.float32
+
+
+def test_scaler_scale_keeps_float32_with_float64_scaler_file(tmp_scaler_dir):
+    # A scaler file saved with float64 parameters.
+    float64_scaler = xr.Dataset(
+        {'static': (('parameter',), np.array([0.0, 1.0, 0.5, 0.25]))},
+        coords={'parameter': ['center', 'scale', 'mean', 'std']},
+    )
+    float64_scaler.to_zarr(tmp_scaler_dir / SCALER_FILE_NAME, mode='w')
+    scaler = Scaler(scaler_dir=tmp_scaler_dir, calculate_scaler=False)
+    dataset = xr.Dataset(
+        {'static': (('basin',), np.array([0.0, 0.5, 1.0], np.float32))}
+    )
+
+    scaled_ds = scaler.scale(dataset)
+
+    assert scaled_ds['static'].dtype == np.float32
+    np.testing.assert_array_equal(scaled_ds['static'], dataset['static'])
+
+
 def test_scaler_scale_raises_error_for_missing_features(
     scaler_instance_calculated,
 ):
@@ -570,3 +616,18 @@ def test_scaler_load_from_file_raises_error_for_zero_scale(tmp_scaler_dir):
         ValueError, match='Zero scale values found for features:'
     ):
         Scaler(scaler_dir=tmp_scaler_dir, calculate_scaler=False, dataset=None)
+
+
+def test_check_zero_scale_allows_zero_std_with_custom_scale(
+    tmp_scaler_dir: pathlib.Path,
+) -> None:
+    """A constant feature with a fixed non-zero scale override is accepted."""
+    zero_std_scaler = Scaler(
+        scaler_dir=tmp_scaler_dir, calculate_scaler=True, dataset=None
+    )
+    # 'frac_snow' is constant (std 0) but custom_normalization fixed scale 1.
+    zero_std_scaler.scaler = xr.Dataset(
+        {'frac_snow': (('parameter',), np.array([0.0, 1.0, 0.0, 0.0]))},
+        coords={'parameter': ['center', 'scale', 'mean', 'std']},
+    )
+    zero_std_scaler.check_zero_scale()  # Must not raise.
