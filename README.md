@@ -15,6 +15,8 @@ Detailed instructions on how to configure, train, and evaluate OpenHydroNet mode
 
 For pretrained global model checkpoints and fine-tuning with local inputs, see [`pretrained-models/Pretrained-Models-README.md`](pretrained-models/Pretrained-Models-README.md).
 
+For USGS Bulletin 17C flood frequency analysis, return-period quantiles, and causal flood-event forecast evaluation, see [`openhydronet/return_periods/README.md`](openhydronet/return_periods/README.md) and [`docs/source/usage/return_periods.rst`](docs/source/usage/return_periods.rst).
+
 Watch our high-level video introduction to the interactive tutorial on YouTube:
 [OpenHydroNet Tutorial Video](https://www.youtube.com/watch?v=431Kr3mxidU)
 
