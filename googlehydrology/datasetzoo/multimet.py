@@ -45,20 +45,116 @@ from googlehydrology.datautils.netcdf import (
 from googlehydrology.datautils.scaler import Scaler
 from googlehydrology.datautils.union_features import union_features
 from googlehydrology.datautils.utils import load_basin_file
-from googlehydrology.datautils.validate_samples import validate_samples
+from googlehydrology.datautils.validate_samples import (
+    GROUP_NAN_HANDLING_METHODS,
+    normalize_nan_handling_method,
+    validate_samples,
+)
 from googlehydrology.utils import memory
 from googlehydrology.utils.config import Config
 from googlehydrology.utils.configutils import (
     PRODUCT_ALIASES,
-    canonical_product_name as _canonical_product_name,
+    feature_group_prefix,
     flatten_feature_list,
+)
+from googlehydrology.utils.configutils import (
+    canonical_product_name as _canonical_product_name,
+)
+from googlehydrology.utils.configutils import (
     normalize_product_key as _normalize_product_key,
+)
+from googlehydrology.utils.configutils import (
     product_name_from_feature as _product_name_from_feature,
 )
 from googlehydrology.utils.errors import NoEvaluationDataError, NoTrainDataError
 from googlehydrology.utils.tqdm import AutoRefreshTqdm as tqdm
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _extract_dict_feature_groups(
+    inputs: dict[str, list[str]],
+    label: str,
+) -> dict[str, list[str]]:
+    """Validate and deduplicate dict-keyed feature groups."""
+    groups: dict[str, list[str]] = {}
+    for group_name, group in inputs.items():
+        if (
+            not isinstance(group_name, str)
+            or not isinstance(group, list)
+            or not group
+            or not all(isinstance(feature, str) for feature in group)
+        ):
+            raise ValueError(
+                f'{label} group {group_name!r} must be a non-empty list '
+                'of feature names.'
+            )
+        groups[group_name] = list(dict.fromkeys(group))
+    return groups
+
+
+def _extract_nested_list_groups(
+    inputs: list[list[str]],
+    label: str,
+) -> dict[str, list[str]]:
+    """Validate nested list feature groups and key by product prefix."""
+    groups: dict[str, list[str]] = {}
+    for subgroup in inputs:
+        if not subgroup or not all(
+            isinstance(feature, str) for feature in subgroup
+        ):
+            raise ValueError(
+                f'{label} feature groups must be non-empty lists of '
+                'feature names.'
+            )
+        group_name = feature_group_prefix(subgroup[0])
+        if group_name in groups:
+            raise ValueError(
+                f'Duplicate product group prefix {group_name!r} in '
+                f'{label}; combine bands into one group or use a dict '
+                'mapping.'
+            )
+        groups[group_name] = list(dict.fromkeys(subgroup))
+    return groups
+
+
+def _extract_feature_groups(
+    inputs: list[str] | list[list[str]] | dict[str, list[str]] | None,
+    label: str,
+) -> tuple[bool, dict[str, list[str]]]:
+    """Validate raw hindcast/forecast inputs and return named feature groups.
+
+    Parameters
+    ----------
+    inputs : list[str] | list[list[str]] | dict[str, list[str]] | None
+        Raw ``hindcast_inputs`` or ``forecast_inputs`` from ``Config``.
+    label : str
+        Config field name used in error messages.
+
+    Returns
+    -------
+    tuple[bool, dict[str, list[str]]]
+        ``(is_flat, groups)`` where ``groups`` preserves product group names
+        matching ``group_features_list`` (dict keys for mappings, normalized
+        prefixes for nested lists).
+
+    Raises
+    ------
+    ValueError
+        If any group is empty, malformed, unsupported, or collides on product
+        prefix in a nested list.
+    """
+    if not inputs:
+        return False, {}
+    if isinstance(inputs, dict):
+        return False, _extract_dict_feature_groups(inputs, label)
+    if isinstance(inputs, list):
+        if all(isinstance(item, str) for item in inputs):
+            return True, {'_flat': list(dict.fromkeys(inputs))}
+        if all(isinstance(item, list) for item in inputs):
+            return False, _extract_nested_list_groups(inputs, label)
+    raise ValueError(f'Unsupported {label} format: {inputs!r}')
+
 
 # Data types for all keys in the sample dictionary.
 NUMPY_VARS = ['date']
@@ -187,6 +283,8 @@ class Multimet(Dataset):
         self._target_features = cfg.target_variables
         if not cfg.hindcast_inputs:
             raise ValueError('hindcast_inputs must be supplied.')
+        # Validate input groups and NaN-handling options before flattening.
+        self._configure_feature_groups(cfg)
         self._forecast_features = flatten_feature_list(cfg.forecast_inputs)
         self._hindcast_features = flatten_feature_list(cfg.hindcast_inputs)
         self._hindcast_inputs = cfg.hindcast_inputs
@@ -197,24 +295,6 @@ class Multimet(Dataset):
         self._statics_data_path = cfg.statics_data_dir
         self._dynamics_data_path = cfg.dynamics_data_dir
         self._targets_data_path = cfg.targets_data_dir
-
-        # NaN-handling options are required to apply the correct sample validation algorithms.
-        self._nan_handling_method = cfg.nan_handling_method
-        self._feature_groups = [
-            self._hindcast_features,
-            self._forecast_features,
-        ]
-        if (
-            isinstance(self._hindcast_features[0], str)
-            or isinstance(self._forecast_features[0], str)
-        ) and self._nan_handling_method in [
-            'masked_mean',
-            'attention',
-            'unioning',
-        ]:
-            raise ValueError(
-                f'Feature groups are required for {self._nan_handling_method} NaN-handling.'
-            )
 
         # Validating samples depends on whether we are training or testing.
         self.is_train = is_train
@@ -398,6 +478,24 @@ class Multimet(Dataset):
         self._data_cache: dict[str, xr.DataArray] = {}
 
         LOGGER.debug('forecast dataset init complete (%s)', self._period)
+
+    def _configure_feature_groups(self, cfg: Config) -> None:
+        """Validate NaN-handling configuration and build per-product groups."""
+        self._nan_handling_method = cfg.nan_handling_method
+        method = normalize_nan_handling_method(self._nan_handling_method)
+        hindcast_is_flat, self._hindcast_groups = _extract_feature_groups(
+            cfg.hindcast_inputs, 'hindcast_inputs'
+        )
+        forecast_is_flat, self._forecast_groups = _extract_feature_groups(
+            cfg.forecast_inputs, 'forecast_inputs'
+        )
+        if (
+            hindcast_is_flat or forecast_is_flat
+        ) and method in GROUP_NAN_HANDLING_METHODS:
+            raise ValueError(
+                'Feature groups are required for '
+                f'{self._nan_handling_method} NaN-handling.'
+            )
 
     def __len__(self) -> int:
         return self._num_samples
@@ -636,7 +734,8 @@ class Multimet(Dataset):
             forecast_features=self._forecast_features,
             hindcast_features=self._hindcast_features,
             target_features=self._target_features,
-            feature_groups=self._feature_groups,
+            hindcast_groups=self._hindcast_groups,
+            forecast_groups=self._forecast_groups,
             allzero_samples_are_invalid=self._allzero_samples_are_invalid,
         )[0]
 

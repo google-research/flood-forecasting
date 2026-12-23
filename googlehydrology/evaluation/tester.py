@@ -39,6 +39,10 @@ from googlehydrology.datautils.utils import (
     load_basin_file,
     sort_frequencies,
 )
+from googlehydrology.datautils.validate_samples import (
+    normalize_nan_handling_method,
+    validate_model_nan_handling,
+)
 from googlehydrology.evaluation import plots
 from googlehydrology.evaluation.assimilation import Assimilation
 from googlehydrology.evaluation.metrics import (
@@ -50,7 +54,7 @@ from googlehydrology.evaluation.utils import (
     get_samples_indexes,
     metrics_to_dataframe,
 )
-from googlehydrology.modelzoo import get_model
+from googlehydrology.modelzoo import get_model, get_model_class
 from googlehydrology.modelzoo.basemodel import BaseModel
 from googlehydrology.training import get_loss_obj, get_regularization_obj
 from googlehydrology.training.logger import Logger, do_log_figures
@@ -117,8 +121,17 @@ class BaseTester(object):
         # determine device
         self._set_device()
 
+        if normalize_nan_handling_method(cfg.nan_handling_method) not in (
+            None,
+            'none',
+        ):
+            validate_model_nan_handling(
+                get_model_class(cfg), cfg.nan_handling_method
+            )
+
         if self.init_model:
             self.model = get_model(cfg).to(self.device)
+            validate_model_nan_handling(self.model, cfg.nan_handling_method)
 
         self._disable_pbar = cfg.verbose == 0
 

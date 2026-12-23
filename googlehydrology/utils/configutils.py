@@ -92,7 +92,8 @@ def group_features_list(
     raise ValueError(f'Unsupported type {features}')
 
 
-def _prefix(feature: str) -> str:
+def feature_group_prefix(feature: str) -> str:
+    """Return the normalized product group prefix for a feature name."""
     if '_' not in feature:
         return feature
     tokens = feature.split('_')
@@ -101,6 +102,9 @@ def _prefix(feature: str) -> str:
         if candidate in PRODUCT_ALIASES:
             return PRODUCT_ALIASES[candidate].lower()
     return feature.partition('_')[0]
+
+
+_prefix = feature_group_prefix
 
 
 def _unique(features: list[str]) -> list[str]:

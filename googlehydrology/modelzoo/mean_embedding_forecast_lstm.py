@@ -108,6 +108,10 @@ class MeanEmbeddingForecastLSTM(BaseModel):
 
     supports_missing_inputs: ClassVar[bool] = True
 
+    supported_nan_handling_methods: ClassVar[frozenset[str]] = frozenset(
+        {'masked_mean', 'attention'}
+    )
+
     def __init__(self, cfg: Config):
         super(MeanEmbeddingForecastLSTM, self).__init__(cfg=cfg)
 
