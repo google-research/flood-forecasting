@@ -42,7 +42,7 @@ jobs:
         with:
           version: "0.16.10"
           args: check
-          src: openhydronet/utils
+          src: openhydronet/utils openhydronet/return_periods openhydronet/model/tests/test_forecast_evaluation_integration.py
 
   test:
     name: PyTest CI (${{ matrix.os }})
