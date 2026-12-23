@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Copyright 2025 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,17 +13,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set -o pipefail
+# shellcheck source=tools/profilers/_common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 
-(conda list | grep memray > /dev/null) || (conda install memray -c conda-forge --yes)
+require_tools "memray" memray
+init_profile_dir "memray"
 
-rm -f /tmp/memray_output.bin /tmp/memray_flamegraph.html
+BIN_FILE="$OUT_DIR/memray_output.bin"
+HTML_FILE="$OUT_DIR/memray_flamegraph.html"
 
-echo Profiling...
-memray run --aggregate --native -o /tmp/memray_output.bin ~/flood-forecasting/googlehydrology/run.py \
-        train --config-file ~/flood-forecasting/config/multimet_mean_embedding_forecast_lstm.yml
+echo "Profiling..."
+memray run --aggregate --native -o "$BIN_FILE" "$REPO_ROOT/googlehydrology/run.py" \
+  train --config-file="$CONFIG_FILE"
 
-echo Analysing...
-memray flamegraph -o /tmp/memray_flamegraph.html /tmp/memray_output.bin
+echo "Analyzing..."
+memray flamegraph -o "$HTML_FILE" "$BIN_FILE"
+rm -f -- "$BIN_FILE"
 
-open /tmp/memray_flamegraph.html
+finish_profile "Memray flamegraph" "$HTML_FILE"

@@ -18,7 +18,12 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
+import re
+import shutil
+import stat
+import sys
+import tempfile
+import time
 from pathlib import Path
 
 import fsspec
@@ -30,6 +35,8 @@ from catchment_delineation.tiles import (
 )
 
 logger = logging.getLogger(__name__)
+_GCS_BUCKET_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$')
+_WILDCARD_CHARS = frozenset('*?[]')
 
 
 def is_gcs_path(path: str | Path | None) -> bool:
@@ -53,6 +60,31 @@ def normalize_gcs_path(path: str | Path) -> str:
     return raw
 
 
+def _validate_gcs_uri(uri: str | Path) -> str:
+    """Validate and normalize a GCS URI, rejecting local or traversal paths."""
+    normalized = normalize_gcs_path(uri)
+    if normalized.startswith('gcs://'):
+        normalized = 'gs://' + normalized[6:]
+    if not normalized.startswith('gs://'):
+        raise ValueError(
+            f'Expected a gs:// or gcs:// URI, got {str(uri)!r}.'
+        )
+    rest = normalized[5:]
+    bucket, _, obj_path = rest.partition('/')
+    if not _GCS_BUCKET_RE.fullmatch(bucket):
+        raise ValueError(f'Invalid GCS bucket name in URI: {normalized!r}.')
+    segments = [seg for seg in obj_path.split('/') if seg]
+    if any(seg == '..' for seg in segments):
+        raise ValueError(
+            f'Path traversal ("..") is not allowed in GCS URI: {normalized!r}.'
+        )
+    if any(ch in _WILDCARD_CHARS for ch in obj_path):
+        raise ValueError(
+            f'Wildcards are not allowed in GCS URI: {normalized!r}.'
+        )
+    return normalized
+
+
 def upload_file_to_gcs(local_path: str | Path, gcs_uri: str) -> None:
     """Upload a local file to an explicit Google Cloud Storage URI."""
     local_p = Path(local_path)
@@ -60,9 +92,9 @@ def upload_file_to_gcs(local_path: str | Path, gcs_uri: str) -> None:
         raise FileNotFoundError(
             f'Local file {local_p} not found for GCS upload.'
         )
-    normalized_uri = normalize_gcs_path(gcs_uri)
+    normalized_uri = _validate_gcs_uri(gcs_uri)
     with local_p.open('rb') as src, fsspec.open(normalized_uri, 'wb') as dst:
-        dst.write(src.read())
+        shutil.copyfileobj(src, dst)
 
 
 def download_tile_from_gcs(
@@ -92,31 +124,54 @@ def download_tile_from_gcs(
     if dest_file.is_file() and dest_file.stat().st_size > 0:
         return dest_file
 
-    base_uri = normalize_gcs_path(source_uri).rstrip('/')
+    base_uri = _validate_gcs_uri(source_uri).rstrip('/')
     tile_gcs_uri = f'{base_uri}/{filename}'
     logger.info(
         'Downloading DEM tile from %s to %s...', tile_gcs_uri, dest_file
     )
 
-    tmp_file = directory / f'.tmp_{os.getpid()}_{filename}'
+    tmp_file: Path | None = None
     try:
-        with (
-            fsspec.open(tile_gcs_uri, 'rb') as src,
-            tmp_file.open('wb') as dst,
-        ):
-            dst.write(src.read())
-        if not tmp_file.is_file() or tmp_file.stat().st_size == 0:
+        with tempfile.NamedTemporaryFile(
+            mode='wb',
+            dir=directory,
+            prefix=f'.tmp_{filename}.',
+            delete=False,
+        ) as dst:
+            tmp_file = Path(dst.name)
+            with fsspec.open(tile_gcs_uri, 'rb') as src:
+                shutil.copyfileobj(src, dst)
+        if tmp_file.stat().st_size == 0:
             raise RuntimeError(
                 f'Downloaded empty DEM tile {filename} from {tile_gcs_uri}.'
             )
-        tmp_file.replace(dest_file)
-        if created_files is not None:
-            created_files.add(dest_file)
+        try:
+            tmp_file.replace(dest_file)
+            tmp_file = None
+            if created_files is not None:
+                created_files.add(dest_file)
+        except PermissionError:
+            if sys.platform != 'win32':
+                raise
+            # On Windows NTFS, concurrent replaces by sibling workers can fail
+            # transiently after the winning worker placed the completed tile.
+            placed = False
+            for _ in range(5):
+                try:
+                    st = dest_file.stat()
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        placed = True
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.02)
+            if not placed:
+                raise
         return dest_file
     finally:
-        if tmp_file.exists():
+        if tmp_file is not None:
             with contextlib.suppress(OSError):
-                tmp_file.unlink()
+                tmp_file.unlink(missing_ok=True)
 
 
 def download_tiles_for_bbox(
