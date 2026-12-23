@@ -16,8 +16,14 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import csv
+import io
 import math
+import os
+import stat
+import sys
+import threading
 from pathlib import Path
 
 import geopandas as gpd
@@ -31,6 +37,8 @@ from catchment_delineation import (
     TILE_CELLS,
     CatchmentCoverageError,
     DemDelineator,
+    delineator as cd_del,
+    gcs as cd_gcs,
     is_tile_available,
     latlon_to_tile_key,
     list_available_tiles,
@@ -41,13 +49,19 @@ from catchment_delineation.benchmark import (
     run_benchmark,
 )
 from catchment_delineation.cli import (
+    _extract_caravan_subdataset,
     _sanitize_feature_for_export,
+    _write_partition_outputs,
     load_coords_from_csv,
     load_coords_from_file,
     main,
     parse_coord_str,
 )
-from catchment_delineation.gcs import is_gcs_path, normalize_gcs_path
+from catchment_delineation.gcs import (
+    download_tile_from_gcs,
+    is_gcs_path,
+    normalize_gcs_path,
+)
 
 _SOUTH_D8: int = 4
 _WEST_D8: int = 16
@@ -535,3 +549,261 @@ def test_expected_area_hint_failure_logs_loudly_and_produces_no_polygon(
     )
     assert rc == 1
     assert not out_file.exists()
+
+
+_NO_POSIX_C_COMPILER = (
+    sys.platform == 'win32'
+    or not hasattr(os, 'geteuid')
+    or cd_del._find_trusted_compiler() is None
+)
+_SKIP_C_BFS = pytest.mark.skipif(
+    _NO_POSIX_C_COMPILER, reason='Requires POSIX with a trusted C compiler'
+)
+
+
+def _reset_c_lib(monkeypatch: pytest.MonkeyPatch, xdg_cache: Path) -> None:
+    """Reset module-level C BFS cache state and point XDG_CACHE_HOME to tmp."""
+    monkeypatch.setenv('XDG_CACHE_HOME', str(xdg_cache))
+    monkeypatch.setattr(cd_del, '_C_LIB', None)
+    monkeypatch.setattr(cd_del, '_C_LIB_INITIALIZED', False)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    'bad_gauge_id',
+    [
+        '../../../../tmp/pwn_001',
+        'foo/bar_01',
+        '.._01',
+        '.hidden_01',
+        r'camels\evil_01',
+        'CARAVAN_../escape_01',
+        'con_01',
+        'nul_01',
+    ],
+)
+def test_extract_caravan_subdataset_blocks_path_traversal(
+    bad_gauge_id: str,
+) -> None:
+    """Malicious or reserved gauge prefixes must be rejected."""
+    with pytest.raises(ValueError, match='Invalid Caravan subdataset name'):
+        _extract_caravan_subdataset(bad_gauge_id)
+
+
+@pytest.mark.unit
+def test_caravan_partition_validation_and_symlink_escape_guard(
+    tmp_path: Path,
+) -> None:
+    """Valid prefixes pass; traversal names and symlink escapes are blocked."""
+    assert _extract_caravan_subdataset('camels_01013500') == 'camels'
+    assert (
+        _extract_caravan_subdataset('CARAVAN_camels-us_01013500') == 'camels-us'
+    )
+    with pytest.raises(ValueError, match='Invalid Caravan subdataset name'):
+        _write_partition_outputs(
+            target_folder=str(tmp_path),
+            subdataset='../escape',
+            sanitized_features=[],
+            formats=['geojson'],
+        )
+
+    if sys.platform != 'win32':
+        tiles_dir = tmp_path / 'tiles'
+        _write_synthetic_tile(tiles_dir)
+        csv_file = tmp_path / 'coords.csv'
+        pd.DataFrame(
+            {
+                'gauge_id': ['camels_01013500'],
+                'gauge_lat': [39.6828],
+                'gauge_lon': [-88.7729],
+            }
+        ).to_csv(csv_file, index=False)
+        outside = tmp_path / 'outside'
+        outside.mkdir()
+        out_dir = tmp_path / 'out'
+        out_dir.mkdir()
+        (out_dir / 'shapefiles').symlink_to(outside)
+        with pytest.raises(ValueError, match='Refusing to write partition'):
+            main(
+                [
+                    '--csv',
+                    str(csv_file),
+                    '--tiles-dir',
+                    str(tiles_dir),
+                    '--output-dir',
+                    str(out_dir),
+                    '--preserve-caravan-dirs',
+                    '--format',
+                    'geojson',
+                ]
+            )
+
+
+@pytest.mark.unit
+def test_negative_max_cells_raises_value_error(tmp_path: Path) -> None:
+    """Negative max_cells must raise ValueError instead of disabling budget."""
+    _write_synthetic_tile(tmp_path)
+    delin = DemDelineator(tiles_dir=tmp_path)
+    with pytest.raises(ValueError, match='non-negative'):
+        delin.delineate(
+            lat=39.6828, lon=-88.7729, snap_window_cells=0, max_cells=-1
+        )
+
+
+@pytest.mark.unit
+def test_private_cache_root_ignores_relative_and_traversal_xdg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Relative or '..'-containing XDG_CACHE_HOME falls back to ~/.cache."""
+    expected = Path.home() / '.cache' / 'openhydronet'
+    for bad_xdg in ('relative/xdg/cache', '/tmp/foo/../bar'):
+        monkeypatch.setenv('XDG_CACHE_HOME', bad_xdg)
+        assert cd_del._get_private_cache_root() == expected
+
+
+@pytest.mark.unit
+@_SKIP_C_BFS
+def test_c_bfs_kernel_private_cache_and_thread_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C BFS kernel compiles once into a private 0o700 cache across threads."""
+    xdg_dir = tmp_path / 'xdg_cache'
+    _reset_c_lib(monkeypatch, xdg_dir)
+    barrier = threading.Barrier(4, timeout=10.0)
+
+    def _init() -> object:
+        barrier.wait()
+        return cd_del._get_c_bfs_lib()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: _init(), range(4)))
+
+    assert all(lib is not None for lib in results)
+    assert len({id(lib) for lib in results}) == 1
+
+    cache_root = xdg_dir / 'openhydronet'
+    so_dir = cache_root / 'compiled'
+    compiled = list(so_dir.glob('bfs_tile_*'))
+    assert len(compiled) == 1
+    for path in (cache_root, so_dir):
+        assert (path.lstat().st_mode & 0o077) == 0
+    assert (compiled[0].lstat().st_mode & (stat.S_IWGRP | stat.S_IWOTH)) == 0
+
+
+@pytest.mark.unit
+@_SKIP_C_BFS
+def test_c_bfs_kernel_rejects_untrusted_cache_dirs_and_binaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse world-writable dirs/ancestors, symlinks, and tampered binaries."""
+    # 1. World-writable cache_root.
+    ww_xdg = tmp_path / 'ww_xdg'
+    (ww_xdg / 'openhydronet').mkdir(parents=True)
+    (ww_xdg / 'openhydronet').chmod(0o777)
+    _reset_c_lib(monkeypatch, ww_xdg)
+    assert cd_del._get_c_bfs_lib() is None
+
+    # 2. World-writable non-sticky ancestor.
+    ww_anc = tmp_path / 'ww_anc'
+    ww_anc.mkdir()
+    ww_anc.chmod(0o777)
+    _reset_c_lib(monkeypatch, ww_anc / 'xdg')
+    assert cd_del._get_c_bfs_lib() is None
+    assert not (ww_anc / 'xdg').exists()
+
+    # 3. Symlinked cache_root and symlinked ancestor.
+    sym_xdg = tmp_path / 'sym_xdg'
+    sym_xdg.mkdir()
+    real_target = tmp_path / 'real_target'
+    real_target.mkdir(mode=0o700)
+    (sym_xdg / 'openhydronet').symlink_to(real_target)
+    _reset_c_lib(monkeypatch, sym_xdg)
+    assert cd_del._get_c_bfs_lib() is None
+
+    anc_link = tmp_path / 'anc_link'
+    anc_target = tmp_path / 'anc_target'
+    anc_target.mkdir(mode=0o700)
+    anc_link.symlink_to(anc_target)
+    _reset_c_lib(monkeypatch, anc_link / 'nested')
+    assert cd_del._get_c_bfs_lib() is None
+    assert not (anc_target / 'nested').exists()
+
+    # 4. World-writable compiled shared object.
+    tamper_xdg = tmp_path / 'tamper_xdg'
+    _reset_c_lib(monkeypatch, tamper_xdg)
+    assert cd_del._get_c_bfs_lib() is not None
+    compiled = list((tamper_xdg / 'openhydronet' / 'compiled').glob('bfs_*'))
+    assert len(compiled) == 1
+    compiled[0].chmod(0o666)
+    _reset_c_lib(monkeypatch, tamper_xdg)
+    assert cd_del._get_c_bfs_lib() is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('use_c_kernel', [False, True])
+def test_out_of_coverage_error_reports_longitude_not_latitude(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_c_kernel: bool
+) -> None:
+    """North-boundary coverage error must report longitude, not latitude."""
+    tile = np.zeros((TILE_CELLS, TILE_CELLS), dtype=np.uint8)
+    col = 1200  # -90.0 + 1200 * (5 / 6000) == -89.0 deg longitude
+    tile[0, col] = _SOUTH_D8
+    np.save(tmp_path / 'n60w090.npy', tile)
+
+    if use_c_kernel:
+        _reset_c_lib(monkeypatch, tmp_path / 'xdg_cache')
+    else:
+        monkeypatch.setattr(cd_del, '_get_c_bfs_lib', lambda: None)
+
+    delin = DemDelineator(tiles_dir=tmp_path)
+    with pytest.raises(CatchmentCoverageError, match=r'-89\.0000°'):
+        delin.delineate(
+            lat=60.0 - RES_DEG, lon=-90.0 + col * RES_DEG, snap_window_cells=0
+        )
+
+
+@pytest.mark.unit
+def test_download_tile_from_gcs_validation_concurrency_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate GCS URIs, isolate concurrent tempfiles, and clean up errors."""
+    for bad_uri in ('/local/tiles', 'file:///etc', 'gs://your-bucket/../evil'):
+        with pytest.raises(ValueError):
+            download_tile_from_gcs(40, -90, tmp_path, bad_uri)
+
+    payload = b'synthetic-tile-bytes'
+    barrier = threading.Barrier(4, timeout=10.0)
+    concurrent_tmp_counts: list[int] = []
+
+    def _fake_open(_uri: str, _mode: str = 'rb') -> io.BytesIO:
+        barrier.wait()
+        concurrent_tmp_counts.append(
+            len(list(tmp_path.glob('.tmp_n40w090.npy.*')))
+        )
+        barrier.wait()
+        return io.BytesIO(payload)
+
+    monkeypatch.setattr(cd_gcs.fsspec, 'open', _fake_open)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        paths = list(
+            pool.map(
+                lambda _: download_tile_from_gcs(
+                    40, -90, tmp_path, 'gs://your-bucket/tiles'
+                ),
+                range(4),
+            )
+        )
+
+    assert all(p == tmp_path / 'n40w090.npy' for p in paths)
+    assert max(concurrent_tmp_counts) == 4
+    assert (tmp_path / 'n40w090.npy').read_bytes() == payload
+    assert not list(tmp_path.glob('.tmp_*'))
+
+    monkeypatch.setattr(
+        cd_gcs.fsspec, 'open', lambda _uri, _mode='rb': io.BytesIO(b'')
+    )
+    with pytest.raises(RuntimeError, match='Downloaded empty DEM tile'):
+        download_tile_from_gcs(50, -90, tmp_path, 'gs://your-bucket/tiles')
+    assert not (tmp_path / 'n50w090.npy').exists()
+    assert not list(tmp_path.glob('.tmp_*'))

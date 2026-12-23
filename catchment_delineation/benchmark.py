@@ -45,6 +45,7 @@ from shapely.geometry.base import BaseGeometry
 from catchment_delineation.delineator import (
     CatchmentCoverageError,
     DemDelineator,
+    _get_c_bfs_lib,
 )
 from catchment_delineation.gcs import (
     download_tile_from_gcs,
@@ -323,6 +324,7 @@ def run_benchmark(
         rows = df.to_dict(orient='records')
         indexed_results: list[tuple[int, dict[str, Any]]] = []
         t_start = time.time()
+        _get_c_bfs_lib()
         mp_ctx = multiprocessing.get_context('spawn')
 
         with ProcessPoolExecutor(

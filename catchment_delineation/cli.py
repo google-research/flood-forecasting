@@ -25,6 +25,7 @@ import argparse
 import json
 import logging
 import multiprocessing
+import re
 import shutil
 import sys
 import tempfile
@@ -43,6 +44,7 @@ import pandas as pd
 from catchment_delineation.delineator import (
     CatchmentCoverageError,
     DemDelineator,
+    _get_c_bfs_lib,
     build_missing_feature,
 )
 from catchment_delineation.gcs import (
@@ -90,6 +92,17 @@ _ID_COLUMN_ALLOWLIST: tuple[str, ...] = (
 _EXPECTED_COORD_PARTS: int = 2
 _MAX_PRECACHE_THREADS: int = 32
 _PROGRESS_INTERVAL_DIVISOR: int = 20
+_SAFE_SUBDATASET_RE = re.compile(r'^[a-z0-9][a-z0-9-]*$')
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        'con',
+        'prn',
+        'aux',
+        'nul',
+        *(f'com{i}' for i in range(1, 10)),
+        *(f'lpt{i}' for i in range(1, 10)),
+    }
+)
 
 
 def _delineate_worker(
@@ -367,6 +380,21 @@ def _sanitize_feature_for_export(feat: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _validate_subdataset_name(subdataset: str) -> str:
+    """Validate that a partition subdataset name is path-traversal safe."""
+    if (
+        not _SAFE_SUBDATASET_RE.fullmatch(subdataset)
+        or subdataset in _WINDOWS_RESERVED_NAMES
+    ):
+        raise ValueError(
+            f'Invalid Caravan subdataset name {subdataset!r}: must start with '
+            'a letter or digit, contain only lowercase letters, digits, and '
+            "hyphens (for example, 'camels' or 'camels-us'), and not be a "
+            'reserved device name.'
+        )
+    return subdataset
+
+
 def _extract_caravan_subdataset(gauge_id: str) -> str:
     """Extract standard Caravan subdataset prefix from '<subdataset>_<id>'."""
     parts = gauge_id.strip().split('_')
@@ -376,9 +404,12 @@ def _extract_caravan_subdataset(gauge_id: str) -> str:
             "'<subdataset>_<id>' naming convention required by "
             '--preserve-caravan-dirs.'
         )
-    if parts[0].upper() == 'CARAVAN' and len(parts) >= 3 and parts[1]:
-        return parts[1].lower()
-    return parts[0].lower()
+    subdataset = (
+        parts[1]
+        if parts[0].upper() == 'CARAVAN' and len(parts) >= 3 and parts[1]
+        else parts[0]
+    )
+    return _validate_subdataset_name(subdataset.lower())
 
 
 def _features_to_geodataframe(
@@ -417,6 +448,7 @@ def _write_partition_outputs(
     formats: list[str],
 ) -> None:
     """Write GeoParquet, GeoJSON, and/or Shapefile outputs for a partition."""
+    _validate_subdataset_name(subdataset)
     if not is_gcs_path(target_folder):
         Path(target_folder).mkdir(parents=True, exist_ok=True)
 
@@ -771,6 +803,8 @@ def main(argv: list[str] | None = None) -> int:
             ]
             indexed_features: list[tuple[int, dict[str, Any]]] = []
             total = len(tasks)
+            # Compile C kernel once in the parent to avoid an N-worker storm.
+            _get_c_bfs_lib()
             mp_ctx = multiprocessing.get_context('spawn')
             with ProcessPoolExecutor(
                 max_workers=args.workers, mp_context=mp_ctx
@@ -829,11 +863,13 @@ def _write_cli_outputs(
         raw_target = args.output_dir or args.output
         if not raw_target:
             raise ValueError('An explicit --output-dir or -o path is required.')
+        is_gcs_out = is_gcs_path(raw_target)
         base_out = (
             normalize_gcs_path(raw_target).rstrip('/')
-            if is_gcs_path(raw_target)
-            else str(Path(raw_target).expanduser()).rstrip('/')
+            if is_gcs_out
+            else str(Path(raw_target).expanduser())
         )
+        resolved_base = None if is_gcs_out else Path(base_out).resolve()
         feats = (
             result['features']
             if result.get('type') == 'FeatureCollection'
@@ -858,10 +894,32 @@ def _write_cli_outputs(
         )
         for subdataset, group_feats in sorted(grouped.items()):
             if args.preserve_caravan_dirs:
-                if base_out.endswith('/shapefiles') or base_out == 'shapefiles':
-                    target_folder = f'{base_out}/{subdataset}'
+                if is_gcs_out:
+                    is_shapefiles_dir = (
+                        base_out.endswith('/shapefiles')
+                        or base_out == 'shapefiles'
+                    )
+                    target_folder = (
+                        f'{base_out}/{subdataset}'
+                        if is_shapefiles_dir
+                        else f'{base_out}/shapefiles/{subdataset}'
+                    )
                 else:
-                    target_folder = f'{base_out}/shapefiles/{subdataset}'
+                    assert resolved_base is not None
+                    base_path = Path(base_out)
+                    target_path = (
+                        base_path / subdataset
+                        if base_path.name == 'shapefiles'
+                        else base_path / 'shapefiles' / subdataset
+                    )
+                    resolved_target = target_path.resolve()
+                    if not resolved_target.is_relative_to(resolved_base):
+                        raise ValueError(
+                            f'Refusing to write partition {subdataset!r} '
+                            f'outside output directory {resolved_base}: '
+                            f'{resolved_target}'
+                        )
+                    target_folder = str(target_path)
             else:
                 target_folder = base_out
 

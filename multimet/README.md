@@ -20,13 +20,13 @@ It calculates these attributes using the same community datasets and methods use
 - **Watershed ID column:** Each polygon must have a unique ID in the `gauge_id` column (or in the column you specify with `--id-column <column_name>`).
 
 ### 2. Reference Datasets
-You provide the paths where the HydroATLAS and ERA5-Land reference datasets are stored:
-- **HydroATLAS (`--gdb-path` or `--gcs-gdb-uri`):** Local path to `BasinATLAS_v10.gdb` (or `BasinATLAS_v10_lev12.shp`). If you do not already have it on disk, pass `--gcs-gdb-uri gs://open-multimet/ancillary-data/hydroatlas/BasinATLAS_v10.gdb` and the tool will download it into `--gdb-path` (~4.9 GB).
+You provide the paths where your local or cloud copies of the HydroATLAS and ERA5-Land reference datasets are stored:
+- **HydroATLAS (`--gdb-path` or `--gcs-gdb-uri`):** Local path to `BasinATLAS_v10.gdb` (or `BasinATLAS_v10_lev12.shp`), downloadable from [HydroSHEDS](https://www.hydrosheds.org/hydroatlas). If you host a copy in your own Google Cloud Storage bucket, pass `--gcs-gdb-uri gs://<your-bucket>/ancillary-data/hydroatlas/BasinATLAS_v10.gdb` and the tool will download it into `--gdb-path` (~4.9 GB).
 - **ERA5-Land Climate Data:**
-  - When using `--era5-source hybas`, pass `--era5-cache-dir /path/to/era5_climate`. If you do not already have the continental climate tables on disk, also pass `--gcs-era5-climate-uri gs://open-multimet/ancillary-data/hydroatlas/era5_climate` (~550 MB) to download them into `--era5-cache-dir`.
-  - When using `--era5-source gridded`, pass `--gridded-era5-uri gs://open-multimet/gridded-data-archives/ERA5_LAND/daily_surface.zarr` (or a local Zarr path). This streams the daily grid slices directly from the Zarr store without downloading the archive to your machine.
+  - When using `--era5-source hybas`, pass `--era5-cache-dir /path/to/era5_climate`. If you host the continental climate tables in your own GCS bucket, also pass `--gcs-era5-climate-uri gs://<your-bucket>/ancillary-data/hydroatlas/era5_climate` (~550 MB) to download them into `--era5-cache-dir`.
+  - When using `--era5-source gridded`, pass `--gridded-era5-uri gs://<your-bucket>/gridded-data-archives/ERA5_LAND/daily_surface.zarr` (or a local Zarr path). This streams the daily grid slices directly from the Zarr store without downloading the archive to your machine.
 - **Running Without Downloading Cloud Files (`--no-download`):**
-  - If you have limited local disk space and do not want to download the HydroATLAS or ERA5 files to your computer, pass `--no-download` along with `--gcs-gdb-uri gs://open-multimet/ancillary-data/hydroatlas` and `--gcs-era5-climate-uri gs://open-multimet/ancillary-data/hydroatlas/era5_climate` (or `--gridded-era5-uri`). The tool will stream the required HydroATLAS and ERA5 data directly from Google Cloud Storage in memory without saving reference files to disk.
+  - If you host these datasets in GCS and do not want to download them to local disk, pass `--no-download` along with `--gcs-gdb-uri gs://<your-bucket>/ancillary-data/hydroatlas` and `--gcs-era5-climate-uri gs://<your-bucket>/ancillary-data/hydroatlas/era5_climate` (or `--gridded-era5-uri`). The tool streams the required data directly from Google Cloud Storage in memory without saving reference files to disk.
   - Alternatively, if you download the files to disk for a run and want them deleted automatically when the run finishes, add `--clean-cache`.
 
 ### 3. Choosing `--era5-source` (`hybas` vs. `gridded`)
@@ -59,18 +59,18 @@ extract-caravan-static \
     --input /path/to/watershed_polygons.geojson \
     --output /path/to/extracted_caravan_attributes.csv \
     --gdb-path /path/to/BasinATLAS_v10.gdb \
-    --gcs-gdb-uri gs://open-multimet/ancillary-data/hydroatlas/BasinATLAS_v10.gdb \
+    --gcs-gdb-uri gs://your-bucket/ancillary-data/hydroatlas/BasinATLAS_v10.gdb \
     --era5-source hybas \
     --era5-cache-dir /path/to/era5_climate \
-    --gcs-era5-climate-uri gs://open-multimet/ancillary-data/hydroatlas/era5_climate
+    --gcs-era5-climate-uri gs://your-bucket/ancillary-data/hydroatlas/era5_climate
 
 # Streaming directly in memory from Google Cloud Storage without downloading to disk
 extract-caravan-static \
     --input /path/to/watershed_polygons.geojson \
     --output /path/to/extracted_caravan_attributes.csv \
-    --gcs-gdb-uri gs://open-multimet/ancillary-data/hydroatlas \
+    --gcs-gdb-uri gs://your-bucket/ancillary-data/hydroatlas \
     --era5-source hybas \
-    --gcs-era5-climate-uri gs://open-multimet/ancillary-data/hydroatlas/era5_climate \
+    --gcs-era5-climate-uri gs://your-bucket/ancillary-data/hydroatlas/era5_climate \
     --no-download
 
 # Streaming climate numbers directly from daily ERA5-Land grids on Google Cloud Storage
@@ -79,7 +79,7 @@ extract-caravan-static \
     --output /path/to/extracted_caravan_attributes.csv \
     --gdb-path /path/to/BasinATLAS_v10.gdb \
     --era5-source gridded \
-    --gridded-era5-uri gs://open-multimet/gridded-data-archives/ERA5_LAND/daily_surface.zarr
+    --gridded-era5-uri gs://your-bucket/gridded-data-archives/ERA5_LAND/daily_surface.zarr
 
 # Specifying a custom ID column and running across 8 CPU cores
 extract-caravan-static \
@@ -108,7 +108,7 @@ extract-caravan-static \
 | `--id-column` | No | `gauge_id` | Name of the column in your input file that holds the unique watershed ID. |
 | `--workers`, `-w` | No | `1` | Number of CPU processes to run in parallel. Increase this (for example, `-w 8`) when extracting many watersheds. |
 | `--min-overlap-threshold` | No | `0.0` | Minimum overlap area in $\text{km}^2$ required for a sub-basin fragment to be included (unless the watershed covers more than 50% of that sub-basin). Useful for ignoring tiny border slivers along the edge of a polygon. |
-| `--clean-cache` | No | Disabled | Delete the local `--gdb-path` and `--era5-cache-dir` folders after the command finishes. |
+| `--clean-cache` | No | Disabled | Delete files and directories newly downloaded into `--gdb-path` and `--era5-cache-dir` during this run (pre-existing local files are preserved). |
 | `--verbose`, `-v` | No | Disabled | Print detailed progress and debugging messages while running. |
 
 ---
@@ -163,8 +163,8 @@ extract-caravan-static-batch \
 | `--gcs-output-uri` | No | `None` | Optional Google Cloud Storage (`gs://...`) destination where finished files should be uploaded after saving them locally in `--output-dir`. |
 | `--no-resume` | No | Disabled | Re-run and overwrite datasets even if their output files already exist in `--output-dir` (by default, already finished datasets are skipped). |
 | `--min-overlap-threshold` | No | `0.0` | Minimum overlap area in $\text{km}^2$ required for a sub-basin fragment to be included. |
-| `--clean-staging` | No | Disabled | Delete `--staging-dir` after the batch run finishes. |
-| `--clean-cache` | No | Disabled | Delete `--gdb-path`, `--era5-cache-dir`, and `--staging-dir` when the batch run finishes. |
+| `--clean-staging` | No | Disabled | Delete files and directories newly created in `--staging-dir` during the batch run (pre-existing local files are preserved). |
+| `--clean-cache` | No | Disabled | Delete files and directories newly downloaded or staged in `--gdb-path`, `--era5-cache-dir`, and `--staging-dir` during the batch run (pre-existing local files are preserved). |
 | `--no-progress` | No | Disabled | Turn off interactive progress bars. |
 | `--verbose`, `-v` | No | Disabled | Print detailed progress and debugging messages while running. |
 

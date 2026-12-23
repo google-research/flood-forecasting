@@ -15,6 +15,7 @@
 
 import argparse
 import random
+import shlex
 import shutil
 import subprocess
 import sys
@@ -103,16 +104,31 @@ def schedule_runs(
             gpu_id = gpu_ids[node_id]
             process = processes[counter]
 
-            # start run via subprocess call
+            # start run via subprocess call without invoking a shell
             if mode in ['train', 'finetune']:
-                run_command = f'python {script_path} {mode} --config-file {process} --gpu {gpu_id}'
+                run_cmd = [
+                    sys.executable,
+                    script_path,
+                    mode,
+                    '--config-file',
+                    process,
+                    '--gpu',
+                    str(gpu_id),
+                ]
             else:
-                run_command = f'python {script_path} evaluate --run-dir {process} --gpu {gpu_id}'
-            print(f'Starting run {counter + 1}/{len(processes)}: {run_command}')
-            running_processes[(run_command, node_id, process)] = (
-                subprocess.Popen(
-                    run_command, stdout=subprocess.DEVNULL, shell=True
-                )
+                run_cmd = [
+                    sys.executable,
+                    script_path,
+                    'evaluate',
+                    '--run-dir',
+                    process,
+                    '--gpu',
+                    str(gpu_id),
+                ]
+            run_display = shlex.join(run_cmd)
+            print(f'Starting run {counter + 1}/{len(processes)}: {run_display}')
+            running_processes[(run_display, node_id, process)] = (
+                subprocess.Popen(run_cmd, stdout=subprocess.DEVNULL)
             )
 
             counter += 1

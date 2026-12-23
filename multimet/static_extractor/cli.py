@@ -19,15 +19,11 @@ from __future__ import annotations
 import argparse
 import logging
 from pathlib import Path
-import shutil
 import sys
 
+from multimet.static_extractor._cleanup import cleanup_created_paths
 from multimet.static_extractor.extractor import StaticAttributesExtractor
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
 logger = logging.getLogger("static_extractor")
 
 
@@ -107,7 +103,10 @@ def parse_args(args=None):
   parser.add_argument(
       "--clean-cache",
       action="store_true",
-      help="Delete local --gdb-path and --era5-cache-dir directories after extraction finishes.",
+      help=(
+          "Delete files and directories newly downloaded into --gdb-path and "
+          "--era5-cache-dir during this run (pre-existing local files are preserved)."
+      ),
   )
   parser.add_argument(
       "--workers",
@@ -166,50 +165,48 @@ def main(args=None):
     logger.error("Input file '%s' does not exist.", input_path)
     sys.exit(1)
 
-  logger.debug(
-      "Initializing Caravan Static Attributes Extractor (ERA5 source: %s)...",
-      parsed.era5_source,
+  cleanup_targets = (
+      (parsed.gdb_path, parsed.era5_cache_dir)
+      if parsed.clean_cache and not parsed.no_download
+      else ()
   )
-  extractor = StaticAttributesExtractor(
-      gdb_path=parsed.gdb_path,
-      era5_source=parsed.era5_source,
-      era5_cache_dir=parsed.era5_cache_dir,
-      gridded_era5_uri=parsed.gridded_era5_uri,
-      gcs_gdb_uri=parsed.gcs_gdb_uri,
-      gcs_era5_climate_uri=parsed.gcs_era5_climate_uri,
-      no_download=parsed.no_download,
-  )
+  protected_paths = (parsed.output, input_path, parsed.gridded_era5_uri)
 
-  logger.debug(
-      "Extracting static attributes from '%s' (workers=%d)...",
-      input_path,
-      parsed.workers,
-  )
-  df = extractor.extract_attributes_from_file(
-      input_path=input_path,
-      output_csv_path=parsed.output,
-      id_column=parsed.id_column,
-      min_overlap_threshold=parsed.min_overlap_threshold,
-      workers=parsed.workers,
-      show_progress=True,
-  )
+  with cleanup_created_paths(
+      cleanup_targets, protected_paths=protected_paths
+  ):
+    logger.debug(
+        "Initializing Caravan Static Attributes Extractor (ERA5 source: %s)...",
+        parsed.era5_source,
+    )
+    extractor = StaticAttributesExtractor(
+        gdb_path=parsed.gdb_path,
+        era5_source=parsed.era5_source,
+        era5_cache_dir=parsed.era5_cache_dir,
+        gridded_era5_uri=parsed.gridded_era5_uri,
+        gcs_gdb_uri=parsed.gcs_gdb_uri,
+        gcs_era5_climate_uri=parsed.gcs_era5_climate_uri,
+        no_download=parsed.no_download,
+    )
 
-  print(
-      f"\n✓ Extracted {df.shape[1]} attributes for {df.shape[0]} catchments -> {parsed.output}"
-  )
+    logger.debug(
+        "Extracting static attributes from '%s' (workers=%d)...",
+        input_path,
+        parsed.workers,
+    )
+    df = extractor.extract_attributes_from_file(
+        input_path=input_path,
+        output_csv_path=parsed.output,
+        id_column=parsed.id_column,
+        min_overlap_threshold=parsed.min_overlap_threshold,
+        workers=parsed.workers,
+        show_progress=True,
+    )
 
-  if parsed.clean_cache and not parsed.no_download:
-    if parsed.gdb_path and not str(parsed.gdb_path).startswith(("gs://", "gcs://")):
-      gdb_p = Path(parsed.gdb_path)
-      if gdb_p.exists():
-        if gdb_p.is_dir():
-          shutil.rmtree(gdb_p)
-        else:
-          gdb_p.unlink()
-    if parsed.era5_cache_dir and not str(parsed.era5_cache_dir).startswith(("gs://", "gcs://")):
-      era5_p = Path(parsed.era5_cache_dir)
-      if era5_p.exists() and era5_p.is_dir():
-        shutil.rmtree(era5_p)
+    print(
+        f"\n✓ Extracted {df.shape[1]} attributes for {df.shape[0]} "
+        f"catchments -> {parsed.output}"
+    )
 
 
 if __name__ == "__main__":

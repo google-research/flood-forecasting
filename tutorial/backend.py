@@ -56,6 +56,7 @@ def find_model_run_dirs(base_dir: str) -> Dict[str, str]:
     Returns:
         A dictionary mapping the subdirectory name (display name) to the full path.
     """
+    base_dir = os.path.expanduser(base_dir)
     run_dirs = {}
     
     # List immediate subdirectories
@@ -90,7 +91,7 @@ def read_basin_list(file_path: str) -> Set[str]:
     Returns:
         A set of unique basin ID strings.
     """
-    with open(file_path, 'r') as f:
+    with open(os.path.expanduser(file_path), 'r') as f:
         ids = [line.strip() for line in f if line.strip()]
     return set(ids)
 

@@ -18,6 +18,7 @@ import math
 import numbers
 import random
 import re
+import string
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
@@ -141,25 +142,10 @@ class Config(object):
 
         # Adjust experiment name
         if 'experiment_name' in self._cfg and self._cfg['experiment_name']:
-            # 1. Replace curly-bracketed entries
-            new_name = self._cfg['experiment_name']
-            for key, val in self._cfg.items():
-                if key.endswith('_date'):
-                    if isinstance(val, list):
-                        date_string = '_'.join(
-                            elem.strftime('%Y-%m-%d') for elem in val
-                        )
-                    else:
-                        date_string = val.strftime('%Y-%m-%d')
-                    new_name = re.sub(f'{{{key}}}', date_string, new_name)
-            new_name = re.sub('{random_name}', create_random_name(), new_name)
-            try:
-                new_name = new_name.format(**self._cfg)
-            except KeyError as ex:
-                raise KeyError(
-                    f'Experiment name is {self._cfg["experiment_name"]} '
-                    + f'but {{{ex}}} was not found in config.'
-                ) from ex
+            # 1. Replace curly-bracketed entries safely
+            new_name = self._format_experiment_name(
+                self._cfg['experiment_name']
+            )
             # 2. Remove curly brackets and make sure experiment name can be used as folder in Linux and Windows
             new_name = re.sub('{', '(', new_name)
             new_name = re.sub('}', ')', new_name)
@@ -168,6 +154,65 @@ class Config(object):
             new_name = re.sub(' ', '', new_name)
 
             self._cfg['experiment_name'] = new_name
+
+    _SAFE_FORMAT_SPEC_RE = re.compile(r'^[0-9a-zA-Z._%+-]{0,24}$')
+    _FORMAT_SPEC_NUM_RE = re.compile(r'\d+')
+    _MAX_FORMAT_SPEC_WIDTH = 64
+
+    def _format_experiment_name(self, template: str) -> str:
+        """Substitute top-level config keys without attribute/item traversal."""
+        raw_name = self._cfg['experiment_name']
+        parts: list[str] = []
+        for literal_text, field_name, format_spec, conversion in (
+            string.Formatter().parse(template)
+        ):
+            parts.append(literal_text)
+            if field_name is None:
+                continue
+            if conversion is not None:
+                raise ValueError(
+                    f'Invalid placeholder {{{field_name}!{conversion}}} in '
+                    f'experiment_name {raw_name!r}: format conversion flags '
+                    '(!r, !s, !a) are not allowed.'
+                )
+            if not field_name.isidentifier():
+                raise ValueError(
+                    f'Invalid placeholder {{{field_name}}} in '
+                    f'experiment_name {raw_name!r}: only plain top-level '
+                    'config key names (e.g. {batch_size}) are allowed.'
+                )
+            if '{' in format_spec or '}' in format_spec:
+                raise ValueError(
+                    'Nested format specifiers are not allowed in '
+                    f'experiment_name {raw_name!r}.'
+                )
+            if format_spec and (
+                not self._SAFE_FORMAT_SPEC_RE.fullmatch(format_spec)
+                or any(
+                    int(num) > self._MAX_FORMAT_SPEC_WIDTH
+                    for num in self._FORMAT_SPEC_NUM_RE.findall(format_spec)
+                )
+            ):
+                raise ValueError(
+                    f'Invalid or overly wide format specifier {format_spec!r} '
+                    f'in experiment_name {raw_name!r}.'
+                )
+            if field_name == 'random_name' and field_name not in self._cfg:
+                val = create_random_name()
+            elif field_name not in self._cfg:
+                raise KeyError(
+                    f'Experiment name is {raw_name} '
+                    f"but {{'{field_name}'}} was not found in config."
+                )
+            else:
+                val = self._cfg[field_name]
+                if field_name.endswith('_date') and not format_spec:
+                    if isinstance(val, list):
+                        val = '_'.join(elem.strftime('%Y-%m-%d') for elem in val)
+                    else:
+                        val = val.strftime('%Y-%m-%d')
+            parts.append(format(val, format_spec))
+        return ''.join(parts)
 
     def as_dict(self) -> dict:
         """Return run configuration as dictionary.

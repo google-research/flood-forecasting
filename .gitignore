@@ -2,7 +2,6 @@
 **/*.pyc
 **/*.h5
 **/*.p
-!test/test_data/*.p
 *.swp
 .coverage
 

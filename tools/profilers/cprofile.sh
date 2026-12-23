@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Copyright 2025 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,12 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set -o pipefail
+# shellcheck source=tools/profilers/_common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 
-(conda list | grep gprof2dot > /dev/null) || (conda install gprof2dot -c conda-forge --yes)
-(conda list | grep graphviz > /dev/null) || (conda install graphviz -c conda-forge --yes)
+require_tools "gprof2dot graphviz" gprof2dot dot
+init_profile_dir "cprofile"
 
-rm -f /tmp/profile.pstats /tmp/profile.png
-python3 -m cProfile -o /tmp/profile.pstats $HOME/flood-forecasting/googlehydrology/run.py train --config-file $HOME/flood-forecasting/config/multimet_mean_embedding_forecast_lstm.yml
-gprof2dot -f pstats /tmp/profile.pstats | dot -Tpng -o /tmp/profile.png
-open /tmp/profile.png
+PSTATS_FILE="$OUT_DIR/profile.pstats"
+PNG_FILE="$OUT_DIR/profile.png"
+
+python3 -m cProfile -o "$PSTATS_FILE" "$REPO_ROOT/googlehydrology/run.py" \
+  train --config-file="$CONFIG_FILE"
+gprof2dot -f pstats "$PSTATS_FILE" | dot -Tpng -o "$PNG_FILE"
+rm -f -- "$PSTATS_FILE"
+
+finish_profile "Profile graph" "$PNG_FILE"

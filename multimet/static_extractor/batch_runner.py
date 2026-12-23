@@ -20,7 +20,7 @@ import argparse
 import logging
 import os
 from pathlib import Path
-import shutil
+import re
 import sys
 import time
 from typing import Dict, List, Optional, Union
@@ -32,9 +32,53 @@ warnings.filterwarnings("ignore", category=UserWarning, module="google.auth.*")
 import pandas as pd
 from tqdm.auto import tqdm
 
+from multimet.static_extractor._cleanup import cleanup_created_paths
 from multimet.static_extractor.extractor import StaticAttributesExtractor
+from multimet.utils.gcs import (
+    gcs_path_exists,
+    sync_gcs_directory,
+    upload_to_gcs,
+)
 
 logger = logging.getLogger("static_extractor.batch_runner")
+
+_SAFE_DATASET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _validate_dataset_name(name: str) -> str:
+  """Validates that a dataset or staging folder name cannot traverse paths."""
+  if (
+      not _SAFE_DATASET_NAME_RE.fullmatch(name)
+      or ".." in name
+      or name.lower().split(".")[0] in _WINDOWS_RESERVED_NAMES
+  ):
+    raise ValueError(
+        f"Invalid dataset name {name!r}: must start with a letter or digit, "
+        "contain no path separators or '..', and not be a reserved device name."
+    )
+  return name
+
+
+def _safe_child_dir(base_dir: Path, child_name: str) -> Path:
+  """Resolves `base_dir / child_name` after verifying containment."""
+  safe_name = _validate_dataset_name(child_name)
+  resolved_base = base_dir.expanduser().resolve()
+  target = (resolved_base / safe_name).resolve()
+  if not target.is_relative_to(resolved_base):
+    raise ValueError(
+        f"Refusing to access {safe_name!r} outside {resolved_base}: {target}"
+    )
+  return target
 
 
 def setup_logging(verbose: bool = False) -> None:
@@ -99,6 +143,7 @@ def export_subdataset_partitioned_files(
     - attributes_caravan_<ds>.csv (ERA5 Caravan climate indices)
     - attributes_<ds>.parquet (single unified table merging both tables on gauge_id)
   """
+  _validate_dataset_name(ds_name)
   output_sub_dir.mkdir(parents=True, exist_ok=True)
   df_work = df.copy()
 
@@ -132,13 +177,6 @@ def export_subdataset_partitioned_files(
       "caravan": caravan_path,
       "parquet": parquet_path,
   }
-
-
-from multimet.utils.gcs import (
-    gcs_path_exists,
-    sync_gcs_directory,
-    upload_to_gcs,
-)
 
 
 def find_vector_file_in_dir(dataset_dir: Path) -> Optional[Path]:
@@ -235,19 +273,22 @@ def discover_datasets(
       p = Path(f_str)
       if not p.exists():
         raise FileNotFoundError(f"Input file does not exist: {p}")
-      d_name = p.stem.replace("_basin_shapes", "").replace("_basins", "")
+      d_name = _validate_dataset_name(
+          p.stem.replace("_basin_shapes", "").replace("_basins", "")
+      )
       dataset_map[d_name] = p
 
   # 2. Process specific input directories
   if input_dirs:
     for d_str in input_dirs:
-      if d_str.startswith("gs://"):
+      if d_str.startswith(("gs://", "gcs://")):
         if staging_cache_dir is None:
           raise ValueError(
               "staging_cache_dir (--staging-dir) must be provided when input directories use gs:// URIs."
           )
         d_name = d_str.rstrip("/").split("/")[-1]
-        local_dir = sync_gcs_directory(d_str, Path(staging_cache_dir) / d_name)
+        staged_target = _safe_child_dir(Path(staging_cache_dir), d_name)
+        local_dir = sync_gcs_directory(d_str, staged_target)
       else:
         local_dir = Path(d_str)
 
@@ -257,25 +298,26 @@ def discover_datasets(
       found = find_all_dataset_dirs(local_dir)
       if not found:
         raise FileNotFoundError(f"No vector polygon file found in {local_dir}")
+      for ds_key in found:
+        _validate_dataset_name(ds_key)
       dataset_map.update(found)
 
   # 3. Process parent directories (containing subdirectories for each dataset)
   if parent_dirs:
     for p_str in parent_dirs:
-      if p_str.startswith("gs://"):
+      if p_str.startswith(("gs://", "gcs://")):
         if staging_cache_dir is None:
           raise ValueError(
               "staging_cache_dir (--staging-dir) must be provided when parent directories use gs:// URIs."
           )
         clean_p = p_str.rstrip("/")
-        parts = [p for p in clean_p.split("/") if p and p != "gs:"]
+        parts = [p for p in clean_p.split("/") if p and p not in {"gs:", "gcs:"}]
         if len(parts) >= 2 and parts[-1] in ["shapefiles", "shapefiles-rederived", "data"]:
           parent_name = f"{parts[-2]}_{parts[-1]}"
         else:
           parent_name = parts[-1] if parts else "parent"
-        local_parent = sync_gcs_directory(
-            p_str, Path(staging_cache_dir) / parent_name
-        )
+        staged_parent = _safe_child_dir(Path(staging_cache_dir), parent_name)
+        local_parent = sync_gcs_directory(p_str, staged_parent)
       else:
         local_parent = Path(p_str)
 
@@ -289,6 +331,8 @@ def discover_datasets(
         raise FileNotFoundError(
             f"No dataset vector files found under parent directory {local_parent}"
         )
+      for ds_key in found:
+        _validate_dataset_name(ds_key)
       dataset_map.update(found)
 
   return dataset_map
@@ -367,8 +411,9 @@ def run_batch_extraction(
   )
 
   for ds_name, vector_path in dataset_map.items():
+    _validate_dataset_name(ds_name)
     if partition_outputs:
-      sub_dir = out_dir / ds_name
+      sub_dir = _safe_child_dir(out_dir, ds_name)
       sub_dir.mkdir(parents=True, exist_ok=True)
     else:
       sub_dir = out_dir
@@ -615,12 +660,19 @@ def parse_args(args=None):
   parser.add_argument(
       "--clean-staging",
       action="store_true",
-      help="Delete --staging-dir after batch extraction finishes.",
+      help=(
+          "Delete files and directories newly created in --staging-dir during "
+          "this run (pre-existing local files are preserved)."
+      ),
   )
   parser.add_argument(
       "--clean-cache",
       action="store_true",
-      help="Delete --gdb-path, --era5-cache-dir, and --staging-dir after batch extraction finishes.",
+      help=(
+          "Delete files and directories newly downloaded or staged in "
+          "--gdb-path, --era5-cache-dir, and --staging-dir during this run "
+          "(pre-existing local files are preserved)."
+      ),
   )
   parser.add_argument(
       "--combine",
@@ -677,7 +729,9 @@ def main(args=None):
   parsed = parse_args(args)
   setup_logging(parsed.verbose)
 
-  staging_cache = Path(parsed.staging_dir) if parsed.staging_dir else None
+  staging_cache = (
+      Path(parsed.staging_dir).expanduser() if parsed.staging_dir else None
+  )
 
   if parsed.parent_dirs:
     flat_parents = []
@@ -689,64 +743,68 @@ def main(args=None):
     parsed.parent_dirs = flat_parents
 
   if not parsed.parent_dirs and not parsed.input_dirs and not parsed.input_files:
-    logger.error("Must provide at least one of --parent-dir, --input-dirs, or --input-files.")
+    logger.error(
+        "Must provide at least one of --parent-dir, --input-dirs, or --input-files."
+    )
     sys.exit(1)
 
-  if parsed.show_progress:
-    print("Discovering dataset polygons...")
+  cleanup_targets: list[str | Path | None] = []
+  if parsed.clean_cache and not parsed.no_download:
+    cleanup_targets.extend((parsed.gdb_path, parsed.era5_cache_dir))
+  if parsed.clean_cache or parsed.clean_staging:
+    cleanup_targets.append(staging_cache)
 
-  dataset_map = discover_datasets(
-      parent_dirs=parsed.parent_dirs,
-      input_dirs=parsed.input_dirs,
-      input_files=parsed.input_files,
-      staging_cache_dir=staging_cache,
-  )
+  protected_paths: list[str | Path | None] = [
+      parsed.output_dir,
+      parsed.gridded_era5_uri,
+      *(parsed.parent_dirs or ()),
+      *(parsed.input_dirs or ()),
+      *(parsed.input_files or ()),
+  ]
+  if parsed.clean_staging and not parsed.clean_cache:
+    protected_paths.extend((parsed.gdb_path, parsed.era5_cache_dir))
 
-  if not dataset_map:
-    logger.error("No valid dataset vector files found matching provided paths.")
-    sys.exit(1)
+  with cleanup_created_paths(
+      cleanup_targets, protected_paths=protected_paths
+  ):
+    if parsed.show_progress:
+      print("Discovering dataset polygons...")
 
-  if parsed.show_progress:
-    print(f"Found {len(dataset_map)} datasets to process: {', '.join(sorted(dataset_map.keys()))}\n")
+    dataset_map = discover_datasets(
+        parent_dirs=parsed.parent_dirs,
+        input_dirs=parsed.input_dirs,
+        input_files=parsed.input_files,
+        staging_cache_dir=staging_cache,
+    )
 
-  run_batch_extraction(
-      dataset_map=dataset_map,
-      output_dir=parsed.output_dir,
-      gdb_path=parsed.gdb_path,
-      era5_source=parsed.era5_source,
-      era5_cache_dir=parsed.era5_cache_dir,
-      gridded_era5_uri=parsed.gridded_era5_uri,
-      gcs_gdb_uri=parsed.gcs_gdb_uri,
-      gcs_era5_climate_uri=parsed.gcs_era5_climate_uri,
-      no_download=parsed.no_download,
-      staging_cache_dir=staging_cache,
-      gcs_output_uri=parsed.gcs_output_uri,
-      id_column=parsed.id_column,
-      min_overlap_threshold=parsed.min_overlap_threshold,
-      workers=parsed.workers,
-      combine=parsed.combine,
-      resume=parsed.resume,
-      show_progress=parsed.show_progress,
-      partition_outputs=parsed.partition_outputs,
-  )
+    if not dataset_map:
+      logger.error("No valid dataset vector files found matching provided paths.")
+      sys.exit(1)
 
-  if parsed.clean_cache:
-    if not parsed.no_download:
-      if parsed.gdb_path and not str(parsed.gdb_path).startswith(("gs://", "gcs://")):
-        gdb_p = Path(parsed.gdb_path)
-        if gdb_p.exists():
-          if gdb_p.is_dir():
-            shutil.rmtree(gdb_p)
-          else:
-            gdb_p.unlink()
-      if parsed.era5_cache_dir and not str(parsed.era5_cache_dir).startswith(("gs://", "gcs://")):
-        era5_p = Path(parsed.era5_cache_dir)
-        if era5_p.exists() and era5_p.is_dir():
-          shutil.rmtree(era5_p)
-    if staging_cache and staging_cache.exists():
-      shutil.rmtree(staging_cache)
-  elif parsed.clean_staging and staging_cache and staging_cache.exists():
-    shutil.rmtree(staging_cache)
+    if parsed.show_progress:
+      names = ", ".join(sorted(dataset_map.keys()))
+      print(f"Found {len(dataset_map)} datasets to process: {names}\n")
+
+    run_batch_extraction(
+        dataset_map=dataset_map,
+        output_dir=parsed.output_dir,
+        gdb_path=parsed.gdb_path,
+        era5_source=parsed.era5_source,
+        era5_cache_dir=parsed.era5_cache_dir,
+        gridded_era5_uri=parsed.gridded_era5_uri,
+        gcs_gdb_uri=parsed.gcs_gdb_uri,
+        gcs_era5_climate_uri=parsed.gcs_era5_climate_uri,
+        no_download=parsed.no_download,
+        staging_cache_dir=staging_cache,
+        gcs_output_uri=parsed.gcs_output_uri,
+        id_column=parsed.id_column,
+        min_overlap_threshold=parsed.min_overlap_threshold,
+        workers=parsed.workers,
+        combine=parsed.combine,
+        resume=parsed.resume,
+        show_progress=parsed.show_progress,
+        partition_outputs=parsed.partition_outputs,
+    )
 
 
 if __name__ == "__main__":

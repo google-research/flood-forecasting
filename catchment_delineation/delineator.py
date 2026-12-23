@@ -22,19 +22,24 @@ expected-area-guided pour-point snapping.
 
 from __future__ import annotations
 
-from collections import deque
-from collections.abc import Iterable
 import contextlib
 import ctypes
 import gc
+import hashlib
 import logging
 import math
 import os
-from pathlib import Path
+import platform
 import shutil
+import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
+import threading
+from collections import deque
+from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -159,64 +164,234 @@ int64_t bfs_tile_c(
 """
 
 _C_LIB: ctypes.CDLL | None = None
+_C_LIB_FD: int | None = None
 _C_LIB_INITIALIZED: bool = False
+_C_LIB_LOCK = threading.Lock()
+_C_EXPECTED_TILE_CELLS: int = 6000
+_NON_OWNER_WRITE_MASK: int = stat.S_IWGRP | stat.S_IWOTH
+
+
+def _get_private_cache_root() -> Path:
+    """Return user-private cache root honoring safe absolute XDG_CACHE_HOME."""
+    xdg_cache = os.environ.get('XDG_CACHE_HOME', '').strip()
+    if xdg_cache:
+        candidate = Path(xdg_cache).expanduser()
+        if candidate.is_absolute() and '..' not in candidate.parts:
+            return candidate / 'openhydronet'
+    return Path.home() / '.cache' / 'openhydronet'
+
+
+def _is_private_stat(
+    st: os.stat_result, *, is_dir: bool, strict_dir: bool = False
+) -> bool:
+    """Return True if stat is user-owned and has no unauthorized mode bits."""
+    kind_ok = stat.S_ISDIR(st.st_mode) if is_dir else stat.S_ISREG(st.st_mode)
+    mask = 0o077 if (is_dir and strict_dir) else _NON_OWNER_WRITE_MASK
+    return kind_ok and st.st_uid == os.geteuid() and (st.st_mode & mask) == 0
+
+
+def _are_ancestors_trusted(
+    path: Path, *, allow_missing: bool = False
+) -> bool:
+    """Verify ancestor directories are owned by root/euid and not world-writable."""
+    euid = os.geteuid()
+    for ancestor in reversed(path.parents):
+        try:
+            st = ancestor.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                break
+            return False
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            # Allow only top-level root OS symlinks (e.g. macOS /var -> /private/var).
+            if st.st_uid != 0 or len(ancestor.parts) != 2:
+                return False
+            try:
+                st = ancestor.stat()
+            except OSError:
+                return False
+        if (
+            not stat.S_ISDIR(st.st_mode)
+            or st.st_uid not in (0, euid)
+            or ((st.st_mode & stat.S_IWOTH) and not (st.st_mode & stat.S_ISVTX))
+        ):
+            return False
+    return True
+
+
+def _find_trusted_compiler() -> str | None:
+    """Return the first C compiler on PATH whose binary and ancestors are trusted."""
+    euid = os.geteuid()
+    for name in ('gcc', 'clang', 'cc'):
+        raw_compiler = shutil.which(name)
+        if not raw_compiler:
+            continue
+        comp_path = Path(raw_compiler)
+        try:
+            resolved = comp_path.resolve()
+            st = resolved.stat()
+        except OSError:
+            continue
+        if (
+            stat.S_ISREG(st.st_mode)
+            and st.st_uid in (0, euid)
+            and (st.st_mode & _NON_OWNER_WRITE_MASK) == 0
+            and _are_ancestors_trusted(comp_path)
+            and _are_ancestors_trusted(resolved)
+        ):
+            return raw_compiler
+        logger.debug('Skipping untrusted C compiler at %s', raw_compiler)
+    return None
+
+
+def _prepare_private_cache_dir(cache_root: Path) -> Path | None:
+    """Validate ancestors and create a private 0o700 compiled cache dir."""
+    if not _are_ancestors_trusted(cache_root, allow_missing=True):
+        logger.debug('Skipping C BFS cache under untrusted ancestor: %s', cache_root)
+        return None
+    for ancestor in reversed(cache_root.parents):
+        if not ancestor.exists():
+            ancestor.mkdir(mode=0o700, exist_ok=True)
+    if not _are_ancestors_trusted(cache_root):
+        logger.debug('Skipping C BFS cache under untrusted ancestor: %s', cache_root)
+        return None
+    so_dir = cache_root / 'compiled'
+    for directory in (cache_root, so_dir):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        try:
+            ok = _is_private_stat(directory.lstat(), is_dir=True, strict_dir=True)
+        except OSError:
+            ok = False
+        if not ok:
+            logger.debug('Skipping non-private C BFS cache dir: %s', directory)
+            return None
+    return so_dir
+
+
+def _compile_c_bfs_lib(
+    compiler: str, so_dir: Path, so_path: Path, so_ext: str
+) -> None:
+    """Compile the C BFS kernel in a private build dir and replace atomically."""
+    flags = (
+        ['-O3', '-dynamiclib']
+        if sys.platform == 'darwin'
+        else ['-O3', '-shared', '-fPIC']
+    )
+    with tempfile.TemporaryDirectory(prefix='bfs_build_', dir=so_dir) as tmpdir:
+        tmp_c = Path(tmpdir) / 'bfs.c'
+        tmp_so = Path(tmpdir) / f'bfs{so_ext}'
+        tmp_c.write_text(_C_BFS_SOURCE, encoding='utf-8')
+        subprocess.run(
+            [compiler, *flags, str(tmp_c), '-o', str(tmp_so)],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        tmp_so.chmod(0o700)
+        tmp_so.replace(so_path)
+
+
+def _load_verified_cdll(so_path: Path) -> ctypes.CDLL | None:
+    """Load shared library after verifying ownership and permissions, else None."""
+    global _C_LIB_FD
+    if sys.platform.startswith('linux') and Path('/proc/self/fd').is_dir():
+        flags = (
+            os.O_RDONLY
+            | getattr(os, 'O_NOFOLLOW', 0)
+            | getattr(os, 'O_NONBLOCK', 0)
+        )
+        fd = os.open(so_path, flags)
+        try:
+            if not _is_private_stat(os.fstat(fd), is_dir=False):
+                logger.debug('Refusing unsafe C BFS library: %s', so_path)
+                os.close(fd)
+                return None
+            lib = ctypes.CDLL(f'/proc/self/fd/{fd}')
+        except OSError:
+            os.close(fd)
+            raise
+        # Hold verified read-only FD so glibc's /proc/self/fd/<N> key cannot collide.
+        _C_LIB_FD = fd
+        return lib
+
+    try:
+        ok = _is_private_stat(so_path.lstat(), is_dir=False)
+    except OSError:
+        ok = False
+    if not ok:
+        logger.debug('Refusing unsafe C BFS library: %s', so_path)
+        return None
+    return ctypes.CDLL(str(so_path))
 
 
 def _get_c_bfs_lib() -> ctypes.CDLL | None:
-    """Compile and load the C intra-tile BFS kernel if a C compiler exists."""
+    """Compile and load the C intra-tile BFS kernel, or return None for NumPy."""
     global _C_LIB, _C_LIB_INITIALIZED
     if _C_LIB_INITIALIZED:
         return _C_LIB
-    _C_LIB_INITIALIZED = True
 
-    compiler = (
-        shutil.which('gcc') or shutil.which('clang') or shutil.which('cc')
-    )
-    if not compiler or sys.platform == 'win32':
-        return None
-
-    try:
-        so_dir = Path(tempfile.gettempdir()) / f'gh_dem_bfs_{os.getuid()}'
-        so_dir.mkdir(parents=True, exist_ok=True)
-        so_path = so_dir / 'bfs_tile_v1.so'
-        if not so_path.is_file():
-            tmp_c = so_dir / f'bfs_{os.getpid()}.c'
-            tmp_so = so_dir / f'bfs_{os.getpid()}.so'
-            tmp_c.write_text(_C_BFS_SOURCE, encoding='utf-8')
-            subprocess.run(
-                [
-                    compiler,
-                    '-O3',
-                    '-shared',
-                    '-fPIC',
-                    str(tmp_c),
-                    '-o',
-                    str(tmp_so),
-                ],
-                check=True,
-                capture_output=True,
-                timeout=30,
+    with _C_LIB_LOCK:
+        if _C_LIB_INITIALIZED:
+            return _C_LIB
+        transient_timeout = False
+        try:
+            if (
+                sys.platform == 'win32'
+                or not hasattr(os, 'geteuid')
+                or TILE_CELLS != _C_EXPECTED_TILE_CELLS
+            ):
+                return None
+            compiler = _find_trusted_compiler()
+            so_dir = (
+                _prepare_private_cache_dir(_get_private_cache_root())
+                if compiler
+                else None
             )
-            tmp_so.replace(so_path)
-            with contextlib.suppress(OSError):
-                tmp_c.unlink()
-        lib = ctypes.CDLL(str(so_path))
-        lib.bfs_tile_c.restype = ctypes.c_int64
-        lib.bfs_tile_c.argtypes = [
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.POINTER(ctypes.c_int32),
-            ctypes.c_int32,
-            ctypes.POINTER(ctypes.c_int32),
-            ctypes.POINTER(ctypes.c_int32),
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_int32,
-            ctypes.POINTER(ctypes.c_int32),
-            ctypes.c_int64,
-        ]
-        _C_LIB = lib
-    except Exception:  # noqa: BLE001
-        _C_LIB = None
+            if not compiler or so_dir is None:
+                return None
+
+            key = (
+                f'{sys.platform}|{platform.machine()}|'
+                f'{sysconfig.get_platform()}|{Path(compiler).name}|'
+                f'{_C_BFS_SOURCE}'
+            )
+            digest = hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]
+            so_ext = '.dylib' if sys.platform == 'darwin' else '.so'
+            so_path = so_dir / f'bfs_tile_{digest}{so_ext}'
+
+            if not so_path.is_file() or so_path.is_symlink():
+                try:
+                    _compile_c_bfs_lib(compiler, so_dir, so_path, so_ext)
+                except subprocess.TimeoutExpired:
+                    if not (so_path.is_file() and not so_path.is_symlink()):
+                        transient_timeout = True
+                        raise
+
+            lib = _load_verified_cdll(so_path)
+            if lib is None:
+                return None
+            lib.bfs_tile_c.restype = ctypes.c_int64
+            lib.bfs_tile_c.argtypes = [
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_int64,
+            ]
+            _C_LIB = lib
+        except (OSError, subprocess.SubprocessError, AttributeError) as exc:
+            logger.debug('C BFS kernel unavailable; using NumPy fallback: %s', exc)
+            _C_LIB = None
+        finally:
+            if not transient_timeout:
+                _C_LIB_INITIALIZED = True
     return _C_LIB
 
 
@@ -530,6 +705,10 @@ class DemDelineator:
         max_cells: int | None = None,
     ) -> tuple[dict[tuple[int, int], np.ndarray], int]:
         """Run C-accelerated multi-tile reverse-flow BFS."""
+        if max_cells is not None and max_cells < 0:
+            raise ValueError(
+                f'max_cells must be non-negative or None, got {max_cells}.'
+            )
         if self._q_buf is None:
             self._q_buf = np.empty(TILE_CELLS * TILE_CELLS, dtype=np.int32)
             self._b_r = np.empty(_MAX_BOUNDARY_CROSSINGS, dtype=np.int32)
@@ -552,7 +731,9 @@ class DemDelineator:
         while seeds:
             next_seeds: dict[tuple[int, int], list[int]] = {}
             for (t_lat, t_lon), seed_list in seeds.items():
-                grid = self.get_tile(t_lat, t_lon)
+                grid = np.ascontiguousarray(
+                    self.get_tile(t_lat, t_lon), dtype=np.uint8
+                )
                 v_mask = visited_tiles[(t_lat, t_lon)]
                 q_len = len(seed_list)
                 self._q_buf[:q_len] = seed_list
@@ -598,7 +779,7 @@ class DemDelineator:
 
                     if not is_tile_in_coverage(nt_lat, nt_lon):
                         self._raise_out_of_coverage(
-                            nt_lat, nt_lon, t_lat, cc_src
+                            nt_lat, nt_lon, t_lon, cc_src
                         )
                     nkey = (nt_lat, nt_lon)
                     ngrid = self.get_tile(*nkey)
@@ -625,6 +806,10 @@ class DemDelineator:
         max_cells: int | None = None,
     ) -> tuple[dict[tuple[int, int], np.ndarray], int]:
         """Run multi-tile reverse-flow BFS (C-accelerated with NumPy fallback)."""
+        if max_cells is not None and max_cells < 0:
+            raise ValueError(
+                f'max_cells must be non-negative or None, got {max_cells}.'
+            )
         c_lib = _get_c_bfs_lib()
         if c_lib is not None:
             return self._traverse_upstream_bfs_c(

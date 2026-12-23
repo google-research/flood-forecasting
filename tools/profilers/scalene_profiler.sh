@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Copyright 2025 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,11 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set -o pipefail
+# shellcheck source=tools/profilers/_common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 
-(conda list | grep scalene > /dev/null) || (conda install scalene -c conda-forge --yes)
+require_tools "scalene" scalene
+init_profile_dir "scalene"
 
-rm -f /tmp/scalene_output.html
-echo Be patient after done running.
-scalene --profile-all --stacks --web --outfile /tmp/scalene_output.html $HOME/flood-forecasting/googlehydrology/run.py --- train --config-file $HOME/flood-forecasting/config/multimet_mean_embedding_forecast_lstm.yml
-open /tmp/scalene_output.html
+HTML_FILE="$OUT_DIR/scalene_output.html"
+
+echo "Profiling with Scalene (generating the report after training finishes may take a moment)..."
+scalene --profile-all --stacks --html --no-browser --outfile "$HTML_FILE" \
+  "$REPO_ROOT/googlehydrology/run.py" --- train --config-file="$CONFIG_FILE"
+
+finish_profile "Scalene profile" "$HTML_FILE"

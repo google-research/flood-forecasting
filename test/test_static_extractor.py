@@ -16,6 +16,9 @@
 
 import json
 from pathlib import Path
+import subprocess
+import sys
+
 import geopandas as gpd
 import numpy as np
 import pandas as pd
@@ -27,13 +30,16 @@ from multimet.static_extractor import (
     ATTRIBUTE_DEFINITIONS,
     MAJORITY_PROPERTIES,
     StaticAttributesExtractor,
+    batch_runner,
     calculate_fao_pm_pet,
     calculate_knoben_moisture_and_seasonality,
     compute_caravan_climate_metrics,
     compute_pour_point_properties,
 )
+from multimet.static_extractor._cleanup import cleanup_created_paths
 from multimet.static_extractor.cli import main as cli_main, parse_args
 from multimet.static_extractor.extractor import _worker_extract_polygon
+from multimet.utils import gcs as mm_gcs
 
 
 def test_schema_definitions():
@@ -610,9 +616,9 @@ def test_batch_runner_gcs_output_and_args(tmp_path, monkeypatch):
   from multimet.static_extractor.batch_runner import parse_args, run_batch_extraction
 
   args = parse_args([
-      "-p", "gs://open-multimet/data/caravan_shapefiles/caravan/",
-      "-p", "gs://open-multimet/data/caravan_shapefiles/caravan_extensions/",
-      "-o", "gs://open-multimet/data/caravan_static_attributes/",
+      "-p", "gs://your-bucket/data/caravan_shapefiles/caravan/",
+      "-p", "gs://your-bucket/data/caravan_shapefiles/caravan_extensions/",
+      "-o", "gs://your-bucket/data/caravan_static_attributes/",
       "--gdb-path", "/data/BasinATLAS_v10.gdb",
       "--era5-source", "hybas",
       "--era5-cache-dir", "/data/era5_climate",
@@ -621,7 +627,7 @@ def test_batch_runner_gcs_output_and_args(tmp_path, monkeypatch):
       "--combine",
   ])
   assert len(args.parent_dirs) == 2
-  assert args.output_dir == "gs://open-multimet/data/caravan_static_attributes/"
+  assert args.output_dir == "gs://your-bucket/data/caravan_static_attributes/"
   assert args.workers == 14
   assert args.combine is True
 
@@ -652,7 +658,7 @@ def test_batch_runner_gcs_output_and_args(tmp_path, monkeypatch):
 
   results = run_batch_extraction(
       dataset_map={"test_ds": dummy_shp},
-      output_dir="gs://open-multimet/data/caravan_static_attributes/",
+      output_dir="gs://your-bucket/data/caravan_static_attributes/",
       gdb_path=tmp_path / "BasinATLAS_v10.gdb",
       era5_source="hybas",
       era5_cache_dir=tmp_path / "era5",
@@ -1002,4 +1008,227 @@ def test_no_download_in_memory_cloud_streaming(tmp_path, monkeypatch):
   df_out = pd.read_csv(out_csv, index_col=0)
   assert np.isclose(df_out.loc["cloud_cli", "ele_mt_sav"], 350.0, rtol=1e-3)
   assert np.isclose(df_out.loc["cloud_cli", "p_mean"], 4.5, rtol=1e-3)
+
+
+def test_cleanup_created_paths_safety_invariants(tmp_path):
+  """Verifies cleanup_created_paths protects outputs, symlinks, and roots."""
+  # 1. Pre-existing dir overlapping --output-dir must preserve newly created outputs.
+  shared_dir = tmp_path / "shared_work"
+  shared_dir.mkdir()
+  with cleanup_created_paths([shared_dir], protected_paths=[shared_dir]):
+    out_csv = shared_dir / "attributes_caravan_camels.csv"
+    out_csv.write_text("a,b\n1,2\n", encoding="utf-8")
+  assert out_csv.exists()
+
+  # 2. Output file inside an existing cache dir survives while new cache files go.
+  cache_dir = tmp_path / "cache_with_out"
+  cache_dir.mkdir()
+  keep_note = cache_dir / "USER_NOTES.txt"
+  keep_note.write_text("keep", encoding="utf-8")
+  out_in_cache = cache_dir / "result.csv"
+  with cleanup_created_paths([cache_dir], protected_paths=[out_in_cache]):
+    out_in_cache.write_text("id,val\n1,2\n", encoding="utf-8")
+    (cache_dir / "downloaded.txt").write_text("temp", encoding="utf-8")
+  assert keep_note.exists()
+  assert out_in_cache.exists()
+  assert not (cache_dir / "downloaded.txt").exists()
+
+  # 3. Newly created target dir is removed even when an exception occurs.
+  fresh_dir = tmp_path / "fresh_cache"
+  with pytest.raises(RuntimeError, match="boom"):
+    with cleanup_created_paths([fresh_dir]):
+      fresh_dir.mkdir()
+      (fresh_dir / "partial.dat").write_text("x", encoding="utf-8")
+      raise RuntimeError("boom")
+  assert not fresh_dir.exists()
+
+  # 4. Symlinks are never followed into external targets.
+  if sys.platform != "win32":
+    ext_dir = tmp_path / "external_real"
+    ext_dir.mkdir()
+    ext_file = ext_dir / "precious.txt"
+    ext_file.write_text("keep", encoding="utf-8")
+    link_cache = tmp_path / "link_cache"
+    link_cache.symlink_to(ext_dir)
+    with cleanup_created_paths([link_cache]):
+      (ext_dir / "new_inside_target.txt").write_text("x", encoding="utf-8")
+    assert ext_file.exists()
+    assert (ext_dir / "new_inside_target.txt").exists()
+
+
+def test_clean_cache_cli_and_batch_runner_wiring(tmp_path, monkeypatch):
+  """Verifies CLI --clean-cache and batch_runner --clean-staging preserve user data."""
+  shp_path, era5_cache, _ = _build_synthetic_hydroatlas_env(
+      tmp_path, include_native_pet=False
+  )
+  user_notes = era5_cache / "USER_NOTES.txt"
+  user_notes.write_text("do not delete", encoding="utf-8")
+
+  query_poly = shapely.geometry.box(-86.8, 40.2, -86.2, 40.8)
+  in_geojson = tmp_path / "query.geojson"
+  gpd.GeoDataFrame(
+      {"gauge_id": ["g1"]}, geometry=[query_poly], crs="EPSG:4326"
+  ).to_file(in_geojson, driver="GeoJSON")
+
+  orig_extract = StaticAttributesExtractor.extract_attributes_from_file
+
+  def _extract_with_new_download(self, *args, **kwargs):
+    if self.era5_cache_dir is not None:
+      (self.era5_cache_dir / "eu_climate_indices.txt").write_text(
+          "downloaded\n", encoding="utf-8"
+      )
+    return orig_extract(self, *args, **kwargs)
+
+  monkeypatch.setattr(
+      StaticAttributesExtractor,
+      "extract_attributes_from_file",
+      _extract_with_new_download,
+  )
+
+  out_csv = tmp_path / "clean_cache_out.csv"
+  cli_main([
+      "--input", str(in_geojson),
+      "--output", str(out_csv),
+      "--gdb-path", str(shp_path),
+      "--era5-source", "hybas",
+      "--era5-cache-dir", str(era5_cache),
+      "--clean-cache",
+  ])
+  assert out_csv.exists()
+  assert shp_path.exists()
+  assert user_notes.exists()
+  assert (era5_cache / "na_climate_indices.txt").exists()
+  assert not (era5_cache / "eu_climate_indices.txt").exists()
+
+  staging_dir = tmp_path / "existing_staging"
+  staging_dir.mkdir()
+  keep_file = staging_dir / "keep_me.txt"
+  keep_file.write_text("keep", encoding="utf-8")
+
+  def _fake_batch_run(**kwargs):
+    stage = kwargs["staging_cache_dir"]
+    (stage / "newly_staged_ds").mkdir(exist_ok=True)
+    (stage / "newly_staged_ds" / "tmp.shp").write_text("x", encoding="utf-8")
+    return {}
+
+  monkeypatch.setattr(batch_runner, "run_batch_extraction", _fake_batch_run)
+  batch_runner.main([
+      "--input-files", str(in_geojson),
+      "--output-dir", str(tmp_path / "batch_out"),
+      "--gdb-path", str(shp_path),
+      "--era5-source", "hybas",
+      "--era5-cache-dir", str(era5_cache),
+      "--staging-dir", str(staging_dir),
+      "--clean-staging",
+      "--no-progress",
+  ])
+  assert keep_file.exists()
+  assert not (staging_dir / "newly_staged_ds").exists()
+
+
+def test_batch_runner_blocks_dataset_path_traversal(tmp_path):
+  """Verifies batch_runner rejects traversal or reserved dataset names."""
+  bad_file = tmp_path / ".._basin_shapes.shp"
+  bad_file.write_text("x", encoding="utf-8")
+  with pytest.raises(ValueError, match="Invalid dataset name"):
+    batch_runner.discover_datasets(input_files=[str(bad_file)])
+
+  with pytest.raises(ValueError, match="Invalid dataset name"):
+    batch_runner.discover_datasets(
+        input_dirs=["gs://your-bucket/prefix/.."],
+        staging_cache_dir=tmp_path / "stage",
+    )
+
+  for bad_ds in ("..", "../escape", "con", ".hidden"):
+    with pytest.raises(ValueError, match="Invalid dataset name"):
+      batch_runner.export_subdataset_partitioned_files(
+          df=pd.DataFrame({"basin_area": [1.0]}, index=["g1"]),
+          ds_name=bad_ds,
+          output_sub_dir=tmp_path / "out",
+      )
+
+
+def test_multimet_gcs_validation_end_of_options_and_timeout(
+    tmp_path, monkeypatch
+):
+  """Verifies gcloud URI checks, '--' operand guard, directory upload, and timeout."""
+  for bad_uri in ("/local/file", "file:///etc/passwd", "gs://your-bucket/../x"):
+    with pytest.raises(ValueError):
+      mm_gcs.download_file_from_gcs(bad_uri, tmp_path / "x.txt")
+
+  recorded = []
+
+  def _fake_run(cmd, **kwargs):
+    recorded.append((list(cmd), dict(kwargs)))
+    sep = cmd.index("--")
+    subcmd = cmd[1:sep]
+    operands = cmd[sep + 1 :]
+    if subcmd == ["storage", "cp"] and not operands[1].startswith("gs://"):
+      Path(operands[1]).write_bytes(b"payload")
+    elif subcmd == ["storage", "rsync", "-r"] and not operands[1].startswith(
+        "gs://"
+    ):
+      dst_dir = Path(operands[1])
+      dst_dir.mkdir(parents=True, exist_ok=True)
+      (dst_dir / "file.bin").write_bytes(b"gdb")
+    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+  monkeypatch.setattr(mm_gcs.shutil, "which", lambda _name: "/usr/bin/gcloud")
+  monkeypatch.setattr(mm_gcs.subprocess, "run", _fake_run)
+
+  assert mm_gcs.gcs_path_exists("gcs://your-bucket/obj") is True
+  downloaded = mm_gcs.download_file_from_gcs(
+      "gcs://your-bucket/a.txt", tmp_path / "a.txt"
+  )
+  assert downloaded.read_bytes() == b"payload"
+  assert not list(tmp_path.glob(".*.tmp"))
+
+  # Remote basename differs from local dest_dir name; atomic staging succeeds.
+  gdb_dest = mm_gcs.download_directory_from_gcs(
+      "gs://your-bucket/hydroatlas/v10", tmp_path / "BasinATLAS_v10.gdb"
+  )
+  assert (gdb_dest / "file.bin").read_bytes() == b"gdb"
+
+  mm_gcs.sync_gcs_directory("gs://your-bucket/dir", tmp_path / "synced")
+  local_file = tmp_path / "upload.txt"
+  local_file.write_text("hi", encoding="utf-8")
+  mm_gcs.upload_to_gcs(local_file, "gs://your-bucket/dest")
+  local_dir = tmp_path / "upload_dir"
+  local_dir.mkdir()
+  (local_dir / "a.csv").write_text("1\n", encoding="utf-8")
+  mm_gcs.upload_to_gcs(local_dir, "gs://your-bucket/dest_dir")
+  mm_gcs.upload_file_to_gcs(local_file, "gs://your-bucket/dest/upload.txt")
+
+  assert len(recorded) == 7
+  for cmd, kwargs in recorded:
+    assert cmd[0] == "/usr/bin/gcloud"
+    sep = cmd.index("--")
+    operands = cmd[sep + 1 :]
+    assert len(operands) >= 1
+    assert all(not op.startswith("gcs://") for op in operands)
+    assert isinstance(kwargs.get("timeout"), int)
+    assert kwargs["timeout"] > 0
+
+  # Failed download or timeout cleans up temporary files.
+  def _failing_run(cmd, **kwargs):
+    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
+
+  monkeypatch.setattr(mm_gcs.subprocess, "run", _failing_run)
+  with pytest.raises(FileNotFoundError, match="boom"):
+    mm_gcs.download_file_from_gcs(
+        "gs://your-bucket/missing.txt", tmp_path / "m.txt"
+    )
+  assert not (tmp_path / "m.txt").exists()
+  assert not list(tmp_path.glob(".*.tmp"))
+
+  def _timeout_run(cmd, **kwargs):
+    raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+
+  monkeypatch.setattr(mm_gcs.subprocess, "run", _timeout_run)
+  with pytest.raises(subprocess.TimeoutExpired):
+    mm_gcs.download_directory_from_gcs(
+        "gs://your-bucket/gdb", tmp_path / "timed_out.gdb"
+    )
+  assert not (tmp_path / "timed_out.gdb").exists()
+  assert not list(tmp_path.glob(".timed_out.gdb.*.tmp"))
 

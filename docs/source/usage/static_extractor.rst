@@ -25,17 +25,17 @@ Input File Requirements
 Reference Datasets
 ^^^^^^^^^^^^^^^^^^
 
-You provide the paths where the HydroATLAS and ERA5-Land reference datasets are stored:
+You provide the paths where your local or cloud copies of the HydroATLAS and ERA5-Land reference datasets are stored:
 
-* **HydroATLAS (** ``--gdb-path`` **or** ``--gcs-gdb-uri`` **):** Local path to ``BasinATLAS_v10.gdb`` (or ``BasinATLAS_v10_lev12.shp``). If you do not already have it on disk, pass ``--gcs-gdb-uri gs://open-multimet/ancillary-data/hydroatlas/BasinATLAS_v10.gdb`` and the tool will download it into ``--gdb-path`` (~4.9 GB).
+* **HydroATLAS (** ``--gdb-path`` **or** ``--gcs-gdb-uri`` **):** Local path to ``BasinATLAS_v10.gdb`` (or ``BasinATLAS_v10_lev12.shp``), downloadable from `HydroSHEDS <https://www.hydrosheds.org/hydroatlas>`_. If you host a copy in your own Google Cloud Storage bucket, pass ``--gcs-gdb-uri gs://<your-bucket>/ancillary-data/hydroatlas/BasinATLAS_v10.gdb`` and the tool will download it into ``--gdb-path`` (~4.9 GB).
 * **ERA5-Land Climate Data:**
 
-  * When using ``--era5-source hybas``, pass ``--era5-cache-dir /path/to/era5_climate``. If you do not already have the continental climate tables on disk, also pass ``--gcs-era5-climate-uri gs://open-multimet/ancillary-data/hydroatlas/era5_climate`` (~550 MB) to download them into ``--era5-cache-dir``.
-  * When using ``--era5-source gridded``, pass ``--gridded-era5-uri gs://open-multimet/gridded-data-archives/ERA5_LAND/daily_surface.zarr`` (or a local Zarr path). This streams the daily grid slices directly from the Zarr store without downloading the archive to your machine.
+  * When using ``--era5-source hybas``, pass ``--era5-cache-dir /path/to/era5_climate``. If you host the continental climate tables in your own GCS bucket, also pass ``--gcs-era5-climate-uri gs://<your-bucket>/ancillary-data/hydroatlas/era5_climate`` (~550 MB) to download them into ``--era5-cache-dir``.
+  * When using ``--era5-source gridded``, pass ``--gridded-era5-uri gs://<your-bucket>/gridded-data-archives/ERA5_LAND/daily_surface.zarr`` (or a local Zarr path). This streams the daily grid slices directly from the Zarr store without downloading the archive to your machine.
 
 * **Running Without Downloading Cloud Files (** ``--no-download`` **):**
 
-  * If you have limited local disk space and do not want to download the HydroATLAS or ERA5 files to your computer, pass ``--no-download`` along with ``--gcs-gdb-uri gs://open-multimet/ancillary-data/hydroatlas`` and ``--gcs-era5-climate-uri gs://open-multimet/ancillary-data/hydroatlas/era5_climate`` (or ``--gridded-era5-uri``). The tool will stream the required HydroATLAS and ERA5 data directly from Google Cloud Storage in memory without saving reference files to disk.
+  * If you host these datasets in GCS and do not want to download them to local disk, pass ``--no-download`` along with ``--gcs-gdb-uri gs://<your-bucket>/ancillary-data/hydroatlas`` and ``--gcs-era5-climate-uri gs://<your-bucket>/ancillary-data/hydroatlas/era5_climate`` (or ``--gridded-era5-uri``). The tool streams the required data directly from Google Cloud Storage in memory without saving reference files to disk.
   * Alternatively, if you download the files to disk for a run and want them deleted automatically when the run finishes, add ``--clean-cache``.
 
 Choosing ``--era5-source`` (``hybas`` vs. ``gridded``)
@@ -84,18 +84,18 @@ Use ``extract-caravan-static`` (or its alias ``extract-static-attributes``) when
        --input /path/to/watershed_polygons.geojson \
        --output /path/to/extracted_caravan_attributes.csv \
        --gdb-path /path/to/BasinATLAS_v10.gdb \
-       --gcs-gdb-uri gs://open-multimet/ancillary-data/hydroatlas/BasinATLAS_v10.gdb \
+       --gcs-gdb-uri gs://your-bucket/ancillary-data/hydroatlas/BasinATLAS_v10.gdb \
        --era5-source hybas \
        --era5-cache-dir /path/to/era5_climate \
-       --gcs-era5-climate-uri gs://open-multimet/ancillary-data/hydroatlas/era5_climate
+       --gcs-era5-climate-uri gs://your-bucket/ancillary-data/hydroatlas/era5_climate
 
    # Streaming directly in memory from Google Cloud Storage without downloading to disk
    extract-caravan-static \
        --input /path/to/watershed_polygons.geojson \
        --output /path/to/extracted_caravan_attributes.csv \
-       --gcs-gdb-uri gs://open-multimet/ancillary-data/hydroatlas \
+       --gcs-gdb-uri gs://your-bucket/ancillary-data/hydroatlas \
        --era5-source hybas \
-       --gcs-era5-climate-uri gs://open-multimet/ancillary-data/hydroatlas/era5_climate \
+       --gcs-era5-climate-uri gs://your-bucket/ancillary-data/hydroatlas/era5_climate \
        --no-download
 
    # Streaming climate numbers directly from daily ERA5-Land grids on Google Cloud Storage
@@ -104,7 +104,7 @@ Use ``extract-caravan-static`` (or its alias ``extract-static-attributes``) when
        --output /path/to/extracted_caravan_attributes.csv \
        --gdb-path /path/to/BasinATLAS_v10.gdb \
        --era5-source gridded \
-       --gridded-era5-uri gs://open-multimet/gridded-data-archives/ERA5_LAND/daily_surface.zarr
+       --gridded-era5-uri gs://your-bucket/gridded-data-archives/ERA5_LAND/daily_surface.zarr
 
    # Specifying a custom ID column and running across 8 CPU cores
    extract-caravan-static \
@@ -178,7 +178,7 @@ All Flags for ``extract-caravan-static``
    * - ``--clean-cache``
      - No
      - Disabled
-     - Delete the local ``--gdb-path`` and ``--era5-cache-dir`` folders after the command finishes.
+     - Delete files and directories newly downloaded into ``--gdb-path`` and ``--era5-cache-dir`` during this run (pre-existing local files are preserved).
    * - ``--verbose``, ``-v``
      - No
      - Disabled
@@ -302,11 +302,11 @@ All Flags for ``extract-caravan-static-batch``
    * - ``--clean-staging``
      - No
      - Disabled
-     - Delete ``--staging-dir`` after the batch run finishes.
+     - Delete files and directories newly created in ``--staging-dir`` during the batch run (pre-existing local files are preserved).
    * - ``--clean-cache``
      - No
      - Disabled
-     - Delete ``--gdb-path``, ``--era5-cache-dir``, and ``--staging-dir`` when the batch run finishes.
+     - Delete files and directories newly downloaded or staged in ``--gdb-path``, ``--era5-cache-dir``, and ``--staging-dir`` during the batch run (pre-existing local files are preserved).
    * - ``--no-progress``
      - No
      - Disabled
