@@ -92,6 +92,11 @@ dynamical = [
     "icechunk",
     "pystac",
 ]
+weather = [
+    "pystac",
+    "icechunk",
+    "eccodes",
+]
 
 [project.urls]
 Homepage = "https://openhydronet.readthedocs.io"
@@ -111,6 +116,7 @@ build-imerg-archive = "openhydronet.multimet.gridded_archive_builders.build_imer
 extract-multimet = "openhydronet.multimet.timeseries_extractors.runner:main"
 extract-multimet-dask = "openhydronet.multimet.timeseries_extractors.dask_runner:main"
 multimet-realtime = "openhydronet.multimet.timeseries_extractors.realtime:main"
+sync-weather-forecasts = "openhydronet.multimet.weather_fetcher.cli:main"
 
 [tool.setuptools.dynamic]
 version = { attr = "openhydronet.__about__.__version__" }
