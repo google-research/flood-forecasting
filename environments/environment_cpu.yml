@@ -36,6 +36,7 @@ dependencies:
   - matplotlib=3.10.*
   - more-itertools=10.8.*
   - netcdf4=1.7.*
+  - numcodecs>=0.14
   - numpy=2.4.*
   - pandas=2.3.*
   - pyarrow>=18.0

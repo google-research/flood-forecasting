@@ -50,6 +50,7 @@ dependencies = [
     "matplotlib>=3.9",
     "more-itertools>=10.0",
     "netCDF4>=1.7",
+    "numcodecs>=0.14",
     "numpy>=2.0",
     "pandas>=2.2",
     "psutil>=5.9",
@@ -111,6 +112,7 @@ build-imerg-archive = "openhydronet.multimet.gridded_archive_builders.build_imer
 extract-multimet = "openhydronet.multimet.timeseries_extractors.runner:main"
 extract-multimet-dask = "openhydronet.multimet.timeseries_extractors.dask_runner:main"
 multimet-realtime = "openhydronet.multimet.timeseries_extractors.realtime:main"
+fetch-maas-forecast = "openhydronet.maas.cli:main"
 
 [tool.setuptools.dynamic]
 version = { attr = "openhydronet.__about__.__version__" }
@@ -160,6 +162,7 @@ docstring-code-format = true
 [tool.pytest.ini_options]
 minversion = "7.0"
 testpaths = [
+    "openhydronet/maas/tests",
     "openhydronet/model/tests",
     "openhydronet/multimet/tests",
     "openhydronet/return_periods/tests",
