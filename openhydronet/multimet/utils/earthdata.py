@@ -20,7 +20,6 @@ import contextlib
 import io
 import logging
 import re
-import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -35,6 +34,7 @@ from openhydronet.multimet.utils.http import (
     download_http_file,
 )
 from openhydronet.multimet.utils.storage import normalize_utc_date
+from openhydronet.utils.locks import NETCDF_LOCK
 
 if TYPE_CHECKING:
     import datetime
@@ -67,8 +67,6 @@ EXPECTED_HHR_START_TOKENS: frozenset[str] = frozenset(
 )
 _HHR_START_TOKEN_RE = re.compile(r'-S(?P<token>\d{6})')
 _H5_EXPECTED_3D_NDIM = 3
-
-NETCDF_LOCK = threading.Lock()
 
 
 def has_valid_netcdf_header(path: Path) -> bool:
