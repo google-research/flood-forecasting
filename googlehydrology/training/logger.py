@@ -105,7 +105,7 @@ class Logger(object):
         period: str = 'validation',
         suffix: str = '',
     ):
-        """Log matplotlib figures as to disk.
+        """Log matplotlib figures to disk.
 
         Parameters
         ----------
@@ -233,7 +233,7 @@ class Logger(object):
                 )
 
     def summarise(self) -> float | dict[str, float]:
-        """ "Log the results of the entire training or validation epoch.
+        """Log the results of the entire training or validation epoch.
 
         Returns
         -------
