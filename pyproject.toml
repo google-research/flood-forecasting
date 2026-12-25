@@ -93,6 +93,9 @@ dynamical = [
     "icechunk",
     "pystac",
 ]
+frontend = [
+    "Pillow>=10.0",
+]
 
 [project.urls]
 Homepage = "https://openhydronet.readthedocs.io"
@@ -163,6 +166,7 @@ docstring-code-format = true
 minversion = "7.0"
 testpaths = [
     "benchmarks/tests",
+    "frontend/tests",
     "openhydronet/maas/tests",
     "openhydronet/model/tests",
     "openhydronet/multimet/tests",

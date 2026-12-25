@@ -39,17 +39,17 @@ jobs:
         with:
           version: "0.16.10"
           args: check --select E9,F63,F7,F82,S602,S605
-          src: openhydronet benchmarks
+          src: openhydronet benchmarks frontend
       - uses: astral-sh/ruff-action@4919ec5cf1f49eff0871dbcea0da843445b837e6 # v3
         with:
           version: "0.16.10"
           args: check
-          src: openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks
+          src: openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks frontend
       - uses: astral-sh/ruff-action@4919ec5cf1f49eff0871dbcea0da843445b837e6 # v3
         with:
           version: "0.16.10"
           args: format --check
-          src: openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks
+          src: openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks frontend
 
   test:
     name: PyTest CI (${{ matrix.os }})

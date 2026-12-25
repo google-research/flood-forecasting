@@ -53,6 +53,7 @@ jobs:
           assert 'openhydronet/multimet/static_extractor/attribute_schema.csv' in names, 'attribute_schema.csv missing'
           assert 'openhydronet/multimet/timeseries_extractors/product_metadata.json' in names, 'product_metadata.json missing'
           assert not any(n.startswith('benchmarks/') for n in names), 'repo-only benchmarks/ must not be packaged in wheel'
+          assert not any(n.startswith('frontend/') for n in names), 'repo-only frontend/ must not be packaged in wheel'
           bad = [n for n in names if '/tests/' in n or 'static_extractor/data' in n]
           assert not bad, f'unexpected wheel entries: {bad}'
           "
