@@ -75,7 +75,7 @@ If all commands print help messages, your installation is ready.
 
 ### 1.3 Credentials and API Keys (Optional)
 
-Pre-extracted Caravan-MultiMet training forcings are publicly readable at `gs://caravan-multimet/v1.1` without authentication. You only need credentials for three optional upstream services:
+Pre-extracted Caravan-MultiMet training forcings are publicly readable at `gs://caravan-multimet/v1.1`, and hosted gridded archive snapshots (`CPC`, `IMERG`, `ERA5_LAND`) plus HydroATLAS static-attribute tables live at `gs://open-multimet-public/` (pass URIs explicitly via CLI flags; runtime tools never use implicit bucket defaults). You only need credentials for three optional upstream services:
 
 | Data Source | When You Need It | How to Set It Up |
 | :--- | :--- | :--- |
@@ -104,7 +104,15 @@ openhydronet-run convert-caravan \
 
 #### MultiMet Historical Weather Archives
 
-Pre-extracted MultiMet Zarr time series for global Caravan basins are available in the public Google Cloud Storage bucket `gs://caravan-multimet/v1.1`. If you extract weather forcings for your own custom basins from global gridded archives, build your own local or GCS gridded archives (`CPC` via `build-cpc-archive`, `IMERG` via `build-imerg-archive`, `ERA5_LAND` from Copernicus CDS, `HRES` from ECMWF / WeatherBench2) and pass their paths via `--archive-store PRODUCT=<path-or-uri>`.
+Pre-extracted MultiMet Zarr time series for global Caravan basins are available in the public Google Cloud Storage bucket `gs://caravan-multimet/v1.1`. If you extract weather forcings or static attributes for your own custom basins without building archives from scratch, pass the explicit read-only URIs from `gs://open-multimet-public/` via `--archive-store` / `--gcs-gdb-uri` (runtime flags stay explicit — there are no silent bucket defaults):
+
+- `gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr` (NOAA CPC gauge precipitation, `0.5°`)
+- `gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr` (NASA IMERG V07 satellite precipitation, `0.1°`)
+- `gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr` (ECMWF ERA5-Land reanalysis, `0.1°`)
+- `gs://open-multimet-public/ancillary-data/hydroatlas` (HydroATLAS v1.0 `BasinATLAS_v10.gdb`, Parquet, and `era5_climate/` tables)
+- `gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet` (490-basin Caravan benchmark cohort)
+
+For `HRES` archives (or if you prefer building your own `CPC`/`IMERG` archives), supply your own `--archive-store HRES=<path-or-uri>`, use ECMWF Open Data (`gs://ecmwf-open-data`), or run `build-cpc-archive` / `build-imerg-archive`. Note that `gs://open-multimet-public/` is a static snapshot (not continuously updated); use `--source public` or `multimet-realtime` for the newest live days. Each dataset in `gs://open-multimet-public/` retains its upstream license — see `gs://open-multimet-public/LICENSE` and `gs://open-multimet-public/NOTICE` for attribution and share-alike obligations.
 
 #### Pre-Trained Model Weights
 
@@ -256,7 +264,7 @@ extract-caravan-static \
   --id-column gauge_id \
   --gdb-path /path/to/BasinATLAS_v10.gdb \
   --era5-source gridded \
-  --gridded-era5-uri /path/to/ERA5_LAND/daily_surface.zarr \
+  --gridded-era5-uri gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
   --workers 4
 
 # Or in default 'auto' mode combining pre-extracted basin timeseries Zarr with gridded fallback
@@ -266,12 +274,12 @@ extract-caravan-static \
   --id-column gauge_id \
   --gdb-path /path/to/BasinATLAS_v10.gdb \
   --era5-timeseries-zarr /path/to/ERA5_LAND/timeseries.zarr \
-  --gridded-era5-uri /path/to/ERA5_LAND/daily_surface.zarr \
+  --gridded-era5-uri gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
   --prefer-gridded-over-hybas \
   --workers 4
 ```
 
-> **Note on `--era5-cache-dir` (`hybas` mode):** `--era5-cache-dir` expects precomputed continental HydroBASINS Level 12 JSONL climate tables (`<continent>_climate_indices.txt`), which are **not** bundled with OpenHydroNet. External users who do not maintain precomputed `hybas` tables should supply `--era5-timeseries-zarr` and/or `--gridded-era5-uri` instead. See [`docs/source/usage/static_extractor.rst`](./docs/source/usage/static_extractor.rst) for full source selection details, `hybas` schema documentation, and GCS streaming options.
+> **Note on `--era5-cache-dir` (`hybas` mode):** `--era5-cache-dir` expects precomputed continental HydroBASINS Level 12 JSONL climate tables (`<continent>_climate_indices.txt`), which are **not** bundled in the Python package. Stream them directly from `gs://open-multimet-public/ancillary-data/hydroatlas/era5_climate` with `--no-download`, or use `--era5-timeseries-zarr` / `--gridded-era5-uri` for offline or custom-boundary runs. See [`docs/source/usage/static_extractor.rst`](./docs/source/usage/static_extractor.rst) for full source selection details, `hybas` schema documentation, and GCS streaming options.
 
 **Extract static attributes across multiple files (`extract-caravan-static-batch`)**:
 
@@ -282,13 +290,13 @@ extract-caravan-static-batch \
   --id-column gauge_id \
   --gdb-path /path/to/BasinATLAS_v10.gdb \
   --era5-source gridded \
-  --gridded-era5-uri /path/to/ERA5_LAND/daily_surface.zarr \
+  --gridded-era5-uri gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
   --partition-outputs \
   --combine \
   --workers 8
 ```
 
-*(If you maintain HydroATLAS GeoParquet exports and precomputed continental `hybas` climate tables in your own GCS bucket, you can also pass `--era5-source hybas --gcs-gdb-uri gs://<your-bucket>/hydroatlas --gcs-era5-climate-uri gs://<your-bucket>/era5_climate --no-download`.)*
+*(To stream HydroATLAS GeoParquet exports and precomputed continental `hybas` climate tables directly from the public GCS mirror without downloading to disk, pass `--era5-source hybas --gcs-gdb-uri gs://open-multimet-public/ancillary-data/hydroatlas --gcs-era5-climate-uri gs://open-multimet-public/ancillary-data/hydroatlas/era5_climate --no-download`.)*
 
 #### Python API
 
@@ -395,9 +403,9 @@ extract-multimet \
   --start-date 2020-01-01 \
   --end-date 2023-12-31 \
   --source archive \
-  --archive-store CPC=/path/to/cpc_daily_surface.zarr \
-  --archive-store ERA5_LAND=/path/to/era5_land_daily_surface.zarr \
-  --archive-store IMERG=/path/to/imerg_daily_surface.zarr \
+  --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
+  --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
+  --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
   --archive-store HRES=/path/to/hres_daily_surface.zarr \
   --id-column gauge_id
 ```
@@ -412,9 +420,9 @@ extract-multimet-dask \
   --start-date 2015-01-01 \
   --end-date 2023-12-31 \
   --source archive \
-  --archive-store CPC=/path/to/cpc_daily_surface.zarr \
-  --archive-store ERA5_LAND=/path/to/era5_land_daily_surface.zarr \
-  --archive-store IMERG=/path/to/imerg_daily_surface.zarr \
+  --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
+  --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
+  --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
   --archive-store HRES=/path/to/hres_daily_surface.zarr \
   --num-workers 8 \
   --memory-limit 8GB \
@@ -463,8 +471,8 @@ stores = extract_multimet_serial(
     end_date="2022-12-31",
     source="archive",
     archive_stores={
-        "CPC": "/path/to/cpc_daily_surface.zarr",
-        "ERA5_LAND": "/path/to/era5_land_daily_surface.zarr",
+        "CPC": "gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr",
+        "ERA5_LAND": "gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr",
     },
     id_column="gauge_id",
 )
@@ -772,14 +780,14 @@ The `benchmarks/` suite lives at the repository root (it is **not** installed in
 ```bash
 # 1. Benchmark catchment delineation against reference Caravan polygons
 python -m benchmarks.catchment_delineation \
-  --dataset /path/to/benchmark_basins_500.parquet \
+  --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet \
   --tiles-dir /path/to/hydrosheds_tiles_5deg \
   --workers 8 \
   --output ./benchmark_out/catchment_results.parquet
 
 # 2. Benchmark Caravan static attribute extraction against 210 reference attributes
 python -m benchmarks.static_extractor \
-  --dataset /path/to/benchmark_basins_500.parquet \
+  --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet \
   --gdb-path /path/to/BasinATLAS_v10.gdb \
   --era5-source hybas \
   --era5-cache-dir /path/to/era5_climate \
@@ -790,14 +798,14 @@ python -m benchmarks.static_extractor \
 python -m benchmarks.gridded_archive_builders \
   --product CPC \
   --start-date 2020-01-01 --end-date 2020-01-31 \
-  --reference-zarr /path/to/cpc_daily_surface.zarr \
+  --reference-zarr gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
   --output-dir ./benchmark_out/cpc_archive_bench
 
 # 4. Benchmark weather time-series extraction against canonical Caravan-MultiMet v1.1
 python -m benchmarks.timeseries_extractors \
-  --dataset /path/to/benchmark_basins_500.parquet \
+  --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet \
   --canonical-dir gs://caravan-multimet/v1.1 \
-  --archive-store CPC=/path/to/cpc_daily_surface.zarr \
+  --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
   --date-windows 2016-01-01:2023-12-31 \
   --output-dir ./benchmark_out/timeseries_bench
 
