@@ -16,18 +16,20 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
 
-from frontend import config
-from frontend.profile_manager import ProfileManager
+from frontend import config, profile_manager
+from frontend.profile_manager import ProfileManager, find_zarr_dirs
 
 _EXPECTED_BASINS_COUNT = 3
 _EXPECTED_INVENTORY_POLYGONS = 2
@@ -36,9 +38,31 @@ _EXPECTED_TIMESTEPS = 10
 _AREA_TOL = 1e-2
 
 
+def _make_feature(
+    basin_id: str,
+    *,
+    area_km2: float = 100.0,
+    name: str | None = None,
+) -> dict[str, object]:
+    """Build a valid GeoJSON Polygon Feature for ``basin_id``."""
+    return {
+        'type': 'Feature',
+        'id': basin_id,
+        'properties': {
+            'id': basin_id,
+            'name': name or f'Basin {basin_id}',
+            'area_km2': area_km2,
+        },
+        'geometry': {
+            'type': 'Polygon',
+            'coordinates': [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]],
+        },
+    }
+
+
 @pytest.mark.unit
 class ProfileStorageArchitectureTest(unittest.TestCase):
-    """Test the 13-category storage directories, accessors, and basin splits."""
+    """Test the 13-category storage directories, accessors, and pruning."""
 
     def setUp(self) -> None:
         """Create an isolated temporary profiles directory."""
@@ -103,20 +127,24 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         fake_repo = Path(self.temp_dir.name) / 'fake_flood_forecasting'
         fake_src = fake_repo / 'src'
         fake_src.mkdir(parents=True, exist_ok=True)
+        orig_sys_path = list(sys.path)
+        try:
+            result = config.ensure_flood_forecasting_on_sys_path(
+                repo_dir=fake_repo
+            )
+            assert result is True
+            assert str(fake_repo) in sys.path
+            assert str(fake_src) in sys.path
 
-        result = config.ensure_flood_forecasting_on_sys_path(repo_dir=fake_repo)
-        assert result is True
-        assert str(fake_repo) in sys.path
-        assert str(fake_src) in sys.path
-
-        sys.path.remove(str(fake_repo))
-        sys.path.remove(str(fake_src))
-
-        missing_repo = Path(self.temp_dir.name) / 'nonexistent_repo'
-        assert (
-            config.ensure_flood_forecasting_on_sys_path(repo_dir=missing_repo)
-            is False
-        )
+            missing_repo = Path(self.temp_dir.name) / 'nonexistent_repo'
+            assert (
+                config.ensure_flood_forecasting_on_sys_path(
+                    repo_dir=missing_repo
+                )
+                is False
+            )
+        finally:
+            sys.path[:] = orig_sys_path
 
     def test_extend_multimet_package_path_validates_multimet_dir(self) -> None:
         """Verify extend_multimet_package_path checks for a multimet package."""
@@ -124,24 +152,30 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         pkg_dir = repo_with_multimet / 'openhydronet' / 'multimet'
         pkg_dir.mkdir(parents=True, exist_ok=True)
         (pkg_dir / '__init__.py').write_text('', encoding='utf-8')
+        orig_sys_path = list(sys.path)
+        try:
+            assert (
+                config.extend_multimet_package_path(repo_dir=repo_with_multimet)
+                is True
+            )
+            assert str(repo_with_multimet) in sys.path
 
-        assert (
-            config.extend_multimet_package_path(repo_dir=repo_with_multimet)
-            is True
-        )
-        assert str(repo_with_multimet) in sys.path
-        sys.path.remove(str(repo_with_multimet))
+            empty_repo = Path(self.temp_dir.name) / 'empty_repo'
+            empty_repo.mkdir(parents=True, exist_ok=True)
+            assert (
+                config.extend_multimet_package_path(repo_dir=empty_repo)
+                is False
+            )
 
-        empty_repo = Path(self.temp_dir.name) / 'empty_repo'
-        empty_repo.mkdir(parents=True, exist_ok=True)
-        assert config.extend_multimet_package_path(repo_dir=empty_repo) is False
-        if str(empty_repo) in sys.path:
-            sys.path.remove(str(empty_repo))
-
-        missing_repo = Path(self.temp_dir.name) / 'lonely' / 'flood-forecasting'
-        assert (
-            config.extend_multimet_package_path(repo_dir=missing_repo) is False
-        )
+            missing_repo = (
+                Path(self.temp_dir.name) / 'lonely' / 'flood-forecasting'
+            )
+            assert (
+                config.extend_multimet_package_path(repo_dir=missing_repo)
+                is False
+            )
+        finally:
+            sys.path[:] = orig_sys_path
 
     def test_13_category_directory_provisioning_and_accessors(self) -> None:
         """Verify all 13 category directories and 21 accessor methods."""
@@ -216,6 +250,7 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
             self.pm.get_dynamics_zarr_path('ministry_kenya', 'era5_land')
             == p_dir / 'dynamics' / 'ERA5_LAND' / 'timeseries.zarr'
         )
+        assert self.pm.get_realtime_dir('ministry_kenya') == p_dir / 'forecast'
         assert (
             self.pm.get_realtime_dir_v2('ministry_kenya') == p_dir / 'realtime'
         )
@@ -398,19 +433,7 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
     def test_guest_cleanup_wipes_13_category_artifacts(self) -> None:
         """Verify clear_guest_data removes guest artifacts across folders."""
         self.pm.save_watersheds(
-            [
-                {
-                    'type': 'Feature',
-                    'id': 'guest_basin_99',
-                    'properties': {'area_km2': 100.0},
-                    'geometry': {
-                        'type': 'Polygon',
-                        'coordinates': [
-                            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]
-                        ],
-                    },
-                }
-            ],
+            [_make_feature('guest_basin_99', area_km2=100.0)],
             username='guest',
         )
         dummy_target = (
@@ -544,7 +567,7 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
                 'temporal_resolution': '1D',
             },
         )
-        ds_hist.to_zarr(hist_zarr, mode='w')
+        ds_hist.to_zarr(hist_zarr, mode='w', zarr_format=2, consolidated=True)
 
         rp_path = self.pm.get_return_periods_path('acct_test_user')
         rp_path.write_text(
@@ -599,8 +622,309 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         df_after = pd.read_csv(attr_csv, index_col=0)
         assert list(df_after.index.astype(str)) == ['basin_001']
 
+    def test_leading_zero_usgs_basin_ids_preserved_across_csv_and_summary(
+        self,
+    ) -> None:
+        """Verify leading-zero USGS IDs (`01013500`) survive pruning & scans."""
+        self.pm.login_profile('usgs_user')
+        f1 = _make_feature('01013500', area_km2=2250.0)
+        f2 = _make_feature('02024600', area_km2=1100.0)
+        self.pm.save_watersheds([f1, f2], username='usgs_user')
+
+        # Named ID column CSV
+        attr_csv = self.pm.get_attributes_dir('usgs_user') / 'attrs.csv'
+        attr_csv.write_text(
+            'basin_id,ele_mt_sav,slp_dg_sav\n'
+            '01013500,250.5,3.2\n'
+            '02024600,410.0,4.8\n',
+            encoding='utf-8',
+        )
+        # Fallback col-0 unnamed index CSV
+        fallback_csv = self.pm.get_statics_dir('usgs_user') / 'fallback.csv'
+        fallback_csv.write_text(
+            'site_code,pre_mm_syr\n01013500,950.0\n02024600,800.0\n',
+            encoding='utf-8',
+        )
+        # Target upload CSV with leading-zero basin IDs
+        upload_csv = (
+            self.pm.get_targets_dir('usgs_user') / 'uploads' / 'streamflow.csv'
+        )
+        upload_csv.write_text(
+            'basin_id,date,discharge_cms\n'
+            '01013500,2022-01-01,12.5\n'
+            '02024600,2022-01-01,8.0\n',
+            encoding='utf-8',
+        )
+
+        summary_before = self.pm.get_account_summary('usgs_user')
+        assert '01013500' in summary_before['attributes']['basins']
+
+        # Prune 02024600; 01013500 must NOT be coerced to int 1013500 & dropped
+        self.pm.save_watersheds([f1], username='usgs_user')
+        assert attr_csv.exists()
+        assert fallback_csv.exists()
+        assert upload_csv.exists()
+        assert '01013500' in attr_csv.read_text(encoding='utf-8')
+        assert '02024600' not in attr_csv.read_text(encoding='utf-8')
+        assert '01013500' in fallback_csv.read_text(encoding='utf-8')
+        assert '01013500' in upload_csv.read_text(encoding='utf-8')
+
+        summary_after = self.pm.get_account_summary('usgs_user')
+        assert summary_after['attributes']['basins'] == ['01013500']
+        assert summary_after['totals']['attributes_basins_count'] == 1
+
+    def test_json_pruning_preserves_siblings_and_delimited_tokens(self) -> None:
+        """Verify sibling metadata keys, unrelated JSONs, and token bounds."""
+        self.pm.login_profile('prune_user')
+        self.pm.save_watersheds(
+            [_make_feature('basin_1'), _make_feature('basin_10')],
+            username='prune_user',
+        )
+
+        attr_json = self.pm.get_attributes_dir('prune_user') / 'results.json'
+        attr_json.write_text(
+            json.dumps(
+                {
+                    'source': 'caravan',
+                    'version': 2,
+                    'results_by_id': {
+                        'basin_1': {'ele_mt_sav': 100.0},
+                        'basin_10': {'ele_mt_sav': 200.0},
+                    },
+                }
+            ),
+            encoding='utf-8',
+        )
+        unrelated_meta = (
+            self.pm.get_attributes_dir('prune_user') / 'schema_metadata.json'
+        )
+        unrelated_meta.write_text(
+            json.dumps({'schema_version': 2, 'columns': ['ele_mt_sav']}),
+            encoding='utf-8',
+        )
+        zw_dir = self.pm.get_zonal_weights_dir('prune_user')
+        keep_w = zw_dir / 'basin_1_weights.npz'
+        drop_w = zw_dir / 'basin_10_weights.npz'
+        keep_w.write_bytes(b'w1')
+        drop_w.write_bytes(b'w10')
+
+        self.pm.save_watersheds(
+            [_make_feature('basin_1')], username='prune_user'
+        )
+
+        pruned = json.loads(attr_json.read_text(encoding='utf-8'))
+        assert pruned['source'] == 'caravan'
+        assert pruned['version'] == 2
+        assert list(pruned['results_by_id'].keys()) == ['basin_1']
+        assert unrelated_meta.exists()
+        assert keep_w.exists()
+        assert not drop_w.exists()
+
+        # Even when all basins are removed, unrelated metadata JSON survives
+        self.pm.save_watersheds([], username='prune_user')
+        assert unrelated_meta.exists()
+
+    def test_zarr_v2_and_v3_pruning_chunks_and_rollback(self) -> None:
+        """Verify Zarr v2/v3 format, chunking, and 3-way rollback safety."""
+        self.pm.login_profile('zarr_user')
+        f1 = _make_feature('01013500')
+        f2 = _make_feature('02024600')
+        self.pm.save_watersheds([f1, f2], username='zarr_user')
+        dates = pd.date_range('2023-01-01', periods=20, freq='D')
+
+        # Zarr v2 with bytes basin coords
+        v2_path = self.pm.get_dynamics_zarr_path('zarr_user', 'ERA5_LAND')
+        ds_v2 = xr.Dataset(
+            {'precip': (('basin', 'date'), np.ones((2, 20), dtype=np.float32))},
+            coords={
+                'basin': np.array([b'01013500', b'02024600']),
+                'date': dates,
+            },
+        )
+        ds_v2.to_zarr(v2_path, mode='w', zarr_format=2, consolidated=True)
+
+        # Zarr v3 with object/string basin coords
+        v3_path = self.pm.get_dynamics_zarr_path('zarr_user', 'CPC')
+        ds_v3 = xr.Dataset(
+            {'precip': (('basin', 'date'), np.ones((2, 20), dtype=np.float32))},
+            coords={
+                'basin': pd.Index(['01013500', '02024600'], dtype=object),
+                'date': dates,
+            },
+        )
+        ds_v3.to_zarr(v3_path, mode='w', zarr_format=3, consolidated=False)
+
+        # Verify bytes decoding before pruning
+        info_v2 = self.pm.inspect_zarr_store(
+            v2_path, self.pm.get_profile_dir('zarr_user')
+        )
+        assert info_v2['basins'] == ['01013500', '02024600']
+
+        # Prune 02024600
+        self.pm.save_watersheds([f1], username='zarr_user')
+
+        # v2 stays v2 with sensible date chunking (not date=1!)
+        assert (v2_path / '.zgroup').is_file()
+        assert not (v2_path / 'zarr.json').exists()
+        with xr.open_zarr(
+            v2_path, consolidated=True, decode_timedelta=False
+        ) as loaded_v2:
+            assert [
+                b.decode('utf-8') if isinstance(b, bytes) else str(b)
+                for b in loaded_v2.coords['basin'].to_numpy()
+            ] == ['01013500']
+            assert loaded_v2['precip'].encoding['chunks'][1] == 20
+
+        # v3 stays v3 with sensible date chunking (not date=1!)
+        assert (v3_path / 'zarr.json').is_file()
+        assert not (v3_path / '.zgroup').exists()
+        with xr.open_zarr(
+            v3_path, consolidated=False, decode_timedelta=False
+        ) as loaded_v3:
+            assert list(loaded_v3.coords['basin'].to_numpy()) == ['01013500']
+            assert loaded_v3['precip'].encoding['chunks'][1] == 20
+
+        # Verify 3-way rollback preserves original store on swap failure
+        ds_v2.to_zarr(v2_path, mode='w', zarr_format=2, consolidated=True)
+        real_replace = Path.replace
+        calls = {'count': 0}
+
+        def _failing_second_replace(self_path: Path, target: Path) -> Path:
+            if '.tmp_prune' in self_path.name and target == v2_path:
+                calls['count'] += 1
+                raise OSError('simulated swap error')
+            return real_replace(self_path, target)
+
+        with mock.patch.object(Path, 'replace', _failing_second_replace):
+            self.pm.prune_basin_data(
+                username='zarr_user', keep_basin_ids={'01013500'}
+            )
+
+        assert calls['count'] == 1
+        assert v2_path.is_dir()
+        assert not v2_path.with_name(f'.{v2_path.name}.tmp_prune').exists()
+        assert not v2_path.with_name(f'.{v2_path.name}.bak_prune').exists()
+        with xr.open_zarr(
+            v2_path, consolidated=True, decode_timedelta=False
+        ) as rolled_back:
+            assert len(rolled_back.coords['basin']) == 2
+
+    def test_zarr_v3_cache_invalidation_and_find_zarr_no_symlink_follow(
+        self,
+    ) -> None:
+        """Verify v3 mtime invalidates cache and symlinks are not traversed."""
+        self.pm.login_profile('cache_user')
+        p_dir = self.pm.get_profile_dir('cache_user')
+        v3_path = self.pm.get_dynamics_zarr_path('cache_user', 'IMERG')
+        dates = pd.date_range('2024-01-01', periods=5, freq='D')
+        xr.Dataset(
+            {'precip': (('basin', 'date'), np.ones((1, 5), dtype=np.float32))},
+            coords={'basin': pd.Index(['b1'], dtype=object), 'date': dates},
+        ).to_zarr(v3_path, mode='w', zarr_format=3, consolidated=False)
+
+        meta1 = self.pm.inspect_zarr_store(v3_path, p_dir)
+        assert meta1['basins'] == ['b1']
+
+        # Bump nested array zarr.json mtime past max sibling mtime
+        child_meta = v3_path / 'precip' / 'zarr.json'
+        sig1 = profile_manager.zarr_cache_signature(v3_path)
+        st = child_meta.stat()
+        newer_ns = max(sig1[3], st.st_mtime_ns) + 1_000_000_000
+        os.utime(child_meta, ns=(st.st_atime_ns, newer_ns))
+        sig2 = profile_manager.zarr_cache_signature(v3_path)
+        assert sig2 != sig1
+
+        # Verify prune_basin_data, clear_guest_data, delete_account evict cache
+        self.pm.inspect_zarr_store(v3_path, p_dir)
+        resolved_v3 = str(v3_path.resolve())
+        assert resolved_v3 in profile_manager._ZARR_INSPECT_CACHE  # noqa: SLF001
+        self.pm.prune_basin_data(username='cache_user', keep_basin_ids={'b1'})
+        assert resolved_v3 not in profile_manager._ZARR_INSPECT_CACHE  # noqa: SLF001
+
+        self.pm.inspect_zarr_store(v3_path, p_dir)
+        assert resolved_v3 in profile_manager._ZARR_INSPECT_CACHE  # noqa: SLF001
+        self.pm.delete_account('cache_user')
+        assert resolved_v3 not in profile_manager._ZARR_INSPECT_CACHE  # noqa: SLF001
+
+        # Re-create user for symlink non-traversal check
+        self.pm.login_profile('cache_user')
+        # find_zarr_dirs ignores symlinks & cyclic directory links
+        external_zarr = Path(self.temp_dir.name) / 'external.zarr'
+        external_zarr.mkdir(parents=True, exist_ok=True)
+        (external_zarr / '.zgroup').write_text('{}', encoding='utf-8')
+        hist_dir = self.pm.get_historical_dir('cache_user')
+        (hist_dir / 'linked.zarr').symlink_to(
+            external_zarr, target_is_directory=True
+        )
+        (hist_dir / 'loop_link').symlink_to(hist_dir, target_is_directory=True)
+        assert find_zarr_dirs(hist_dir) == []
+
+    def test_data_integrity_2d_valid_time_nan_inf_corrupt_and_dupes(
+        self,
+    ) -> None:
+        """Verify 2D valid_time, NaN/Inf cleaning, corrupt files, and dupes."""
+        self.pm.login_profile('integrity_user')
+        p_dir = self.pm.get_profile_dir('integrity_user')
+        # Duplicate basin ID + NaN/Inf area
+        features = [
+            _make_feature('b1', area_km2=float('nan')),
+            _make_feature('b1', area_km2=150.0, name='B1 Updated'),
+            _make_feature('b2', area_km2=float('inf')),
+        ]
+        self.pm.save_watersheds(features, username='integrity_user')
+
+        # CSV with NaN/Inf values
+        attr_csv = self.pm.get_attributes_dir('integrity_user') / 'attrs.csv'
+        attr_csv.write_text(
+            'basin_id,ele_mt_sav,slp_dg_sav\nb1,250.0,inf\nb2,nan,-inf\n',
+            encoding='utf-8',
+        )
+        # Corrupt return periods and corrupt Zarr store
+        self.pm.get_return_periods_path('integrity_user').write_text(
+            '{corrupt', encoding='utf-8'
+        )
+        bad_zarr = self.pm.get_historical_dir('integrity_user') / 'bad.zarr'
+        bad_zarr.mkdir(parents=True, exist_ok=True)
+        (bad_zarr / '.zgroup').write_text('{broken', encoding='utf-8')
+
+        # 2D valid_time forecast Zarr store
+        fc_zarr = self.pm.get_forecast_dir('integrity_user') / 'fc_2d.zarr'
+        vt_2d = np.array(
+            [
+                pd.date_range('2024-05-01', periods=4, freq='D'),
+                pd.date_range('2024-05-02', periods=4, freq='D'),
+            ]
+        )
+        ds_fc = xr.Dataset(
+            {
+                'tp': (
+                    ('basin', 'issue', 'lead_time'),
+                    np.ones((2, 2, 4), dtype=np.float32),
+                )
+            },
+            coords={
+                'basin': ['b1', 'b2'],
+                'valid_time': (('issue', 'lead_time'), vt_2d),
+            },
+        )
+        ds_fc.to_zarr(fc_zarr, mode='w', zarr_format=2, consolidated=True)
+
+        summary = self.pm.get_account_summary('integrity_user')
+        # Strict JSON serialization succeeds (zero NaN/Inf anywhere!)
+        serialized = json.dumps(summary, allow_nan=False)
+        assert serialized
+        assert summary['totals']['polygon_count'] == 2
+        assert abs(summary['totals']['total_area_km2'] - 150.0) < _AREA_TOL
+
+        fc_stores = summary['realtime_forecasts']['stores']
+        assert len(fc_stores) == 1
+        assert fc_stores[0]['start_date'] == '2024-05-01'
+        assert fc_stores[0]['end_date'] == '2024-05-05'
+        assert fc_stores[0]['n_timesteps'] == 5
+        assert p_dir.is_dir()
+
     def test_global_vs_user_models_storage_and_unique_count(self) -> None:
-        """Verify global vs per-account models and unique user model count."""
+        """Verify global vs per-account models and (slug, id) deduplication."""
         global_dir = self.pm.get_global_models_dir()
         assert global_dir == self.profiles_root.parent / 'shared' / 'models'
 
@@ -613,15 +937,13 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         self.pm.login_profile('alice')
         self.pm.login_profile('bob')
 
-        # Neither alice nor bob has any user models yet;
-        # global model is not counted
+        # Neither alice nor bob has any user models yet
         alice_summary_0 = self.pm.get_account_summary('alice')
         assert alice_summary_0['totals']['models_count'] == 0
         assert alice_summary_0['totals']['user_models_count'] == 0
         assert alice_summary_0['totals']['global_models_count'] == 1
 
-        # Add two unique models to alice's account
-        # (one in models/, one in models/runs/)
+        # Add two unique models to alice's account sharing the same display name
         alice_m1 = self.pm.get_user_model_dir('tuned_basin_a', 'alice')
         alice_m1.mkdir(parents=True, exist_ok=True)
         (alice_m1 / 'config.yml').write_text('model: lstm\n', encoding='utf-8')
@@ -630,7 +952,7 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
             json.dumps(
                 {
                     'model_id': 'user_tuned_basin_a',
-                    'name': 'Tuned Basin A',
+                    'name': 'Shared Display Name',
                     'label': 'Tuned Basin A (Epoch 2)',
                 }
             ),
@@ -645,11 +967,20 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         )
         (alice_m1_dup / 'model_epoch001.pt').write_bytes(b'dup_w1')
 
-        # Second unique model in alice's account
+        # Second unique model with same display name must NOT be collapsed!
         alice_m2 = self.pm.get_user_model_dir('tuned_basin_b', 'alice')
         alice_m2.mkdir(parents=True, exist_ok=True)
         (alice_m2 / 'config.yml').write_text('model: lstm\n', encoding='utf-8')
         (alice_m2 / 'model_epoch005.pt').write_bytes(b'alice_w2')
+        (alice_m2 / 'model_meta.json').write_text(
+            json.dumps(
+                {
+                    'model_id': 'user_tuned_basin_b',
+                    'name': 'Shared Display Name',
+                }
+            ),
+            encoding='utf-8',
+        )
 
         # Empty directory inside models/runs should not be counted as a model
         (self.pm.get_model_runs_dir('alice') / 'empty_scratch').mkdir(

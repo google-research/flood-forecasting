@@ -36,6 +36,7 @@ dependencies:
   - numcodecs>=0.14
   - numpy=2.4.*
   - pandas=2.3.*
+  - pillow>=10.0
   - pip
   - pyarrow>=18.0
   - pydantic=2.12.*

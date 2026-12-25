@@ -16,25 +16,33 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
+import threading
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
+from unittest import mock
 
 import geopandas as gpd
 import numpy as np
 import pyogrio
 import pytest
-from shapely.geometry import LineString, box, mapping, shape
+from shapely.geometry import LineString, box
 
 import frontend.config as _frontend_config
+import frontend.delineator as _delineator
 from frontend.config import (
     HYDRO_DATASETS,
     resolve_hydro_dataset_id,
     resolve_hydrography_paths,
 )
 from frontend.delineator import (
+    DEFAULT_MAX_CELLS,
     HydroDelineator,
+    find_merit_shp,
     get_dem_delineator,
+    get_dem_lock,
     get_river_network,
     get_vector_delineator,
     reset_delineator_caches,
@@ -45,7 +53,6 @@ _TILE_CELLS: int = 6000
 _RES_DEG: float = 5.0 / 6000.0
 _MIN_DEM_AREA_KM2: float = 10.0
 _MIN_UPSTREAM_CELLS: int = 1000
-_EXPECTED_NORMALIZED_COUNT: int = 2
 
 
 def _stamp_d8_basin(  # noqa: PLR0913
@@ -170,52 +177,73 @@ def _build_hermetic_hydro_fixtures(root: Path) -> None:
     pyogrio.write_dataframe(mr_cat_gdf, str(mr_dir / 'cat_pfaf_74.shp'))
 
 
+def _patch_hydro_config(stack: ExitStack, root: Path) -> None:
+    """Patch all `frontend.config` hydrography and DEM paths onto `stack`."""
+    stack.enter_context(
+        mock.patch.dict(
+            _frontend_config.DEM_TILE_LOCATIONS,
+            {
+                'hydrosheds_90m': (
+                    root / 'dem' / 'hydrosheds_90m' / 'tiles_5deg',
+                ),
+                'merit_hydro_90m': (
+                    root / 'dem' / 'merit_hydro_90m' / 'tiles_5deg',
+                ),
+            },
+            clear=True,
+        )
+    )
+    for attr, value in (
+        ('RIVER_NETWORKS_DIR', root / 'river_networks'),
+        ('HYDRO_BASINS_DIR', root / 'hydro_basins'),
+        ('CACHE_DIR', root / 'cache'),
+        (
+            'OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH',
+            root / 'missing_cache' / 'HydroRIVERS_v10.shp',
+        ),
+        (
+            'OPENHYDRONET_HYDROBASINS_CACHE_DIR',
+            root / 'missing_cache' / 'hydrobasins',
+        ),
+        (
+            'OPENHYDRONET_MERIT_BASINS_CACHE_DIR',
+            root / 'missing_cache' / 'merit_basins',
+        ),
+    ):
+        stack.enter_context(mock.patch.object(_frontend_config, attr, value))
+
+
 class HydroDelineatorTest(unittest.TestCase):
     """Hermetic tests for `HydroDelineator` across vector and 90m D8 modes."""
 
-    _tmp_dir: tempfile.TemporaryDirectory[str]
-    _orig_dem_locs: dict[str, tuple[Path, ...]]
-    _orig_river_dir: Path
-    _orig_hb_dir: Path
-    _orig_cache_dir: Path
+    _stack: ExitStack
+    _root: Path
 
     @classmethod
     def setUpClass(cls) -> None:
         """Create synthetic hydrography and DEM fixtures in a temp directory."""
         super().setUpClass()
-        cls._tmp_dir = tempfile.TemporaryDirectory()
-        root = Path(cls._tmp_dir.name)
-        _build_hermetic_hydro_fixtures(root)
-
-        cls._orig_dem_locs = dict(_frontend_config.DEM_TILE_LOCATIONS)
-        cls._orig_river_dir = _frontend_config.RIVER_NETWORKS_DIR
-        cls._orig_hb_dir = _frontend_config.HYDRO_BASINS_DIR
-        cls._orig_cache_dir = _frontend_config.CACHE_DIR
-
-        _frontend_config.DEM_TILE_LOCATIONS['hydrosheds_90m'] = (
-            root / 'dem' / 'hydrosheds_90m' / 'tiles_5deg',
-        )
-        _frontend_config.DEM_TILE_LOCATIONS['merit_hydro_90m'] = (
-            root / 'dem' / 'merit_hydro_90m' / 'tiles_5deg',
-        )
-        _frontend_config.RIVER_NETWORKS_DIR = root / 'river_networks'
-        _frontend_config.HYDRO_BASINS_DIR = root / 'hydro_basins'
-        _frontend_config.CACHE_DIR = root / 'cache'
+        cls._stack = ExitStack()
+        tmp_dir = cls._stack.enter_context(tempfile.TemporaryDirectory())
+        cls._root = Path(tmp_dir)
+        _build_hermetic_hydro_fixtures(cls._root)
+        _patch_hydro_config(cls._stack, cls._root)
         reset_delineator_caches()
         reset_river_indexer_caches()
 
     @classmethod
     def tearDownClass(cls) -> None:
         """Restore `frontend.config` paths and clean up temporary fixtures."""
-        _frontend_config.DEM_TILE_LOCATIONS.clear()
-        _frontend_config.DEM_TILE_LOCATIONS.update(cls._orig_dem_locs)
-        _frontend_config.RIVER_NETWORKS_DIR = cls._orig_river_dir
-        _frontend_config.HYDRO_BASINS_DIR = cls._orig_hb_dir
-        _frontend_config.CACHE_DIR = cls._orig_cache_dir
         reset_delineator_caches()
         reset_river_indexer_caches()
-        cls._tmp_dir.cleanup()
+        cls._stack.close()
         super().tearDownClass()
+
+    def tearDown(self) -> None:
+        """Isolate module caches between individual test methods."""
+        reset_delineator_caches()
+        reset_river_indexer_caches()
+        super().tearDown()
 
     def test_merit_hydro_delineation(self) -> None:
         """Test MERIT-Basins vector catchment delineation."""
@@ -223,14 +251,12 @@ class HydroDelineatorTest(unittest.TestCase):
         result = delineator.delineate_catchment(lat=39.46, lon=-87.41)
 
         assert result['type'] == 'Feature'
-        assert 'properties' in result
         props = result['properties']
         assert props['dataset'] == 'merit-hydro'
         assert props['area_km2'] > 0
-        assert 'outlet' in props
+        assert props['gauge_id'] == props['catchment_id']
         assert 'latitude' in props['outlet']
         assert 'longitude' in props['outlet']
-        assert 'geometry' in result
         assert result['geometry']['type'] in ('Polygon', 'MultiPolygon')
 
     def test_hydroatlas_delineation(self) -> None:
@@ -243,8 +269,8 @@ class HydroDelineatorTest(unittest.TestCase):
         assert props['area_km2'] > 0
         assert 'reach_id' in props['outlet']
 
-    def test_exact_pour_point_delineation(self) -> None:
-        """Test that `exact_pour_point` clips sub-basin at the pour point."""
+    def test_exact_pour_point_and_vector_gauge_id(self) -> None:
+        """Test vector modes include `gauge_id` and clip at exact pour point."""
         delineator = HydroDelineator(dataset_id='hydroatlas')
         res_official = delineator.delineate_catchment(
             lat=39.6828, lon=-88.7729, mode='official_ridgeline'
@@ -252,6 +278,15 @@ class HydroDelineatorTest(unittest.TestCase):
         res_exact = delineator.delineate_catchment(
             lat=39.6828, lon=-88.7729, mode='exact_pour_point'
         )
+        res_unit = delineator.delineate_catchment(
+            lat=39.6828, lon=-88.7729, mode='unit_catchment'
+        )
+
+        for res in (res_official, res_exact, res_unit):
+            assert (
+                res['properties']['gauge_id']
+                == (res['properties']['catchment_id'])
+            )
 
         assert res_exact['type'] == 'Feature'
         assert res_exact['properties']['delineation_mode'] == 'exact_pour_point'
@@ -266,13 +301,20 @@ class HydroDelineatorTest(unittest.TestCase):
         assert exact_min_lat == pytest.approx(snapped_lat, abs=1e-3)
         assert exact_min_lat > official_min_lat
 
-    def test_dem_flow_direction_delineation(self) -> None:
-        """Test pure DEM flow direction D8 reverse routing on 90m grid."""
+    def test_dem_flow_direction_delineation_passes_max_cells(self) -> None:
+        """Test DEM flow direction routing and finite `max_cells` guard."""
         delineator = HydroDelineator(dataset_id='hydroatlas')
-        res_dem = delineator.delineate_catchment(
-            lat=39.6828, lon=-88.7729, mode='dem_flow_direction'
-        )
+        with mock.patch.object(
+            _delineator,
+            'delineate_hybrid',
+            wraps=_delineator.delineate_hybrid,
+        ) as spy_hybrid:
+            res_dem = delineator.delineate_catchment(
+                lat=39.6828, lon=-88.7729, mode='dem_flow_direction'
+            )
 
+        assert spy_hybrid.call_count == 1
+        assert spy_hybrid.call_args.kwargs['max_cells'] == DEFAULT_MAX_CELLS
         assert res_dem['type'] == 'Feature'
         assert res_dem['properties']['delineation_mode'] == 'dem_flow_direction'
         assert (
@@ -284,79 +326,6 @@ class HydroDelineatorTest(unittest.TestCase):
             res_dem['properties']['upstream_cells_count'] > _MIN_UPSTREAM_CELLS
         )
         assert res_dem['geometry']['type'] in ('Polygon', 'MultiPolygon')
-
-    def test_custom_multi_watershed_upload(self) -> None:
-        """Test multi-watershed GeoJSON normalization."""
-        sample_geojson = {
-            'type': 'FeatureCollection',
-            'features': [
-                {
-                    'type': 'Feature',
-                    'properties': {
-                        'gauge_id': 'USGS_03335500',
-                        'station_name': 'Wabash River at Lafayette, IN',
-                    },
-                    'geometry': {
-                        'type': 'Polygon',
-                        'coordinates': [
-                            [
-                                [-87.0, 40.3],
-                                [-86.8, 40.3],
-                                [-86.8, 40.5],
-                                [-87.0, 40.5],
-                                [-87.0, 40.3],
-                            ]
-                        ],
-                    },
-                },
-                {
-                    'type': 'Feature',
-                    'properties': {
-                        'gauge_id': 'USGS_03335700',
-                        'station_name': 'Wildcat Creek near Lafayette, IN',
-                    },
-                    'geometry': {
-                        'type': 'Polygon',
-                        'coordinates': [
-                            [
-                                [-86.9, 40.4],
-                                [-86.6, 40.4],
-                                [-86.6, 40.6],
-                                [-86.9, 40.6],
-                                [-86.9, 40.4],
-                            ]
-                        ],
-                    },
-                },
-            ],
-        }
-
-        features_in = sample_geojson['features']
-        normalized = []
-        for idx, feat in enumerate(features_in):
-            geom = shape(feat['geometry'])
-            cent = geom.centroid
-            cid = feat['properties'].get('gauge_id') or f'basin_{idx + 1}'
-            area_km2 = round(
-                float(geom.area * 111.0 * 111.0 * np.cos(np.radians(cent.y))),
-                2,
-            )
-            normalized.append(
-                {
-                    'type': 'Feature',
-                    'geometry': mapping(geom),
-                    'properties': {
-                        **feat['properties'],
-                        'catchment_id': cid,
-                        'area_km2': area_km2,
-                    },
-                }
-            )
-
-        assert len(normalized) == _EXPECTED_NORMALIZED_COUNT
-        assert normalized[0]['properties']['catchment_id'] == 'USGS_03335500'
-        assert normalized[0]['properties']['area_km2'] > 0
-        assert normalized[1]['properties']['catchment_id'] == 'USGS_03335700'
 
     def test_one_to_one_dem_river_network_mapping(self) -> None:
         """Test 1:1 association between DEM ID and River Network."""
@@ -377,79 +346,194 @@ class HydroDelineatorTest(unittest.TestCase):
         assert res_mh['properties']['dem_id'] == 'merit_hydro_90m'
         assert 'MERIT-Basins' in res_mh['properties']['river_network']
 
+    def test_input_validation_rejects_invalid_args(self) -> None:
+        """Verify invalid dataset, mode, coordinates, and snap_radius raise."""
+        for bad_ds in ('unknown_dataset', '', '   '):
+            with pytest.raises(ValueError, match='Unknown dataset'):
+                HydroDelineator(dataset_id=bad_ds)
+            with pytest.raises(ValueError, match='Unknown dataset'):
+                get_river_network(bad_ds)
+            with pytest.raises(ValueError, match='Unknown dataset'):
+                get_vector_delineator(bad_ds)
+
+        delin = HydroDelineator('hydroatlas')
+        with pytest.raises(ValueError, match='Unsupported delineation mode'):
+            delin.delineate_catchment(39.68, -88.77, mode='invalid_mode')
+
+        for bad_lat, bad_lon in (
+            (float('nan'), -88.77),
+            (39.68, float('inf')),
+            (float('-inf'), -88.77),
+            (91.0, 0.0),
+            (-90.1, 0.0),
+            (True, 0.0),
+            (10.0, False),
+        ):
+            with pytest.raises(ValueError, match=r'Latitude|Coordinates'):
+                delin.snap_to_river(bad_lat, bad_lon)
+            with pytest.raises(ValueError, match=r'Latitude|Coordinates'):
+                delin.delineate_catchment(bad_lat, bad_lon)
+
+        for bad_radius in (-0.1, 50.1, float('nan'), float('inf'), True):
+            with pytest.raises(ValueError, match='snap_radius_km'):
+                delin.snap_to_river(39.68, -88.77, snap_radius_km=bad_radius)
+            with pytest.raises(ValueError, match='snap_radius_km'):
+                delin.delineate_catchment(
+                    39.68, -88.77, snap_radius_km=bad_radius
+                )
+
+    def test_four_quadrant_hemisphere_ids_and_lon_wrapping(self) -> None:
+        """Verify all 4 hemispheres produce distinct IDs and proper labels."""
+        delin = HydroDelineator('hydroatlas')
+        quadrants = [
+            (10.0, 20.0, 'n10000_e20000', '10.0000°N, 20.0000°E'),
+            (-10.0, 20.0, 's10000_e20000', '10.0000°S, 20.0000°E'),
+            (10.0, -20.0, 'n10000_w20000', '10.0000°N, 20.0000°W'),
+            (-10.0, -20.0, 's10000_w20000', '10.0000°S, 20.0000°W'),
+        ]
+        seen_ids: set[str] = set()
+        for lat, lon, expected_key, expected_label in quadrants:
+            s_lat, s_lon, dist_m, attrs = delin.snap_to_river(
+                lat, lon, snap_radius_km=0.0
+            )
+            assert s_lat == lat
+            assert s_lon == lon
+            assert dist_m == 0.0
+            assert attrs['reach_id'] == f'POINT_{expected_key}'
+            assert expected_label in attrs['river_name']
+            seen_ids.add(attrs['reach_id'])
+        assert len(seen_ids) == 4
+
+        # Unwrapped longitude wraps into [-180, 180], preserving +180.0.
+        _, wrapped_lon, _, _ = delin.snap_to_river(
+            39.6828, 271.2271, snap_radius_km=0.0
+        )
+        assert wrapped_lon == pytest.approx(-88.7729, abs=1e-4)
+        _, east_180, _, _ = delin.snap_to_river(0.0, 180.0, snap_radius_km=0.0)
+        assert east_180 == 180.0
+
+    def test_zero_snap_radius_skips_snapping_in_dem_mode(self) -> None:
+        """Verify `snap_radius_km=0.0` bypasses river snapping cleanly."""
+        delin = HydroDelineator('hydroatlas')
+        res = delin.delineate_catchment(
+            lat=39.6828,
+            lon=-88.7729,
+            snap_radius_km=0.0,
+            mode='dem_flow_direction',
+        )
+        props = res['properties']
+        assert props['outlet']['reach_id'].startswith('POINT_n39683_w88773')
+        assert props['area_km2'] > _MIN_DEM_AREA_KM2
+
+    def test_find_merit_shp_prefix_allowlist_and_resolution(self) -> None:
+        """Verify `find_merit_shp` allowlists prefix and locates Pfaf files."""
+        cat_path = find_merit_shp(74000001, 'cat')
+        riv_path = find_merit_shp(74000001, 'riv')
+        assert cat_path is not None
+        assert cat_path.name == 'cat_pfaf_74.shp'
+        assert riv_path is not None
+        assert riv_path.name == 'riv_pfaf_74.shp'
+        assert find_merit_shp(1, 'cat') is None
+
+        for bad_prefix in ('../cat', 'invalid', '*', ''):
+            with pytest.raises(ValueError, match='Invalid MERIT shapefile'):
+                find_merit_shp(74000001, bad_prefix)
+        with pytest.raises(ValueError, match='COMID'):
+            find_merit_shp(comid=True, prefix='cat')  # type: ignore[arg-type]
+
+    def test_reset_caches_preserves_dem_lock_and_blocks_during_bfs(
+        self,
+    ) -> None:
+        """Verify B1 fix: reset never clears locks or closes under C-BFS."""
+        dem_delin = get_dem_delineator('hydrosheds_90m')
+        lock_before = get_dem_lock('hydrosheds_90m')
+        closed_event = threading.Event()
+        orig_close = dem_delin.close_tile_cache
+
+        def _tracked_close() -> None:
+            orig_close()
+            closed_event.set()
+
+        with mock.patch.object(
+            dem_delin, 'close_tile_cache', side_effect=_tracked_close
+        ):
+            with lock_before:
+                reset_thread = threading.Thread(target=reset_delineator_caches)
+                reset_thread.start()
+                # Reset must wait for dem_lock before closing tile mmaps.
+                assert not closed_event.wait(timeout=0.1)
+            reset_thread.join(timeout=5.0)
+            assert not reset_thread.is_alive()
+            assert closed_event.is_set()
+
+        assert get_dem_lock('hydrosheds_90m') is lock_before
+
+    def test_merit_ee_project_requires_explicit_env_var(self) -> None:
+        """Verify MERIT fetcher ignores generic `GOOGLE_CLOUD_PROJECT`."""
+        with mock.patch.dict(
+            os.environ, {'GOOGLE_CLOUD_PROJECT': 'generic-gcp'}, clear=False
+        ):
+            os.environ.pop('OPENHYDRONET_EE_PROJECT', None)
+            reset_delineator_caches()
+            assert get_dem_delineator('merit_hydro_90m').tile_fetcher is None
+
+        with mock.patch.dict(
+            os.environ, {'OPENHYDRONET_EE_PROJECT': 'my-ee-proj'}, clear=False
+        ):
+            reset_delineator_caches()
+            assert (
+                get_dem_delineator('merit_hydro_90m').tile_fetcher is not None
+            )
+
     def test_late_populated_datasets_recover_without_cache_reset(self) -> None:
         """Verify river, vector, and DEM singletons recover on file arrival."""
-        with tempfile.TemporaryDirectory() as late_tmp:
-            late_root = Path(late_tmp)
+        with ExitStack() as stack:
+            late_root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             empty_dem = late_root / 'empty_dem'
             populated_dem = late_root / 'dem' / 'hydrosheds_90m' / 'tiles_5deg'
             empty_dem.mkdir(parents=True, exist_ok=True)
-
-            saved_dem_locs = dict(_frontend_config.DEM_TILE_LOCATIONS)
-            saved_river_dir = _frontend_config.RIVER_NETWORKS_DIR
-            saved_hb_dir = _frontend_config.HYDRO_BASINS_DIR
-            saved_hr_cache = (
-                _frontend_config.OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH
+            _patch_hydro_config(stack, late_root)
+            stack.enter_context(
+                mock.patch.dict(
+                    _frontend_config.DEM_TILE_LOCATIONS,
+                    {'hydrosheds_90m': (empty_dem, populated_dem)},
+                )
             )
-            saved_hb_cache = _frontend_config.OPENHYDRONET_HYDROBASINS_CACHE_DIR
+            # Empty local dir must not shadow populated cache.
+            (_frontend_config.HYDRO_BASINS_DIR / 'hydrobasins_units').mkdir(
+                parents=True, exist_ok=True
+            )
+            reset_delineator_caches()
 
-            try:
-                _frontend_config.DEM_TILE_LOCATIONS['hydrosheds_90m'] = (
-                    empty_dem,
-                    populated_dem,
-                )
-                _frontend_config.RIVER_NETWORKS_DIR = (
-                    late_root / 'river_networks'
-                )
-                _frontend_config.HYDRO_BASINS_DIR = late_root / 'hydro_basins'
-                # Empty local dir must not shadow populated cache
-                (_frontend_config.HYDRO_BASINS_DIR / 'hydrobasins_units').mkdir(
-                    parents=True, exist_ok=True
-                )
-                _frontend_config.OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH = (
-                    late_root / 'missing_cache' / 'HydroRIVERS_v10.shp'
-                )
-                _frontend_config.OPENHYDRONET_HYDROBASINS_CACHE_DIR = (
-                    late_root / 'missing_cache' / 'hydrobasins'
-                )
-                reset_delineator_caches()
+            assert get_river_network('hydroatlas') is None
+            assert get_vector_delineator('hydroatlas') is None
+            initial_dem = get_dem_delineator('hydrosheds_90m')
+            assert initial_dem.tiles_dir == empty_dem.resolve()
 
-                # 1. Before files exist on disk, river/vector return None
-                assert get_river_network('hydroatlas') is None
-                assert get_vector_delineator('hydroatlas') is None
-                initial_dem = get_dem_delineator('hydrosheds_90m')
-                assert initial_dem.tiles_dir == empty_dem.resolve()
+            # Populate files without calling reset_delineator_caches.
+            _build_hermetic_hydro_fixtures(late_root)
+            paths = resolve_hydrography_paths()
+            assert paths['hydrorivers_shp'].is_file()
+            assert any(paths['hydrobasins_dir'].glob('*.shp'))
 
-                # 2. Populate files without calling reset_delineator_caches
-                _build_hermetic_hydro_fixtures(late_root)
-                paths = resolve_hydrography_paths()
-                assert paths['hydrorivers_shp'].is_file()
-                assert any(paths['hydrobasins_dir'].glob('*.shp'))
+            assert get_river_network('hydroatlas') is not None
+            assert get_vector_delineator('hydroatlas') is not None
+            updated_dem = get_dem_delineator('hydrosheds_90m')
+            assert updated_dem.tiles_dir == populated_dem.resolve()
 
-                assert get_river_network('hydroatlas') is not None
-                assert get_vector_delineator('hydroatlas') is not None
-                updated_dem = get_dem_delineator('hydrosheds_90m')
-                assert updated_dem.tiles_dir == populated_dem.resolve()
-
+            with mock.patch.object(
+                updated_dem,
+                'close_tile_cache',
+                wraps=updated_dem.close_tile_cache,
+            ) as close_spy:
                 res = HydroDelineator('hydroatlas').delineate_catchment(
                     lat=39.6828, lon=-88.7729, mode='dem_flow_direction'
                 )
                 assert (
                     res['properties']['outlet']['reach_id'] == 'HYRIV_70000001'
                 )
-            finally:
-                _frontend_config.DEM_TILE_LOCATIONS.clear()
-                _frontend_config.DEM_TILE_LOCATIONS.update(saved_dem_locs)
-                _frontend_config.RIVER_NETWORKS_DIR = saved_river_dir
-                _frontend_config.HYDRO_BASINS_DIR = saved_hb_dir
-                _frontend_config.OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH = (
-                    saved_hr_cache
-                )
-                _frontend_config.OPENHYDRONET_HYDROBASINS_CACHE_DIR = (
-                    saved_hb_cache
-                )
                 reset_delineator_caches()
-            assert not updated_dem._tile_cache  # noqa: SLF001
+                assert close_spy.call_count == 1
 
 
 if __name__ == '__main__':

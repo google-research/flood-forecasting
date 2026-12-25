@@ -15,26 +15,27 @@
 """Slippy Map XYZ Tile Server for HydroSHEDS 90m DEM.
 
 Delegates elevation grid loading and sampling to
-`multimet.catchment_delineation.elevation` and renders 3D shaded relief
-(hillshade) combined with hypsometric topographic tinting as 256x256 PNG tiles.
+`openhydronet.multimet.catchment_delineation.elevation` and renders 3D shaded
+relief (hillshade) with hypsometric tinting as 256x256 RGB PNG tiles.
 
 Multi-Resolution Pyramid Architecture:
-- `zoom <= 6`: Samples the global 30-arc-second (`~1 km`) overview grid
-  (`hyd_glo_dem_30s.npy`) so world/continental tiles render without reading
-  hundreds of 5x5-degree native tiles.
-- `7 <= zoom <= 9`: Samples the global 15-arc-second (`~500 m`) overview grid
-  (`hyd_glo_dem_15s.npy`), falling back to 30-arc-second if 15s is absent.
-- `zoom >= 10`: Samples native 3-arc-second (`~90 m`) 5x5-degree tiles via
-  `ElevationTiles`, backfilling any missing coastal or uncached pixels from
-  the 15s/30s overview grids.
+- `zoom <= 6`: 30-arc-second (`~1 km`) overview (`hyd_glo_dem_30s.npy`),
+  falling back to 15s if absent.
+- `7 <= zoom <= 9`: 15-arc-second (`~500 m`) overview (`hyd_glo_dem_15s.npy`),
+  falling back to 30s if absent. Never falls back to 3s tiles for `z <= 9`.
+- `zoom >= 10`: Native 3-arc-second (`~90 m`) 5x5-degree tiles via
+  `ElevationTiles`, backfilling missing coastal/uncached pixels from overviews.
 """
 
 from __future__ import annotations
 
+import functools
 import io
 import math
+import threading
 from collections import OrderedDict
 from pathlib import Path
+from typing import Self
 
 import numpy as np
 from PIL import Image
@@ -45,21 +46,9 @@ from openhydronet.multimet.catchment_delineation.elevation import (
     GlobalElevationGrid,
 )
 
-HYDROSHEDS_DEM_BASE = DEM_DIR / 'hydrosheds_90m'
-if not HYDROSHEDS_DEM_BASE.exists():
-    HYDROSHEDS_DEM_BASE = CACHE_DIR / 'hydrosheds_dem'
-
-ELEVATION_TILES_DIR = HYDROSHEDS_DEM_BASE / 'elevation_tiles_5deg'
-if not ELEVATION_TILES_DIR.exists():
-    ELEVATION_TILES_DIR = CACHE_DIR / 'hydrosheds_dem' / 'elevation_tiles_5deg'
-
-GLOBAL_DEM_30S_NPY = HYDROSHEDS_DEM_BASE / 'hyd_glo_dem_30s.npy'
-if not GLOBAL_DEM_30S_NPY.exists():
-    GLOBAL_DEM_30S_NPY = CACHE_DIR / 'hydrosheds_dem' / 'hyd_glo_dem_30s.npy'
-
-GLOBAL_DEM_15S_NPY = HYDROSHEDS_DEM_BASE / 'hyd_glo_dem_15s.npy'
-if not GLOBAL_DEM_15S_NPY.exists():
-    GLOBAL_DEM_15S_NPY = CACHE_DIR / 'hydrosheds_dem' / 'hyd_glo_dem_15s.npy'
+# Optional monkeypatchable overview overrides (kept for downstream test hooks).
+GLOBAL_DEM_30S_NPY: Path | None = None
+GLOBAL_DEM_15S_NPY: Path | None = None
 
 GLOBAL_TOP_LAT: float = 84.0
 GLOBAL_BOTTOM_LAT: float = -56.0
@@ -68,25 +57,139 @@ GLOBAL_RIGHT_LON: float = 180.0
 RES_30S_DEG: float = 1.0 / 120.0
 RES_15S_DEG: float = 1.0 / 240.0
 
+_MAX_ZOOM: int = 22
 _COARSE_OVERVIEW_MAX_ZOOM: int = 6
 _MEDIUM_OVERVIEW_MAX_ZOOM: int = 9
 _TILE_SIZE_PX: int = 256
-_BUFFERED_TILE_SIZE_PX: int = 258
-_OCEAN_RGBA: tuple[int, int, int, int] = (15, 23, 42, 255)
 _OCEAN_RGB: tuple[int, int, int] = (15, 23, 42)
+_MERCATOR_M_PER_PX_Z0: float = 156543.03392
+_MIN_CELL_M: float = 1e-3
 
-_BLANK_PNG: bytes | None = None
+_AZ_RAD: float = math.radians(315.0)
+_ALT_RAD: float = math.radians(45.0)
+_FLAT_SHADE: float = math.sin(_ALT_RAD)
+_COS_ALT: float = math.cos(_ALT_RAD)
+_SIN_AZ: float = math.sin(_AZ_RAD)
+_COS_AZ: float = math.cos(_AZ_RAD)
+_HILLSHADE_STRENGTH: float = 70.0
+
+_PIXEL_CENTERS = np.arange(-1, _TILE_SIZE_PX + 1, dtype=np.float64) + 0.5
+_HYP_STOPS = np.array(
+    [0.0, 150.0, 350.0, 750.0, 1500.0, 2500.0, 4000.0], dtype=np.float32
+)
+_HYP_COLORS = np.array(
+    [
+        [45, 75, 52],
+        [85, 118, 72],
+        [155, 150, 98],
+        [195, 162, 105],
+        [158, 102, 68],
+        [112, 78, 68],
+        [230, 228, 235],
+    ],
+    dtype=np.float32,
+)
+_OVERVIEW_SPECS: dict[str, tuple[str, str, float]] = {
+    '30s': ('GLOBAL_DEM_30S_NPY', 'hyd_glo_dem_30s.npy', RES_30S_DEG),
+    '15s': ('GLOBAL_DEM_15S_NPY', 'hyd_glo_dem_15s.npy', RES_15S_DEG),
+}
 
 
+def _is_strict_int(value: object) -> bool:
+    """Return True iff `value` is an `int` and not a `bool`."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_tile_coords(z: int, x: int, y: int) -> int:
+    """Validate Web Mercator tile coordinates and return `2**z`."""
+    for name, val in (('z', z), ('x', x), ('y', y)):
+        if not _is_strict_int(val):
+            raise ValueError(f'Tile coordinate {name} must be int; got {val!r}')
+    if not (0 <= z <= _MAX_ZOOM):
+        raise ValueError(f'Tile zoom z must be in [0, {_MAX_ZOOM}]; got {z}')
+    n_tiles = 1 << z
+    if not (0 <= x < n_tiles) or not (0 <= y < n_tiles):
+        raise ValueError(
+            f'Tile ({z}, {x}, {y}) out of range for z={z} (0..{n_tiles - 1})'
+        )
+    return n_tiles
+
+
+def _close_mmap(arr: object) -> None:
+    """Close the underlying mmap on a numpy memmap array if still open."""
+    mmap_obj = getattr(arr, '_mmap', None)
+    if mmap_obj is not None and not getattr(mmap_obj, 'closed', True):
+        mmap_obj.close()
+
+
+def _masked_diff(z: np.ndarray, valid: np.ndarray, axis: int) -> np.ndarray:
+    """Compute interior finite difference along `axis`, ignoring NaN peers."""
+    if axis == 0:
+        vp, vc, vn = valid[:-2, 1:-1], valid[1:-1, 1:-1], valid[2:, 1:-1]
+        zp, zc, zn = z[:-2, 1:-1], z[1:-1, 1:-1], z[2:, 1:-1]
+    else:
+        vp, vc, vn = valid[1:-1, :-2], valid[1:-1, 1:-1], valid[1:-1, 2:]
+        zp, zc, zn = z[1:-1, :-2], z[1:-1, 1:-1], z[1:-1, 2:]
+    return np.where(
+        vp & vn,
+        0.5 * (zn - zp),
+        np.where(vn & vc, zn - zc, np.where(vp & vc, zc - zp, 0.0)),
+    )
+
+
+def _shade_tile(
+    elev_buffered: np.ndarray,
+    grid_lats: np.ndarray,
+    z: int,
+    n_tiles: float,
+) -> np.ndarray:
+    """Render 256x256 uint8 RGB shaded relief from a 258x258 elevation grid."""
+    valid = np.isfinite(elev_buffered)
+    z_safe = np.where(valid, elev_buffered.astype(np.float64), 0.0)
+    ocean_mask = ~valid[1:-1, 1:-1]
+
+    cell_m = np.maximum(
+        _MERCATOR_M_PER_PX_Z0 * np.cos(np.radians(grid_lats[1:-1])) / n_tiles,
+        _MIN_CELL_M,
+    )
+    scale = (
+        max(2.0, min(9.0, 1.8 * math.pow(1.25, max(0, 12 - z))))
+        / cell_m[:, None]
+    )
+    dz_dy = _masked_diff(z_safe, valid, axis=0) * scale
+    dz_dx = _masked_diff(z_safe, valid, axis=1) * scale
+
+    raw_shade = (
+        _FLAT_SHADE + _COS_ALT * (-dz_dx * _SIN_AZ + dz_dy * _COS_AZ)
+    ) / np.sqrt(1.0 + dz_dx * dz_dx + dz_dy * dz_dy)
+    shade = np.clip(raw_shade, 0.0, 1.0)
+    intensity = np.where(
+        shade >= _FLAT_SHADE,
+        (shade - _FLAT_SHADE) / (1.0 - _FLAT_SHADE),
+        (shade - _FLAT_SHADE) / _FLAT_SHADE,
+    )
+
+    norm_elev = np.clip(z_safe[1:-1, 1:-1], _HYP_STOPS[0], _HYP_STOPS[-1])
+    rgb = np.stack(
+        [np.interp(norm_elev, _HYP_STOPS, _HYP_COLORS[:, c]) for c in range(3)],
+        axis=-1,
+    )
+    blend = np.clip(
+        rgb + intensity[:, :, None] * _HILLSHADE_STRENGTH, 0, 255
+    ).astype(np.uint8)
+    if np.any(ocean_mask):
+        blend[ocean_mask] = _OCEAN_RGB
+    return blend
+
+
+@functools.cache
 def get_blank_tile() -> bytes:
-    """Return a cached 256x256 dark-ocean RGBA PNG tile."""
-    global _BLANK_PNG  # noqa: PLW0603
-    if _BLANK_PNG is None:
-        img = Image.new('RGBA', (_TILE_SIZE_PX, _TILE_SIZE_PX), _OCEAN_RGBA)
-        buf = io.BytesIO()
-        img.save(buf, format='PNG')
-        _BLANK_PNG = buf.getvalue()
-    return _BLANK_PNG
+    """Return a cached 256x256 dark-ocean RGB PNG tile."""
+    buf = io.BytesIO()
+    Image.new('RGB', (_TILE_SIZE_PX, _TILE_SIZE_PX), _OCEAN_RGB).save(
+        buf, format='PNG', optimize=True
+    )
+    return buf.getvalue()
 
 
 def tile_to_latlon_bounds(
@@ -95,7 +198,7 @@ def tile_to_latlon_bounds(
     y: int,
 ) -> tuple[float, float, float, float]:
     """Compute `(min_lat, min_lon, max_lat, max_lon)` for Web Mercator tile."""
-    n = 2.0**z
+    n = float(_validate_tile_coords(z, x, y))
     lon_min = x / n * 360.0 - 180.0
     lon_max = (x + 1) / n * 360.0 - 180.0
     lat_max = math.degrees(math.atan(math.sinh(math.pi * (1.0 - 2.0 * y / n))))
@@ -106,7 +209,7 @@ def tile_to_latlon_bounds(
 
 
 class DemTileServer:
-    """Render 256x256 XYZ hillshade tiles from HydroSHEDS DEMs."""
+    """Thread-safe 256x256 XYZ hillshade tile renderer for HydroSHEDS DEMs."""
 
     def __init__(
         self,
@@ -114,29 +217,74 @@ class DemTileServer:
         max_cache_size: int = 2048,
     ) -> None:
         """Initialize the tile server with 3s tiles and overview pyramids."""
-        self.tiles_dir = Path(tiles_dir) if tiles_dir else ELEVATION_TILES_DIR
+        if not _is_strict_int(max_cache_size) or max_cache_size < 0:
+            raise ValueError(
+                f'max_cache_size must be a non-negative int; '
+                f'got {max_cache_size!r}'
+            )
+        if tiles_dir is not None:
+            self.tiles_dir = Path(tiles_dir)
+        else:
+            dem_tiles = (
+                Path(DEM_DIR) / 'hydrosheds_90m' / 'elevation_tiles_5deg'
+            )
+            self.tiles_dir = (
+                dem_tiles
+                if dem_tiles.exists()
+                else Path(CACHE_DIR) / 'hydrosheds_dem' / 'elevation_tiles_5deg'
+            )
+        self.max_cache_size = max_cache_size
+        self._lock = threading.RLock()
         self._elevation_tiles = ElevationTiles(self.tiles_dir)
         self._lru_cache: OrderedDict[tuple[int, int, int], bytes] = (
             OrderedDict()
         )
-        self.max_cache_size = max_cache_size
-        self._global_30s: GlobalElevationGrid | None = None
-        self._global_15s: GlobalElevationGrid | None = None
-        self._get_global_30s()
-        self._get_global_15s()
+        self._cache_generation: int = 0
+        self._overviews: dict[str, GlobalElevationGrid | None] = {
+            '30s': None,
+            '15s': None,
+        }
+        self._get_overview('30s')
+        self._get_overview('15s')
+
+    def __enter__(self) -> Self:
+        """Enter context manager returning this tile server."""
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        """Close open memory-mapped DEM handles on context exit."""
+        self.close()
+
+    def close(self) -> None:
+        """Close all open overview and 3s numpy memmaps and clear caches."""
+        with self._lock:
+            for key, overview in list(self._overviews.items()):
+                if overview is not None:
+                    _close_mmap(getattr(overview, '_grid', None))
+                self._overviews[key] = None
+            tile_cache = getattr(self._elevation_tiles, '_cache', None)
+            if isinstance(tile_cache, dict):
+                for arr in tile_cache.values():
+                    _close_mmap(arr)
+                tile_cache.clear()
+            self._lru_cache.clear()
+            self._cache_generation += 1
 
     def _load_overview_grid(
         self,
-        default_path: Path,
         filename: str,
         res_deg: float,
+        override_path: Path | None = None,
     ) -> GlobalElevationGrid | None:
         """Resolve and load a global overview grid if present on disk."""
-        candidates = (
-            default_path,
-            self.tiles_dir.parent / filename,
-            DEM_DIR / 'hydrosheds_90m' / filename,
-            CACHE_DIR / 'hydrosheds_dem' / filename,
+        candidates = [self.tiles_dir.parent / filename]
+        if override_path is not None:
+            candidates.append(Path(override_path))
+        candidates.extend(
+            (
+                Path(DEM_DIR) / 'hydrosheds_90m' / filename,
+                Path(CACHE_DIR) / 'hydrosheds_dem' / filename,
+            )
         )
         for cand in candidates:
             if cand.is_file():
@@ -150,181 +298,117 @@ class DemTileServer:
                 )
         return None
 
-    def _get_global_30s(self) -> GlobalElevationGrid | None:
-        """Return the 30s global overview grid, loading if newly available."""
-        if self._global_30s is None:
+    def _get_overview(self, key: str) -> GlobalElevationGrid | None:
+        """Return a cached overview grid, loading lazily if newly available."""
+        with self._lock:
+            if self._overviews[key] is not None:
+                return self._overviews[key]
+            attr_name, filename, res_deg = _OVERVIEW_SPECS[key]
+            override = globals().get(attr_name)
             loaded = self._load_overview_grid(
-                GLOBAL_DEM_30S_NPY,
-                'hyd_glo_dem_30s.npy',
-                RES_30S_DEG,
+                filename,
+                res_deg,
+                override_path=Path(override) if override is not None else None,
             )
             if loaded is not None:
-                self._global_30s = loaded
+                self._overviews[key] = loaded
                 self._lru_cache.clear()
-        return self._global_30s
-
-    def _get_global_15s(self) -> GlobalElevationGrid | None:
-        """Return the 15s global overview grid, loading if newly available."""
-        if self._global_15s is None:
-            loaded = self._load_overview_grid(
-                GLOBAL_DEM_15S_NPY,
-                'hyd_glo_dem_15s.npy',
-                RES_15S_DEG,
-            )
-            if loaded is not None:
-                self._global_15s = loaded
-                self._lru_cache.clear()
-        return self._global_15s
+                self._cache_generation += 1
+            return loaded
 
     def get_elevation_tile(
-        self,
-        lat_top: int,
-        lon_left: int,
+        self, lat_top: int, lon_left: int
     ) -> np.ndarray | None:
         """Load a 5x5-degree 3-arc-second elevation array if present on disk."""
-        if not self._elevation_tiles.has_tile(lat_top, lon_left):
-            return None
-        return self._elevation_tiles.get_tile(lat_top, lon_left)
+        with self._lock:
+            if not self._elevation_tiles.has_tile(lat_top, lon_left):
+                return None
+            return self._elevation_tiles.get_tile(lat_top, lon_left)
 
     def sample_elevation(
-        self,
-        lats: np.ndarray,
-        lons: np.ndarray,
-        zoom: int = 10,
+        self, lats: np.ndarray, lons: np.ndarray, zoom: int = 10
     ) -> np.ndarray:
         """Sample elevation across 30s (`z<=6`), 15s (`z<=9`), and 3s grids."""
-        global_30s = self._get_global_30s()
-        global_15s = self._get_global_15s()
+        with self._lock:
+            if zoom <= _MEDIUM_OVERVIEW_MAX_ZOOM:
+                keys = (
+                    ('30s', '15s')
+                    if zoom <= _COARSE_OVERVIEW_MAX_ZOOM
+                    else ('15s', '30s')
+                )
+                for key in keys:
+                    if (grid := self._get_overview(key)) is not None:
+                        return grid.sample(lats, lons)
+                return np.full(np.asarray(lats).shape, np.nan, dtype=np.float32)
 
-        if zoom <= _COARSE_OVERVIEW_MAX_ZOOM and global_30s is not None:
-            return global_30s.sample(lats, lons)
-
-        if zoom <= _MEDIUM_OVERVIEW_MAX_ZOOM:
-            if global_15s is not None:
-                return global_15s.sample(lats, lons)
-            if global_30s is not None:
-                return global_30s.sample(lats, lons)
-
-        elev = self._elevation_tiles.sample(lats, lons, strict=False)
-
-        missing = np.isnan(elev)
-        if np.any(missing):
-            if global_15s is not None:
-                fallback = global_15s.sample(lats, lons)
-                elev = np.where(missing, fallback, elev)
-            elif global_30s is not None:
-                fallback = global_30s.sample(lats, lons)
-                elev = np.where(missing, fallback, elev)
-
-        return elev
+            elev = self._elevation_tiles.sample(lats, lons, strict=False)
+            missing = np.isnan(elev)
+            if np.any(missing):
+                fallback_grid = self._get_overview('15s') or self._get_overview(
+                    '30s'
+                )
+                if fallback_grid is not None:
+                    elev = np.where(
+                        missing, fallback_grid.sample(lats, lons), elev
+                    )
+            return elev
 
     def render_tile(self, z: int, x: int, y: int) -> bytes:
-        """Render a single 256x256 PNG hillshade map tile for `(z, x, y)`.
-
-        Samples a 1-pixel buffered 258x258 grid so `np.gradient` computes
-        seamless finite-difference slopes across tile boundaries. Coastal
-        `NaN` ocean pixels are recorded in `ocean_mask` before replacing `NaN`
-        with `0.0 m` sea-level elevation for finite-difference stability, and
-        then restored to `_OCEAN_RGB` in the final composited image.
-        """
-        n_tiles = max(1, 1 << max(0, z))
-        if y < 0 or y >= n_tiles:
-            return get_blank_tile()
-        x = x % n_tiles
-
+        """Render a single 256x256 RGB PNG hillshade tile for `(z, x, y)`."""
+        n_tiles = float(_validate_tile_coords(z, x, y))
         cache_key = (z, x, y)
-        if cache_key in self._lru_cache:
-            self._lru_cache.move_to_end(cache_key)
-            return self._lru_cache[cache_key]
 
-        min_lat, min_lon, max_lat, max_lon = tile_to_latlon_bounds(z, x, y)
+        if self.max_cache_size > 0:
+            with self._lock:
+                if (cached := self._lru_cache.get(cache_key)) is not None:
+                    self._lru_cache.move_to_end(cache_key)
+                    return cached
 
+        min_lat, _, max_lat, _ = tile_to_latlon_bounds(z, x, y)
         if max_lat < GLOBAL_BOTTOM_LAT or min_lat > GLOBAL_TOP_LAT:
             return get_blank_tile()
 
-        px_size_lat = (max_lat - min_lat) / float(_TILE_SIZE_PX)
-        px_size_lon = (max_lon - min_lon) / float(_TILE_SIZE_PX)
-
-        grid_lats = np.linspace(
-            max_lat + px_size_lat,
-            min_lat - px_size_lat,
-            _BUFFERED_TILE_SIZE_PX,
+        grid_lons = (
+            (x + _PIXEL_CENTERS / _TILE_SIZE_PX) / n_tiles
+        ) * 360.0 - 180.0
+        merc_y = np.pi * (
+            1.0 - 2.0 * (y + _PIXEL_CENTERS / _TILE_SIZE_PX) / n_tiles
         )
-        grid_lons = np.linspace(
-            min_lon - px_size_lon,
-            max_lon + px_size_lon,
-            _BUFFERED_TILE_SIZE_PX,
-        )
+        grid_lats = np.degrees(np.arctan(np.sinh(merc_y)))
         mesh_lons, mesh_lats = np.meshgrid(grid_lons, grid_lats)
 
-        elev_buffered = self.sample_elevation(mesh_lats, mesh_lons, zoom=z)
+        with self._lock:
+            elev_buffered = self.sample_elevation(mesh_lats, mesh_lons, zoom=z)
+            generation = self._cache_generation
 
-        if np.isnan(elev_buffered).all():
+        if not np.any(np.isfinite(elev_buffered[1:-1, 1:-1])):
             return get_blank_tile()
 
-        ocean_mask = np.isnan(elev_buffered)[1:257, 1:257]
-        valid_mask = ~np.isnan(elev_buffered)
-        if not np.all(valid_mask):
-            elev_buffered = np.where(valid_mask, elev_buffered, 0.0)
-
-        z_factor = max(2.0, min(9.0, 1.8 * math.pow(1.25, max(0, 12 - z))))
-        dy, dx = np.gradient(elev_buffered * z_factor)
-
-        slope = np.pi / 2.0 - np.arctan(np.sqrt(dx * dx + dy * dy))
-        aspect = np.arctan2(-dx, dy)
-
-        azimuth = 315.0 * np.pi / 180.0
-        altitude = 45.0 * np.pi / 180.0
-        shaded = np.sin(altitude) * np.sin(slope) + np.cos(altitude) * np.cos(
-            slope
-        ) * np.cos(azimuth - aspect)
-        shaded = (255.0 * (shaded + 1.0) / 2.0).clip(0, 255).astype(np.float32)
-
-        elev_256 = elev_buffered[1:257, 1:257]
-        shaded_256 = shaded[1:257, 1:257]
-
-        stops = [0.0, 150.0, 350.0, 750.0, 1500.0, 2500.0, 4000.0]
-        colors = np.array(
-            [
-                [45, 75, 52],
-                [85, 118, 72],
-                [155, 150, 98],
-                [195, 162, 105],
-                [158, 102, 68],
-                [112, 78, 68],
-                [230, 228, 235],
-            ],
-            dtype=np.float32,
-        )
-
-        norm_elev = np.clip(elev_256, stops[0], stops[-1])
-        r_grid = np.interp(norm_elev, stops, colors[:, 0])
-        g_grid = np.interp(norm_elev, stops, colors[:, 1])
-        b_grid = np.interp(norm_elev, stops, colors[:, 2])
-
-        rgb = np.stack([r_grid, g_grid, b_grid], axis=-1)
-
-        intensity = (shaded_256 / 128.0) - 1.0
-        blend = np.clip(rgb + intensity[:, :, None] * 70.0, 0, 255).astype(
-            np.uint8
-        )
-
-        if np.any(ocean_mask):
-            blend[ocean_mask] = _OCEAN_RGB
-
-        img = Image.fromarray(blend, mode='RGB')
         buf = io.BytesIO()
-        img.save(buf, format='PNG', optimize=True)
+        Image.fromarray(
+            _shade_tile(elev_buffered, grid_lats, z, n_tiles), mode='RGB'
+        ).save(buf, format='PNG', optimize=True)
         tile_bytes = buf.getvalue()
 
-        if len(self._lru_cache) >= self.max_cache_size:
-            self._lru_cache.popitem(last=False)
-        self._lru_cache[cache_key] = tile_bytes
+        if self.max_cache_size > 0:
+            with self._lock:
+                if self._cache_generation == generation:
+                    if (
+                        cache_key not in self._lru_cache
+                        and len(self._lru_cache) >= self.max_cache_size
+                    ):
+                        self._lru_cache.popitem(last=False)
+                    self._lru_cache[cache_key] = tile_bytes
+                    self._lru_cache.move_to_end(cache_key)
 
         return tile_bytes
 
 
 __all__ = [
+    'CACHE_DIR',
+    'DEM_DIR',
+    'GLOBAL_DEM_15S_NPY',
+    'GLOBAL_DEM_30S_NPY',
     'DemTileServer',
     'get_blank_tile',
     'tile_to_latlon_bounds',

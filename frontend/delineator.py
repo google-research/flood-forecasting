@@ -15,20 +15,21 @@
 """Frontend UI facade for river snapping and catchment delineation.
 
 Delegates all scientific D8 raster routing, vector reach snapping, and
-unit-catchment topology traversal to `multimet.catchment_delineation`, adding
-only process-level singleton caching, thread locking, local/cache path
-resolution, and UI presentation strings.
+unit-catchment topology traversal to
+`openhydronet.multimet.catchment_delineation`, adding only process-level
+singleton caching, thread locking, local/cache path resolution, and UI
+presentation strings.
 """
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import threading
-from pathlib import Path
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
-import pyogrio
 from shapely.geometry import mapping
 
 from frontend.config import (
@@ -44,7 +45,6 @@ from openhydronet.multimet.catchment_delineation import (
     DemDelineator,
     HydroBasinsLayer,
     MeritBasinsLayer,
-    Partition,
     ReachSnap,
     RiverNetwork,
     RiverSnapError,
@@ -54,8 +54,103 @@ from openhydronet.multimet.catchment_delineation import (
     resolve_dem_dataset,
 )
 
-_BBOX_COORDS_LEN: int = 4
+if TYPE_CHECKING:
+    from pathlib import Path
+
+DEFAULT_MAX_CELLS: int = 5_000_000
+VALID_DELINEATION_MODES: frozenset[str] = frozenset(
+    {
+        'dem_flow_direction',
+        'official_ridgeline',
+        'exact_pour_point',
+        'unit_catchment',
+    }
+)
+
+_VALID_MERIT_SHP_PREFIXES: frozenset[str] = frozenset({'cat', 'riv'})
 _MIN_PFAF_STEM_PARTS: int = 3
+_MIN_COMID_LEN: int = 2
+_DEFAULT_MAX_SNAP_M: float = 250.0
+_MAX_SNAP_RADIUS_KM: float = 50.0
+_M_PER_KM: float = 1000.0
+_COORD_ID_SCALE: int = 1000
+_SNAP_WINDOW_CELLS: int = 4
+_MAX_LAT_DEG: float = 90.0
+_MAX_LON_DEG: float = 180.0
+
+_REGISTRY_LOCK = threading.Lock()
+_DEM_DELINEATORS: dict[str, DemDelineator] = {}
+# Append-only per-dataset lock table: never cleared so concurrent C-BFS callers
+# and cache eviction always synchronize on the exact same lock instance.
+_DEM_LOCKS: dict[str, threading.Lock] = {}
+_RIVER_NETWORKS: dict[str, RiverNetwork] = {}
+_VECTOR_DELINEATORS: dict[str, UnitCatchmentDelineator] = {}
+
+
+@dataclass(frozen=True)
+class _SnapContext:
+    """Validated coordinates and river-snap metadata shared across modes."""
+
+    lat: float
+    lon: float
+    snapped_lat: float
+    snapped_lon: float
+    snap_dist_m: float
+    radius_km: float
+    max_snap_m: float
+    reach_id: str
+    stream_order: int | None
+    reach_attrs: dict[str, Any]
+
+
+def _is_bool(val: object) -> bool:
+    return isinstance(val, bool)
+
+
+def _normalize_dataset_id(dataset_id: str) -> str:
+    """Normalize and validate `dataset_id` against `HYDRO_DATASETS`."""
+    if not isinstance(dataset_id, str) or not dataset_id.strip():
+        raise ValueError(
+            f'Unknown dataset {dataset_id!r}. Choose: {sorted(HYDRO_DATASETS)}'
+        )
+    resolved_id = resolve_hydro_dataset_id(dataset_id)
+    if resolved_id not in HYDRO_DATASETS:
+        raise ValueError(
+            f"Unknown dataset '{dataset_id}'. Choose: {sorted(HYDRO_DATASETS)}"
+        )
+    return resolved_id
+
+
+def _validate_coordinates(lat: float, lon: float) -> tuple[float, float]:
+    """Validate finite lat/lon and wrap longitude cleanly into [-180, 180]."""
+    if _is_bool(lat) or _is_bool(lon):
+        raise ValueError('Latitude and longitude must be numeric, not bool.')
+    lat_f, lon_f = float(lat), float(lon)
+    if not (math.isfinite(lat_f) and math.isfinite(lon_f)):
+        raise ValueError(f'Coordinates ({lat}, {lon}) must be finite numbers.')
+    if not (-_MAX_LAT_DEG <= lat_f <= _MAX_LAT_DEG):
+        raise ValueError(f'Latitude must be in [-90, 90]; got {lat_f}.')
+    if lon_f < -_MAX_LON_DEG or lon_f > _MAX_LON_DEG:
+        raw_lon = lon_f
+        lon_f = ((lon_f + _MAX_LON_DEG) % 360.0) - _MAX_LON_DEG
+        if lon_f == -_MAX_LON_DEG and raw_lon > 0.0:
+            lon_f = _MAX_LON_DEG
+    return lat_f, lon_f
+
+
+def _format_coord_key(lat: float, lon: float) -> str:
+    """Build a collision-free 4-quadrant coordinate key with hemispheres."""
+    lat_h, lon_h = ('n' if lat >= 0.0 else 's'), ('e' if lon >= 0.0 else 'w')
+    return (
+        f'{lat_h}{round(abs(lat) * _COORD_ID_SCALE)}_'
+        f'{lon_h}{round(abs(lon) * _COORD_ID_SCALE)}'
+    )
+
+
+def _format_coord_label(lat: float, lon: float) -> str:
+    """Format a human-readable coordinate label with N/S and E/W hemispheres."""
+    lat_d, lon_d = ('N' if lat >= 0.0 else 'S'), ('E' if lon >= 0.0 else 'W')
+    return f'{abs(lat):.4f}°{lat_d}, {abs(lon):.4f}°{lon_d}'
 
 
 def _extract_pfaf_code(stem: str) -> str | None:
@@ -68,96 +163,33 @@ def _extract_pfaf_code(stem: str) -> str | None:
     return None
 
 
-def discover_partitions(
-    directory: str | Path,
-    glob_pattern: str = '*.shp',
-) -> tuple[Partition, ...]:
-    """Discover shapefile partitions and their bounds via ``pyogrio``."""
-    base_dir = Path(directory).expanduser().resolve()
-    if not base_dir.is_dir():
-        raise FileNotFoundError(
-            f'Hydrography directory does not exist: {base_dir}'
-        )
-
-    l2_dir = base_dir / 'pfaf_level_02'
-    l1_dir = base_dir / 'pfaf_level_01'
-    if l2_dir.is_dir() and any(l2_dir.glob(glob_pattern)):
-        shp_paths = sorted(l2_dir.glob(glob_pattern))
-    elif l1_dir.is_dir() and any(l1_dir.glob(glob_pattern)):
-        shp_paths = sorted(l1_dir.glob(glob_pattern))
-    else:
-        shp_paths = sorted(base_dir.glob(glob_pattern))
-        if not shp_paths:
-            all_matches = sorted(base_dir.rglob(glob_pattern))
-            l2_matches = [p for p in all_matches if 'pfaf_level_02' in p.parts]
-            shp_paths = l2_matches or all_matches
-
-    partitions: list[Partition] = []
-    for shp_path in shp_paths:
-        info = pyogrio.read_info(str(shp_path))
-        raw_bounds = info.get('total_bounds')
-        if raw_bounds is None or len(raw_bounds) != _BBOX_COORDS_LEN:
-            continue
-        b0, b1, b2, b3 = (
-            float(raw_bounds[0]),
-            float(raw_bounds[1]),
-            float(raw_bounds[2]),
-            float(raw_bounds[3]),
-        )
-        if not (
-            math.isfinite(b0)
-            and math.isfinite(b1)
-            and math.isfinite(b2)
-            and math.isfinite(b3)
-        ):
-            continue
-        partitions.append(
-            Partition(
-                path=shp_path,
-                bounds=(b0, b1, b2, b3),
-                name=shp_path.name,
-                pfaf_code=_extract_pfaf_code(shp_path.stem),
-            )
-        )
-    return tuple(partitions)
-
-
-_MIN_COMID_LEN: int = 2
-_DEFAULT_MAX_SNAP_M: float = 250.0
-_M_PER_KM: float = 1000.0
-_COORD_ID_SCALE: int = 1000
-_SNAP_WINDOW_CELLS: int = 4
-
-_REGISTRY_LOCK = threading.Lock()
-_DEM_DELINEATORS: dict[str, DemDelineator] = {}
-_DEM_LOCKS: dict[str, threading.Lock] = {}
-_RIVER_NETWORKS: dict[str, RiverNetwork | None] = {}
-_VECTOR_DELINEATORS: dict[str, UnitCatchmentDelineator | None] = {}
-
-
 def reset_delineator_caches() -> None:
-    """Clear process-level singleton caches for DEM and vector delineators."""
+    """Clear process-level singleton caches safely without racing C-BFS."""
     with _REGISTRY_LOCK:
-        for delin in _DEM_DELINEATORS.values():
-            delin.close_tile_cache()
+        to_close = [
+            (_DEM_LOCKS.setdefault(ds_id, threading.Lock()), delin)
+            for ds_id, delin in _DEM_DELINEATORS.items()
+        ]
         _DEM_DELINEATORS.clear()
-        _DEM_LOCKS.clear()
         _RIVER_NETWORKS.clear()
         _VECTOR_DELINEATORS.clear()
+    for dem_lock, delin in to_close:
+        with dem_lock:
+            delin.close_tile_cache()
 
 
 def get_dem_lock(dem_id: str = DEFAULT_DEM_ID) -> threading.Lock:
     """Return the per-dataset thread lock protecting `DemDelineator` caches."""
     dataset = resolve_dem_dataset(dem_id)
     with _REGISTRY_LOCK:
-        if dataset.id not in _DEM_LOCKS:
-            _DEM_LOCKS[dataset.id] = threading.Lock()
-        return _DEM_LOCKS[dataset.id]
+        return _DEM_LOCKS.setdefault(dataset.id, threading.Lock())
 
 
 def get_dem_delineator(dem_id: str = DEFAULT_DEM_ID) -> DemDelineator:
     """Return a cached `DemDelineator` for the requested DEM dataset."""
     dataset = resolve_dem_dataset(dem_id)
+    stale: tuple[threading.Lock, DemDelineator] | None = None
+
     with _REGISTRY_LOCK:
         tiles_dir = resolve_dem_tiles_dir(dataset.id)
         resolved_tiles = tiles_dir.expanduser().resolve()
@@ -165,185 +197,175 @@ def get_dem_delineator(dem_id: str = DEFAULT_DEM_ID) -> DemDelineator:
         if cached is not None:
             if cached.tiles_dir == resolved_tiles:
                 return cached
-            cached.close_tile_cache()
+            stale = (
+                _DEM_LOCKS.setdefault(dataset.id, threading.Lock()),
+                cached,
+            )
+
         tile_fetcher = None
         if dataset.id == 'merit_hydro_90m':
-            ee_project = (
-                os.environ.get('OPENHYDRONET_EE_PROJECT')
-                or os.environ.get('GOOGLE_CLOUD_PROJECT')
-                or ''
-            ).strip()
+            ee_project = os.environ.get('OPENHYDRONET_EE_PROJECT', '').strip()
             if ee_project:
 
-                def _fetch(
-                    lat_top: int,
-                    lon_left: int,
-                    target_dir: Path,
-                ) -> Path:
+                def tile_fetcher(lat_t: int, lon_l: int, dst: Path) -> Path:
                     return download_merit_d8_tile(
-                        lat_top=lat_top,
-                        lon_left=lon_left,
-                        target_dir=target_dir,
+                        lat_top=lat_t,
+                        lon_left=lon_l,
+                        target_dir=dst,
                         ee_project=ee_project,
                     )
 
-                tile_fetcher = _fetch
-
-        _DEM_DELINEATORS[dataset.id] = DemDelineator(
-            tiles_dir=tiles_dir,
-            dataset=dataset,
-            tile_fetcher=tile_fetcher,
+        delineator = DemDelineator(
+            tiles_dir=tiles_dir, dataset=dataset, tile_fetcher=tile_fetcher
         )
-        return _DEM_DELINEATORS[dataset.id]
+        _DEM_DELINEATORS[dataset.id] = delineator
+
+    if stale is not None:
+        with stale[0]:
+            stale[1].close_tile_cache()
+    return delineator
 
 
 def get_river_network(dataset_id: str) -> RiverNetwork | None:
     """Lazily initialize and cache `RiverNetwork` for `dataset_id`."""
+    resolved_id = _normalize_dataset_id(dataset_id)
     with _REGISTRY_LOCK:
-        cached = _RIVER_NETWORKS.get(dataset_id)
-        if cached is not None:
+        if (cached := _RIVER_NETWORKS.get(resolved_id)) is not None:
             return cached
         paths = resolve_hydrography_paths()
         net: RiverNetwork | None = None
-        if dataset_id == 'merit-hydro':
-            merit_dir = paths['merit_rivers_dir']
-            if merit_dir.is_dir() and bool(
-                discover_partitions(merit_dir, 'riv_pfaf_*.shp')
-            ):
-                net = RiverNetwork.from_merit_basins(merit_dir)
-        else:
-            shp = paths['hydrorivers_shp']
-            if shp.is_file():
-                net = RiverNetwork.from_hydrorivers(shp)
+        with contextlib.suppress(FileNotFoundError):
+            net = (
+                RiverNetwork.from_merit_basins(paths['merit_rivers_dir'])
+                if resolved_id == 'merit-hydro'
+                else RiverNetwork.from_hydrorivers(paths['hydrorivers_shp'])
+            )
         if net is not None:
-            _RIVER_NETWORKS[dataset_id] = net
+            _RIVER_NETWORKS[resolved_id] = net
         return net
 
 
-_get_river_network = get_river_network
-
-
-def get_vector_delineator(
-    dataset_id: str,
-) -> UnitCatchmentDelineator | None:
+def get_vector_delineator(dataset_id: str) -> UnitCatchmentDelineator | None:
     """Lazily initialize and cache `UnitCatchmentDelineator`."""
+    resolved_id = _normalize_dataset_id(dataset_id)
     with _REGISTRY_LOCK:
-        cached = _VECTOR_DELINEATORS.get(dataset_id)
-        if cached is not None:
+        if (cached := _VECTOR_DELINEATORS.get(resolved_id)) is not None:
             return cached
         paths = resolve_hydrography_paths()
         layer: MeritBasinsLayer | HydroBasinsLayer | None = None
-        if dataset_id == 'merit-hydro':
-            cat_dir = paths['merit_catchments_dir']
-            if (
-                cat_dir.is_dir()
-                and bool(discover_partitions(cat_dir, 'riv_pfaf_*.shp'))
-                and bool(discover_partitions(cat_dir, 'cat_pfaf_*.shp'))
-            ):
-                layer = MeritBasinsLayer(cat_dir)
-        else:
-            hb_dir = paths['hydrobasins_dir']
-            if hb_dir.is_dir() and bool(discover_partitions(hb_dir, '*.shp')):
-                layer = HydroBasinsLayer(hb_dir)
+        with contextlib.suppress(FileNotFoundError):
+            layer = (
+                MeritBasinsLayer(paths['merit_catchments_dir'])
+                if resolved_id == 'merit-hydro'
+                else HydroBasinsLayer(paths['hydrobasins_dir'])
+            )
         if layer is None:
             return None
         delin = UnitCatchmentDelineator(layer)
-        _VECTOR_DELINEATORS[dataset_id] = delin
+        _VECTOR_DELINEATORS[resolved_id] = delin
         return delin
-
-
-_get_vector_delineator = get_vector_delineator
 
 
 def find_merit_shp(comid: int, prefix: str = 'cat') -> Path | None:
     """Locate the Pfafstetter shapefile containing the given COMID."""
+    if prefix not in _VALID_MERIT_SHP_PREFIXES:
+        raise ValueError(
+            f'Invalid MERIT shapefile prefix {prefix!r}; '
+            f'expected one of {sorted(_VALID_MERIT_SHP_PREFIXES)}.'
+        )
+    if _is_bool(comid):
+        raise ValueError(f'COMID must be an integer, not bool: {comid!r}.')
+    comid_int = int(comid)
+    comid_str = str(comid_int)
+    if comid_int <= 0 or len(comid_str) < _MIN_COMID_LEN:
+        return None
     merit_dir = resolve_hydrography_paths()['merit_catchments_dir']
     if not merit_dir.is_dir():
         return None
-    comid_str = str(int(comid))
-    if len(comid_str) < _MIN_COMID_LEN:
-        return None
-    parts = discover_partitions(merit_dir, f'{prefix}_pfaf_*.shp')
-    pfaf2 = comid_str[:2]
-    pfaf1 = comid_str[:1]
-    for part in parts:
-        if part.pfaf_code == pfaf2:
-            return part.path
-    for part in parts:
-        if part.pfaf_code == pfaf1:
-            return part.path
-    return None
 
+    pattern = f'{prefix}_pfaf_*.shp'
+    candidates = next(
+        (
+            sorted(d.glob(pattern))
+            for d in (
+                merit_dir / 'pfaf_level_02',
+                merit_dir / 'pfaf_level_01',
+                merit_dir,
+            )
+            if d.is_dir() and any(d.glob(pattern))
+        ),
+        None,
+    )
+    if not candidates:
+        all_matches = sorted(merit_dir.rglob(pattern))
+        candidates = [
+            p for p in all_matches if 'pfaf_level_02' in p.parts
+        ] or all_matches
 
-_find_merit_shp = find_merit_shp
+    by_code: dict[str, Path] = {}
+    for path in candidates:
+        if (code := _extract_pfaf_code(path.stem)) is not None:
+            by_code.setdefault(code, path)
+    return by_code.get(comid_str[:2]) or by_code.get(comid_str[:1])
 
 
 def _format_reach_attrs_for_ui(snap: ReachSnap) -> dict[str, Any]:
     """Format a backend `ReachSnap` into the UI `reach_attributes` dict."""
     reach = snap.reach
-    geom_mapping = (
-        mapping(reach.geometry) if reach.geometry is not None else None
-    )
+    attrs: dict[str, Any] = {
+        'dataset': reach.dataset,
+        'stream_order': reach.stream_order,
+        'upstream_area_km2': round(float(reach.upstream_area_km2), 1),
+        'length_km': round(float(reach.length_km), 2),
+        'next_down': reach.next_down,
+        'reach_geometry': (
+            mapping(reach.geometry) if reach.geometry is not None else None
+        ),
+    }
     if reach.dataset == 'merit-hydro':
-        comid = reach.reach_id
-        return {
-            'reach_id': f'MERIT_{comid}',
-            'dataset': 'merit-hydro',
-            'river_name': f'MERIT River Reach (COMID {comid})',
-            'stream_order': reach.stream_order,
-            'upstream_area_km2': round(float(reach.upstream_area_km2), 1),
-            'sinuosity': round(float(reach.extra.get('sinuosity', 1.0)), 2),
-            'slope': round(float(reach.extra.get('slope', 0.0)), 4),
-            'length_km': round(float(reach.length_km), 2),
-            'next_down': reach.next_down,
-            'reach_geometry': geom_mapping,
-        }
+        attrs.update(
+            {
+                'reach_id': f'MERIT_{reach.reach_id}',
+                'river_name': f'MERIT River Reach (COMID {reach.reach_id})',
+                'sinuosity': round(float(reach.extra.get('sinuosity', 1.0)), 2),
+                'slope': round(float(reach.extra.get('slope', 0.0)), 4),
+            }
+        )
+        return attrs
 
-    hyriv_id = reach.reach_id
     river_class = int(reach.extra.get('river_class', reach.stream_order))
     hybas_id = int(reach.extra.get('hydrobasins_unit', 0))
-    return {
-        'reach_id': f'HYRIV_{hyriv_id}',
-        'dataset': 'hydroatlas',
-        'river_name': f'HydroATLAS Sub-Basin {hybas_id} (Class {river_class})',
-        'stream_order': reach.stream_order,
-        'river_class': river_class,
-        'hydrobasins_unit': hybas_id,
-        'upstream_area_km2': round(float(reach.upstream_area_km2), 1),
-        'mean_discharge_m3s': round(
-            float(reach.extra.get('mean_discharge_m3s', 0.0)), 2
-        ),
-        'length_km': round(float(reach.length_km), 2),
-        'dist_to_ocean_km': round(
-            float(reach.extra.get('dist_to_ocean_km', 0.0)), 1
-        ),
-        'next_down': reach.next_down,
-        'main_river': int(reach.extra.get('main_river', 0)),
-        'reach_geometry': geom_mapping,
-    }
+    attrs.update(
+        {
+            'reach_id': f'HYRIV_{reach.reach_id}',
+            'river_name': (
+                f'HydroATLAS Sub-Basin {hybas_id} (Class {river_class})'
+            ),
+            'river_class': river_class,
+            'hydrobasins_unit': hybas_id,
+            'mean_discharge_m3s': round(
+                float(reach.extra.get('mean_discharge_m3s', 0.0)), 2
+            ),
+            'dist_to_ocean_km': round(
+                float(reach.extra.get('dist_to_ocean_km', 0.0)), 1
+            ),
+            'main_river': int(reach.extra.get('main_river', 0)),
+        }
+    )
+    return attrs
 
 
-def _resolve_vector_unit_id(  # noqa: PLR0913
-    vec_delin: UnitCatchmentDelineator,
-    *,
-    is_merit: bool,
-    reach_id: str,
-    reach_attrs: dict[str, Any],
-    snapped_lat: float,
-    snapped_lon: float,
+def _resolve_vector_unit_id(
+    vec_delin: UnitCatchmentDelineator, *, is_merit: bool, ctx: _SnapContext
 ) -> int | None:
     """Resolve the unit catchment ID from reach metadata or spatial query."""
-    unit_id: int | None = None
-    if is_merit and reach_id.startswith('MERIT_'):
-        suffix = reach_id.removeprefix('MERIT_')
+    if is_merit and ctx.reach_id.startswith('MERIT_'):
+        suffix = ctx.reach_id.removeprefix('MERIT_')
         if suffix.isdigit():
-            unit_id = int(suffix)
-    elif not is_merit and reach_attrs.get('hydrobasins_unit'):
-        unit_id = int(reach_attrs['hydrobasins_unit'])
-
-    if unit_id is None:
-        unit_id = vec_delin.layer.try_locate_unit(snapped_lat, snapped_lon)
-    return unit_id
+            return int(suffix)
+    elif not is_merit and ctx.reach_attrs.get('hydrobasins_unit'):
+        return int(ctx.reach_attrs['hydrobasins_unit'])
+    return vec_delin.layer.try_locate_unit(ctx.snapped_lat, ctx.snapped_lon)
 
 
 class HydroDelineator:
@@ -351,58 +373,102 @@ class HydroDelineator:
 
     def __init__(self, dataset_id: str = 'hydroatlas') -> None:
         """Initialize the delineator facade for the requested hydro dataset."""
-        resolved_id = resolve_hydro_dataset_id(dataset_id)
-        if resolved_id not in HYDRO_DATASETS:
-            raise ValueError(
-                f"Unknown dataset '{dataset_id}'. Choose from:"
-                f' {list(HYDRO_DATASETS.keys())}'
-            )
+        resolved_id = _normalize_dataset_id(dataset_id)
         self.dataset_id = resolved_id
         self.dataset_meta = HYDRO_DATASETS[resolved_id]
         self.dem_id = str(self.dataset_meta.get('dem_id', DEFAULT_DEM_ID))
         self.is_merit = resolved_id == 'merit-hydro'
+        self._clean_dataset = resolved_id.replace('-', '_')
+
+    def _resolve_snap_params(
+        self, snap_radius_km: float | None
+    ) -> tuple[float, float]:
+        """Validate `snap_radius_km` and return `(radius_km, max_snap_m)`."""
+        if snap_radius_km is None:
+            return (
+                float(self.dataset_meta['default_snap_radius_km']),
+                _DEFAULT_MAX_SNAP_M,
+            )
+        if _is_bool(snap_radius_km):
+            raise ValueError('snap_radius_km must be numeric, not bool.')
+        radius_f = float(snap_radius_km)
+        if not math.isfinite(radius_f) or not (
+            0.0 <= radius_f <= _MAX_SNAP_RADIUS_KM
+        ):
+            raise ValueError(
+                f'snap_radius_km must be in [0, {_MAX_SNAP_RADIUS_KM}]; '
+                f'got {snap_radius_km}.'
+            )
+        return radius_f, radius_f * _M_PER_KM
+
+    def _build_catchment_id(
+        self, reach_id: str, outlet_lat: float, outlet_lon: float
+    ) -> str:
+        return (
+            f'catchment_{self._clean_dataset}_{reach_id}_'
+            f'{_format_coord_key(outlet_lat, outlet_lon)}'
+        )
+
+    def _build_common_properties(
+        self,
+        *,
+        catchment_id: str,
+        mode: str,
+        stream_order: int | None,
+        reach_attrs: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Build UI dataset properties shared across DEM and vector modes."""
+        return {
+            'catchment_id': catchment_id,
+            'gauge_id': catchment_id,
+            'delineation_mode': mode,
+            'dataset': self.dataset_id,
+            'dataset_name': self.dataset_meta['name'],
+            'dem_id': self.dem_id,
+            'dem_name': self.dataset_meta.get(
+                'dem_name', 'HydroSHEDS 90m Conditioned DEM (3 arc-sec)'
+            ),
+            'river_network': self.dataset_meta.get(
+                'river_network_name', self.dataset_meta['name']
+            ),
+            'stream_order': stream_order,
+            'reach_attributes': reach_attrs,
+        }
 
     def snap_to_river(
-        self,
-        lat: float,
-        lon: float,
-        snap_radius_km: float | None = None,
+        self, lat: float, lon: float, snap_radius_km: float | None = None
     ) -> tuple[float, float, float, dict[str, Any]]:
         """Snap coordinates to the nearest reach or return unsnapped point."""
-        radius_km = snap_radius_km or float(
-            self.dataset_meta['default_snap_radius_km']
-        )
-        max_snap_m = (
-            (snap_radius_km * _M_PER_KM)
-            if snap_radius_km is not None
-            else _DEFAULT_MAX_SNAP_M
-        )
-        network = get_river_network(self.dataset_id)
-        if network is not None:
-            snap = network.try_snap_to_reach(
-                lat,
-                lon,
-                search_radius_km=radius_km,
-                max_distance_m=max_snap_m,
-            )
-            if snap is not None:
-                return (
-                    snap.lat,
-                    snap.lon,
-                    snap.distance_m,
-                    _format_reach_attrs_for_ui(snap),
-                )
+        lat_f, lon_f = _validate_coordinates(lat, lon)
+        radius_km, max_snap_m = self._resolve_snap_params(snap_radius_km)
 
-        lat_key = abs(int(lat * _COORD_ID_SCALE))
-        lon_key = abs(int(lon * _COORD_ID_SCALE))
+        if radius_km > 0.0:
+            network = get_river_network(self.dataset_id)
+            if network is not None:
+                snap = network.try_snap_to_reach(
+                    lat_f,
+                    lon_f,
+                    search_radius_km=radius_km,
+                    max_distance_m=max_snap_m,
+                )
+                if snap is not None:
+                    return (
+                        snap.lat,
+                        snap.lon,
+                        snap.distance_m,
+                        _format_reach_attrs_for_ui(snap),
+                    )
+
         return (
-            float(lat),
-            float(lon),
+            lat_f,
+            lon_f,
             0.0,
             {
-                'reach_id': f'POINT_{lat_key}_{lon_key}',
+                'reach_id': f'POINT_{_format_coord_key(lat_f, lon_f)}',
                 'dataset': self.dataset_id,
-                'river_name': f'Selected Location ({lat:.4f}°N, {lon:.4f}°E)',
+                'river_name': (
+                    f'Selected Location ({_format_coord_label(lat_f, lon_f)})'
+                ),
                 'stream_order': None,
                 'upstream_area_km2': None,
             },
@@ -416,231 +482,164 @@ class HydroDelineator:
         mode: str = 'dem_flow_direction',
     ) -> dict[str, Any]:
         """Delineate the contributing drainage polygon with UI metadata."""
-        radius_km = snap_radius_km or float(
-            self.dataset_meta['default_snap_radius_km']
-        )
-        max_snap_m = (
-            (snap_radius_km * _M_PER_KM)
-            if snap_radius_km is not None
-            else _DEFAULT_MAX_SNAP_M
-        )
-        snapped_lat, snapped_lon, snap_dist_m, reach_attrs = self.snap_to_river(
-            lat, lon, snap_radius_km
-        )
-        reach_id = str(reach_attrs.get('reach_id') or 'REACH_0')
-        raw_order = reach_attrs.get('stream_order')
-        stream_order = int(raw_order) if raw_order is not None else None
-        clean_dataset = self.dataset_id.replace('-', '_')
-
-        if mode == 'dem_flow_direction':
-            return self._delineate_dem_mode(
-                lat=lat,
-                lon=lon,
-                snapped_lat=snapped_lat,
-                snapped_lon=snapped_lon,
-                snap_dist_m=snap_dist_m,
-                radius_km=radius_km,
-                max_snap_m=max_snap_m,
-                reach_id=reach_id,
-                stream_order=stream_order,
-                clean_dataset=clean_dataset,
-                reach_attrs=reach_attrs,
+        if mode not in VALID_DELINEATION_MODES:
+            raise ValueError(
+                f'Unsupported delineation mode {mode!r}; expected one of '
+                f'{sorted(VALID_DELINEATION_MODES)}.'
             )
-
-        return self._delineate_vector_mode(
-            lat=lat,
-            lon=lon,
+        lat_f, lon_f = _validate_coordinates(lat, lon)
+        radius_km, max_snap_m = self._resolve_snap_params(snap_radius_km)
+        snapped_lat, snapped_lon, snap_dist_m, reach_attrs = self.snap_to_river(
+            lat_f, lon_f, snap_radius_km
+        )
+        raw_order = reach_attrs.get('stream_order')
+        ctx = _SnapContext(
+            lat=lat_f,
+            lon=lon_f,
             snapped_lat=snapped_lat,
             snapped_lon=snapped_lon,
             snap_dist_m=snap_dist_m,
-            mode=mode,
-            reach_id=reach_id,
-            stream_order=stream_order,
-            clean_dataset=clean_dataset,
+            radius_km=radius_km,
+            max_snap_m=max_snap_m,
+            reach_id=str(reach_attrs.get('reach_id') or 'REACH_0'),
+            stream_order=int(raw_order) if raw_order is not None else None,
             reach_attrs=reach_attrs,
         )
+        if mode == 'dem_flow_direction':
+            return self._delineate_dem_mode(ctx)
+        return self._delineate_vector_mode(ctx, mode=mode)
 
-    def _delineate_dem_mode(  # noqa: PLR0913
-        self,
-        *,
-        lat: float,
-        lon: float,
-        snapped_lat: float,
-        snapped_lon: float,
-        snap_dist_m: float,
-        radius_km: float,
-        max_snap_m: float,
-        reach_id: str,
-        stream_order: int | None,
-        clean_dataset: str,
-        reach_attrs: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Run hybrid or D8 flow-direction raster delineation."""
+    def _delineate_dem_mode(self, ctx: _SnapContext) -> dict[str, Any]:
+        """Run hybrid or pure D8 flow-direction raster delineation."""
         dem_delin = get_dem_delineator(self.dem_id)
         dem_lock = get_dem_lock(self.dem_id)
-        network = get_river_network(self.dataset_id)
+        network = (
+            get_river_network(self.dataset_id) if ctx.radius_km > 0.0 else None
+        )
 
         with dem_lock:
             if network is not None:
                 dem_feature = delineate_hybrid(
                     dem=dem_delin,
                     network=network,
-                    lat=lat,
-                    lon=lon,
-                    snap_radius_km=radius_km,
-                    max_snap_distance_m=max_snap_m,
+                    lat=ctx.lat,
+                    lon=ctx.lon,
+                    snap_radius_km=ctx.radius_km,
+                    max_snap_distance_m=ctx.max_snap_m,
+                    max_cells=DEFAULT_MAX_CELLS,
                 )
             else:
                 dem_feature = dem_delin.delineate(
-                    lat=snapped_lat,
-                    lon=snapped_lon,
+                    lat=ctx.snapped_lat,
+                    lon=ctx.snapped_lon,
                     snap_window_cells=_SNAP_WINDOW_CELLS,
+                    max_cells=DEFAULT_MAX_CELLS,
                 )
 
         dem_props = dem_feature.setdefault('properties', {})
-        if 'area_km2' not in dem_props or dem_props['area_km2'] is None:
+        if dem_props.get('area_km2') is None:
             raise ValueError('DEM delineation result is missing area_km2.')
         dem_area_km2 = float(dem_props['area_km2'])
 
-        outlet_info = dem_props.setdefault('outlet', {})
-        outlet_lat = float(outlet_info.get('latitude', snapped_lat))
-        outlet_lon = float(outlet_info.get('longitude', snapped_lon))
-        lat_key = abs(int(outlet_lat * _COORD_ID_SCALE))
-        lon_key = abs(int(outlet_lon * _COORD_ID_SCALE))
-        catchment_id = (
-            f'catchment_{clean_dataset}_{reach_id}_{lat_key}_{lon_key}'
+        outlet = dem_props.setdefault('outlet', {})
+        out_lat = float(outlet.get('latitude', ctx.snapped_lat))
+        out_lon = float(outlet.get('longitude', ctx.snapped_lon))
+        catchment_id = self._build_catchment_id(ctx.reach_id, out_lat, out_lon)
+        dem_cell_id = outlet.get(
+            'dem_cell_id', outlet.get('reach_id', 'DEM_0_0')
         )
-        dem_cell_id = outlet_info.get(
-            'dem_cell_id', outlet_info.get('reach_id', 'DEM_0_0')
-        )
-        outlet_info.update(
+        outlet.update(
             {
-                'input_latitude': lat,
-                'input_longitude': lon,
-                'latitude': round(outlet_lat, 5),
-                'longitude': round(outlet_lon, 5),
-                'reach_id': reach_id,
+                'input_latitude': ctx.lat,
+                'input_longitude': ctx.lon,
+                'latitude': round(out_lat, 5),
+                'longitude': round(out_lon, 5),
+                'reach_id': ctx.reach_id,
                 'dem_cell_id': dem_cell_id,
                 'snap_distance_m': round(
-                    float(
-                        snap_dist_m or outlet_info.get('snap_distance_m', 0.0)
-                    ),
+                    float(ctx.snap_dist_m or outlet.get('snap_distance_m', 0)),
                     1,
                 ),
             }
         )
-        merged_reach_attrs = dict(dem_props.get('reach_attributes') or {})
-        merged_reach_attrs.update(reach_attrs)
-        merged_reach_attrs['dem_cell_id'] = dem_cell_id
-        merged_reach_attrs['upstream_area_km2'] = dem_area_km2
+        merged_attrs = {
+            **(dem_props.get('reach_attributes') or {}),
+            **ctx.reach_attrs,
+            'dem_cell_id': dem_cell_id,
+            'upstream_area_km2': dem_area_km2,
+        }
         dem_props.update(
-            {
-                'catchment_id': catchment_id,
-                'gauge_id': catchment_id,
-                'delineation_mode': 'dem_flow_direction',
-                'dataset': self.dataset_id,
-                'dataset_name': self.dataset_meta['name'],
-                'dem_id': self.dem_id,
-                'dem_name': self.dataset_meta.get(
-                    'dem_name', 'HydroSHEDS 90m Conditioned DEM (3 arc-sec)'
-                ),
-                'river_network': self.dataset_meta.get(
-                    'river_network_name', self.dataset_meta['name']
-                ),
-                'stream_order': stream_order,
-                'reach_attributes': merged_reach_attrs,
-                'upstream_reaches_count': max(
-                    1, int(dem_props.get('upstream_reaches_count', 1))
-                ),
-            }
+            self._build_common_properties(
+                catchment_id=catchment_id,
+                mode='dem_flow_direction',
+                stream_order=ctx.stream_order,
+                reach_attrs=merged_attrs,
+            )
+        )
+        dem_props['upstream_reaches_count'] = max(
+            1, int(dem_props.get('upstream_reaches_count', 1))
         )
         return dem_feature
 
-    def _delineate_vector_mode(  # noqa: PLR0913
-        self,
-        *,
-        lat: float,
-        lon: float,
-        snapped_lat: float,
-        snapped_lon: float,
-        snap_dist_m: float,
-        mode: str,
-        reach_id: str,
-        stream_order: int | None,
-        clean_dataset: str,
-        reach_attrs: dict[str, Any],
+    def _delineate_vector_mode(
+        self, ctx: _SnapContext, *, mode: str
     ) -> dict[str, Any]:
         """Run vector unit-catchment delineation."""
         vec_delin = get_vector_delineator(self.dataset_id)
         if vec_delin is None:
             raise ValueError(
-                f"Vector unit-catchment data for '{self.dataset_id}' is not"
-                ' available.'
+                f"Vector unit-catchment data for '{self.dataset_id}' "
+                'is not available.'
             )
-
         unit_id = _resolve_vector_unit_id(
-            vec_delin,
-            is_merit=self.is_merit,
-            reach_id=reach_id,
-            reach_attrs=reach_attrs,
-            snapped_lat=snapped_lat,
-            snapped_lon=snapped_lon,
+            vec_delin, is_merit=self.is_merit, ctx=ctx
         )
         if unit_id is None:
             raise ValueError(
-                f'Failed to delineate catchment at ({lat:.4f}, {lon:.4f}) '
-                f"for dataset '{self.dataset_id}' (mode='{mode}'): no "
-                'watershed geometry found at coordinates.'
+                f'Failed to delineate catchment at ({ctx.lat:.4f}, '
+                f"{ctx.lon:.4f}) for dataset '{self.dataset_id}' "
+                f"(mode='{mode}'): no watershed geometry found."
             )
 
-        reach_geom = reach_attrs.get('reach_geometry')
+        reach_geom = ctx.reach_attrs.get('reach_geometry')
         if mode == 'unit_catchment':
             vc = vec_delin.delineate_unit_catchment(unit_id)
         elif mode == 'exact_pour_point' and reach_geom is not None:
             vc = vec_delin.delineate_exact_pour_point(
-                unit_id, snapped_lat, snapped_lon, reach_geom
+                unit_id, ctx.snapped_lat, ctx.snapped_lon, reach_geom
             )
         else:
             vc = vec_delin.delineate_ridgeline(unit_id)
 
-        lat_key = abs(int(snapped_lat * _COORD_ID_SCALE))
-        lon_key = abs(int(snapped_lon * _COORD_ID_SCALE))
-        catchment_id = (
-            f'catchment_{clean_dataset}_{reach_id}_{lat_key}_{lon_key}'
+        catchment_id = self._build_catchment_id(
+            ctx.reach_id, ctx.snapped_lat, ctx.snapped_lon
         )
         outlet = {
-            'input_latitude': lat,
-            'input_longitude': lon,
-            'latitude': snapped_lat,
-            'longitude': snapped_lon,
-            'reach_id': reach_id,
-            'snap_distance_m': round(snap_dist_m, 1),
+            'input_latitude': ctx.lat,
+            'input_longitude': ctx.lon,
+            'latitude': ctx.snapped_lat,
+            'longitude': ctx.snapped_lon,
+            'reach_id': ctx.reach_id,
+            'snap_distance_m': round(ctx.snap_dist_m, 1),
         }
-        updated_reach_attrs = dict(reach_attrs)
-        if updated_reach_attrs.get('upstream_area_km2') is None:
-            updated_reach_attrs['upstream_area_km2'] = vc.area_km2
-        extra_props = {
-            'dataset': self.dataset_id,
-            'dataset_name': self.dataset_meta['name'],
-            'dem_id': self.dem_id,
-            'dem_name': self.dataset_meta.get(
-                'dem_name', 'HydroSHEDS 90m Conditioned DEM (3 arc-sec)'
-            ),
-            'river_network': self.dataset_meta.get(
-                'river_network_name', self.dataset_meta['name']
-            ),
-            'stream_order': stream_order,
-            'reach_attributes': updated_reach_attrs,
-            'delineation_mode': mode,
-        }
+        updated_attrs = dict(ctx.reach_attrs)
+        if updated_attrs.get('upstream_area_km2') is None:
+            updated_attrs['upstream_area_km2'] = vc.area_km2
         return vc.to_feature(
             catchment_id=catchment_id,
             outlet=outlet,
-            extra_properties=extra_props,
+            extra_properties=self._build_common_properties(
+                catchment_id=catchment_id,
+                mode=mode,
+                stream_order=ctx.stream_order,
+                reach_attrs=updated_attrs,
+            ),
         )
 
 
 __all__ = [
+    'DEFAULT_MAX_CELLS',
+    'VALID_DELINEATION_MODES',
     'CatchmentAreaMismatchError',
     'CatchmentCoverageError',
     'HydroDelineator',

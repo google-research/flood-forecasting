@@ -16,18 +16,54 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
-from frontend.profile_manager import ProfileManager
+from frontend import config, profile_manager
+from frontend.profile_manager import (
+    ProfileManager,
+    _safe_rmtree,
+    _sanitize_username,
+    get_profile_manager,
+)
+
+
+def _sample_feature(
+    basin_id: str = 'us_03338780', name: str = 'Sample River'
+) -> dict[str, object]:
+    """Build a minimal valid GeoJSON Feature dictionary."""
+    return {
+        'type': 'Feature',
+        'id': basin_id,
+        'properties': {
+            'catchment_id': basin_id,
+            'name': name,
+            'area_km2': 125.0,
+        },
+        'geometry': {
+            'type': 'Polygon',
+            'coordinates': [
+                [
+                    [-87.0, 40.0],
+                    [-86.5, 40.0],
+                    [-86.5, 40.5],
+                    [-87.0, 40.0],
+                ]
+            ],
+        },
+    }
 
 
 @pytest.mark.unit
 class ProfileManagerTest(unittest.TestCase):
-    """Verify profile creation, isolation, guest reset, and watersheds."""
+    """Verify profile creation, isolation, security, and concurrency."""
 
     def setUp(self) -> None:
         """Create a temporary profiles directory and `ProfileManager`."""
@@ -65,26 +101,7 @@ class ProfileManagerTest(unittest.TestCase):
         assert not info['is_guest']
 
         sample_features = [
-            {
-                'type': 'Feature',
-                'id': 'us_03338780',
-                'properties': {
-                    'catchment_id': 'us_03338780',
-                    'name': 'Wabash River at Lafayette',
-                    'area_sqkm': 18780.0,
-                },
-                'geometry': {
-                    'type': 'Polygon',
-                    'coordinates': [
-                        [
-                            [-87.0, 40.0],
-                            [-86.5, 40.0],
-                            [-86.5, 40.5],
-                            [-87.0, 40.0],
-                        ]
-                    ],
-                },
-            }
+            _sample_feature('us_03338780', 'Wabash River at Lafayette')
         ]
         assert self.pm.save_watersheds(sample_features)
 
@@ -94,8 +111,8 @@ class ProfileManagerTest(unittest.TestCase):
 
         profiles = self.pm.list_profiles()
         assert any(p['username'] == 'test_user' for p in profiles)
-        gs_prof = next(p for p in profiles if p['username'] == 'test_user')
-        assert gs_prof['watersheds_count'] == 1
+        user_prof = next(p for p in profiles if p['username'] == 'test_user')
+        assert user_prof['watersheds_count'] == 1
 
     @pytest.mark.unit
     def test_logout_and_switch_profile(self) -> None:
@@ -128,6 +145,8 @@ class ProfileManagerTest(unittest.TestCase):
         attr_dir = self.pm.get_attributes_dir('test_user')
         hist_dir = self.pm.get_historical_dir('test_user')
         fc_dir = self.pm.get_forecast_dir('test_user')
+        rt_legacy = self.pm.get_realtime_dir('test_user')
+        rt_v2 = self.pm.get_realtime_dir_v2('test_user')
 
         assert poly_dir.exists()
         assert attr_dir.exists()
@@ -136,6 +155,8 @@ class ProfileManagerTest(unittest.TestCase):
         assert poly_dir.name == 'polygons'
         assert attr_dir.name == 'attributes'
         assert fc_dir.name == 'forecast'
+        assert rt_legacy == fc_dir
+        assert rt_v2 == self.pm.get_profile_dir('test_user') / 'realtime'
 
     @pytest.mark.unit
     def test_guest_data_kept_during_session_and_cleared_on_restart(
@@ -192,7 +213,17 @@ class ProfileManagerTest(unittest.TestCase):
 
         with pytest.raises(FileExistsError):
             self.pm.create_account('new_user')
-        for bad_name in ('', '   ', 'guest', 'GUEST', '..', '%%%'):
+        for bad_name in (
+            '',
+            '   ',
+            'guest',
+            'GUEST',
+            '..',
+            '%%%',
+            'CON',
+            'foo.',
+            'foo ',
+        ):
             with pytest.raises(ValueError, match=r'.+'):
                 self.pm.create_account(bad_name)
 
@@ -231,10 +262,178 @@ class ProfileManagerTest(unittest.TestCase):
 
     @pytest.mark.unit
     def test_username_cannot_escape_profiles_folder(self) -> None:
-        """Verify path-traversal characters in usernames stay under root."""
-        for name in ('..', '.', '../outside', '.hidden'):
-            p_dir = self.pm.get_profile_dir(name)
-            assert p_dir.parent.resolve() == self.profiles_root.resolve()
+        """Verify traversal, reserved, and trailing-dot/space names fail."""
+        bad_names = (
+            '..',
+            '.',
+            '../outside',
+            '.hidden',
+            'a/b',
+            'a\\b',
+            'CON',
+            'con.txt',
+            'PRN',
+            'AUX',
+            'NUL',
+            'COM1',
+            'lpt9.json',
+            'foo.',
+            'foo ',
+            'foo\t',
+        )
+        for name in bad_names:
+            with pytest.raises(ValueError, match=r'.+'):
+                _sanitize_username(name)
+            with pytest.raises(ValueError, match=r'.+'):
+                self.pm.get_profile_dir(name)
+
+    @pytest.mark.unit
+    def test_path_traversal_rejected_for_basin_product_and_model(self) -> None:
+        """Verify basin_id, product, and model_slug reject traversal."""
+        self.pm.create_account('tester')
+        for bad_basin in ('../etc', 'a/b', 'a\\b', '..', '.', 'CON', 'basin.'):
+            with pytest.raises(ValueError, match=r'.+'):
+                self.pm.get_forecasts_dir('tester', basin_id=bad_basin)
+            with pytest.raises(ValueError, match=r'.+'):
+                self.pm.save_watersheds(
+                    [{'type': 'Feature', 'id': bad_basin}],
+                    username='tester',
+                )
+        for bad_prod in ('../foo', 'a/b', 'a\\b', '..', '', '   ', 'CON'):
+            with pytest.raises(ValueError, match=r'.+'):
+                self.pm.get_dynamics_dir('tester', product=bad_prod)
+            with pytest.raises(ValueError, match=r'.+'):
+                self.pm.get_dynamics_zarr_path('tester', product=bad_prod)
+            with pytest.raises(ValueError, match=r'.+'):
+                self.pm.get_realtime_dynamics_zarr_path(
+                    'tester', product=bad_prod
+                )
+        for bad_slug in (
+            '../evil',
+            'a/b',
+            'hot_start',
+            'runs',
+            'CON',
+            'mod.',
+        ):
+            with pytest.raises(ValueError, match=r'.+'):
+                self.pm.get_user_model_dir(bad_slug, 'tester')
+
+    @pytest.mark.unit
+    def test_dangerous_roots_and_cwe377_shared_models_rejected(self) -> None:
+        """Verify dangerous roots fail and `/tmp/shared/models` is avoided."""
+        for bad_root in (
+            Path('/'),
+            Path(tempfile.gettempdir()),
+            Path.home(),
+            Path.cwd(),
+        ):
+            with pytest.raises(ValueError, match=r'.+'):
+                ProfileManager(profiles_dir=bad_root)
+
+        with pytest.raises(ValueError, match=r'.+'):
+            ProfileManager(
+                profiles_dir=self.profiles_root,
+                global_models_dir=Path(tempfile.gettempdir()),
+            )
+
+        custom_global = Path(self.temp_dir.name) / 'custom_shared_models'
+        pm_custom = ProfileManager(
+            profiles_dir=self.profiles_root,
+            global_models_dir=custom_global,
+        )
+        assert pm_custom.get_global_models_dir() == custom_global
+
+        # When profiles_dir sits directly under /tmp, never derive
+        # /tmp/shared/models (CWE-377); fall back to SHARED_MODELS_DIR.
+        direct_tmp_profiles = Path(
+            tempfile.mkdtemp(prefix='ohn_cwe377_profiles_')
+        )
+        try:
+            pm_tmp = ProfileManager(profiles_dir=direct_tmp_profiles)
+            assert pm_tmp.global_models_dir == config.SHARED_MODELS_DIR
+            assert (
+                pm_tmp.global_models_dir
+                != Path(tempfile.gettempdir()) / 'shared' / 'models'
+            )
+        finally:
+            _safe_rmtree(direct_tmp_profiles, root=Path(tempfile.gettempdir()))
+
+    @pytest.mark.unit
+    def test_symlink_profiles_files_and_safe_rmtree_rejected(self) -> None:
+        """Verify symlinks cannot be accessed, overwritten, or deleted."""
+        outside = Path(self.temp_dir.name) / 'outside'
+        outside.mkdir(parents=True, exist_ok=True)
+        sentinel = outside / 'keep.txt'
+        sentinel.write_text('precious', encoding='utf-8')
+
+        link_profile = self.profiles_root / 'evil_user'
+        link_profile.symlink_to(outside, target_is_directory=True)
+        assert not self.pm.account_exists('evil_user')
+        with pytest.raises(ValueError, match=r'.+'):
+            self.pm.get_profile_dir('evil_user')
+        assert all(
+            p['username'] != 'evil_user' for p in self.pm.list_profiles()
+        )
+
+        # Target symlink, symlink ancestor, outside root, root itself, and `/`
+        with pytest.raises(ValueError, match=r'.+'):
+            _safe_rmtree(link_profile, root=self.profiles_root)
+        with pytest.raises(ValueError, match=r'.+'):
+            _safe_rmtree(link_profile / 'nested', root=self.profiles_root)
+        with pytest.raises(ValueError, match=r'.+'):
+            _safe_rmtree(outside, root=self.profiles_root)
+        with pytest.raises(ValueError, match=r'.+'):
+            _safe_rmtree(self.profiles_root, root=self.profiles_root)
+        with pytest.raises(ValueError, match=r'.+'):
+            _safe_rmtree(Path('/'), root=Path('/'))
+        assert sentinel.exists()
+
+        # Symlink target file refuses atomic overwrite
+        self.pm.create_account('victim')
+        meta_file = self.profiles_root / 'victim' / 'profile.json'
+        meta_file.unlink()
+        meta_file.symlink_to(sentinel)
+        with pytest.raises(ValueError, match=r'.+'):
+            self.pm.save_settings({'default_weather_source': 'era5'}, 'victim')
+        assert sentinel.read_text(encoding='utf-8') == 'precious'
+
+    @pytest.mark.unit
+    def test_pretrained_model_symlink_conflict_and_dangling_recovery(
+        self,
+    ) -> None:
+        """Verify dangling symlinks are replaced and real dirs preserved."""
+        fake_repo_models = Path(self.temp_dir.name) / 'repo_pretrained'
+        m_good = fake_repo_models / 'model_a'
+        m_conflict = fake_repo_models / 'model_b'
+        for mdir in (m_good, m_conflict):
+            mdir.mkdir(parents=True, exist_ok=True)
+            (mdir / 'config.yml').write_text('model: lstm\n', encoding='utf-8')
+
+        global_dir = Path(self.temp_dir.name) / 'global_models'
+        global_dir.mkdir(parents=True, exist_ok=True)
+
+        # Dangling symlink for model_a should be replaced cleanly
+        dangling = global_dir / 'model_a'
+        dangling.symlink_to(
+            Path(self.temp_dir.name) / 'missing_target',
+            target_is_directory=True,
+        )
+        # Real directory conflict for model_b must not be overwritten
+        conflict_dir = global_dir / 'model_b'
+        conflict_dir.mkdir(parents=True, exist_ok=True)
+        local_marker = conflict_dir / 'local_only.txt'
+        local_marker.write_text('keep', encoding='utf-8')
+
+        with mock.patch.object(
+            profile_manager, 'REPO_PRETRAINED_MODELS_DIR', fake_repo_models
+        ):
+            ProfileManager._sync_pretrained_model_links(global_dir)  # noqa: SLF001
+
+        assert dangling.is_symlink()
+        assert dangling.resolve() == m_good.resolve()
+        assert not conflict_dir.is_symlink()
+        assert local_marker.read_text(encoding='utf-8') == 'keep'
 
     @pytest.mark.unit
     def test_delete_account(self) -> None:
@@ -294,7 +493,7 @@ class ProfileManagerTest(unittest.TestCase):
 
         The `/api/profile/settings` handler relies on this contract so that a
         request for one account can never rewrite another account's
-        ``profile.json`` through the process-global active profile (Issue #119).
+        ``profile.json`` through the process-global active profile.
         """
         self.pm.create_account('writer')
         self.pm.create_account('active')
@@ -321,6 +520,117 @@ class ProfileManagerTest(unittest.TestCase):
             ]
             == 'hydroatlas'
         )
+
+    @pytest.mark.unit
+    def test_corrupt_profile_files_isolated_during_listing(self) -> None:
+        """Verify corrupt JSON in one profile never crashes listing others."""
+        self.pm.create_account('healthy')
+        self.pm.save_watersheds([_sample_feature('b1')], username='healthy')
+
+        self.pm.create_account('corrupt_user')
+        (self.profiles_root / 'corrupt_user' / 'profile.json').write_text(
+            '{broken json', encoding='utf-8'
+        )
+        (
+            self.pm.get_polygons_dir('corrupt_user') / 'watersheds.json'
+        ).write_text('{broken', encoding='utf-8')
+
+        profiles = self.pm.list_profiles()
+        names = {p['username'] for p in profiles}
+        assert {'guest', 'healthy', 'corrupt_user'} <= names
+        healthy = next(p for p in profiles if p['username'] == 'healthy')
+        assert healthy['watersheds_count'] == 1
+
+    @pytest.mark.unit
+    def test_concurrent_account_creation_and_watershed_updates(self) -> None:
+        """Verify thread safety of create_account, rename, save, and init."""
+        barrier = threading.Barrier(8)
+        results: list[str] = []
+        errors: list[type[BaseException]] = []
+        lock = threading.Lock()
+
+        def _try_create() -> None:
+            barrier.wait()
+            try:
+                info = self.pm.create_account('race_user')
+                with lock:
+                    results.append(info['username'])
+            except FileExistsError:
+                with lock:
+                    errors.append(FileExistsError)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(_try_create) for _ in range(8)]
+            for fut in futs:
+                fut.result()
+
+        assert results == ['race_user']
+        assert len(errors) == 7
+
+        # Concurrent rename_watershed & save_watersheds & profile switching
+        self.pm.create_account('owner')
+        self.pm.create_account('other_user')
+        self.pm.save_watersheds(
+            [_sample_feature('b_shared', 'Initial')], username='owner'
+        )
+        self.pm.save_watersheds(
+            [_sample_feature('b_other', 'Other')], username='other_user'
+        )
+        self.pm.login_profile('owner', create_if_missing=False)
+
+        def _rename_worker(idx: int) -> None:
+            self.pm.rename_watershed(
+                'b_shared', f'Renamed {idx}', username='owner'
+            )
+
+        def _switch_worker(idx: int) -> None:
+            target = 'owner' if idx % 2 == 0 else 'other_user'
+            self.pm.login_profile(target, create_if_missing=False)
+
+        def _save_worker(idx: int) -> None:
+            self.pm.save_watersheds(
+                [_sample_feature('b_other', f'Other {idx}')],
+                username='other_user',
+            )
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = (
+                [pool.submit(_rename_worker, i) for i in range(10)]
+                + [pool.submit(_switch_worker, i) for i in range(10)]
+                + [pool.submit(_save_worker, i) for i in range(10)]
+            )
+            for fut in futures:
+                fut.result()
+
+        owner_ws = self.pm.load_watersheds('owner')
+        assert len(owner_ws) == 1
+        assert owner_ws[0]['properties']['name'].startswith('Renamed ')
+        other_ws = self.pm.load_watersheds('other_user')
+        assert len(other_ws) == 1
+        assert other_ws[0]['id'] == 'b_other'
+
+    @pytest.mark.unit
+    def test_get_profile_manager_singleton_thread_safe(self) -> None:
+        """Verify concurrent `get_profile_manager()` returns one instance."""
+        isolated = Path(self.temp_dir.name) / 'singleton_profiles'
+        with (
+            mock.patch.dict(
+                os.environ, {'OPENHYDRONET_PROFILES_DIR': str(isolated)}
+            ),
+            mock.patch.object(profile_manager, '_GLOBAL_PROFILE_MANAGER', None),
+        ):
+            barrier = threading.Barrier(6)
+
+            def _fetch() -> ProfileManager:
+                barrier.wait()
+                return get_profile_manager()
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                instances = [
+                    f.result() for f in [pool.submit(_fetch) for _ in range(6)]
+                ]
+            assert len({id(inst) for inst in instances}) == 1
+            assert instances[0].profiles_dir == isolated
 
 
 if __name__ == '__main__':

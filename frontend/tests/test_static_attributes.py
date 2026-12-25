@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -57,6 +59,13 @@ _EXPECTED_SLOPE_DEG = 15.0
 _EXPECTED_ELEV_M = 500.0
 _EXPECTED_LAND_COVER_CLASS = 2
 _EXPECTED_TOTAL_AREA_KM2 = 100.0
+_GCS_ENV_KEYS = (
+    'HYDROATLAS_GDB_PATH',
+    'ERA5_CLIMATE_CACHE_DIR',
+    'ERA5_GRIDDED_ZARR_URI',
+    'OPENHYDRONET_HYDROATLAS_GCS_URI',
+    'OPENHYDRONET_ERA5_CLIMATE_GCS_URI',
+)
 
 
 def build_synthetic_hydroatlas_fixtures(root: Path) -> tuple[Path, Path]:
@@ -94,6 +103,7 @@ def build_synthetic_hydroatlas_fixtures(root: Path) -> tuple[Path, Path]:
             'swc_pc_syr': [52.0, 48.0],
             'inu_pc_smx': [2.0, 3.0],
             'glc_cl_smj': [1, 4],
+            'wet_cl_smj': [2, -999],
             'clz_cl_smj': [14, 14],
             'lit_cl_smj': [5, 5],
             'dis_m3_pyr': [18.0, 35.0],
@@ -163,31 +173,88 @@ class StaticAttributesAdapterTest(unittest.TestCase):
     """Test suite for `frontend.static_attributes`."""
 
     def test_sanitize_for_json(self) -> None:
-        """Verify NaN and Inf floats are converted to None."""
+        """Verify NaN/Inf, NumPy types, and recursion depth handling."""
         assert sanitize_for_json(np.nan) is None
         assert sanitize_for_json(float('inf')) is None
+        assert sanitize_for_json(float('-inf')) is None
         assert sanitize_for_json({'a': np.nan, 'b': 1.5}) == {
             'a': None,
             'b': 1.5,
         }
 
+        flag = True
+        sanitized_bool = sanitize_for_json(np.bool_(flag))
+        assert sanitized_bool is True
+        assert type(sanitized_bool) is bool
+
+        arr_result = sanitize_for_json(
+            {
+                'floats': np.array([1.25, np.nan, np.inf]),
+                'flags': np.array([True, False], dtype=np.bool_),
+                'scalar_0d': np.array(np.int64(7)),
+                'nan_0d': np.array(np.nan),
+                'matrix': np.array([[1.0, -np.inf], [2.0, 3.0]]),
+            }
+        )
+        assert arr_result == {
+            'floats': [1.25, None, None],
+            'flags': [True, False],
+            'scalar_0d': 7,
+            'nan_0d': None,
+            'matrix': [[1.0, None], [2.0, 3.0]],
+        }
+        assert all(type(v) is bool for v in arr_result['flags'])
+        assert type(arr_result['scalar_0d']) is int
+        json.dumps(arr_result)
+
+        deep: list[object] = []
+        cursor = deep
+        for _ in range(40):
+            nxt: list[object] = []
+            cursor.append(nxt)
+            cursor = nxt
+        with pytest.raises(ValueError, match='maximum recursion depth'):
+            sanitize_for_json(deep)
+
+        cyclic: dict[str, object] = {}
+        cyclic['self'] = cyclic
+        with pytest.raises(ValueError, match='maximum recursion depth'):
+            sanitize_for_json(cyclic, max_depth=8)
+
     def test_zoom_to_hydroatlas_level(self) -> None:
-        """Verify slippy-map zoom maps to expected Pfafstetter level."""
+        """Verify slippy-map zoom mapping and clamping at extremes."""
         avail = [4, 5, 6, 8, 10, 12]
+        assert zoom_to_hydroatlas_level(-1, avail) == 4
+        assert zoom_to_hydroatlas_level(-100, avail) == 4
+        assert zoom_to_hydroatlas_level(0, avail) == 4
         assert zoom_to_hydroatlas_level(3, avail) == 4
         assert zoom_to_hydroatlas_level(7, avail) == 8
         assert zoom_to_hydroatlas_level(15, avail) == 12
+        assert zoom_to_hydroatlas_level(100, avail) == 12
+        assert zoom_to_hydroatlas_level(float('nan'), avail) == 4
+        assert zoom_to_hydroatlas_level(float('inf'), avail) == 4
+        assert zoom_to_hydroatlas_level(float('-inf'), avail) == 4
+        bool_zoom = True
+        with pytest.raises(TypeError, match='bool'):
+            zoom_to_hydroatlas_level(bool_zoom, avail)
 
     def test_build_schema_payload(self) -> None:
-        """Verify attribute registry schema payload structure."""
+        """Verify attribute registry schema payload and source metadata."""
         payload = build_schema_payload()
         assert 'attributes' in payload
         assert 'attribute_list' in payload
         assert len(payload['attribute_list']) > _EXPECTED_MIN_SCHEMA_ATTRS
-        assert payload['extractor_source'] == 'multimet.static_extractor'
+        assert (
+            payload['extractor_source']
+            == 'openhydronet.multimet.static_extractor'
+        )
+        assert all('source' in item for item in payload['attribute_list'])
+        assert payload['attributes']['ele_mt_sav']['source'] == 'hydroatlas'
+        assert payload['attributes']['p_mean']['source'] == 'era5_climate'
+        assert payload['attributes']['basin_area']['source'] == 'derived'
 
     def test_build_attribute_card_payload(self) -> None:
-        """Verify physical unit scaling and summary fields on card payload."""
+        """Verify physical scaling and native int land-cover class."""
         res = CatchmentAttributes(
             catchment_id='test_id',
             attributes={
@@ -196,7 +263,7 @@ class StaticAttributesAdapterTest(unittest.TestCase):
                 'ele_mt_sav': 500,
                 'slp_dg_sav': 150,
                 'for_pc_sse': 60,
-                'glc_cl_smj': 2,
+                'glc_cl_smj': np.float64(2.0),
             },
             area_km2=_EXPECTED_TOTAL_AREA_KM2,
             area_fraction_used_for_aggregation=1.0,
@@ -224,6 +291,33 @@ class StaticAttributesAdapterTest(unittest.TestCase):
         assert summary['elevation_mean_m'] == _EXPECTED_ELEV_M
         assert summary['total_area_km2'] == _EXPECTED_TOTAL_AREA_KM2
         assert summary['subbasin_ids'] == [123, 456]
+        assert (
+            summary['dominant_land_cover_class'] == _EXPECTED_LAND_COVER_CLASS
+        )
+        assert type(summary['dominant_land_cover_class']) is int
+
+        res_int64 = CatchmentAttributes(
+            catchment_id='test_int64',
+            attributes={'glc_cl_smj': np.int64(5)},
+            area_km2=10.0,
+            area_fraction_used_for_aggregation=1.0,
+        )
+        summary_int64 = build_attribute_card_payload(res_int64)['summary']
+        assert summary_int64['dominant_land_cover_class'] == 5
+        assert type(summary_int64['dominant_land_cover_class']) is int
+
+        res_missing = CatchmentAttributes(
+            catchment_id='test_missing',
+            attributes={'glc_cl_smj': np.nan},
+            area_km2=10.0,
+            area_fraction_used_for_aggregation=1.0,
+        )
+        assert (
+            build_attribute_card_payload(res_missing)['summary'][
+                'dominant_land_cover_class'
+            ]
+            is None
+        )
 
     def test_card_payload_from_cache_entry_rejects_missing_metadata(
         self,
@@ -310,22 +404,23 @@ class StaticAttributesAdapterTest(unittest.TestCase):
                     _EXPECTED_SUBBASIN_COUNT
                 )
 
-    def test_get_attributes_extractor_streams_from_gcs_when_no_local_gdb(
+    def test_get_attributes_extractor_explicit_gcs_opt_in_and_streaming(
         self,
     ) -> None:
-        """Verify extractor streams from GCS when local caches are absent."""
+        """Verify GCS defaults to None and streams only on explicit opt-in."""
         self.addCleanup(reset_attributes_extractor)
         reset_attributes_extractor()
+        explicit_hydroatlas_uri = 'gs://test-bucket/ancillary/hydroatlas'
+        explicit_era5_uri = 'gs://test-bucket/ancillary/era5_climate'
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
             hydroatlas_dir, era5_dir = build_synthetic_hydroatlas_fixtures(root)
             empty_dir = root / 'empty_local_cache'
-            gcs_prefix = DEFAULT_GCS_HYDROATLAS_URI.replace('gs://', '').rstrip(
+            gcs_prefix = explicit_hydroatlas_uri.replace('gs://', '').rstrip(
                 '/'
             )
-            era5_prefix = DEFAULT_GCS_ERA5_CLIMATE_URI.replace(
-                'gs://', ''
-            ).rstrip('/')
+            era5_prefix = explicit_era5_uri.replace('gs://', '').rstrip('/')
 
             class _FakeGCSFileSystem:
                 def _resolve_local(self, path: str) -> Path:
@@ -357,18 +452,11 @@ class StaticAttributesAdapterTest(unittest.TestCase):
                 def cat_file(self, path: str) -> bytes:
                     return self._resolve_local(path).read_bytes()
 
-            env_without_overrides = {
-                k: v
-                for k, v in os.environ.items()
-                if k
-                not in {
-                    'HYDROATLAS_GDB_PATH',
-                    'ERA5_CLIMATE_CACHE_DIR',
-                    'ERA5_GRIDDED_ZARR_URI',
-                }
+            env_clean = {
+                k: v for k, v in os.environ.items() if k not in _GCS_ENV_KEYS
             }
             with (
-                mock.patch.dict(os.environ, env_without_overrides, clear=True),
+                mock.patch.dict(os.environ, env_clean, clear=True),
                 mock.patch.object(
                     _static_attributes,
                     'OPENHYDRONET_HYDROATLAS_CACHE_DIR',
@@ -396,55 +484,93 @@ class StaticAttributesAdapterTest(unittest.TestCase):
                 ),
                 mock.patch('gcsfs.GCSFileSystem', _FakeGCSFileSystem),
             ):
-                paths = resolve_app_static_extractor_paths()
-                assert paths == {
+                # Without env opt-in, defaults are None and init fails fast.
+                assert DEFAULT_GCS_HYDROATLAS_URI is None
+                assert DEFAULT_GCS_ERA5_CLIMATE_URI is None
+                paths_unset = resolve_app_static_extractor_paths()
+                assert paths_unset == {
                     'gdb_path': None,
                     'era5_cache_dir': None,
                     'gridded_era5_uri': None,
-                    'gcs_gdb_uri': DEFAULT_GCS_HYDROATLAS_URI,
-                    'gcs_era5_climate_uri': DEFAULT_GCS_ERA5_CLIMATE_URI,
+                    'gcs_gdb_uri': None,
+                    'gcs_era5_climate_uri': None,
                 }
-                extractor = get_attributes_extractor()
-                assert extractor.no_download is True
-                assert extractor.gdb_path is None
-                assert extractor.gcs_gdb_uri == DEFAULT_GCS_HYDROATLAS_URI
-                assert (
-                    extractor.gcs_era5_climate_uri
-                    == DEFAULT_GCS_ERA5_CLIMATE_URI
-                )
-                poly = box(-106.2, 39.5, -106.0, 39.7)
-                res_gcs = extractor.extract_attributes_for_polygon(
-                    poly,
-                    catchment_id='gcs_streamed_basin',
-                    era5_source='hybas',
-                )
-                card_gcs = build_attribute_card_payload(res_gcs)
-                assert card_gcs['status'] == 'success'
-                assert card_gcs['flat_attributes']['ele_mt_sav'] > 0
-                assert card_gcs['flat_attributes']['p_mean'] > 0
+                with pytest.raises(
+                    ValueError,
+                    match=(
+                        r'OPENHYDRONET_HYDROATLAS_GCS_URI.*'
+                        r'OPENHYDRONET_ERA5_CLIMATE_GCS_URI.*'
+                        r'openhydronet\.multimet\.utils\.public_uri_hints'
+                    ),
+                ):
+                    get_attributes_extractor()
 
-                # Verify local GDB + missing local ERA5 streams ERA5 from GCS
-                # while keeping HydroATLAS on the local partitioned path.
-                reset_attributes_extractor()
+                # Explicit opt-in via OPENHYDRONET_* env vars streams from GCS.
                 with mock.patch.dict(
                     os.environ,
-                    {'HYDROATLAS_GDB_PATH': str(hydroatlas_dir)},
+                    {
+                        'OPENHYDRONET_HYDROATLAS_GCS_URI': (
+                            explicit_hydroatlas_uri
+                        ),
+                        'OPENHYDRONET_ERA5_CLIMATE_GCS_URI': explicit_era5_uri,
+                    },
                 ):
-                    extractor_mixed = get_attributes_extractor()
-                    assert extractor_mixed.gdb_path == hydroatlas_dir
-                    assert extractor_mixed.gcs_gdb_uri is None
-                    assert extractor_mixed.no_download is True
-                    assert extractor_mixed.era5_loader is not None
-                    res_mixed = extractor_mixed.extract_attributes_for_polygon(
+                    paths = resolve_app_static_extractor_paths()
+                    assert paths == {
+                        'gdb_path': None,
+                        'era5_cache_dir': None,
+                        'gridded_era5_uri': None,
+                        'gcs_gdb_uri': explicit_hydroatlas_uri,
+                        'gcs_era5_climate_uri': explicit_era5_uri,
+                    }
+                    extractor = get_attributes_extractor()
+                    assert extractor.no_download is True
+                    assert extractor.gdb_path is None
+                    assert extractor.gcs_gdb_uri == explicit_hydroatlas_uri
+                    assert extractor.gcs_era5_climate_uri == explicit_era5_uri
+                    poly = box(-106.2, 39.5, -106.0, 39.7)
+                    res_gcs = extractor.extract_attributes_for_polygon(
                         poly,
-                        catchment_id='mixed_local_gdb_gcs_era5',
+                        catchment_id='gcs_streamed_basin',
                         era5_source='hybas',
                     )
-                    card_mixed = build_attribute_card_payload(res_mixed)
-                    assert (
-                        card_mixed['flat_attributes']
-                        == card_gcs['flat_attributes']
-                    )
+                    card_gcs = build_attribute_card_payload(res_gcs)
+                    assert card_gcs['status'] == 'success'
+                    assert card_gcs['flat_attributes']['ele_mt_sav'] > 0
+                    assert card_gcs['flat_attributes']['p_mean'] > 0
+
+                    # Local GDB + ERA5_CLIMATE_CACHE_DIR=gs://... streams ERA5
+                    # from GCS while keeping HydroATLAS on local Parquet.
+                    reset_attributes_extractor()
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            'HYDROATLAS_GDB_PATH': str(hydroatlas_dir),
+                            'ERA5_CLIMATE_CACHE_DIR': explicit_era5_uri,
+                        },
+                    ):
+                        extractor_mixed = get_attributes_extractor()
+                        assert extractor_mixed.gdb_path == hydroatlas_dir
+                        assert extractor_mixed.gcs_gdb_uri is None
+                        assert extractor_mixed.era5_cache_dir is None
+                        assert (
+                            extractor_mixed.gcs_era5_climate_uri
+                            == explicit_era5_uri
+                        )
+                        assert extractor_mixed.no_download is True
+                        assert extractor_mixed.era5_loader is not None
+                        res_mixed = (
+                            extractor_mixed.extract_attributes_for_polygon(
+                                poly,
+                                catchment_id='mixed_local_gdb_gcs_era5',
+                                era5_source='hybas',
+                            )
+                        )
+                        card_mixed = build_attribute_card_payload(res_mixed)
+                        assert (
+                            card_mixed['flat_attributes']
+                            == card_gcs['flat_attributes']
+                        )
 
     def test_telescoping_multilevel_openfilegdb_and_level_validation(
         self,
@@ -540,7 +666,7 @@ class StaticAttributesAdapterTest(unittest.TestCase):
             assert fc_z10['properties']['level'] == expected_l12_level
             assert fc_z10['properties']['count'] == _EXPECTED_SUBBASIN_COUNT
 
-            # Explicit coarse level for era5_climate attribute must fail fast
+            # Explicit coarse level for era5_climate attribute must fail fast.
             with pytest.raises(
                 UnsupportedHydroATLASLevelError,
                 match='only available at HydroATLAS level 12',
@@ -551,6 +677,15 @@ class StaticAttributesAdapterTest(unittest.TestCase):
                     zoom=2,
                     attribute='p_mean',
                     level=expected_l4_level,
+                )
+
+            # Unconfigured era5_loader must raise ValueError cleanly.
+            with pytest.raises(ValueError, match='no ERA5 climate source'):
+                build_map_layer_geojson(
+                    extractor,
+                    (-108.0, 38.0, -104.0, 42.0),
+                    zoom=10,
+                    attribute='p_mean',
                 )
 
             with pytest.raises(UnsupportedHydroATLASLevelError):
@@ -564,7 +699,7 @@ class StaticAttributesAdapterTest(unittest.TestCase):
                     level=7,
                 )
 
-            # Single-level GeoParquet exposes only (12,) and rejects level 4
+            # Single-level GeoParquet exposes only (12,) and rejects level 4.
             pq_path = root / 'single_level.parquet'
             gdf_l12.to_parquet(pq_path)
             pq_extractor = StaticAttributesExtractor(gdb_path=pq_path)
@@ -576,31 +711,141 @@ class StaticAttributesAdapterTest(unittest.TestCase):
                 )
 
 
-if __name__ == '__main__':
-    unittest.main()
+@pytest.mark.unit
+def test_gcs_era5_climate_uri_forwarding() -> None:
+    """Verify gs:// URIs in GDB and ERA5 env vars forward to gcs_* kwargs."""
+    reset_attributes_extractor()
+    try:
+        with (
+            mock.patch(
+                'frontend.static_attributes.StaticAttributesExtractor'
+            ) as mock_ext,
+            mock.patch.dict(
+                os.environ,
+                {
+                    'HYDROATLAS_GDB_PATH': 'gs://bucket/gdb',
+                    'ERA5_CLIMATE_CACHE_DIR': 'gs://bucket/era5',
+                    'OPENHYDRONET_ERA5_CLIMATE_GCS_URI': 'gs://other/era5',
+                    'ERA5_GRIDDED_ZARR_URI': '   ',
+                },
+            ),
+        ):
+            get_attributes_extractor()
+            mock_ext.assert_called_once()
+            kwargs = mock_ext.call_args.kwargs
+            assert kwargs['gdb_path'] is None
+            assert kwargs['gcs_gdb_uri'] == 'gs://bucket/gdb'
+            assert kwargs['era5_cache_dir'] is None
+            assert kwargs['gcs_era5_climate_uri'] == 'gs://bucket/era5'
+            assert kwargs['gridded_era5_uri'] is None
+            assert kwargs['no_download'] is True
+    finally:
+        reset_attributes_extractor()
 
 
 @pytest.mark.unit
-def test_gcs_era5_climate_uri_forwarding() -> None:
-    """Verify gs:// URIs are preserved in resolved_gdb and resolved_era5."""
+def test_era5_climate_cache_dir_gcs_forwarding_with_local_gdb(
+    tmp_path: Path,
+) -> None:
+    """Verify ERA5_CLIMATE_CACHE_DIR=gs://... forwards when GDB is local."""
     reset_attributes_extractor()
-    with (
-        mock.patch(
-            'frontend.static_attributes.StaticAttributesExtractor'
-        ) as mock_ext,
-        mock.patch.dict(
-            os.environ,
-            {
-                'HYDROATLAS_GDB_PATH': 'gs://bucket/gdb',
-                'ERA5_CLIMATE_CACHE_DIR': 'gs://bucket/era5',
-            },
-        ),
-    ):
-        get_attributes_extractor()
-        mock_ext.assert_called_once()
-        kwargs = mock_ext.call_args.kwargs
-        assert kwargs['gdb_path'] == 'gs://bucket/gdb'
-        assert kwargs['era5_cache_dir'] == 'gs://bucket/era5'
+    try:
+        with (
+            mock.patch(
+                'frontend.static_attributes.StaticAttributesExtractor'
+            ) as mock_ext,
+            mock.patch.dict(
+                os.environ,
+                {
+                    'HYDROATLAS_GDB_PATH': str(tmp_path),
+                    'ERA5_CLIMATE_CACHE_DIR': 'gs://custom-bucket/era5',
+                    'ERA5_GRIDDED_ZARR_URI': '  gs://custom-bucket/era5.zarr  ',
+                },
+            ),
+        ):
+            get_attributes_extractor()
+            mock_ext.assert_called_once()
+            kwargs = mock_ext.call_args.kwargs
+            assert kwargs['gdb_path'] == tmp_path
+            assert kwargs['gcs_gdb_uri'] is None
+            assert kwargs['era5_cache_dir'] is None
+            assert kwargs['gcs_era5_climate_uri'] == 'gs://custom-bucket/era5'
+            assert kwargs['gridded_era5_uri'] == 'gs://custom-bucket/era5.zarr'
+            assert kwargs['no_download'] is True
+    finally:
+        reset_attributes_extractor()
+
+
+@pytest.mark.unit
+def test_get_attributes_extractor_thread_safe_singleton(
+    tmp_path: Path,
+) -> None:
+    """Verify concurrent calls construct StaticAttributesExtractor only once."""
+    reset_attributes_extractor()
+    barrier = threading.Barrier(4)
+    init_calls = 0
+
+    def _fake_ctor(**_kwargs: object) -> object:
+        nonlocal init_calls
+        init_calls += 1
+        return object()
+
+    try:
+        with (
+            mock.patch(
+                'frontend.static_attributes.StaticAttributesExtractor',
+                side_effect=_fake_ctor,
+            ),
+            mock.patch.dict(
+                os.environ,
+                {
+                    'HYDROATLAS_GDB_PATH': str(tmp_path),
+                    'ERA5_CLIMATE_CACHE_DIR': str(tmp_path),
+                },
+            ),
+        ):
+
+            def _worker() -> object:
+                barrier.wait()
+                return get_attributes_extractor()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(lambda _: _worker(), range(4)))
+            assert init_calls == 1
+            assert len({id(obj) for obj in results}) == 1
+    finally:
+        reset_attributes_extractor()
+
+
+@pytest.mark.unit
+def test_resolve_paths_requires_geoparquet_files_in_subpolygons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify local GeoParquet discovery ignores empty subpolygons/ dirs."""
+    for key in _GCS_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    hydro_dir = tmp_path / 'hydroatlas'
+    subpoly_dir = hydro_dir / 'subpolygons'
+    subpoly_dir.mkdir(parents=True)
+    (hydro_dir / 'hydro_atlas_lev12.parquet').write_bytes(b'stub')
+
+    monkeypatch.setattr(
+        _static_attributes, 'OPENHYDRONET_HYDROATLAS_CACHE_DIR', hydro_dir
+    )
+    monkeypatch.setattr(
+        _static_attributes, 'OPENHYDRONET_DATA_CACHE_DIR', tmp_path / 'empty1'
+    )
+    monkeypatch.setattr(
+        _static_attributes, 'SHARED_HYDROATLAS_DIR', tmp_path / 'empty2'
+    )
+    monkeypatch.setattr(
+        _static_attributes, 'HYDRO_BASINS_DIR', tmp_path / 'empty3'
+    )
+
+    assert resolve_app_static_extractor_paths()['gdb_path'] is None
+
+    (subpoly_dir / 'hybas_na_lev12_v1c.geoparquet').write_bytes(b'stub')
+    assert resolve_app_static_extractor_paths()['gdb_path'] == hydro_dir
 
 
 @pytest.mark.unit
@@ -648,3 +893,153 @@ def test_resolve_app_static_extractor_paths_rejects_incomplete_era5_cache(
     )
     paths_complete = resolve_app_static_extractor_paths()
     assert paths_complete['era5_cache_dir'] == stale_dir
+
+
+@pytest.mark.unit
+def test_build_map_layer_geojson_masks_hydroatlas_nodata_sentinels(
+    tmp_path: Path,
+) -> None:
+    """Verify HydroATLAS nodata sentinels are masked before unit scaling."""
+    gdf = gpd.GeoDataFrame(
+        {
+            'HYBAS_ID': [712000001, 712000002, 712000003],
+            'NEXT_DOWN': [0, 0, 0],
+            'SUB_AREA': [100.0, 120.0, 140.0],
+            'UP_AREA': [100.0, 120.0, 140.0],
+            'tmp_dc_syr': [-999.0, -9999.0, -150.0],
+            'ele_mt_sav': [-9999.0, -50.0, 1200.0],
+            'glc_cl_smj': [-999, -1, 4],
+            'wet_cl_smj': [-999, -1, 2],
+        },
+        geometry=[
+            box(-106.5, 39.5, -106.2, 39.8),
+            box(-106.2, 39.5, -105.9, 39.8),
+            box(-105.9, 39.5, -105.6, 39.8),
+        ],
+        crs='EPSG:4326',
+    )
+    pq_path = tmp_path / 'nodata.parquet'
+    gdf.to_parquet(pq_path)
+    extractor = StaticAttributesExtractor(gdb_path=pq_path)
+    bbox = (-106.6, 39.4, -105.5, 39.9)
+
+    # Scaled continuous attribute: -999 / -9999 must become None (NOT -99.9°C),
+    # while valid cold temperature -150 -> -15.0°C is preserved.
+    fc_temp = build_map_layer_geojson(
+        extractor, bbox, zoom=10, attribute='tmp_dc_syr'
+    )
+    temp_vals = [f['properties']['value'] for f in fc_temp['features']]
+    assert temp_vals == [None, None, -15.0]
+    assert fc_temp['properties']['min_value'] == -15.0
+    assert fc_temp['properties']['max_value'] == -15.0
+    assert fc_temp['properties']['mean_value'] == -15.0
+
+    # Continuous unscaled attribute: -9999 -> None, valid -50.0 preserved.
+    fc_ele = build_map_layer_geojson(
+        extractor, bbox, zoom=10, attribute='ele_mt_sav'
+    )
+    ele_vals = [f['properties']['value'] for f in fc_ele['features']]
+    assert ele_vals == [None, -50.0, 1200.0]
+    assert fc_ele['properties']['min_value'] == -50.0
+    assert fc_ele['properties']['max_value'] == 1200.0
+
+    # Categorical attribute: values < 0 -> None, valid class preserved as int.
+    fc_glc = build_map_layer_geojson(
+        extractor, bbox, zoom=10, attribute='glc_cl_smj'
+    )
+    glc_vals = [f['properties']['value'] for f in fc_glc['features']]
+    assert glc_vals == [None, None, 4]
+    assert type(glc_vals[2]) is int
+    assert fc_glc['properties']['min_value'] == 4.0
+
+    # Wetland class: wet_cl_smj < 0 -> class 13 ("No wetland"), matching
+    # openhydronet.multimet.static_extractor.
+    fc_wet = build_map_layer_geojson(
+        extractor, bbox, zoom=10, attribute='wet_cl_smj'
+    )
+    wet_vals = [f['properties']['value'] for f in fc_wet['features']]
+    assert wet_vals == [13, 13, 2]
+    assert all(type(v) is int for v in wet_vals)
+
+
+@pytest.mark.unit
+def test_build_map_layer_geojson_bbox_guard_and_attribute_validation() -> None:
+    """Verify bbox/level guard and attribute checks run before reading data."""
+    mock_extractor = mock.MagicMock()
+    mock_extractor.available_levels = (4, 12)
+    mock_extractor.era5_loader = object()
+
+    # Global bbox at zoom=10 (level 12) must fail BEFORE read_subbasins().
+    with pytest.raises(ValueError, match='exceeds maximum allowed span'):
+        build_map_layer_geojson(
+            mock_extractor,
+            (-180.0, -90.0, 180.0, 90.0),
+            zoom=10,
+            attribute='ele_mt_sav',
+        )
+    mock_extractor.read_subbasins.assert_not_called()
+
+    # Unknown and derived-only attributes must fail BEFORE read_subbasins().
+    with pytest.raises(ValueError, match='Unknown static attribute'):
+        build_map_layer_geojson(
+            mock_extractor,
+            (-106.5, 39.4, -105.8, 39.9),
+            zoom=10,
+            attribute='not_a_real_attribute',
+        )
+    with pytest.raises(ValueError, match='catchment-derived metric'):
+        build_map_layer_geojson(
+            mock_extractor,
+            (-106.5, 39.4, -105.8, 39.9),
+            zoom=10,
+            attribute='basin_area',
+        )
+    mock_extractor.read_subbasins.assert_not_called()
+
+
+@pytest.mark.unit
+def test_build_map_layer_geojson_deduplicates_hybas_ids_before_merge() -> None:
+    """Verify duplicate HYBAS_ID rows do not cause Cartesian merge blowup."""
+    dup_gdf = gpd.GeoDataFrame(
+        {
+            'HYBAS_ID': [7120000010, 7120000010, 7120000020],
+            'SUB_AREA': [1200.0, 1200.0, 1100.0],
+            'UP_AREA': [1200.0, 1200.0, 2300.0],
+        },
+        geometry=[
+            box(-106.6, 39.4, -106.1, 39.9),
+            box(-106.6, 39.4, -106.1, 39.9),
+            box(-106.1, 39.4, -105.7, 39.9),
+        ],
+        crs='EPSG:4326',
+    )
+    dup_clim = pd.DataFrame(
+        {'p_mean': [2.4, 2.4, 2.1]},
+        index=pd.Index(
+            [7120000010, 7120000010, 7120000020],
+            name='HYBAS_ID',
+            dtype='int64',
+        ),
+    )
+
+    mock_extractor = mock.MagicMock()
+    mock_extractor.available_levels = (12,)
+    mock_extractor.era5_loader = object()
+    mock_extractor.read_subbasins.return_value = dup_gdf
+    mock_extractor.read_subbasin_climate_indices.return_value = dup_clim
+
+    fc = build_map_layer_geojson(
+        mock_extractor,
+        (-106.6, 39.4, -105.6, 39.9),
+        zoom=10,
+        attribute='p_mean',
+    )
+    assert fc['properties']['count'] == _EXPECTED_SUBBASIN_COUNT
+    assert [f['properties']['HYBAS_ID'] for f in fc['features']] == [
+        7120000010,
+        7120000020,
+    ]
+    assert [f['properties']['value'] for f in fc['features']] == [2.4, 2.1]
+    mock_extractor.read_subbasin_climate_indices.assert_called_once_with(
+        [7120000010, 7120000020]
+    )

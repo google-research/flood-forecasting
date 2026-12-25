@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Frontend adapter for `multimet.static_extractor`."""
+"""Frontend adapter for `openhydronet.multimet.static_extractor`."""
 
 from __future__ import annotations
 
 import logging
 import math
 import os
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,6 +39,7 @@ from frontend.config import (
     SHARED_HYDROATLAS_DIR,
 )
 from openhydronet.multimet.static_extractor import (
+    ATTRIBUTE_CATEGORIES,
     ATTRIBUTE_REGISTRY,
     CARAVAN_CLIMATE_ALIASES,
     CatchmentAttributes,
@@ -49,204 +51,334 @@ from openhydronet.multimet.static_extractor import (
 from openhydronet.multimet.static_extractor.climate import (
     is_complete_climate_indices_file,
 )
+from openhydronet.multimet.static_extractor.schema import (
+    SOURCE_DERIVED,
+    SOURCE_ERA5_CLIMATE,
+    SOURCE_HYDROATLAS,
+)
+from openhydronet.multimet.utils.gcs import is_gcs_path
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from openhydronet.multimet.static_extractor.schema import (
+        AttributeDefinition,
+    )
 
 logger = logging.getLogger(__name__)
 
 MAX_MAP_FEATURES: int = 2500
 _FINEST_HYDROATLAS_LEVEL: int = 12
+_NODATA_SENTINEL: float = -900.0
+_WETLAND_NO_CLASS: int = 13
+_MAX_JSON_DEPTH: int = 32
+_BBOX_LEN: int = 4
+_MAX_LON: float = 180.0
+_MAX_LAT: float = 90.0
+_DEFAULT_MAX_BBOX_SPAN_DEG: float = 12.0
 
 ZOOM_TO_LEVEL: dict[int, int] = {
-    0: 4,
-    1: 4,
-    2: 4,
-    3: 4,
+    **dict.fromkeys(range(4), 4),
     4: 5,
     5: 6,
     6: 7,
     7: 8,
     8: 10,
-    9: 12,
-    10: 12,
-    11: 12,
-    12: 12,
-    13: 12,
-    14: 12,
-    15: 12,
-    16: 12,
-    17: 12,
-    18: 12,
-    19: 12,
-    20: 12,
+    **dict.fromkeys(range(9, 21), _FINEST_HYDROATLAS_LEVEL),
 }
+_MIN_ZOOM: int = min(ZOOM_TO_LEVEL)
+_MAX_ZOOM: int = max(ZOOM_TO_LEVEL)
 
 LEVEL_SIMPLIFY_TOL: dict[int, float] = {
-    1: 0.015,
-    2: 0.015,
-    3: 0.015,
-    4: 0.015,
-    5: 0.015,
+    **dict.fromkeys(range(1, 6), 0.015),
     6: 0.006,
     7: 0.006,
     8: 0.002,
     9: 0.002,
-    10: 0.0005,
-    11: 0.0005,
-    12: 0.0005,
+    **dict.fromkeys(range(10, 13), 0.0005),
 }
+
+LEVEL_MAX_BBOX_SPAN_DEG: dict[int, float] = {
+    **dict.fromkeys(range(1, 6), 360.0),
+    6: 120.0,
+    7: 80.0,
+    8: 45.0,
+    9: 30.0,
+    10: 20.0,
+    11: 15.0,
+    12: 12.0,
+}
+
+_SUMMARY_ATTRIBUTE_KEYS: tuple[tuple[str, str], ...] = (
+    ('elevation_mean_m', 'ele_mt_sav'),
+    ('slope_mean_deg', 'slp_dg_sav'),
+    ('annual_precip_mm', 'pre_mm_syr'),
+    ('annual_temp_c', 'tmp_dc_syr'),
+    ('aridity_index', 'ari_ix_sav'),
+    ('era5_p_mean_mm_day', 'p_mean'),
+    ('era5_pet_mean_mm_day', 'pet_mean_ERA5_LAND'),
+    ('era5_fao_pet_mean_mm_day', 'pet_mean_FAO_PM'),
+    ('era5_aridity', 'aridity_ERA5_LAND'),
+    ('era5_fao_aridity', 'aridity_FAO_PM'),
+    ('era5_frac_snow_pc', 'frac_snow'),
+    ('forest_fraction_pc', 'for_pc_sse'),
+    ('cropland_fraction_pc', 'crp_pc_sse'),
+    ('urban_fraction_pc', 'urb_pc_sse'),
+    ('dominant_land_cover_class', 'glc_cl_smj'),
+    ('soil_clay_pc', 'cly_pc_sav'),
+    ('soil_sand_pc', 'snd_pc_sav'),
+    ('soil_silt_pc', 'slt_pc_sav'),
+    ('groundwater_table_depth_cm', 'gwt_cm_sav'),
+    ('soil_water_content_pc', 'swc_pc_syr'),
+    ('inundation_max_pc', 'inu_pc_smx'),
+)
+
+
+def _resolve_gcs_uri(env_var: str, default: str | None) -> str | None:
+    """Resolve an explicit GCS URI from `env_var` or its module default."""
+    raw = os.environ.get(env_var, default or '')
+    return raw.strip() or None
+
+
+def _split_local_and_gcs(
+    path: Path | str | None,
+    gcs_uri: str | None,
+) -> tuple[Path | None, str | None]:
+    """Forward GCS URIs out of local path slots into the paired GCS URI slot."""
+    if path is not None and is_gcs_path(path):
+        return None, str(path)
+    return (Path(path) if path is not None else None), gcs_uri
+
+
+def _find_local_hydroatlas_path() -> Path | None:
+    """Probe standard local directories for a usable BasinATLAS dataset."""
+    candidates = (
+        OPENHYDRONET_HYDROATLAS_CACHE_DIR / BASIN_ATLAS_GDB_NAME,
+        OPENHYDRONET_HYDROATLAS_CACHE_DIR,
+        OPENHYDRONET_DATA_CACHE_DIR / 'basin_atlas' / BASIN_ATLAS_GDB_NAME,
+        OPENHYDRONET_DATA_CACHE_DIR / 'basin_atlas',
+        SHARED_HYDROATLAS_DIR / BASIN_ATLAS_GDB_NAME,
+        SHARED_HYDROATLAS_DIR,
+        HYDRO_BASINS_DIR / 'basin_atlas' / BASIN_ATLAS_GDB_NAME,
+    )
+    for cand in candidates:
+        if not cand.exists():
+            continue
+        if cand.name.endswith('.gdb') and any(cand.glob('*.gdbtable')):
+            return cand
+        subpoly_dir = cand / 'subpolygons'
+        if (
+            (cand / HYDRO_ATLAS_LEV12_PARQUET_NAME).is_file()
+            and subpoly_dir.is_dir()
+            and any(subpoly_dir.glob('hybas_*_lev12_v1c.geoparquet'))
+        ):
+            return cand
+    return None
+
+
+def _find_local_era5_cache_dir() -> Path | None:
+    """Probe standard local directories for complete ERA5 climate tables."""
+    for cand in (
+        OPENHYDRONET_ERA5_CLIMATE_CACHE_DIR,
+        SHARED_HYDROATLAS_DIR / 'era5_climate',
+    ):
+        if cand.is_dir() and any(
+            is_complete_climate_indices_file(p)
+            for p in cand.glob('*_climate_indices.txt')
+        ):
+            return cand
+    return None
 
 
 def resolve_app_static_extractor_paths() -> dict[str, Any]:
-    """Resolve local and GCS paths for `StaticAttributesExtractor`.
+    """Resolve local and explicit GCS paths for `StaticAttributesExtractor`.
 
-    Checks `HYDROATLAS_GDB_PATH`, `ERA5_CLIMATE_CACHE_DIR`, and
-    `ERA5_GRIDDED_ZARR_URI` environment variables first, then probes standard
-    local cache directories. Never returns a non-existent default fallback path.
+    Checks `HYDROATLAS_GDB_PATH`, `ERA5_CLIMATE_CACHE_DIR`,
+    `ERA5_GRIDDED_ZARR_URI`, `OPENHYDRONET_HYDROATLAS_GCS_URI`, and
+    `OPENHYDRONET_ERA5_CLIMATE_GCS_URI` first, then probes standard local
+    cache directories. GCS URIs in `HYDROATLAS_GDB_PATH` or
+    `ERA5_CLIMATE_CACHE_DIR` are forwarded symmetrically to `gcs_gdb_uri` and
+    `gcs_era5_climate_uri`. Never falls back silently to public bucket URIs.
 
     Returns:
-        Dictionary of resolved paths and GCS URIs for
+        Dictionary of resolved local paths and explicit GCS URIs for
         `StaticAttributesExtractor`.
     """
-    resolved_gdb: Path | str | None = None
-    env_gdb = os.environ.get('HYDROATLAS_GDB_PATH', '').strip()
-    if env_gdb:
-        resolved_gdb = (
-            env_gdb
-            if str(env_gdb).startswith(('gs://', 'gcs://'))
-            else Path(env_gdb)
-        )
-    else:
-        gdb_candidates = (
-            OPENHYDRONET_HYDROATLAS_CACHE_DIR / BASIN_ATLAS_GDB_NAME,
-            OPENHYDRONET_HYDROATLAS_CACHE_DIR,
-            OPENHYDRONET_DATA_CACHE_DIR / 'basin_atlas' / BASIN_ATLAS_GDB_NAME,
-            OPENHYDRONET_DATA_CACHE_DIR / 'basin_atlas',
-            SHARED_HYDROATLAS_DIR / BASIN_ATLAS_GDB_NAME,
-            SHARED_HYDROATLAS_DIR,
-            HYDRO_BASINS_DIR / 'basin_atlas' / BASIN_ATLAS_GDB_NAME,
-        )
-        for cand in gdb_candidates:
-            if not cand.exists():
-                continue
-            if cand.name.endswith('.gdb') and any(cand.glob('*.gdbtable')):
-                resolved_gdb = cand
-                break
-            if (cand / HYDRO_ATLAS_LEV12_PARQUET_NAME).is_file() and (
-                cand / 'subpolygons'
-            ).is_dir():
-                resolved_gdb = cand
-                break
+    env_gdb = os.environ.get('HYDROATLAS_GDB_PATH', '').strip() or None
+    gcs_gdb_uri = _resolve_gcs_uri(
+        'OPENHYDRONET_HYDROATLAS_GCS_URI', DEFAULT_GCS_HYDROATLAS_URI
+    )
+    resolved_gdb, gcs_gdb_uri = _split_local_and_gcs(
+        env_gdb if env_gdb is not None else _find_local_hydroatlas_path(),
+        gcs_gdb_uri,
+    )
 
-    resolved_era5: Path | str | None = None
-    env_era5 = os.environ.get('ERA5_CLIMATE_CACHE_DIR', '').strip()
-    if env_era5:
-        resolved_era5 = (
-            env_era5
-            if str(env_era5).startswith(('gs://', 'gcs://'))
-            else Path(env_era5)
-        )
-    else:
-        era5_candidates = (
-            OPENHYDRONET_ERA5_CLIMATE_CACHE_DIR,
-            SHARED_HYDROATLAS_DIR / 'era5_climate',
-        )
-        for cand in era5_candidates:
-            if cand.is_dir() and any(
-                is_complete_climate_indices_file(p)
-                for p in cand.glob('*_climate_indices.txt')
-            ):
-                resolved_era5 = cand
-                break
-
-    resolved_gridded = os.environ.get('ERA5_GRIDDED_ZARR_URI') or None
+    env_era5 = os.environ.get('ERA5_CLIMATE_CACHE_DIR', '').strip() or None
+    gcs_era5_uri = _resolve_gcs_uri(
+        'OPENHYDRONET_ERA5_CLIMATE_GCS_URI', DEFAULT_GCS_ERA5_CLIMATE_URI
+    )
+    resolved_era5, gcs_era5_uri = _split_local_and_gcs(
+        env_era5 if env_era5 is not None else _find_local_era5_cache_dir(),
+        gcs_era5_uri,
+    )
 
     return {
         'gdb_path': resolved_gdb,
         'era5_cache_dir': resolved_era5,
-        'gridded_era5_uri': resolved_gridded,
-        'gcs_gdb_uri': DEFAULT_GCS_HYDROATLAS_URI,
-        'gcs_era5_climate_uri': DEFAULT_GCS_ERA5_CLIMATE_URI,
+        'gridded_era5_uri': (
+            os.environ.get('ERA5_GRIDDED_ZARR_URI', '').strip() or None
+        ),
+        'gcs_gdb_uri': gcs_gdb_uri,
+        'gcs_era5_climate_uri': gcs_era5_uri,
     }
 
 
+_EXTRACTOR_LOCK = threading.Lock()
 _extractor_instance: StaticAttributesExtractor | None = None
 
 
 def reset_attributes_extractor() -> None:
     """Clear the cached `StaticAttributesExtractor` singleton."""
     global _extractor_instance  # noqa: PLW0603
-    _extractor_instance = None
+    with _EXTRACTOR_LOCK:
+        _extractor_instance = None
 
 
 def get_attributes_extractor() -> StaticAttributesExtractor:
     """Return a lazily initialized `StaticAttributesExtractor` singleton."""
     global _extractor_instance  # noqa: PLW0603
-    if _extractor_instance is None:
-        paths = resolve_app_static_extractor_paths()
-        local_gdb = paths['gdb_path']
-        local_era5 = paths['era5_cache_dir']
-        _extractor_instance = StaticAttributesExtractor(
-            gdb_path=local_gdb,
-            era5_cache_dir=local_era5,
-            gridded_era5_uri=paths['gridded_era5_uri'],
-            gcs_gdb_uri=(
-                None if local_gdb is not None else paths['gcs_gdb_uri']
-            ),
-            gcs_era5_climate_uri=paths['gcs_era5_climate_uri'],
-            no_download=(local_gdb is None or local_era5 is None),
-        )
-    return _extractor_instance
+    with _EXTRACTOR_LOCK:
+        if _extractor_instance is None:
+            paths = resolve_app_static_extractor_paths()
+            local_gdb, gcs_gdb_uri = _split_local_and_gcs(
+                paths['gdb_path'], paths['gcs_gdb_uri']
+            )
+            if local_gdb is not None:
+                gcs_gdb_uri = None
+            local_era5, gcs_era5_uri = _split_local_and_gcs(
+                paths['era5_cache_dir'], paths['gcs_era5_climate_uri']
+            )
+            if local_gdb is None and gcs_gdb_uri is None:
+                raise ValueError(
+                    'No local HydroATLAS dataset found and no explicit GCS '
+                    'URI is configured. Set HYDROATLAS_GDB_PATH to a local '
+                    'BasinATLAS GDB/Parquet directory, or opt in to GCS '
+                    'streaming via OPENHYDRONET_HYDROATLAS_GCS_URI (and '
+                    'optionally OPENHYDRONET_ERA5_CLIMATE_GCS_URI for ERA5 '
+                    'climate indices). See '
+                    'openhydronet.multimet.utils.public_uri_hints for public '
+                    'Tier-A bucket URIs.'
+                )
+            # Set no_download=True when either local dataset is absent so GCS
+            # reads stream in memory instead of downloading multi-GB archives
+            # into the frontend cache directory.
+            _extractor_instance = StaticAttributesExtractor(
+                gdb_path=local_gdb,
+                era5_cache_dir=local_era5,
+                gridded_era5_uri=paths['gridded_era5_uri'],
+                gcs_gdb_uri=gcs_gdb_uri,
+                gcs_era5_climate_uri=gcs_era5_uri,
+                no_download=(local_gdb is None or local_era5 is None),
+            )
+        return _extractor_instance
 
 
-def zoom_to_hydroatlas_level(zoom: int, available: Sequence[int]) -> int:
+def zoom_to_hydroatlas_level(zoom: float, available: Sequence[int]) -> int:
     """Map a slippy-map zoom level to the best available BasinATLAS level.
 
+    Negative and non-finite zooms clamp to the coarsest zoom (`0`); zooms above
+    `20` clamp to the finest zoom (`20`).
+
     Args:
-        zoom: Slippy-map zoom integer (`0..20`).
+        zoom: Slippy-map zoom value (`0..20`).
         available: Sequence of available Pfafstetter levels (`1..12`).
 
     Returns:
         Selected Pfafstetter level integer.
     """
-    target = ZOOM_TO_LEVEL.get(zoom, _FINEST_HYDROATLAS_LEVEL)
+    if isinstance(zoom, bool):
+        raise TypeError('zoom must be a number, not bool.')
+    zoom_f = float(zoom)
+    clamped = (
+        _MIN_ZOOM
+        if not math.isfinite(zoom_f)
+        else max(_MIN_ZOOM, min(_MAX_ZOOM, math.floor(zoom_f)))
+    )
+    target = ZOOM_TO_LEVEL[clamped]
     valid = [lvl for lvl in available if lvl <= target]
     if valid:
         return max(valid)
     return min(available) if available else _FINEST_HYDROATLAS_LEVEL
 
 
-def sanitize_for_json(obj: Any) -> Any:  # noqa: ANN401
-    """Recursively convert `NaN`/`Inf` floats and NumPy scalars for JSON.
+def _sanitize_value(obj: Any, depth: int, max_depth: int) -> Any:  # noqa: ANN401
+    """Recursively sanitize a value with an explicit nesting-depth guard."""
+    if depth > max_depth:
+        raise ValueError(
+            f'sanitize_for_json exceeded maximum recursion depth ({max_depth}).'
+        )
+    out: Any = obj
+    if obj is None:
+        out = None
+    elif isinstance(obj, (bool, np.bool_)):
+        out = bool(obj)
+    elif isinstance(obj, (int, np.integer)):
+        out = int(obj)
+    elif isinstance(obj, (float, np.floating)):
+        fv = float(obj)
+        out = None if (math.isnan(fv) or math.isinf(fv)) else fv
+    elif isinstance(obj, np.ndarray):
+        out = (
+            _sanitize_value(obj.item(), depth, max_depth)
+            if obj.ndim == 0
+            else [
+                _sanitize_value(item, depth + 1, max_depth)
+                for item in obj.tolist()
+            ]
+        )
+    elif isinstance(obj, dict):
+        out = {
+            str(k): _sanitize_value(v, depth + 1, max_depth)
+            for k, v in obj.items()
+        }
+    elif isinstance(obj, (list, tuple)):
+        out = [_sanitize_value(item, depth + 1, max_depth) for item in obj]
+    return out
+
+
+def sanitize_for_json(
+    obj: Any,  # noqa: ANN401
+    *,
+    max_depth: int = _MAX_JSON_DEPTH,
+) -> Any:  # noqa: ANN401
+    """Recursively convert `NaN`/`Inf` floats and NumPy objects for JSON.
 
     Args:
         obj: Arbitrary nested Python/NumPy value.
+        max_depth: Maximum nesting depth before raising `ValueError`.
 
     Returns:
         JSON-serializable value with `NaN` and `Inf` converted to `None`.
     """
-    out: Any = obj
-    if obj is None or isinstance(obj, bool):
-        out = obj
-    elif isinstance(obj, (np.integer, int)):
-        out = int(obj)
-    elif isinstance(obj, (np.floating, float)):
-        fv = float(obj)
-        out = None if (math.isnan(fv) or math.isinf(fv)) else fv
-    elif isinstance(obj, dict):
-        out = {str(k): sanitize_for_json(v) for k, v in obj.items()}
-    elif isinstance(obj, (list, tuple)):
-        out = [sanitize_for_json(item) for item in obj]
-    return out
+    if max_depth < 0:
+        raise ValueError(f'max_depth must be non-negative, got {max_depth}.')
+    return _sanitize_value(obj, 0, max_depth)
 
 
 def _first_present[T](*values: T | None) -> T | None:
     """Return the first value that is not `None`."""
-    for val in values:
-        if val is not None:
-            return val
-    return None
+    return next((val for val in values if val is not None), None)
+
+
+def _coerce_finite_float(raw_val: Any) -> float | None:  # noqa: ANN401
+    """Return a finite Python `float` for `raw_val`, or `None` if invalid."""
+    if raw_val is None or isinstance(raw_val, (bool, np.bool_)):
+        return None
+    try:
+        fv = float(raw_val)
+    except (TypeError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
 
 
 def card_payload_from_cache_entry(
@@ -276,11 +408,12 @@ def card_payload_from_cache_entry(
         else entry.get('raw_attributes', entry)
     )
     summary = entry.get('summary') or {}
+    attr_map = attrs if isinstance(attrs, dict) else {}
 
     raw_area = _first_present(
         entry.get('area_km2'),
         summary.get('total_area_km2'),
-        attrs.get('basin_area') if isinstance(attrs, dict) else None,
+        attr_map.get('basin_area'),
     )
     if raw_area is None:
         raise ValueError(
@@ -292,16 +425,14 @@ def card_payload_from_cache_entry(
             f'Cache entry for {catchment_id!r} has invalid area_km2={area_km2}.'
         )
 
-    raw_ids = _first_present(
-        entry.get('subbasin_ids'),
-        summary.get('subbasin_ids'),
-        (),
+    subbasin_ids = tuple(
+        int(x)
+        for x in _first_present(
+            entry.get('subbasin_ids'), summary.get('subbasin_ids'), ()
+        )
     )
-    subbasin_ids = tuple(int(x) for x in raw_ids)
-
     raw_weights = _first_present(
-        entry.get('subbasin_weights_km2'),
-        summary.get('subbasin_weights_km2'),
+        entry.get('subbasin_weights_km2'), summary.get('subbasin_weights_km2')
     )
     if subbasin_ids:
         if raw_weights is None or len(raw_weights) != len(subbasin_ids):
@@ -316,28 +447,41 @@ def card_payload_from_cache_entry(
     raw_fraction = _first_present(
         entry.get('area_fraction_used_for_aggregation'),
         summary.get('area_fraction_used_for_aggregation'),
-        (
-            attrs.get('area_fraction_used_for_aggregation')
-            if isinstance(attrs, dict)
-            else None
-        ),
+        attr_map.get('area_fraction_used_for_aggregation'),
     )
-    if raw_fraction is None or not math.isfinite(float(raw_fraction)):
+    area_fraction = _coerce_finite_float(raw_fraction)
+    if area_fraction is None:
         raise ValueError(
             f'Cache entry for {catchment_id!r} is missing '
             'area_fraction_used_for_aggregation.'
         )
-    area_fraction = float(raw_fraction)
 
-    res = CatchmentAttributes(
-        catchment_id=catchment_id,
-        attributes=attrs,
-        subbasin_ids=subbasin_ids,
-        subbasin_weights_km2=subbasin_weights_km2,
-        area_km2=area_km2,
-        area_fraction_used_for_aggregation=area_fraction,
+    return build_attribute_card_payload(
+        CatchmentAttributes(
+            catchment_id=catchment_id,
+            attributes=attrs,
+            subbasin_ids=subbasin_ids,
+            subbasin_weights_km2=subbasin_weights_km2,
+            area_km2=area_km2,
+            area_fraction_used_for_aggregation=area_fraction,
+        )
     )
-    return build_attribute_card_payload(res)
+
+
+def _format_card_value(
+    val: Any,  # noqa: ANN401
+    defn: AttributeDefinition,
+) -> float | int:
+    """Format a physical-unit attribute value for card display."""
+    fv = _coerce_finite_float(val)
+    if fv is None:
+        return math.nan
+    unit = defn.physical_unit
+    if defn.is_categorical or unit.startswith('class') or unit == 'people':
+        return round(fv)
+    if unit in ('m', 'mm/yr', 'M m³'):
+        return round(fv, 1)
+    return round(fv, 3)
 
 
 def build_attribute_card_payload(res: CatchmentAttributes) -> dict[str, Any]:
@@ -350,36 +494,17 @@ def build_attribute_card_payload(res: CatchmentAttributes) -> dict[str, Any]:
         JSON-safe dictionary containing categorized physical-unit attributes,
         summary metrics, and aggregation provenance.
     """
-    physical = res.physical_units(strict=False)
-
-    processed_attributes: dict[str, float | int] = {}
-    categories_dict: dict[str, list[dict[str, Any]]] = {
-        'Topography': [],
-        'Climate': [],
-        'Soils': [],
-        'Land Cover': [],
-        'Hydrology': [],
-        'Anthropogenic': [],
+    processed: dict[str, float | int] = {}
+    categories: dict[str, list[dict[str, Any]]] = {
+        cat: [] for cat in ATTRIBUTE_CATEGORIES
     }
-
-    for key, val in physical.items():
+    for key, val in res.physical_units(strict=False).items():
         defn = get_attribute_definition(key)
-        if not defn:
+        if defn is None:
             continue
-
-        unit = defn.physical_unit
-        if math.isnan(val) or math.isinf(val):
-            scaled_val: float | int = val
-        elif unit in ('m', 'mm/yr', 'people', 'M m³'):
-            scaled_val = round(val, 1) if unit != 'people' else round(val)
-        elif unit.startswith('class'):
-            scaled_val = round(val)
-        else:
-            scaled_val = round(val, 3)
-
-        processed_attributes[key] = scaled_val
-
-        categories_dict.setdefault(defn.category, []).append(
+        scaled_val = _format_card_value(val, defn)
+        processed[key] = scaled_val
+        categories.setdefault(defn.category, []).append(
             {
                 'key': key,
                 'name': defn.name,
@@ -390,71 +515,176 @@ def build_attribute_card_payload(res: CatchmentAttributes) -> dict[str, Any]:
             }
         )
 
+    area_rounded = round(res.area_km2, 2)
+    agg_fraction = float(res.area_fraction_used_for_aggregation)
+    sub_ids = list(res.subbasin_ids)
+    sub_weights = list(res.subbasin_weights_km2)
     summary = {
         'catchment_id': res.catchment_id,
-        'elevation_mean_m': processed_attributes.get('ele_mt_sav', np.nan),
-        'slope_mean_deg': processed_attributes.get('slp_dg_sav', np.nan),
-        'annual_precip_mm': processed_attributes.get('pre_mm_syr', np.nan),
-        'annual_temp_c': processed_attributes.get('tmp_dc_syr', np.nan),
-        'aridity_index': processed_attributes.get('ari_ix_sav', np.nan),
-        'era5_p_mean_mm_day': processed_attributes.get('p_mean', np.nan),
-        'era5_pet_mean_mm_day': processed_attributes.get(
-            'pet_mean_ERA5_LAND', np.nan
-        ),
-        'era5_fao_pet_mean_mm_day': processed_attributes.get(
-            'pet_mean_FAO_PM', np.nan
-        ),
-        'era5_aridity': processed_attributes.get('aridity_ERA5_LAND', np.nan),
-        'era5_fao_aridity': processed_attributes.get('aridity_FAO_PM', np.nan),
-        'era5_frac_snow_pc': processed_attributes.get('frac_snow', np.nan),
-        'forest_fraction_pc': processed_attributes.get('for_pc_sse', np.nan),
-        'cropland_fraction_pc': processed_attributes.get('crp_pc_sse', np.nan),
-        'urban_fraction_pc': processed_attributes.get('urb_pc_sse', np.nan),
-        'dominant_land_cover_class': physical.get('glc_cl_smj', np.nan),
-        'soil_clay_pc': processed_attributes.get('cly_pc_sav', np.nan),
-        'soil_sand_pc': processed_attributes.get('snd_pc_sav', np.nan),
-        'soil_silt_pc': processed_attributes.get('slt_pc_sav', np.nan),
-        'groundwater_table_depth_cm': processed_attributes.get(
-            'gwt_cm_sav', np.nan
-        ),
-        'soil_water_content_pc': processed_attributes.get('swc_pc_syr', np.nan),
-        'inundation_max_pc': processed_attributes.get('inu_pc_smx', np.nan),
-        'total_area_km2': round(res.area_km2, 2),
-        'area_fraction_used_for_aggregation': float(
-            res.area_fraction_used_for_aggregation
-        ),
-        'intersected_subbasins': len(res.subbasin_ids),
-        'subbasin_ids': list(res.subbasin_ids),
-        'subbasin_weights_km2': list(res.subbasin_weights_km2),
+        **{
+            s_key: processed.get(a_key, np.nan)
+            for s_key, a_key in _SUMMARY_ATTRIBUTE_KEYS
+        },
+        'total_area_km2': area_rounded,
+        'area_fraction_used_for_aggregation': agg_fraction,
+        'intersected_subbasins': len(sub_ids),
+        'subbasin_ids': sub_ids,
+        'subbasin_weights_km2': sub_weights,
     }
-
+    raw_attrs = dict(res.attributes)
     return sanitize_for_json(
         {
             'status': 'success',
             'catchment_id': res.catchment_id,
-            'attributes': dict(res.attributes),
-            'raw_attributes': dict(res.attributes),
-            'flat_attributes': processed_attributes,
+            'attributes': raw_attrs,
+            'raw_attributes': raw_attrs,
+            'flat_attributes': processed,
             'summary': summary,
-            'categories': categories_dict,
-            'processed_attributes': processed_attributes,
-            'intersected_subbasins_count': len(res.subbasin_ids),
-            'subbasin_ids': list(res.subbasin_ids),
-            'subbasin_weights_km2': list(res.subbasin_weights_km2),
-            'area_km2': round(res.area_km2, 2),
-            'total_area_km2': round(res.area_km2, 2),
-            'area_fraction_used_for_aggregation': float(
-                res.area_fraction_used_for_aggregation
-            ),
+            'categories': categories,
+            'processed_attributes': processed,
+            'intersected_subbasins_count': len(sub_ids),
+            'subbasin_ids': sub_ids,
+            'subbasin_weights_km2': sub_weights,
+            'area_km2': area_rounded,
+            'total_area_km2': area_rounded,
+            'area_fraction_used_for_aggregation': agg_fraction,
         }
     )
+
+
+def _validate_map_bbox(
+    bbox: tuple[float, float, float, float],
+    target_level: int,
+) -> None:
+    """Validate geographic `bbox` bounds and span guard for `target_level`."""
+    if len(bbox) != _BBOX_LEN:
+        raise ValueError('bbox must be a tuple of 4 floats')
+    if any(
+        isinstance(v, (bool, np.bool_))
+        or not isinstance(v, (int, float, np.number))
+        for v in bbox
+    ):
+        raise TypeError('bbox values must be numbers')
+    min_lon, min_lat, max_lon, max_lat = (float(v) for v in bbox)
+    if not all(math.isfinite(v) for v in (min_lon, min_lat, max_lon, max_lat)):
+        raise ValueError('bbox values must be finite')
+    if min_lon >= max_lon or min_lat >= max_lat:
+        raise ValueError(
+            'bbox must satisfy min_lon < max_lon, min_lat < max_lat'
+        )
+    if not (
+        -_MAX_LON <= min_lon < max_lon <= _MAX_LON
+        and -_MAX_LAT <= min_lat < max_lat <= _MAX_LAT
+    ):
+        raise ValueError('bbox values out of geographic range')
+
+    lon_span, lat_span = max_lon - min_lon, max_lat - min_lat
+    max_span = LEVEL_MAX_BBOX_SPAN_DEG.get(
+        target_level, _DEFAULT_MAX_BBOX_SPAN_DEG
+    )
+    if lon_span > max_span or lat_span > max_span:
+        raise ValueError(
+            f'Requested bbox span ({lon_span:.2f}° x {lat_span:.2f}°) '
+            f'exceeds maximum allowed span ({max_span:.1f}°) for HydroATLAS '
+            f'level {target_level}. Zoom in or request a coarser level.'
+        )
+
+
+def _mask_hydroatlas_sentinel(
+    attribute: str,
+    defn: AttributeDefinition,
+    fval: float,
+) -> float | None:
+    """Apply HydroATLAS nodata sentinel masking prior to unit conversion."""
+    if defn.source != SOURCE_HYDROATLAS:
+        return fval
+    if attribute == 'wet_cl_smj':
+        return float(_WETLAND_NO_CLASS) if fval < 0 else fval
+    if defn.is_categorical:
+        return None if fval < 0 else fval
+    return None if fval <= _NODATA_SENTINEL else fval
+
+
+def _clean_map_attribute_value(
+    attribute: str,
+    defn: AttributeDefinition,
+    raw_val: Any,  # noqa: ANN401
+) -> float | int | None:
+    """Mask HydroATLAS nodata sentinels before scaling to physical units."""
+    fval = _coerce_finite_float(raw_val)
+    if fval is None:
+        return None
+    masked = _mask_hydroatlas_sentinel(attribute, defn, fval)
+    if masked is None:
+        return None
+    scaled = _coerce_finite_float(
+        to_physical_units({attribute: masked}, strict=False).get(attribute)
+    )
+    if scaled is None:
+        return None
+    return round(scaled) if defn.is_categorical else round(scaled, 4)
+
+
+def _resolve_map_attribute_and_level(
+    extractor: StaticAttributesExtractor,
+    attribute: str,
+    zoom: float,
+    level: int | None,
+) -> tuple[AttributeDefinition, int]:
+    """Validate `attribute`, ERA5 availability, and target HydroATLAS level."""
+    defn = get_attribute_definition(attribute)
+    if defn is None:
+        raise ValueError(
+            f'Unknown static attribute {attribute!r}; expected a registered '
+            'key from ATTRIBUTE_REGISTRY.'
+        )
+    if defn.source == SOURCE_DERIVED:
+        raise ValueError(
+            f'Attribute {attribute!r} is a catchment-derived metric and '
+            'cannot be rendered as a per-subbasin map layer.'
+        )
+
+    avail = extractor.available_levels
+    if defn.source == SOURCE_ERA5_CLIMATE:
+        if level is not None and (
+            isinstance(level, bool) or level != _FINEST_HYDROATLAS_LEVEL
+        ):
+            raise UnsupportedHydroATLASLevelError(
+                f"Attribute '{attribute}' (era5_climate) is only available "
+                f'at HydroATLAS level {_FINEST_HYDROATLAS_LEVEL}'
+            )
+        if extractor.era5_loader is None:
+            raise ValueError(
+                f"Attribute '{attribute}' requires ERA5 climate indices, but "
+                'the extractor has no ERA5 climate source configured. Set '
+                'ERA5_CLIMATE_CACHE_DIR or OPENHYDRONET_ERA5_CLIMATE_GCS_URI '
+                '(see openhydronet.multimet.utils.public_uri_hints).'
+            )
+        target_level = _FINEST_HYDROATLAS_LEVEL
+    else:
+        target_level = (
+            level
+            if level is not None
+            else zoom_to_hydroatlas_level(zoom, avail)
+        )
+
+    if (
+        isinstance(target_level, bool)
+        or not isinstance(target_level, int)
+        or target_level not in avail
+    ):
+        raise UnsupportedHydroATLASLevelError(
+            f'HydroATLAS level {target_level!r} is not available '
+            f'(available: {tuple(avail)}).'
+        )
+    return defn, target_level
 
 
 def build_map_layer_geojson(
     extractor: StaticAttributesExtractor,
     bbox: tuple[float, float, float, float],
     *,
-    zoom: int,
+    zoom: float,
     attribute: str,
     level: int | None = None,
 ) -> dict[str, Any]:
@@ -463,8 +693,7 @@ def build_map_layer_geojson(
     Args:
         extractor: Initialized `StaticAttributesExtractor`.
         bbox: Bounding box `(min_lon, min_lat, max_lon, max_lat)`.
-        zoom: Slippy-map zoom level used to select the Pfafstetter level when
-            `level` is `None`.
+        zoom: Slippy-map zoom level used when `level` is `None`.
         attribute: Attribute key from `ATTRIBUTE_REGISTRY`.
         level: Optional explicit Pfafstetter level override (`1..12`).
 
@@ -472,50 +701,33 @@ def build_map_layer_geojson(
         JSON-safe GeoJSON `FeatureCollection` with physical-unit values and
         summary statistics (`min_value`, `mean_value`, `max_value`).
     """
-    avail = extractor.available_levels
-    target_level = (
-        level if level is not None else zoom_to_hydroatlas_level(zoom, avail)
+    defn, target_level = _resolve_map_attribute_and_level(
+        extractor, attribute, zoom, level
     )
-
-    defn = get_attribute_definition(attribute)
-    if defn and defn.source == 'era5_climate':
-        if level is not None and level != _FINEST_HYDROATLAS_LEVEL:
-            raise UnsupportedHydroATLASLevelError(
-                f"Attribute '{attribute}' (era5_climate) is only available "
-                f'at HydroATLAS level {_FINEST_HYDROATLAS_LEVEL}'
-            )
-        target_level = _FINEST_HYDROATLAS_LEVEL
-
-    label = defn.name if defn else attribute
-    unit = defn.physical_unit if defn else ''
-    category = defn.category if defn else ''
-    desc = defn.description if defn else ''
+    _validate_map_bbox(bbox, target_level)
 
     cols = ['HYBAS_ID', 'SUB_AREA', 'UP_AREA']
-    if (
-        attribute in ATTRIBUTE_REGISTRY
-        and attribute not in cols
-        and defn
-        and defn.source == 'hydroatlas'
-    ):
+    if defn.source == SOURCE_HYDROATLAS and attribute not in cols:
         cols.append(attribute)
 
     gdf = extractor.read_subbasins(bbox, level=target_level, columns=cols)
+    if not gdf.empty and 'HYBAS_ID' in gdf.columns:
+        gdf = gdf.drop_duplicates(subset=['HYBAS_ID'], keep='first')
 
-    truncated = False
-    if len(gdf) > MAX_MAP_FEATURES:
+    truncated = len(gdf) > MAX_MAP_FEATURES
+    if truncated:
         gdf = gdf.head(MAX_MAP_FEATURES).copy()
-        truncated = True
 
-    if (
-        target_level == _FINEST_HYDROATLAS_LEVEL
-        and defn
-        and defn.source == 'era5_climate'
-        and len(gdf) > 0
-        and extractor.era5_loader is not None
-    ):
-        hybas_ids = [int(h) for h in gdf['HYBAS_ID'].tolist()]
+    if defn.source == SOURCE_ERA5_CLIMATE and len(gdf) > 0:
+        hybas_ids = list(
+            dict.fromkeys(int(h) for h in gdf['HYBAS_ID'].tolist())
+        )
         clim_df = extractor.read_subbasin_climate_indices(hybas_ids)
+        clim_df = (
+            clim_df.drop_duplicates(subset=['HYBAS_ID'], keep='first')
+            if 'HYBAS_ID' in clim_df.columns
+            else clim_df[~clim_df.index.duplicated(keep='first')]
+        )
         gdf = gdf.merge(clim_df, on='HYBAS_ID', how='left')
 
     features: list[dict[str, Any]] = []
@@ -526,36 +738,27 @@ def build_map_layer_geojson(
         geom = row.geometry
         if geom is None or geom.is_empty:
             continue
-        geom_simplified = (
+        geom_out = (
             geom.simplify(simplify_tol, preserve_topology=True)
             if simplify_tol > 0
             else geom
         )
-
-        hybas_id = int(row.get('HYBAS_ID', 0))
-        sub_area = round(float(row.get('SUB_AREA', 0.0)), 2)
-        up_area = round(float(row.get('UP_AREA', 0.0)), 2)
-
-        row_attrs = {attribute: row.get(attribute)} if attribute in row else {}
-        phys = to_physical_units(row_attrs, strict=False)
-        raw_scaled = phys.get(attribute)
-
-        if (
-            raw_scaled is not None
-            and not math.isnan(raw_scaled)
-            and not math.isinf(raw_scaled)
-        ):
-            scaled_val: float | None = round(float(raw_scaled), 4)
-            valid_vals.append(scaled_val)
-        else:
-            scaled_val = None
+        sub_area = round(_coerce_finite_float(row.get('SUB_AREA')) or 0.0, 2)
+        up_area = round(_coerce_finite_float(row.get('UP_AREA')) or 0.0, 2)
+        scaled_val = (
+            _clean_map_attribute_value(attribute, defn, row.get(attribute))
+            if attribute in row
+            else None
+        )
+        if scaled_val is not None:
+            valid_vals.append(float(scaled_val))
 
         features.append(
             {
                 'type': 'Feature',
-                'geometry': shapely.geometry.mapping(geom_simplified),
+                'geometry': shapely.geometry.mapping(geom_out),
                 'properties': {
-                    'HYBAS_ID': hybas_id,
+                    'HYBAS_ID': int(row.get('HYBAS_ID', 0)),
                     'SUB_AREA': sub_area,
                     'UP_AREA': up_area,
                     'sub_area_km2': sub_area,
@@ -563,38 +766,38 @@ def build_map_layer_geojson(
                     'attribute': attribute,
                     attribute: scaled_val,
                     'value': scaled_val,
-                    'unit': unit,
+                    'unit': defn.physical_unit,
                     'level': target_level,
                 },
             }
         )
-
-    min_v = round(float(min(valid_vals)), 4) if valid_vals else None
-    max_v = round(float(max(valid_vals)), 4) if valid_vals else None
-    mean_v = round(float(np.mean(valid_vals)), 4) if valid_vals else None
-
-    props = {
-        'attribute': attribute,
-        'attribute_key': attribute,
-        'label': label,
-        'unit': unit,
-        'category': category,
-        'description': desc,
-        'level': target_level,
-        'layer': f'BasinATLAS_v10_lev{target_level:02d}',
-        'count': len(features),
-        'min_value': min_v,
-        'mean_value': mean_v,
-        'max_value': max_v,
-        'truncated': truncated,
-    }
 
     return sanitize_for_json(
         {
             'status': 'success',
             'type': 'FeatureCollection',
             'features': features,
-            'properties': props,
+            'properties': {
+                'attribute': attribute,
+                'attribute_key': attribute,
+                'label': defn.name,
+                'unit': defn.physical_unit,
+                'category': defn.category,
+                'description': defn.description,
+                'level': target_level,
+                'layer': f'BasinATLAS_v10_lev{target_level:02d}',
+                'count': len(features),
+                'min_value': (
+                    round(float(min(valid_vals)), 4) if valid_vals else None
+                ),
+                'mean_value': (
+                    round(float(np.mean(valid_vals)), 4) if valid_vals else None
+                ),
+                'max_value': (
+                    round(float(max(valid_vals)), 4) if valid_vals else None
+                ),
+                'truncated': truncated,
+            },
         }
     )
 
@@ -613,16 +816,16 @@ def build_schema_payload() -> dict[str, Any]:
             'label': v.name,
             'category': v.category,
             'unit': v.physical_unit,
+            'source': v.source,
             'desc': v.description,
             'description': v.description,
         }
         for v in ATTRIBUTE_REGISTRY.values()
     ]
-    attr_dict = {a['key']: a for a in attr_list}
     return {
-        'attributes': attr_dict,
+        'attributes': {a['key']: a for a in attr_list},
         'attribute_list': attr_list,
-        'extractor_source': 'multimet.static_extractor',
+        'extractor_source': 'openhydronet.multimet.static_extractor',
     }
 
 
@@ -632,6 +835,7 @@ __all__ = [
     'DEFAULT_GCS_ERA5_CLIMATE_URI',
     'DEFAULT_GCS_GRIDDED_ERA5_URI',
     'DEFAULT_GCS_HYDROATLAS_URI',
+    'LEVEL_MAX_BBOX_SPAN_DEG',
     'LEVEL_SIMPLIFY_TOL',
     'MAX_MAP_FEATURES',
     'ZOOM_TO_LEVEL',
