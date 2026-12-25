@@ -24,7 +24,6 @@ Core modules:
     dem_tile_server: Local DEM tile rendering and serving helpers.
     jobs: Bounded background thread-pool job queue and cooperative
         cancellation.
-    notifier: Sanitized SMTP email notification formatting and delivery.
     profile_manager: User profile persistence and local Zarr/GeoJSON metadata
         management.
     river_indexer: Spatial river network indexing and pour-point snapping.

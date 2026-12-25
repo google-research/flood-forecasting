@@ -20,15 +20,11 @@ import copy
 import logging
 import threading
 import uuid
-from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Self
 
-from frontend.config import DEFAULT_LOCAL_SERVER_URL
-from frontend.notifier import send_email_notification
-
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
     from types import TracebackType
 
 logger = logging.getLogger(__name__)
@@ -62,19 +58,8 @@ def check_current_job_cancelled() -> None:
         raise JobCancelledError(_CANCELLED_ERROR_MSG)
 
 
-def _normalize_notify_email(notify_email: str | None) -> str | None:
-    """Normalize optional email input, mapping empty/whitespace to ``None``."""
-    if notify_email is None or not notify_email.strip():
-        return None
-    # Strip only horizontal spaces/tabs so CR, LF, and other control or line
-    # separator characters remain intact for ``notifier._is_valid_email`` to
-    # detect and reject header-injection payloads rather than silently cleaning
-    # them.
-    return notify_email.strip(' \t')
-
-
 class JobManager:
-    """Manage background processing jobs and completion notifications.
+    """Manage background processing jobs and cooperative cancellation.
 
     Attributes:
         max_workers: Maximum number of concurrent worker threads.
@@ -162,25 +147,19 @@ class JobManager:
         job_type: str,
         task_fn: Callable[..., dict[str, Any]],
         *args: Any,  # noqa: ANN401
-        notify_email: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        server_url: str = DEFAULT_LOCAL_SERVER_URL,
         **kwargs: Any,  # noqa: ANN401
     ) -> str:
         """Submit ``task_fn`` to run asynchronously on a worker thread.
 
-        If ``notify_email`` is provided, a completion email is dispatched after
-        the task succeeds; email delivery errors are logged and never mark a
-        completed job as failed. Tasks can support cooperative cancellation by
-        periodically calling :func:`check_current_job_cancelled`.
+        Tasks can support cooperative cancellation by periodically calling
+        :func:`check_current_job_cancelled`.
 
         Args:
             job_type: Logical job category (e.g. ``'historical_extraction'``).
             task_fn: Callable returning a deep-copyable result mapping.
             *args: Positional arguments forwarded to ``task_fn``.
-            notify_email: Optional recipient address notified on completion.
             metadata: Optional caller metadata deep-copied into the job record.
-            server_url: Dashboard URL included in completion notifications.
             **kwargs: Keyword arguments forwarded to ``task_fn``.
 
         Returns:
@@ -191,7 +170,6 @@ class JobManager:
                 count has reached ``max_pending_jobs``.
         """
         job_id = f'job_{uuid.uuid4().hex[:10]}'
-        clean_email = _normalize_notify_email(notify_email)
         job_record: dict[str, Any] = {
             'job_id': job_id,
             'job_type': job_type,
@@ -199,14 +177,11 @@ class JobManager:
             'submitted_at': datetime.now(UTC).isoformat(),
             'started_at': None,
             'completed_at': None,
-            'notify_email': clean_email,
-            'server_url': server_url,
             'metadata': (
                 copy.deepcopy(dict(metadata)) if metadata is not None else {}
             ),
             'result': None,
             'error': None,
-            'email_sent': False,
         }
         cancel_ev = threading.Event()
 
@@ -234,7 +209,6 @@ class JobManager:
                     task_fn,
                     args,
                     kwargs,
-                    clean_email,
                 )
             except Exception:
                 self._jobs.pop(job_id, None)
@@ -309,47 +283,18 @@ class JobManager:
         self,
         job_id: str,
         result_copy: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        """Mark job completed under lock and return an email snapshot."""
+    ) -> None:
+        """Mark job completed under lock and prune transient handles."""
         completed_at = datetime.now(UTC).isoformat()
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None or job.get('status') == 'cancelled':
                 self._cleanup_finished_locked(job_id)
-                return None
+                return
             job['status'] = 'completed'
             job['completed_at'] = completed_at
             job['result'] = result_copy
-            job_snap = copy.deepcopy(job) if job.get('notify_email') else None
             self._cleanup_finished_locked(job_id)
-            return job_snap
-
-    def _dispatch_email(
-        self,
-        job_id: str,
-        notify_email: str,
-        job_snap: dict[str, Any],
-    ) -> None:
-        """Send completion email without letting errors affect job status."""
-        result_payload = job_snap.get('result')
-        try:
-            email_sent = send_email_notification(
-                to_email=notify_email,
-                job_info=job_snap,
-                result=(
-                    result_payload
-                    if isinstance(result_payload, Mapping)
-                    else {}
-                ),
-                server_url=job_snap.get('server_url'),
-            )
-        except Exception:
-            logger.exception('Email notification failed for job %s', job_id)
-            email_sent = False
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job is not None:
-                job['email_sent'] = email_sent
 
     def _execute_job(
         self,
@@ -357,9 +302,8 @@ class JobManager:
         task_fn: Callable[..., dict[str, Any]],
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
-        notify_email: str | None,
     ) -> None:
-        """Execute the task and dispatch completion email in isolation."""
+        """Execute the task in isolation and record its terminal state."""
         can_run, cancel_ev = self._mark_job_started(job_id)
         if not can_run:
             return
@@ -377,9 +321,7 @@ class JobManager:
         finally:
             _JOB_THREAD_LOCAL.cancel_event = None
 
-        job_snap = self._record_completion(job_id, result_copy)
-        if notify_email and job_snap is not None:
-            self._dispatch_email(job_id, notify_email, job_snap)
+        self._record_completion(job_id, result_copy)
 
     def _cancel_job_locked(
         self, job_id: str, now_iso: str

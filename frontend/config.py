@@ -63,7 +63,7 @@ RAINVIEWER_MAPS_URL = 'https://api.rainviewer.com/public/weather-maps.json'
 
 # Explicit opt-in GCS URIs (default None; never fall back silently to public
 # buckets). Use ``format_gcs_uri_config_hint()`` or
-# ``openhydronet.multimet.utils.public_uri_hints`` for Tier A examples only.
+# ``openhydronet.multimet.utils.public_uri_hints`` for hosted archive examples.
 _GCS_URI_HINT_SPECS: dict[str, tuple[str, str | None]] = {
     'HYDROATLAS': ('OPENHYDRONET_HYDROATLAS_GCS_URI', PUBLIC_HYDROATLAS_URI),
     'ERA5_CLIMATE': (
@@ -76,7 +76,10 @@ _GCS_URI_HINT_SPECS: dict[str, tuple[str, str | None]] = {
         'OPENHYDRONET_IMERG_ARCHIVE_URI',
         PUBLIC_ARCHIVE_URI_HINTS['IMERG'],
     ),
-    'HRES': ('OPENHYDRONET_HRES_ARCHIVE_URI', None),
+    'HRES': (
+        'OPENHYDRONET_HRES_ARCHIVE_URI',
+        PUBLIC_ARCHIVE_URI_HINTS['HRES'],
+    ),
 }
 
 DEFAULT_GCS_HYDROATLAS_URI = _env_uri(_GCS_URI_HINT_SPECS['HYDROATLAS'][0])
@@ -88,7 +91,7 @@ DEFAULT_GCS_GRIDDED_ERA5_URI = _env_uri(_GCS_URI_HINT_SPECS['ERA5_LAND'][0])
 
 
 def format_gcs_uri_config_hint(dataset_key: str) -> str:
-    """Return missing-config guidance referencing Tier A public URI hints."""
+    """Return missing-config guidance referencing public URI hints."""
     normalized = dataset_key.strip().upper().replace('-', '_')
     spec = _GCS_URI_HINT_SPECS.get(normalized)
     if spec is None:
