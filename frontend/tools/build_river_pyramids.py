@@ -172,6 +172,14 @@ def _validate_merit_rivers_dir(path: Path) -> Path:
     return resolved
 
 
+def _validate_river_source(path: Path, *, label: str) -> Path:
+    """Validate a RiverATLAS / HydroRIVERS file, `.gdb`, or shapefile dir."""
+    resolved = assert_no_symlink_components(path, label=label)
+    if not resolved.exists():
+        raise FileNotFoundError(f'{label} does not exist: {resolved}')
+    return resolved
+
+
 def run_build(
     *,
     output_dir: Path,
@@ -221,7 +229,7 @@ def run_build(
         else None
     )
     resolved_hr = (
-        validate_regular_file(hydrorivers_shp, label='hydrorivers_shp')
+        _validate_river_source(hydrorivers_shp, label='hydrorivers_shp')
         if hydrorivers_shp is not None
         else None
     )
@@ -322,9 +330,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         '--hydrorivers-shp',
+        '--riveratlas-path',
+        dest='hydrorivers_shp',
         type=Path,
         default=None,
-        help='Optional path to HydroRIVERS_v10.shp.',
+        help=(
+            'Optional path to CC-BY-4.0 RiverATLAS v1.0 (.gpkg/.gdb/.shp or '
+            'directory) or HydroRIVERS_v10.shp.'
+        ),
     )
     parser.add_argument(
         '--merit-rivers-dir',

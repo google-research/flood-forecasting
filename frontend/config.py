@@ -110,6 +110,10 @@ def format_gcs_uri_config_hint(dataset_key: str) -> str:
 
 BASIN_ATLAS_GDB_NAME = 'BasinATLAS_v10.gdb'
 HYDRO_ATLAS_LEV12_PARQUET_NAME = 'hydro_atlas_lev12.parquet'
+RIVERATLAS_GDB_NAME = 'RiverATLAS_v10.gdb'
+RIVERATLAS_GPKG_NAME = 'RiverATLAS_v10.gpkg'
+RIVERATLAS_PARQUET_NAME = 'RiverATLAS_v10.geoparquet'
+RIVERATLAS_SHP_NAME = 'RiverATLAS_v10.shp'
 HYDRORIVERS_SHP_NAME = 'HydroRIVERS_v10.shp'
 HISTORICAL_MASTER_ZARR_NAME = 'historical_training_master.zarr'
 FORECAST_LATEST_ZARR_NAME = 'forecast_latest.zarr'
@@ -143,6 +147,7 @@ OPENHYDRONET_MERIT_DEM_CACHE_DIR = (
 OPENHYDRONET_MERIT_DIR_CACHE_DIR = (
     OPENHYDRONET_DATA_CACHE_DIR / 'merit_hydro_dir' / 'tiles_5deg'
 )
+OPENHYDRONET_RIVERATLAS_CACHE_DIR = OPENHYDRONET_DATA_CACHE_DIR / 'riveratlas'
 OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH = (
     OPENHYDRONET_DATA_CACHE_DIR / 'HydroRIVERS_v10_shp' / HYDRORIVERS_SHP_NAME
 )
@@ -396,14 +401,46 @@ def resolve_dem_tiles_dir(dem_id: str = DEFAULT_DEM_ID) -> Path:
     )
 
 
+def _is_riveratlas_source(path: Path) -> bool:
+    """Return True if `path` is a readable RiverATLAS/HydroRIVERS vector."""
+    if path.is_file():
+        return True
+    if not path.is_dir():
+        return False
+    if path.suffix.lower() == '.gdb':
+        return True
+    return any(path.glob('RiverATLAS_v10*.shp')) or any(
+        path.glob('HydroRIVERS_v10*.shp')
+    )
+
+
 def resolve_hydrography_paths() -> dict[str, Path]:
-    """Resolve local or cache paths for HydroRIVERS, HydroBASINS, and MERIT."""
-    hydrorivers_shp = _resolve_path(
+    """Resolve local/cache paths for RiverATLAS, HydroRIVERS, and MERIT."""
+    river_candidates: list[Path] = []
+    for root in (
+        RIVER_NETWORKS_DIR / 'riveratlas',
+        OPENHYDRONET_RIVERATLAS_CACHE_DIR,
+        OPENHYDRONET_HYDROATLAS_CACHE_DIR / 'riveratlas',
+        OPENHYDRONET_DATA_CACHE_DIR / 'RiverATLAS_v10_shp',
+    ):
+        river_candidates.extend(
+            (
+                root / RIVERATLAS_GPKG_NAME,
+                root / RIVERATLAS_PARQUET_NAME,
+                root / RIVERATLAS_SHP_NAME,
+                root / RIVERATLAS_GDB_NAME,
+                root,
+            )
+        )
+    river_candidates.extend(
         (
             RIVER_NETWORKS_DIR / 'hydrorivers' / HYDRORIVERS_SHP_NAME,
             OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH,
-        ),
-        predicate=Path.is_file,
+        )
+    )
+    hydrorivers_shp = _resolve_path(
+        river_candidates,
+        predicate=_is_riveratlas_source,
         default=OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH,
     )
     hydrobasins_dir = _resolve_path(
@@ -424,6 +461,7 @@ def resolve_hydrography_paths() -> dict[str, Path]:
     )
     return {
         'hydrorivers_shp': hydrorivers_shp,
+        'riveratlas_path': hydrorivers_shp,
         'hydrobasins_dir': hydrobasins_dir,
         'merit_rivers_dir': merit_dir,
         'merit_catchments_dir': merit_dir,
@@ -496,6 +534,7 @@ __all__ = [
     'OPENHYDRONET_MERIT_DEM_CACHE_DIR',
     'OPENHYDRONET_MERIT_DIR_CACHE_DIR',
     'OPENHYDRONET_PROFILES_DIR_ENV',
+    'OPENHYDRONET_RIVERATLAS_CACHE_DIR',
     'OPENHYDRONET_WEATHER_CACHE_DIR',
     'OPENHYDRONET_WEATHER_DATA_DIR_ENV',
     'OPENHYDRONET_WEATHER_PREWARM_FRAMES_ENV',
@@ -503,6 +542,10 @@ __all__ = [
     'PROFILES_DIR',
     'RAINVIEWER_MAPS_URL',
     'REALTIME_DIR',
+    'RIVERATLAS_GDB_NAME',
+    'RIVERATLAS_GPKG_NAME',
+    'RIVERATLAS_PARQUET_NAME',
+    'RIVERATLAS_SHP_NAME',
     'RIVER_NETWORKS_DIR',
     'SHARED_DEMS_DIR',
     'SHARED_DIR',

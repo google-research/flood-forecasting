@@ -37,6 +37,7 @@ from openhydronet.multimet.catchment_delineation._hydrography_io import (
     read_hydrorivers,
     read_merit_basins_rivers,
     read_raw_layer,
+    resolve_hydrorivers_sources,
     safe_float_at,
     safe_int_at,
 )
@@ -169,13 +170,20 @@ class RiverNetwork:
 
     @classmethod
     def from_hydrorivers(cls, shp_path: str | Path) -> RiverNetwork:
-        """Construct a RiverNetwork backed by a HydroRIVERS shapefile."""
+        """Construct a RiverNetwork backed by RiverATLAS v1.0 or HydroRIVERS.
+
+        Accepts a single vector file (`.shp`, `.gpkg`, `.geoparquet`), an ESRI
+        `.gdb` directory (`RiverATLAS_v10.gdb`), or a directory of regional
+        `RiverATLAS_v10_*.shp` / `HydroRIVERS_v10_*.shp` shapefiles.
+        """
         resolved = Path(shp_path).expanduser().resolve()
-        if not resolved.is_file():
-            raise FileNotFoundError(
-                f'HydroRIVERS shapefile does not exist: {resolved}'
-            )
+        resolve_hydrorivers_sources(resolved)
         return cls('hydroatlas', hydrorivers_shp=resolved)
+
+    @classmethod
+    def from_riveratlas(cls, riveratlas_path: str | Path) -> RiverNetwork:
+        """Construct a RiverNetwork backed by CC-BY-4.0 RiverATLAS v1.0."""
+        return cls.from_hydrorivers(riveratlas_path)
 
     @classmethod
     def from_merit_basins(cls, merit_basins_dir: str | Path) -> RiverNetwork:

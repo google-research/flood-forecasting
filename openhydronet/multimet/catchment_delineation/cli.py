@@ -244,7 +244,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ag.add_argument(
         '--hydrorivers-shp',
-        help='Explicit path to HydroRIVERS_v10.shp (for hybrid/vector modes).',
+        '--riveratlas-path',
+        dest='hydrorivers_shp',
+        type=str,
+        default=None,
+        help=(
+            'Explicit path to CC-BY-4.0 RiverATLAS v1.0 (.gpkg/.gdb/.shp or '
+            'directory) or HydroRIVERS_v10.shp (for hybrid/vector modes).'
+        ),
     )
     for flag, help_text in (
         ('--tiles-dir', 'Local dir or gs:// URI with 5x5 deg DEM .npy tiles.'),

@@ -334,6 +334,52 @@ def _extract_reach_extra(
     return extra
 
 
+def _is_readable_vector_source(path: Path) -> bool:
+    """Return True when `path` is a vector file or an ESRI `.gdb` directory."""
+    return path.is_file() or (path.is_dir() and path.suffix.lower() == '.gdb')
+
+
+_RIVERATLAS_PREFERRED_NAMES: tuple[str, ...] = (
+    'RiverATLAS_v10.gpkg',
+    'RiverATLAS_v10.geoparquet',
+    'RiverATLAS_v10.parquet',
+    'RiverATLAS_v10.shp',
+    'RiverATLAS_v10.gdb',
+    'HydroRIVERS_v10.shp',
+)
+
+
+def resolve_hydrorivers_sources(
+    path: str | Path,
+) -> list[tuple[Path, tuple[float, float, float, float] | None]]:
+    """Resolve a HydroRIVERS or CC-BY-4.0 RiverATLAS v1.0 vector source.
+
+    Accepts a single vector file (`.shp`, `.gpkg`, `.geoparquet`, `.parquet`),
+    an ESRI File Geodatabase directory (`RiverATLAS_v10.gdb`), or a directory
+    containing either a global RiverATLAS/HydroRIVERS archive or regional
+    `RiverATLAS_v10_*.shp` / `HydroRIVERS_v10_*.shp` shapefiles.
+    """
+    resolved = Path(path).expanduser().resolve()
+    if _is_readable_vector_source(resolved):
+        return [(resolved, None)]
+    if not resolved.is_dir():
+        raise FileNotFoundError(
+            f'RiverATLAS / HydroRIVERS source does not exist: {resolved}'
+        )
+    for name in _RIVERATLAS_PREFERRED_NAMES:
+        cand = resolved / name
+        if _is_readable_vector_source(cand):
+            return [(cand, None)]
+    for pattern in ('RiverATLAS_v10*.shp', 'HydroRIVERS_v10*.shp'):
+        partitions = discover_partitions(resolved, pattern)
+        if partitions:
+            return [(p.path, p.bounds) for p in partitions]
+    raise FileNotFoundError(
+        'No RiverATLAS v1.0 or HydroRIVERS v1.0 vector files found in '
+        f'{resolved}'
+    )
+
+
 def _read_reaches(
     sources: Sequence[tuple[Path, tuple[float, float, float, float] | None]],
     schema: _ReachSchema,
@@ -355,7 +401,7 @@ def _read_reaches(
     seen_ids: set[int] = set()
 
     for shp_path, part_bounds in sources:
-        if not shp_path.is_file():
+        if not _is_readable_vector_source(shp_path):
             raise FileNotFoundError(
                 f'{schema.missing_label} does not exist: {shp_path}'
             )
@@ -410,15 +456,18 @@ def read_hydrorivers(
     min_stream_order: int | None = None,
     min_upstream_area_km2: float | None = None,
 ) -> list[Reach]:
-    """Read HydroRIVERS reaches using vectorized pyogrio.raw.read + shapely."""
-    resolved = Path(shp_path).expanduser().resolve()
+    """Read HydroRIVERS or RiverATLAS v1.0 reaches via pyogrio + shapely."""
+    sources = resolve_hydrorivers_sources(shp_path)
     return _read_reaches(
-        [(resolved, None)],
+        sources,
         _HYDRORIVERS_SCHEMA,
         bbox=bbox,
         min_stream_order=min_stream_order,
         min_upstream_area_km2=min_upstream_area_km2,
     )
+
+
+read_riveratlas = read_hydrorivers
 
 
 def read_merit_basins_rivers(

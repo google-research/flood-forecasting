@@ -26,6 +26,20 @@ delineate-catchment \
   -o basins.geoparquet
 ```
 
+To obtain upstream DEMs, flow-direction grids, or vector river networks directly from their official publishers (without OpenHydroNet redistributing restricted files), use `download-hydrography`:
+
+```bash
+# List all supported upstream datasets and license terms
+download-hydrography --list
+
+# Download CC-BY-4.0 RiverATLAS v1.0 global river network from Figshare
+download-hydrography --dataset riveratlas --output-dir ~/.cache/openhydronet/data
+
+# Download HydroSHEDS v1 3s flow direction for North America (after reviewing terms)
+download-hydrography --dataset hydrosheds-dir-3s --regions na \
+  --accept-hydrosheds-license --output-dir /path/to/raw_hydrosheds
+```
+
 To prepare 5°×5° `.npy` tiles from raw GeoTIFFs or Google Earth Engine, use `slice-continental-dems` or `download-merit-d8-tiles --bbox -90 35 -80 45` (`MIN_LON MIN_LAT MAX_LON MAX_LAT` order).
 
 ## Quickstart (Python)
@@ -48,7 +62,8 @@ feature = delineator.delineate(
 )
 print(feature['properties']['catchment_id'], feature['properties']['area_km2'])
 
-network = RiverNetwork.from_hydrorivers('/path/to/HydroRIVERS_v10.shp')
+# Works with CC-BY-4.0 RiverATLAS v1.0 (.gpkg, .gdb, .shp, or regional dir) or HydroRIVERS_v10.shp
+network = RiverNetwork.from_riveratlas('/path/to/RiverATLAS_v10.gdb')
 hybrid = delineate_hybrid(
     dem=delineator, network=network, lat=39.6828, lon=-88.7729
 )

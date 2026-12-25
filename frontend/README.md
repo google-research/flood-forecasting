@@ -72,7 +72,7 @@ To pre-build simplified river network `.geojson` overview files and MaaS `.npz` 
 python -m frontend.tools.build_river_pyramids --output-dir <output_dir>
 ```
 
-Pass `--river-networks-dir`, `--hydrorivers-shp`, or `--merit-rivers-dir` to specify source river network files.
+Pass `--river-networks-dir`, `--riveratlas-path` (CC-BY-4.0 RiverATLAS v1.0 `.gpkg`/`.gdb`/`.shp` or directory; alias `--hydrorivers-shp`), or `--merit-rivers-dir` to specify source river network files.
 
 ### 3. Python API Usage
 
@@ -98,7 +98,7 @@ run_server(host='127.0.0.1', port=8080)
 - **80% valid spatial coverage threshold:** Area-weighted catchment aggregation requires at least **80%** of the polygon's area to have finite (non-`NaN`) values. If fewer than 80% of a basin is covered by valid data on a given date, the extracted value is set to `NaN`.
 - **Cold-Start before Hot-Start:** Before running a Hot-Start forecast for a basin, run a Cold-Start forecast first so the model executes the 365-day historical spin-up and writes a saved `(h, c)` state file (`save_state`) to `models/hot_start/`.
 - **Default forecast model:** The Forecasting tab uses the pre-trained checkpoint in `pretrained-models/google-floodhub-settings-110-epochs` by default (or any fine-tuned checkpoint saved in the active user profile's model inventory). It is a former operational architecture trained on historical 1982–2023 MultiMet forcings and handles absent live inputs via masked mean-embedding dropout. Your basin must have every static attribute listed under `static_attributes` in that run's `config.yml`; otherwise the forecast stops with a `KeyError` that names the missing attributes.
-- **Local 90 m DEM tiles:** Exact 90 m D8 watershed delineation requires 5° × 5° flow-direction `.npy` tiles in `frontend/data/base_layers/dem/<dem_id>/tiles_5deg` or `~/.cache/openhydronet/data/`. Use `download-merit-d8-tiles` to download MERIT-Hydro tiles before delineating basins offline.
+- **Local 90 m DEM tiles & upstream hydrography:** Exact 90 m D8 watershed delineation requires 5° × 5° flow-direction `.npy` tiles in `frontend/data/base_layers/dem/<dem_id>/tiles_5deg` or `~/.cache/openhydronet/data/`. Use `download-merit-d8-tiles` (MERIT-Hydro via Earth Engine) or `download-hydrography` (HydroSHEDS v1, CC-BY-4.0 RiverATLAS v1.0, GEOGLOWS v2, and MERIT-Basins / GloFAS v4 archive installation) before running offline. The frontend automatically discovers CC-BY-4.0 `RiverATLAS_v10` before falling back to `HydroRIVERS_v10.shp`.
 
 ---
 
