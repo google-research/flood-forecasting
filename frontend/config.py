@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import tempfile
@@ -32,10 +33,10 @@ from openhydronet.multimet.utils.public_uri_hints import (
     PUBLIC_ERA5_LAND_ZARR_URI,
     PUBLIC_HYDROATLAS_URI,
 )
-from openhydronet.utils.file_paths import get_cache_root
+from openhydronet.utils.file_paths import get_cache_root, is_dangerous_root
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
 
 def _env_uri(env_var: str) -> str | None:
@@ -63,13 +64,6 @@ RAINVIEWER_MAPS_URL = 'https://api.rainviewer.com/public/weather-maps.json'
 # Explicit opt-in GCS URIs (default None; never fall back silently to public
 # buckets). Use ``format_gcs_uri_config_hint()`` or
 # ``openhydronet.multimet.utils.public_uri_hints`` for Tier A examples only.
-DEFAULT_GCS_HYDROATLAS_URI = _env_uri('OPENHYDRONET_HYDROATLAS_GCS_URI')
-DEFAULT_GCS_ERA5_CLIMATE_URI = _env_uri('OPENHYDRONET_ERA5_CLIMATE_GCS_URI')
-DEFAULT_GCS_CPC_ARCHIVE_URI = _env_uri('OPENHYDRONET_CPC_ARCHIVE_URI')
-DEFAULT_GCS_IMERG_ARCHIVE_URI = _env_uri('OPENHYDRONET_IMERG_ARCHIVE_URI')
-DEFAULT_GCS_HRES_ARCHIVE_URI = _env_uri('OPENHYDRONET_HRES_ARCHIVE_URI')
-DEFAULT_GCS_GRIDDED_ERA5_URI = _env_uri('OPENHYDRONET_ERA5_ARCHIVE_URI')
-
 _GCS_URI_HINT_SPECS: dict[str, tuple[str, str | None]] = {
     'HYDROATLAS': ('OPENHYDRONET_HYDROATLAS_GCS_URI', PUBLIC_HYDROATLAS_URI),
     'ERA5_CLIMATE': (
@@ -85,10 +79,18 @@ _GCS_URI_HINT_SPECS: dict[str, tuple[str, str | None]] = {
     'HRES': ('OPENHYDRONET_HRES_ARCHIVE_URI', None),
 }
 
+DEFAULT_GCS_HYDROATLAS_URI = _env_uri(_GCS_URI_HINT_SPECS['HYDROATLAS'][0])
+DEFAULT_GCS_ERA5_CLIMATE_URI = _env_uri(_GCS_URI_HINT_SPECS['ERA5_CLIMATE'][0])
+DEFAULT_GCS_CPC_ARCHIVE_URI = _env_uri(_GCS_URI_HINT_SPECS['CPC'][0])
+DEFAULT_GCS_IMERG_ARCHIVE_URI = _env_uri(_GCS_URI_HINT_SPECS['IMERG'][0])
+DEFAULT_GCS_HRES_ARCHIVE_URI = _env_uri(_GCS_URI_HINT_SPECS['HRES'][0])
+DEFAULT_GCS_GRIDDED_ERA5_URI = _env_uri(_GCS_URI_HINT_SPECS['ERA5_LAND'][0])
+
 
 def format_gcs_uri_config_hint(dataset_key: str) -> str:
     """Return missing-config guidance referencing Tier A public URI hints."""
-    spec = _GCS_URI_HINT_SPECS.get(dataset_key.strip().upper())
+    normalized = dataset_key.strip().upper().replace('-', '_')
+    spec = _GCS_URI_HINT_SPECS.get(normalized)
     if spec is None:
         return 'Set the corresponding OPENHYDRONET_*_URI env var explicitly.'
     env_var, example_uri = spec
@@ -117,29 +119,43 @@ OPENHYDRONET_CACHE_ROOT = get_cache_root()
 OPENHYDRONET_DATA_CACHE_DIR = OPENHYDRONET_CACHE_ROOT / 'data'
 OPENHYDRONET_PROFILES_CACHE_DIR = OPENHYDRONET_CACHE_ROOT / 'profiles'
 OPENHYDRONET_WEATHER_CACHE_DIR = OPENHYDRONET_CACHE_ROOT / 'weather'
-_D = OPENHYDRONET_DATA_CACHE_DIR
-OPENHYDRONET_HYDROATLAS_CACHE_DIR = _D / 'hydroatlas'
-OPENHYDRONET_ERA5_CLIMATE_CACHE_DIR = _D / 'era5_climate'
-OPENHYDRONET_HYDROSHEDS_DEM_CACHE_DIR = _D / 'hydrosheds_dem' / 'tiles_5deg'
-OPENHYDRONET_HYDROSHEDS_DIR_CACHE_DIR = _D / 'hydrosheds_dir' / 'tiles_5deg'
-OPENHYDRONET_MERIT_DEM_CACHE_DIR = _D / 'merit_dem' / 'tiles_5deg'
-OPENHYDRONET_MERIT_DIR_CACHE_DIR = _D / 'merit_hydro_dir' / 'tiles_5deg'
-OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH = (
-    _D / 'HydroRIVERS_v10_shp' / HYDRORIVERS_SHP_NAME
+OPENHYDRONET_HYDROATLAS_CACHE_DIR = OPENHYDRONET_DATA_CACHE_DIR / 'hydroatlas'
+OPENHYDRONET_ERA5_CLIMATE_CACHE_DIR = (
+    OPENHYDRONET_DATA_CACHE_DIR / 'era5_climate'
 )
-OPENHYDRONET_HYDROBASINS_CACHE_DIR = _D / 'hydrobasins'
-OPENHYDRONET_MERIT_BASINS_CACHE_DIR = _D / 'merit_basins'
+OPENHYDRONET_HYDROSHEDS_DEM_CACHE_DIR = (
+    OPENHYDRONET_DATA_CACHE_DIR / 'hydrosheds_dem' / 'tiles_5deg'
+)
+OPENHYDRONET_HYDROSHEDS_DIR_CACHE_DIR = (
+    OPENHYDRONET_DATA_CACHE_DIR / 'hydrosheds_dir' / 'tiles_5deg'
+)
+OPENHYDRONET_MERIT_DEM_CACHE_DIR = (
+    OPENHYDRONET_DATA_CACHE_DIR / 'merit_dem' / 'tiles_5deg'
+)
+OPENHYDRONET_MERIT_DIR_CACHE_DIR = (
+    OPENHYDRONET_DATA_CACHE_DIR / 'merit_hydro_dir' / 'tiles_5deg'
+)
+OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH = (
+    OPENHYDRONET_DATA_CACHE_DIR / 'HydroRIVERS_v10_shp' / HYDRORIVERS_SHP_NAME
+)
+OPENHYDRONET_HYDROBASINS_CACHE_DIR = OPENHYDRONET_DATA_CACHE_DIR / 'hydrobasins'
+OPENHYDRONET_MERIT_BASINS_CACHE_DIR = (
+    OPENHYDRONET_DATA_CACHE_DIR / 'merit_basins'
+)
 FLOODHUB_API_KEY_FILE = OPENHYDRONET_CACHE_ROOT / 'floodhub_api_key'
 
 BASE_DIR = Path(__file__).resolve().parent
-FLOOD_FORECASTING_REPO_DIR = Path(
-    os.environ.get(FLOOD_FORECASTING_REPO_DIR_ENV, str(BASE_DIR.parent))
+_env_repo_dir = os.environ.get(FLOOD_FORECASTING_REPO_DIR_ENV, '').strip()
+FLOOD_FORECASTING_REPO_DIR = (
+    Path(_env_repo_dir) if _env_repo_dir else BASE_DIR.parent
 )
 
-if os.environ.get(OPENHYDRONET_DATA_DIR_ENV):
-    DATA_DIR = Path(os.environ[OPENHYDRONET_DATA_DIR_ENV])
-elif os.environ.get('TEST_TMPDIR'):
-    DATA_DIR = Path(os.environ['TEST_TMPDIR']) / 'data'
+_env_data_dir = os.environ.get(OPENHYDRONET_DATA_DIR_ENV, '').strip()
+_env_test_tmpdir = os.environ.get('TEST_TMPDIR', '').strip()
+if _env_data_dir:
+    DATA_DIR = Path(_env_data_dir)
+elif _env_test_tmpdir:
+    DATA_DIR = Path(_env_test_tmpdir) / 'data'
 else:
     DATA_DIR = BASE_DIR / 'data'
 
@@ -171,32 +187,29 @@ CLIMATOLOGY_DIR = BASE_LAYERS_DIR / 'climatology'
 CACHE_DIR = OPENHYDRONET_DATA_CACHE_DIR
 STATIC_DIR = BASE_DIR / 'static'
 
-_DATA_REL_SUBDIRS: tuple[str, ...] = (
-    '',
-    'shared',
-    'shared/dems',
-    'shared/hydroatlas',
-    'shared/hydrorivers',
-    'shared/hydrofabrics',
-    'shared/gridded_archives',
-    'shared/weather_tiles_cache',
-    'shared/models',
-    'shared/maas_cache',
-    'users',
-    'profiles',
-    'polygons',
-    'attributes',
-    'historical',
-    'forecast',
-    'archives',
-    'base_layers',
-    'base_layers/dem',
-    'base_layers/river_networks',
-    'base_layers/hydro_basins',
-    'base_layers/climatology',
-)
 DATA_DIRECTORIES: tuple[Path, ...] = (
-    *(DATA_DIR / sub if sub else DATA_DIR for sub in _DATA_REL_SUBDIRS),
+    DATA_DIR,
+    SHARED_DIR,
+    SHARED_DEMS_DIR,
+    SHARED_HYDROATLAS_DIR,
+    SHARED_HYDRORIVERS_DIR,
+    SHARED_HYDROFABRICS_DIR,
+    SHARED_GRIDDED_ARCHIVES_DIR,
+    SHARED_WEATHER_TILES_CACHE_DIR,
+    SHARED_MODELS_DIR,
+    SHARED_MAAS_CACHE_DIR,
+    USERS_DIR,
+    PROFILES_DIR,
+    POLYGONS_DIR,
+    ATTRIBUTES_DIR,
+    HISTORICAL_DIR,
+    FORECAST_DIR,
+    ARCHIVES_DIR,
+    BASE_LAYERS_DIR,
+    DEM_DIR,
+    RIVER_NETWORKS_DIR,
+    HYDRO_BASINS_DIR,
+    CLIMATOLOGY_DIR,
     STATIC_DIR,
 )
 
@@ -205,9 +218,21 @@ if _proj_dir and Path(_proj_dir).is_dir():
     os.environ.setdefault('PROJ_DATA', _proj_dir)
     os.environ.setdefault('PROJ_LIB', _proj_dir)
 
-_SYS_SUBTREES = frozenset(
-    Path(p)
-    for p in (
+
+def _expand_paths(raw_paths: Iterable[str]) -> frozenset[Path]:
+    """Return both raw and resolved ``Path`` entries, suppressing OSError."""
+    expanded: set[Path] = set()
+    for raw in raw_paths:
+        candidate = Path(raw)
+        expanded.add(candidate)
+        with contextlib.suppress(OSError):
+            expanded.add(candidate.resolve())
+    return frozenset(expanded)
+
+
+def _build_sys_subtrees() -> frozenset[Path]:
+    """Build raw and resolved protected system directory subtrees."""
+    raw_paths: list[str] = [
         '/bin',
         '/boot',
         '/dev',
@@ -217,36 +242,55 @@ _SYS_SUBTREES = frozenset(
         '/proc',
         '/sbin',
         '/sys',
-    )
-)
-_UNSAFE_EXACT_DIRS = _SYS_SUBTREES | frozenset(
-    Path(p) for p in ('/', '/home', '/root', '/usr', '/var')
-)
+        '/usr/bin',
+        '/usr/sbin',
+        '/usr/lib',
+        '/usr/lib64',
+    ]
+    if sys.platform == 'win32':
+        for env_name in ('SYSTEMROOT', 'SystemRoot', 'WINDIR'):
+            win_root = os.environ.get(env_name, '').strip()
+            if win_root:
+                raw_paths.append(win_root)
+    return _expand_paths(raw_paths)
+
+
+_SYS_SUBTREES = _build_sys_subtrees()
+_UNSAFE_EXACT_DIRS = _expand_paths(('/', '/home', '/root', '/usr', '/var'))
 
 
 def _validate_safe_directory(path: Path) -> None:
     """Reject filesystem roots, temp root, and protected system paths."""
+    if is_dangerous_root(path):
+        raise ValueError(
+            f'Refusing to create data directory at unsafe root: {path}'
+        )
     resolved = path.resolve()
     if (
-        resolved == resolved.parent
+        is_dangerous_root(resolved)
+        or resolved == resolved.parent
         or resolved in _UNSAFE_EXACT_DIRS
         or resolved == Path(tempfile.gettempdir()).resolve()
     ):
         raise ValueError(
             f'Refusing to create data directory at unsafe root: {resolved}'
         )
-    if any(resolved.is_relative_to(root) for root in _SYS_SUBTREES):
+    if any(
+        candidate.is_relative_to(root)
+        for candidate in (path, resolved)
+        for root in _SYS_SUBTREES
+    ):
         raise ValueError(
             f'Refusing to create data directory under system path: {resolved}'
         )
 
 
-def ensure_data_dirs(directories: tuple[Path, ...] | None = None) -> None:
+def ensure_data_dirs(directories: Iterable[Path] | None = None) -> None:
     """Create local workspace and reference data directories if absent."""
-    _validate_safe_directory(DATA_DIR)
-    for directory in DATA_DIRECTORIES if directories is None else directories:
-        _validate_safe_directory(directory)
-        directory.mkdir(parents=True, exist_ok=True)
+    targets = DATA_DIRECTORIES if directories is None else directories
+    for target in targets:
+        _validate_safe_directory(target)
+        target.mkdir(parents=True, exist_ok=True)
 
 
 ensure_directories = ensure_data_dirs
@@ -257,7 +301,7 @@ def ensure_flood_forecasting_on_sys_path(
 ) -> bool:
     """Ensure the repository root (and ``src/``) is on ``sys.path``."""
     target_repo = Path(repo_dir or FLOOD_FORECASTING_REPO_DIR)
-    if not target_repo.exists():
+    if not target_repo.is_dir():
         return False
     for candidate in (target_repo / 'src', target_repo):
         if candidate.is_dir() and str(candidate) not in sys.path:
@@ -354,15 +398,15 @@ DEM_TILE_LOCATIONS: dict[str, tuple[Path, ...]] = {
 }
 
 
-def _has_shapefiles(directory: Path, pattern: str = '*.shp') -> bool:
+def _has_shapefiles(directory: Path) -> bool:
     """Return True if ``directory`` holds shapefiles (flat or nested)."""
     if not directory.is_dir():
         return False
     for subdir_name in ('pfaf_level_02', 'pfaf_level_01'):
         subdir = directory / subdir_name
-        if subdir.is_dir() and any(subdir.glob(pattern)):
+        if subdir.is_dir() and any(subdir.glob('*.shp')):
             return True
-    return any(directory.glob(pattern)) or any(directory.rglob(pattern))
+    return any(directory.rglob('*.shp'))
 
 
 def _resolve_path(

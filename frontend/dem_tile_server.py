@@ -15,16 +15,18 @@
 """Slippy Map XYZ Tile Server for HydroSHEDS 90m DEM.
 
 Delegates elevation grid loading and sampling to
-`openhydronet.multimet.catchment_delineation.elevation` and renders 3D shaded
+``openhydronet.multimet.catchment_delineation.elevation`` and renders 3D shaded
 relief (hillshade) with hypsometric tinting as 256x256 RGB PNG tiles.
 
 Multi-Resolution Pyramid Architecture:
-- `zoom <= 6`: 30-arc-second (`~1 km`) overview (`hyd_glo_dem_30s.npy`),
+- ``zoom <= 6``: 30-arc-second (``~1 km``) overview (``hyd_glo_dem_30s.npy``),
   falling back to 15s if absent.
-- `7 <= zoom <= 9`: 15-arc-second (`~500 m`) overview (`hyd_glo_dem_15s.npy`),
-  falling back to 30s if absent. Never falls back to 3s tiles for `z <= 9`.
-- `zoom >= 10`: Native 3-arc-second (`~90 m`) 5x5-degree tiles via
-  `ElevationTiles`, backfilling missing coastal/uncached pixels from overviews.
+- ``7 <= zoom <= 9``: 15-arc-second (``~500 m``) overview
+  (``hyd_glo_dem_15s.npy``), falling back to 30s if absent. Never falls back to
+  3s tiles for ``z <= 9``.
+- ``zoom >= 10``: Native 3-arc-second (``~90 m``) 5x5-degree tiles via
+  ``ElevationTiles``, backfilling missing coastal/uncached pixels from
+  overviews.
 """
 
 from __future__ import annotations
@@ -61,6 +63,7 @@ _MAX_ZOOM: int = 22
 _COARSE_OVERVIEW_MAX_ZOOM: int = 6
 _MEDIUM_OVERVIEW_MAX_ZOOM: int = 9
 _TILE_SIZE_PX: int = 256
+_MAX_OPEN_DEM_MEMMAPS: int = 64
 _OCEAN_RGB: tuple[int, int, int] = (15, 23, 42)
 _MERCATOR_M_PER_PX_Z0: float = 156543.03392
 _MIN_CELL_M: float = 1e-3
@@ -89,19 +92,19 @@ _HYP_COLORS = np.array(
     ],
     dtype=np.float32,
 )
-_OVERVIEW_SPECS: dict[str, tuple[str, str, float]] = {
-    '30s': ('GLOBAL_DEM_30S_NPY', 'hyd_glo_dem_30s.npy', RES_30S_DEG),
-    '15s': ('GLOBAL_DEM_15S_NPY', 'hyd_glo_dem_15s.npy', RES_15S_DEG),
+_OVERVIEW_SPECS: dict[str, tuple[str, float]] = {
+    '30s': ('hyd_glo_dem_30s.npy', RES_30S_DEG),
+    '15s': ('hyd_glo_dem_15s.npy', RES_15S_DEG),
 }
 
 
 def _is_strict_int(value: object) -> bool:
-    """Return True iff `value` is an `int` and not a `bool`."""
+    """Return True iff ``value`` is an ``int`` and not a ``bool``."""
     return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _validate_tile_coords(z: int, x: int, y: int) -> int:
-    """Validate Web Mercator tile coordinates and return `2**z`."""
+    """Validate Web Mercator tile coordinates and return ``2**z``."""
     for name, val in (('z', z), ('x', x), ('y', y)):
         if not _is_strict_int(val):
             raise ValueError(f'Tile coordinate {name} must be int; got {val!r}')
@@ -115,6 +118,21 @@ def _validate_tile_coords(z: int, x: int, y: int) -> int:
     return n_tiles
 
 
+def _latlon_bounds_unchecked(
+    n_tiles: float, x: int, y: int
+) -> tuple[float, float, float, float]:
+    """Compute ``(min_lat, min_lon, max_lat, max_lon)`` for valid coords."""
+    lon_min = x / n_tiles * 360.0 - 180.0
+    lon_max = (x + 1) / n_tiles * 360.0 - 180.0
+    lat_max = math.degrees(
+        math.atan(math.sinh(math.pi * (1.0 - 2.0 * y / n_tiles)))
+    )
+    lat_min = math.degrees(
+        math.atan(math.sinh(math.pi * (1.0 - 2.0 * (y + 1) / n_tiles)))
+    )
+    return lat_min, lon_min, lat_max, lon_max
+
+
 def _close_mmap(arr: object) -> None:
     """Close the underlying mmap on a numpy memmap array if still open."""
     mmap_obj = getattr(arr, '_mmap', None)
@@ -123,7 +141,7 @@ def _close_mmap(arr: object) -> None:
 
 
 def _masked_diff(z: np.ndarray, valid: np.ndarray, axis: int) -> np.ndarray:
-    """Compute interior finite difference along `axis`, ignoring NaN peers."""
+    """Compute interior finite difference along ``axis``, ignoring NaN peers."""
     if axis == 0:
         vp, vc, vn = valid[:-2, 1:-1], valid[1:-1, 1:-1], valid[2:, 1:-1]
         zp, zc, zn = z[:-2, 1:-1], z[1:-1, 1:-1], z[2:, 1:-1]
@@ -184,12 +202,17 @@ def _shade_tile(
 
 @functools.cache
 def get_blank_tile() -> bytes:
-    """Return a cached 256x256 dark-ocean RGB PNG tile."""
-    buf = io.BytesIO()
-    Image.new('RGB', (_TILE_SIZE_PX, _TILE_SIZE_PX), _OCEAN_RGB).save(
-        buf, format='PNG', optimize=True
-    )
-    return buf.getvalue()
+    """Return a cached 256x256 dark-ocean RGB PNG tile.
+
+    Returns:
+        PNG-encoded bytes for a solid dark-ocean 256x256 RGB tile.
+    """
+    with (
+        io.BytesIO() as buf,
+        Image.new('RGB', (_TILE_SIZE_PX, _TILE_SIZE_PX), _OCEAN_RGB) as img,
+    ):
+        img.save(buf, format='PNG', optimize=True)
+        return buf.getvalue()
 
 
 def tile_to_latlon_bounds(
@@ -197,26 +220,50 @@ def tile_to_latlon_bounds(
     x: int,
     y: int,
 ) -> tuple[float, float, float, float]:
-    """Compute `(min_lat, min_lon, max_lat, max_lon)` for Web Mercator tile."""
-    n = float(_validate_tile_coords(z, x, y))
-    lon_min = x / n * 360.0 - 180.0
-    lon_max = (x + 1) / n * 360.0 - 180.0
-    lat_max = math.degrees(math.atan(math.sinh(math.pi * (1.0 - 2.0 * y / n))))
-    lat_min = math.degrees(
-        math.atan(math.sinh(math.pi * (1.0 - 2.0 * (y + 1) / n)))
-    )
-    return min(lat_min, lat_max), lon_min, max(lat_min, lat_max), lon_max
+    """Compute geographic bounds for a Web Mercator XYZ tile.
+
+    Args:
+        z: Zoom level in ``[0, 22]``.
+        x: Tile column index in ``[0, 2**z - 1]``.
+        y: Tile row index in ``[0, 2**z - 1]``.
+
+    Returns:
+        Tuple ``(min_lat, min_lon, max_lat, max_lon)`` in decimal degrees.
+
+    Raises:
+        ValueError: If ``(z, x, y)`` are not valid integer tile coordinates.
+    """
+    n_tiles = float(_validate_tile_coords(z, x, y))
+    return _latlon_bounds_unchecked(n_tiles, x, y)
 
 
 class DemTileServer:
-    """Thread-safe 256x256 XYZ hillshade tile renderer for HydroSHEDS DEMs."""
+    """Thread-safe 256x256 XYZ hillshade tile renderer for HydroSHEDS DEMs.
+
+    Attributes:
+        tiles_dir: Directory containing 5x5-degree 3-arc-second ``.npy`` tiles.
+        max_cache_size: Maximum number of rendered PNG tiles retained in the
+            in-memory LRU cache (``0`` disables caching).
+    """
 
     def __init__(
         self,
         tiles_dir: Path | None = None,
         max_cache_size: int = 2048,
     ) -> None:
-        """Initialize the tile server with 3s tiles and overview pyramids."""
+        """Initialize the tile server with 3s tiles and overview pyramids.
+
+        Args:
+            tiles_dir: Optional directory containing 5x5-degree 3-arc-second
+                elevation tiles. When omitted, selects
+                ``DEM_DIR / 'hydrosheds_90m' / 'elevation_tiles_5deg'`` only if
+                it contains ``.npy`` tiles, otherwise falls back to
+                ``CACHE_DIR / 'hydrosheds_dem' / 'elevation_tiles_5deg'``.
+            max_cache_size: Non-negative maximum rendered PNG tile cache size.
+
+        Raises:
+            ValueError: If ``max_cache_size`` is negative or not an ``int``.
+        """
         if not _is_strict_int(max_cache_size) or max_cache_size < 0:
             raise ValueError(
                 f'max_cache_size must be a non-negative int; '
@@ -228,10 +275,13 @@ class DemTileServer:
             dem_tiles = (
                 Path(DEM_DIR) / 'hydrosheds_90m' / 'elevation_tiles_5deg'
             )
+            cache_tiles = (
+                Path(CACHE_DIR) / 'hydrosheds_dem' / 'elevation_tiles_5deg'
+            )
             self.tiles_dir = (
                 dem_tiles
-                if dem_tiles.exists()
-                else Path(CACHE_DIR) / 'hydrosheds_dem' / 'elevation_tiles_5deg'
+                if dem_tiles.is_dir() and any(dem_tiles.glob('*.npy'))
+                else cache_tiles
             )
         self.max_cache_size = max_cache_size
         self._lock = threading.RLock()
@@ -255,6 +305,26 @@ class DemTileServer:
         """Close open memory-mapped DEM handles on context exit."""
         self.close()
 
+    def _evict_excess_memmaps(
+        self, *, keep_key: tuple[int, int] | None = None
+    ) -> None:
+        """Evict and close oldest 3s tile memmaps past the open-handle cap.
+
+        Managed here rather than inside ``openhydronet.ElevationTiles`` to keep
+        long-lived tile servers within OS mmap/FD limits without altering the
+        shared ``openhydronet`` library.
+        """
+        tile_cache = getattr(self._elevation_tiles, '_cache', None)
+        if not isinstance(tile_cache, dict):
+            return
+        if keep_key is not None and keep_key in tile_cache:
+            tile_cache[keep_key] = tile_cache.pop(keep_key)
+        while len(tile_cache) > _MAX_OPEN_DEM_MEMMAPS:
+            oldest_key = next(iter(tile_cache))
+            if oldest_key == keep_key:
+                break
+            _close_mmap(tile_cache.pop(oldest_key))
+
     def close(self) -> None:
         """Close all open overview and 3s numpy memmaps and clear caches."""
         with self._lock:
@@ -277,11 +347,12 @@ class DemTileServer:
         override_path: Path | None = None,
     ) -> GlobalElevationGrid | None:
         """Resolve and load a global overview grid if present on disk."""
-        candidates = [self.tiles_dir.parent / filename]
+        candidates: list[Path] = []
         if override_path is not None:
             candidates.append(Path(override_path))
         candidates.extend(
             (
+                self.tiles_dir.parent / filename,
                 Path(DEM_DIR) / 'hydrosheds_90m' / filename,
                 Path(CACHE_DIR) / 'hydrosheds_dem' / filename,
             )
@@ -303,8 +374,10 @@ class DemTileServer:
         with self._lock:
             if self._overviews[key] is not None:
                 return self._overviews[key]
-            attr_name, filename, res_deg = _OVERVIEW_SPECS[key]
-            override = globals().get(attr_name)
+            filename, res_deg = _OVERVIEW_SPECS[key]
+            override = (
+                GLOBAL_DEM_30S_NPY if key == '30s' else GLOBAL_DEM_15S_NPY
+            )
             loaded = self._load_overview_grid(
                 filename,
                 res_deg,
@@ -319,16 +392,44 @@ class DemTileServer:
     def get_elevation_tile(
         self, lat_top: int, lon_left: int
     ) -> np.ndarray | None:
-        """Load a 5x5-degree 3-arc-second elevation array if present on disk."""
+        """Load a 5x5-degree 3-arc-second elevation array if present on disk.
+
+        The returned array is a **borrowed read-only memmap view** owned by
+        this server. Its backing mmap may be closed when the tile is evicted
+        under the open-memmap cap or when :meth:`close` is called; copy the
+        array if it must outlive subsequent tile fetches.
+
+        Args:
+            lat_top: Northern edge latitude of the 5x5-degree tile (degrees).
+            lon_left: Western edge longitude of the 5x5-degree tile (degrees).
+
+        Returns:
+            Borrowed read-only ``(6000, 6000)`` memmap array, or ``None`` if
+            the tile file does not exist on disk.
+        """
         with self._lock:
             if not self._elevation_tiles.has_tile(lat_top, lon_left):
                 return None
-            return self._elevation_tiles.get_tile(lat_top, lon_left)
+            arr = self._elevation_tiles.get_tile(lat_top, lon_left)
+            self._evict_excess_memmaps(keep_key=(int(lat_top), int(lon_left)))
+            return arr
 
     def sample_elevation(
         self, lats: np.ndarray, lons: np.ndarray, zoom: int = 10
     ) -> np.ndarray:
-        """Sample elevation across 30s (`z<=6`), 15s (`z<=9`), and 3s grids."""
+        """Sample elevation across 30s (``z<=6``), 15s (``z<=9``), and 3s grids.
+
+        Args:
+            lats: Array of sample latitudes in decimal degrees.
+            lons: Array of sample longitudes in decimal degrees (same shape as
+                ``lats``).
+            zoom: Slippy-map zoom level controlling overview vs. native 3s
+                selection.
+
+        Returns:
+            ``float32`` elevation array in meters (same shape as ``lats``),
+            with ocean/missing pixels set to ``np.nan``.
+        """
         with self._lock:
             if zoom <= _MEDIUM_OVERVIEW_MAX_ZOOM:
                 keys = (
@@ -342,6 +443,7 @@ class DemTileServer:
                 return np.full(np.asarray(lats).shape, np.nan, dtype=np.float32)
 
             elev = self._elevation_tiles.sample(lats, lons, strict=False)
+            self._evict_excess_memmaps()
             missing = np.isnan(elev)
             if np.any(missing):
                 fallback_grid = self._get_overview('15s') or self._get_overview(
@@ -354,7 +456,20 @@ class DemTileServer:
             return elev
 
     def render_tile(self, z: int, x: int, y: int) -> bytes:
-        """Render a single 256x256 RGB PNG hillshade tile for `(z, x, y)`."""
+        """Render a single 256x256 RGB PNG hillshade tile for ``(z, x, y)``.
+
+        Args:
+            z: Zoom level in ``[0, 22]``.
+            x: Tile column index in ``[0, 2**z - 1]``.
+            y: Tile row index in ``[0, 2**z - 1]``.
+
+        Returns:
+            PNG-encoded 256x256 RGB tile bytes.
+
+        Raises:
+            ValueError: If ``(z, x, y)`` are not valid integer tile
+                coordinates.
+        """
         n_tiles = float(_validate_tile_coords(z, x, y))
         cache_key = (z, x, y)
 
@@ -364,7 +479,7 @@ class DemTileServer:
                     self._lru_cache.move_to_end(cache_key)
                     return cached
 
-        min_lat, _, max_lat, _ = tile_to_latlon_bounds(z, x, y)
+        min_lat, _, max_lat, _ = _latlon_bounds_unchecked(n_tiles, x, y)
         if max_lat < GLOBAL_BOTTOM_LAT or min_lat > GLOBAL_TOP_LAT:
             return get_blank_tile()
 
@@ -384,11 +499,14 @@ class DemTileServer:
         if not np.any(np.isfinite(elev_buffered[1:-1, 1:-1])):
             return get_blank_tile()
 
-        buf = io.BytesIO()
-        Image.fromarray(
-            _shade_tile(elev_buffered, grid_lats, z, n_tiles), mode='RGB'
-        ).save(buf, format='PNG', optimize=True)
-        tile_bytes = buf.getvalue()
+        with (
+            io.BytesIO() as buf,
+            Image.fromarray(
+                _shade_tile(elev_buffered, grid_lats, z, n_tiles), mode='RGB'
+            ) as img,
+        ):
+            img.save(buf, format='PNG', optimize=True)
+            tile_bytes = buf.getvalue()
 
         if self.max_cache_size > 0:
             with self._lock:
@@ -405,8 +523,6 @@ class DemTileServer:
 
 
 __all__ = [
-    'CACHE_DIR',
-    'DEM_DIR',
     'GLOBAL_DEM_15S_NPY',
     'GLOBAL_DEM_30S_NPY',
     'DemTileServer',

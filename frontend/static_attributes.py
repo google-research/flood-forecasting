@@ -16,10 +16,10 @@
 
 from __future__ import annotations
 
-import logging
 import math
 import os
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -37,6 +37,7 @@ from frontend.config import (
     OPENHYDRONET_ERA5_CLIMATE_CACHE_DIR,
     OPENHYDRONET_HYDROATLAS_CACHE_DIR,
     SHARED_HYDROATLAS_DIR,
+    format_gcs_uri_config_hint,
 )
 from openhydronet.multimet.static_extractor import (
     ATTRIBUTE_CATEGORIES,
@@ -64,8 +65,6 @@ if TYPE_CHECKING:
     from openhydronet.multimet.static_extractor.schema import (
         AttributeDefinition,
     )
-
-logger = logging.getLogger(__name__)
 
 MAX_MAP_FEATURES: int = 2500
 _FINEST_HYDROATLAS_LEVEL: int = 12
@@ -134,10 +133,13 @@ _SUMMARY_ATTRIBUTE_KEYS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _resolve_gcs_uri(env_var: str, default: str | None) -> str | None:
-    """Resolve an explicit GCS URI from `env_var` or its module default."""
-    raw = os.environ.get(env_var, default or '')
-    return raw.strip() or None
+def _resolve_gcs_uri(*env_vars: str) -> str | None:
+    """Return the first non-empty stripped GCS URI from `env_vars`."""
+    for env_var in env_vars:
+        raw = os.environ.get(env_var, '').strip()
+        if raw:
+            return raw
+    return None
 
 
 def _split_local_and_gcs(
@@ -194,7 +196,8 @@ def resolve_app_static_extractor_paths() -> dict[str, Any]:
     """Resolve local and explicit GCS paths for `StaticAttributesExtractor`.
 
     Checks `HYDROATLAS_GDB_PATH`, `ERA5_CLIMATE_CACHE_DIR`,
-    `ERA5_GRIDDED_ZARR_URI`, `OPENHYDRONET_HYDROATLAS_GCS_URI`, and
+    `ERA5_GRIDDED_ZARR_URI`, `OPENHYDRONET_ERA5_ARCHIVE_URI`,
+    `OPENHYDRONET_HYDROATLAS_GCS_URI`, and
     `OPENHYDRONET_ERA5_CLIMATE_GCS_URI` first, then probes standard local
     cache directories. GCS URIs in `HYDROATLAS_GDB_PATH` or
     `ERA5_CLIMATE_CACHE_DIR` are forwarded symmetrically to `gcs_gdb_uri` and
@@ -205,18 +208,14 @@ def resolve_app_static_extractor_paths() -> dict[str, Any]:
         `StaticAttributesExtractor`.
     """
     env_gdb = os.environ.get('HYDROATLAS_GDB_PATH', '').strip() or None
-    gcs_gdb_uri = _resolve_gcs_uri(
-        'OPENHYDRONET_HYDROATLAS_GCS_URI', DEFAULT_GCS_HYDROATLAS_URI
-    )
+    gcs_gdb_uri = _resolve_gcs_uri('OPENHYDRONET_HYDROATLAS_GCS_URI')
     resolved_gdb, gcs_gdb_uri = _split_local_and_gcs(
         env_gdb if env_gdb is not None else _find_local_hydroatlas_path(),
         gcs_gdb_uri,
     )
 
     env_era5 = os.environ.get('ERA5_CLIMATE_CACHE_DIR', '').strip() or None
-    gcs_era5_uri = _resolve_gcs_uri(
-        'OPENHYDRONET_ERA5_CLIMATE_GCS_URI', DEFAULT_GCS_ERA5_CLIMATE_URI
-    )
+    gcs_era5_uri = _resolve_gcs_uri('OPENHYDRONET_ERA5_CLIMATE_GCS_URI')
     resolved_era5, gcs_era5_uri = _split_local_and_gcs(
         env_era5 if env_era5 is not None else _find_local_era5_cache_dir(),
         gcs_era5_uri,
@@ -225,8 +224,8 @@ def resolve_app_static_extractor_paths() -> dict[str, Any]:
     return {
         'gdb_path': resolved_gdb,
         'era5_cache_dir': resolved_era5,
-        'gridded_era5_uri': (
-            os.environ.get('ERA5_GRIDDED_ZARR_URI', '').strip() or None
+        'gridded_era5_uri': _resolve_gcs_uri(
+            'ERA5_GRIDDED_ZARR_URI', 'OPENHYDRONET_ERA5_ARCHIVE_URI'
         ),
         'gcs_gdb_uri': gcs_gdb_uri,
         'gcs_era5_climate_uri': gcs_era5_uri,
@@ -250,24 +249,26 @@ def get_attributes_extractor() -> StaticAttributesExtractor:
     with _EXTRACTOR_LOCK:
         if _extractor_instance is None:
             paths = resolve_app_static_extractor_paths()
-            local_gdb, gcs_gdb_uri = _split_local_and_gcs(
-                paths['gdb_path'], paths['gcs_gdb_uri']
+            local_gdb = paths['gdb_path']
+            gcs_gdb_uri = (
+                None if local_gdb is not None else paths['gcs_gdb_uri']
             )
-            if local_gdb is not None:
-                gcs_gdb_uri = None
-            local_era5, gcs_era5_uri = _split_local_and_gcs(
-                paths['era5_cache_dir'], paths['gcs_era5_climate_uri']
+            local_era5 = paths['era5_cache_dir']
+            gcs_era5_uri = (
+                None
+                if local_era5 is not None
+                else paths['gcs_era5_climate_uri']
             )
             if local_gdb is None and gcs_gdb_uri is None:
                 raise ValueError(
                     'No local HydroATLAS dataset found and no explicit GCS '
                     'URI is configured. Set HYDROATLAS_GDB_PATH to a local '
                     'BasinATLAS GDB/Parquet directory, or opt in to GCS '
-                    'streaming via OPENHYDRONET_HYDROATLAS_GCS_URI (and '
-                    'optionally OPENHYDRONET_ERA5_CLIMATE_GCS_URI for ERA5 '
-                    'climate indices). See '
+                    f'streaming: {format_gcs_uri_config_hint("HYDROATLAS")} '
+                    '(and optionally OPENHYDRONET_ERA5_CLIMATE_GCS_URI for '
+                    'ERA5 climate indices; see '
                     'openhydronet.multimet.utils.public_uri_hints for public '
-                    'Tier-A bucket URIs.'
+                    'bucket URI examples).'
                 )
             # Set no_download=True when either local dataset is absent so GCS
             # reads stream in memory instead of downloading multi-GB archives
@@ -296,7 +297,7 @@ def zoom_to_hydroatlas_level(zoom: float, available: Sequence[int]) -> int:
     Returns:
         Selected Pfafstetter level integer.
     """
-    if isinstance(zoom, bool):
+    if isinstance(zoom, (bool, np.bool_)):
         raise TypeError('zoom must be a number, not bool.')
     zoom_f = float(zoom)
     clamped = (
@@ -311,32 +312,30 @@ def zoom_to_hydroatlas_level(zoom: float, available: Sequence[int]) -> int:
     return min(available) if available else _FINEST_HYDROATLAS_LEVEL
 
 
-def _sanitize_value(obj: Any, depth: int, max_depth: int) -> Any:  # noqa: ANN401
+def _sanitize_value(obj: object, depth: int, max_depth: int) -> object:
     """Recursively sanitize a value with an explicit nesting-depth guard."""
     if depth > max_depth:
         raise ValueError(
             f'sanitize_for_json exceeded maximum recursion depth ({max_depth}).'
         )
-    out: Any = obj
-    if obj is None:
-        out = None
-    elif isinstance(obj, (bool, np.bool_)):
+    out: object = obj
+    if isinstance(obj, (bool, np.bool_)):
         out = bool(obj)
     elif isinstance(obj, (int, np.integer)):
         out = int(obj)
     elif isinstance(obj, (float, np.floating)):
         fv = float(obj)
-        out = None if (math.isnan(fv) or math.isinf(fv)) else fv
+        out = fv if math.isfinite(fv) else None
     elif isinstance(obj, np.ndarray):
         out = (
-            _sanitize_value(obj.item(), depth, max_depth)
+            _sanitize_value(obj.item(), depth + 1, max_depth)
             if obj.ndim == 0
             else [
                 _sanitize_value(item, depth + 1, max_depth)
                 for item in obj.tolist()
             ]
         )
-    elif isinstance(obj, dict):
+    elif isinstance(obj, Mapping):
         out = {
             str(k): _sanitize_value(v, depth + 1, max_depth)
             for k, v in obj.items()
@@ -347,10 +346,10 @@ def _sanitize_value(obj: Any, depth: int, max_depth: int) -> Any:  # noqa: ANN40
 
 
 def sanitize_for_json(
-    obj: Any,  # noqa: ANN401
+    obj: object,
     *,
     max_depth: int = _MAX_JSON_DEPTH,
-) -> Any:  # noqa: ANN401
+) -> object:
     """Recursively convert `NaN`/`Inf` floats and NumPy objects for JSON.
 
     Args:
@@ -370,7 +369,7 @@ def _first_present[T](*values: T | None) -> T | None:
     return next((val for val in values if val is not None), None)
 
 
-def _coerce_finite_float(raw_val: Any) -> float | None:  # noqa: ANN401
+def _coerce_finite_float(raw_val: object) -> float | None:
     """Return a finite Python `float` for `raw_val`, or `None` if invalid."""
     if raw_val is None or isinstance(raw_val, (bool, np.bool_)):
         return None
@@ -383,7 +382,7 @@ def _coerce_finite_float(raw_val: Any) -> float | None:  # noqa: ANN401
 
 def card_payload_from_cache_entry(
     catchment_id: str,
-    entry: dict[str, Any],
+    entry: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Construct the UI attribute card payload from a persisted cache entry.
 
@@ -399,7 +398,7 @@ def card_payload_from_cache_entry(
         Formatted UI attribute card payload dictionary.
 
     Raises:
-        ValueError: If `area_km2`, `subbasin_weights_km2`, or
+        ValueError: If `attributes`, `area_km2`, `subbasin_weights_km2`, or
             `area_fraction_used_for_aggregation` is missing or invalid.
     """
     attrs = (
@@ -407,22 +406,28 @@ def card_payload_from_cache_entry(
         if 'attributes' in entry
         else entry.get('raw_attributes', entry)
     )
-    summary = entry.get('summary') or {}
-    attr_map = attrs if isinstance(attrs, dict) else {}
+    if attrs is None or not isinstance(attrs, Mapping):
+        raise ValueError(
+            f'Cache entry for {catchment_id!r} has invalid attributes '
+            f'(expected mapping, got {type(attrs).__name__}).'
+        )
+    raw_summary = entry.get('summary')
+    summary = raw_summary if isinstance(raw_summary, Mapping) else {}
 
     raw_area = _first_present(
         entry.get('area_km2'),
         summary.get('total_area_km2'),
-        attr_map.get('basin_area'),
+        attrs.get('basin_area'),
     )
     if raw_area is None:
         raise ValueError(
             f'Cache entry for {catchment_id!r} is missing area_km2.'
         )
-    area_km2 = float(raw_area)
-    if not math.isfinite(area_km2) or area_km2 <= 0.0:
+    area_km2 = _coerce_finite_float(raw_area)
+    if area_km2 is None or area_km2 <= 0.0:
         raise ValueError(
-            f'Cache entry for {catchment_id!r} has invalid area_km2={area_km2}.'
+            f'Cache entry for {catchment_id!r} has invalid '
+            f'area_km2={raw_area!r}.'
         )
 
     subbasin_ids = tuple(
@@ -447,7 +452,7 @@ def card_payload_from_cache_entry(
     raw_fraction = _first_present(
         entry.get('area_fraction_used_for_aggregation'),
         summary.get('area_fraction_used_for_aggregation'),
-        attr_map.get('area_fraction_used_for_aggregation'),
+        attrs.get('area_fraction_used_for_aggregation'),
     )
     area_fraction = _coerce_finite_float(raw_fraction)
     if area_fraction is None:
@@ -469,7 +474,7 @@ def card_payload_from_cache_entry(
 
 
 def _format_card_value(
-    val: Any,  # noqa: ANN401
+    val: object,
     defn: AttributeDefinition,
 ) -> float | int:
     """Format a physical-unit attribute value for card display."""
@@ -532,6 +537,8 @@ def build_attribute_card_payload(res: CatchmentAttributes) -> dict[str, Any]:
         'subbasin_weights_km2': sub_weights,
     }
     raw_attrs = dict(res.attributes)
+    # Keep backward-compatible alias keys (attributes/raw_attributes,
+    # flat_attributes/processed_attributes, area_km2/total_area_km2).
     return sanitize_for_json(
         {
             'status': 'success',
@@ -555,7 +562,7 @@ def build_attribute_card_payload(res: CatchmentAttributes) -> dict[str, Any]:
 def _validate_map_bbox(
     bbox: tuple[float, float, float, float],
     target_level: int,
-) -> None:
+) -> tuple[float, float, float, float]:
     """Validate geographic `bbox` bounds and span guard for `target_level`."""
     if len(bbox) != _BBOX_LEN:
         raise ValueError('bbox must be a tuple of 4 floats')
@@ -588,6 +595,7 @@ def _validate_map_bbox(
             f'exceeds maximum allowed span ({max_span:.1f}°) for HydroATLAS '
             f'level {target_level}. Zoom in or request a coarser level.'
         )
+    return (min_lon, min_lat, max_lon, max_lat)
 
 
 def _mask_hydroatlas_sentinel(
@@ -608,7 +616,7 @@ def _mask_hydroatlas_sentinel(
 def _clean_map_attribute_value(
     attribute: str,
     defn: AttributeDefinition,
-    raw_val: Any,  # noqa: ANN401
+    raw_val: object,
 ) -> float | int | None:
     """Mask HydroATLAS nodata sentinels before scaling to physical units."""
     fval = _coerce_finite_float(raw_val)
@@ -617,10 +625,8 @@ def _clean_map_attribute_value(
     masked = _mask_hydroatlas_sentinel(attribute, defn, fval)
     if masked is None:
         return None
-    scaled = _coerce_finite_float(
-        to_physical_units({attribute: masked}, strict=False).get(attribute)
-    )
-    if scaled is None:
+    scaled = masked * float(defn.scale) if defn.scale is not None else masked
+    if not math.isfinite(scaled):
         return None
     return round(scaled) if defn.is_categorical else round(scaled, 4)
 
@@ -704,13 +710,15 @@ def build_map_layer_geojson(
     defn, target_level = _resolve_map_attribute_and_level(
         extractor, attribute, zoom, level
     )
-    _validate_map_bbox(bbox, target_level)
+    validated_bbox = _validate_map_bbox(bbox, target_level)
 
     cols = ['HYBAS_ID', 'SUB_AREA', 'UP_AREA']
     if defn.source == SOURCE_HYDROATLAS and attribute not in cols:
         cols.append(attribute)
 
-    gdf = extractor.read_subbasins(bbox, level=target_level, columns=cols)
+    gdf = extractor.read_subbasins(
+        validated_bbox, level=target_level, columns=cols
+    )
     if not gdf.empty and 'HYBAS_ID' in gdf.columns:
         gdf = gdf.drop_duplicates(subset=['HYBAS_ID'], keep='first')
 

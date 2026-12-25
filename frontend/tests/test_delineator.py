@@ -20,6 +20,7 @@ import os
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
@@ -65,7 +66,7 @@ def _stamp_d8_basin(  # noqa: PLR0913
     n_rows: int,
     half_width: int,
 ) -> None:
-    """Stamp a rectangular D8 drainage basin draining into `(lat, lon)`."""
+    """Stamp a rectangular D8 drainage basin draining into ``(lat, lon)``."""
     r0 = round((lat_top - lat) / _RES_DEG)
     c0 = round((lon - lon_left) / _RES_DEG)
     r_start = max(1, r0 - n_rows + 1)
@@ -78,7 +79,7 @@ def _stamp_d8_basin(  # noqa: PLR0913
 
 
 def _build_hermetic_hydro_fixtures(root: Path) -> None:
-    """Populate synthetic 90m D8 tiles and vector shapefiles under `root`."""
+    """Populate synthetic 90m D8 tiles and vector shapefiles under ``root``."""
     hs_dir = root / 'dem' / 'hydrosheds_90m' / 'tiles_5deg'
     mh_dir = root / 'dem' / 'merit_hydro_90m' / 'tiles_5deg'
     hs_dir.mkdir(parents=True, exist_ok=True)
@@ -178,7 +179,7 @@ def _build_hermetic_hydro_fixtures(root: Path) -> None:
 
 
 def _patch_hydro_config(stack: ExitStack, root: Path) -> None:
-    """Patch all `frontend.config` hydrography and DEM paths onto `stack`."""
+    """Patch all ``frontend.config`` hydrography and DEM paths onto stack."""
     stack.enter_context(
         mock.patch.dict(
             _frontend_config.DEM_TILE_LOCATIONS,
@@ -213,8 +214,9 @@ def _patch_hydro_config(stack: ExitStack, root: Path) -> None:
         stack.enter_context(mock.patch.object(_frontend_config, attr, value))
 
 
+@pytest.mark.unit
 class HydroDelineatorTest(unittest.TestCase):
-    """Hermetic tests for `HydroDelineator` across vector and 90m D8 modes."""
+    """Hermetic tests for ``HydroDelineator`` across vector and 90m D8 modes."""
 
     _stack: ExitStack
     _root: Path
@@ -224,6 +226,7 @@ class HydroDelineatorTest(unittest.TestCase):
         """Create synthetic hydrography and DEM fixtures in a temp directory."""
         super().setUpClass()
         cls._stack = ExitStack()
+        cls.addClassCleanup(cls._stack.close)
         tmp_dir = cls._stack.enter_context(tempfile.TemporaryDirectory())
         cls._root = Path(tmp_dir)
         _build_hermetic_hydro_fixtures(cls._root)
@@ -233,10 +236,9 @@ class HydroDelineatorTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
-        """Restore `frontend.config` paths and clean up temporary fixtures."""
+        """Reset module caches before class cleanups close fixtures."""
         reset_delineator_caches()
         reset_river_indexer_caches()
-        cls._stack.close()
         super().tearDownClass()
 
     def tearDown(self) -> None:
@@ -270,7 +272,7 @@ class HydroDelineatorTest(unittest.TestCase):
         assert 'reach_id' in props['outlet']
 
     def test_exact_pour_point_and_vector_gauge_id(self) -> None:
-        """Test vector modes include `gauge_id` and clip at exact pour point."""
+        """Test vector modes include ``gauge_id`` and clip at pour point."""
         delineator = HydroDelineator(dataset_id='hydroatlas')
         res_official = delineator.delineate_catchment(
             lat=39.6828, lon=-88.7729, mode='official_ridgeline'
@@ -290,6 +292,7 @@ class HydroDelineatorTest(unittest.TestCase):
 
         assert res_exact['type'] == 'Feature'
         assert res_exact['properties']['delineation_mode'] == 'exact_pour_point'
+        assert 'mode_fallback' not in res_exact['properties']
         assert (
             'Exact Pour-Point' in res_exact['properties']['delineation_method']
         )
@@ -301,8 +304,22 @@ class HydroDelineatorTest(unittest.TestCase):
         assert exact_min_lat == pytest.approx(snapped_lat, abs=1e-3)
         assert exact_min_lat > official_min_lat
 
+    def test_exact_pour_point_fallback_reports_actual_mode(self) -> None:
+        """Verify exact_pour_point fallback stamps actual ridgeline mode."""
+        delineator = HydroDelineator(dataset_id='hydroatlas')
+        res = delineator.delineate_catchment(
+            lat=39.6828,
+            lon=-88.7729,
+            snap_radius_km=0.0,
+            mode='exact_pour_point',
+        )
+        props = res['properties']
+        assert props['delineation_mode'] == 'official_ridgeline'
+        assert props['requested_delineation_mode'] == 'exact_pour_point'
+        assert props['mode_fallback'] is True
+
     def test_dem_flow_direction_delineation_passes_max_cells(self) -> None:
-        """Test DEM flow direction routing and finite `max_cells` guard."""
+        """Test DEM flow direction routing and finite ``max_cells`` guard."""
         delineator = HydroDelineator(dataset_id='hydroatlas')
         with mock.patch.object(
             _delineator,
@@ -413,7 +430,7 @@ class HydroDelineatorTest(unittest.TestCase):
         assert east_180 == 180.0
 
     def test_zero_snap_radius_skips_snapping_in_dem_mode(self) -> None:
-        """Verify `snap_radius_km=0.0` bypasses river snapping cleanly."""
+        """Verify ``snap_radius_km=0.0`` bypasses river snapping cleanly."""
         delin = HydroDelineator('hydroatlas')
         res = delin.delineate_catchment(
             lat=39.6828,
@@ -426,7 +443,7 @@ class HydroDelineatorTest(unittest.TestCase):
         assert props['area_km2'] > _MIN_DEM_AREA_KM2
 
     def test_find_merit_shp_prefix_allowlist_and_resolution(self) -> None:
-        """Verify `find_merit_shp` allowlists prefix and locates Pfaf files."""
+        """Verify ``find_merit_shp`` allowlists prefix and locates files."""
         cat_path = find_merit_shp(74000001, 'cat')
         riv_path = find_merit_shp(74000001, 'riv')
         assert cat_path is not None
@@ -444,7 +461,7 @@ class HydroDelineatorTest(unittest.TestCase):
     def test_reset_caches_preserves_dem_lock_and_blocks_during_bfs(
         self,
     ) -> None:
-        """Verify B1 fix: reset never clears locks or closes under C-BFS."""
+        """Verify cache reset preserves DEM locks and waits for traversal."""
         dem_delin = get_dem_delineator('hydrosheds_90m')
         lock_before = get_dem_lock('hydrosheds_90m')
         closed_event = threading.Event()
@@ -468,8 +485,50 @@ class HydroDelineatorTest(unittest.TestCase):
 
         assert get_dem_lock('hydrosheds_90m') is lock_before
 
+    def test_dem_lock_reentrant_on_tiles_dir_change_no_self_deadlock(
+        self,
+    ) -> None:
+        """Verify holding ``dem_lock`` while refreshing tiles_dir succeeds."""
+        with ExitStack() as stack:
+            tmp_root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            dir_a = tmp_root / 'empty_dem'
+            dir_b = tmp_root / 'populated_dem'
+            dir_a.mkdir(parents=True, exist_ok=True)
+            dir_b.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(
+                mock.patch.dict(
+                    _frontend_config.DEM_TILE_LOCATIONS,
+                    {'hydrosheds_90m': (dir_a, dir_b)},
+                    clear=True,
+                )
+            )
+            reset_delineator_caches()
+
+            initial = get_dem_delineator('hydrosheds_90m')
+            assert initial.tiles_dir == dir_a.resolve()
+            np.save(dir_b / 'n40w090.npy', np.zeros((4, 4), dtype=np.uint8))
+
+            dem_lock = get_dem_lock('hydrosheds_90m')
+
+            def _refresh_under_lock() -> _delineator.DemDelineator:
+                with dem_lock:
+                    return get_dem_delineator('hydrosheds_90m')
+
+            with (
+                mock.patch.object(
+                    initial,
+                    'close_tile_cache',
+                    wraps=initial.close_tile_cache,
+                ) as close_spy,
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                refreshed = pool.submit(_refresh_under_lock).result(timeout=5.0)
+
+            assert refreshed.tiles_dir == dir_b.resolve()
+            assert close_spy.call_count == 1
+
     def test_merit_ee_project_requires_explicit_env_var(self) -> None:
-        """Verify MERIT fetcher ignores generic `GOOGLE_CLOUD_PROJECT`."""
+        """Verify MERIT fetcher ignores generic ``GOOGLE_CLOUD_PROJECT``."""
         with mock.patch.dict(
             os.environ, {'GOOGLE_CLOUD_PROJECT': 'generic-gcp'}, clear=False
         ):
@@ -507,6 +566,10 @@ class HydroDelineatorTest(unittest.TestCase):
 
             assert get_river_network('hydroatlas') is None
             assert get_vector_delineator('hydroatlas') is None
+            with pytest.raises(ValueError, match=r'searched '):
+                HydroDelineator('hydroatlas').delineate_catchment(
+                    lat=39.6828, lon=-88.7729, mode='official_ridgeline'
+                )
             initial_dem = get_dem_delineator('hydrosheds_90m')
             assert initial_dem.tiles_dir == empty_dem.resolve()
 

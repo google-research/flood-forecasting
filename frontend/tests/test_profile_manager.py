@@ -26,7 +26,8 @@ from unittest import mock
 
 import pytest
 
-from frontend import config, profile_manager
+from frontend import config as frontend_config
+from frontend import profile_manager
 from frontend.profile_manager import (
     ProfileManager,
     _safe_rmtree,
@@ -69,15 +70,19 @@ class ProfileManagerTest(unittest.TestCase):
         """Create a temporary profiles directory and `ProfileManager`."""
         super().setUp()
         self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
         self.profiles_root = Path(self.temp_dir.name) / 'profiles'
         self.pm = ProfileManager(profiles_dir=self.profiles_root)
 
-    def tearDown(self) -> None:
-        """Clean up the temporary profiles directory."""
-        self.temp_dir.cleanup()
-        super().tearDown()
+    def _make_symlink(
+        self, link: Path, target: Path, *, target_is_directory: bool = False
+    ) -> None:
+        """Create a symlink or skip the test when unsupported by the OS."""
+        try:
+            link.symlink_to(target, target_is_directory=target_is_directory)
+        except OSError as exc:
+            self.skipTest(f'Symlinks unsupported in this environment: {exc}')
 
-    @pytest.mark.unit
     def test_guest_default_state(self) -> None:
         """Verify the default session starts as `guest` with no watersheds."""
         assert self.pm.active_username == 'guest'
@@ -86,7 +91,6 @@ class ProfileManagerTest(unittest.TestCase):
         assert info['is_guest']
         assert self.pm.load_watersheds() == []
 
-    @pytest.mark.unit
     def test_login_and_persistence(self) -> None:
         """Verify profile login, default empty email, and watershed saving."""
         info = self.pm.login_profile(
@@ -114,7 +118,6 @@ class ProfileManagerTest(unittest.TestCase):
         user_prof = next(p for p in profiles if p['username'] == 'test_user')
         assert user_prof['watersheds_count'] == 1
 
-    @pytest.mark.unit
     def test_logout_and_switch_profile(self) -> None:
         """Verify per-user watershed isolation and logout to `guest`."""
         self.pm.login_profile(username='user1', email='user1@example.com')
@@ -136,7 +139,6 @@ class ProfileManagerTest(unittest.TestCase):
         assert self.pm.active_username == 'guest'
         assert self.pm.load_watersheds('guest') == []
 
-    @pytest.mark.unit
     def test_organized_directories(self) -> None:
         """Verify standard profile subdirectories are provisioned on login."""
         info = self.pm.login_profile(username='test_user')
@@ -158,7 +160,6 @@ class ProfileManagerTest(unittest.TestCase):
         assert rt_legacy == fc_dir
         assert rt_v2 == self.pm.get_profile_dir('test_user') / 'realtime'
 
-    @pytest.mark.unit
     def test_guest_data_kept_during_session_and_cleared_on_restart(
         self,
     ) -> None:
@@ -195,7 +196,6 @@ class ProfileManagerTest(unittest.TestCase):
         assert new_pm.get_polygons_dir('guest').exists()
         assert new_pm.account_exists('test_user')
 
-    @pytest.mark.unit
     def test_create_account(self) -> None:
         """Verify explicit account creation and duplicate/invalid rejection."""
         info = self.pm.create_account(
@@ -227,7 +227,6 @@ class ProfileManagerTest(unittest.TestCase):
             with pytest.raises(ValueError, match=r'.+'):
                 self.pm.create_account(bad_name)
 
-    @pytest.mark.unit
     def test_create_account_preserves_preexisting_folder(self) -> None:
         """Verify `create_account` never deletes a pre-existing user folder."""
         leftover = self.pm.get_polygons_dir('reused_name') / 'old.geojson'
@@ -236,7 +235,6 @@ class ProfileManagerTest(unittest.TestCase):
         self.pm.create_account('reused_name')
         assert leftover.exists()
 
-    @pytest.mark.unit
     def test_strict_login_requires_existing_account(self) -> None:
         """Verify `create_if_missing=False` raises `LookupError` if absent."""
         with pytest.raises(LookupError):
@@ -251,7 +249,6 @@ class ProfileManagerTest(unittest.TestCase):
         self.pm.login_profile('guest', create_if_missing=False)
         assert self.pm.active_username == 'guest'
 
-    @pytest.mark.unit
     def test_list_profiles_only_lists_guest_and_accounts(self) -> None:
         """Verify scratch folders without `profile.json` are excluded."""
         assert [p['username'] for p in self.pm.list_profiles()] == ['guest']
@@ -260,7 +257,6 @@ class ProfileManagerTest(unittest.TestCase):
         names = sorted(p['username'] for p in self.pm.list_profiles())
         assert names == ['guest', 'real_user']
 
-    @pytest.mark.unit
     def test_username_cannot_escape_profiles_folder(self) -> None:
         """Verify traversal, reserved, and trailing-dot/space names fail."""
         bad_names = (
@@ -287,7 +283,6 @@ class ProfileManagerTest(unittest.TestCase):
             with pytest.raises(ValueError, match=r'.+'):
                 self.pm.get_profile_dir(name)
 
-    @pytest.mark.unit
     def test_path_traversal_rejected_for_basin_product_and_model(self) -> None:
         """Verify basin_id, product, and model_slug reject traversal."""
         self.pm.create_account('tester')
@@ -315,11 +310,12 @@ class ProfileManagerTest(unittest.TestCase):
             'runs',
             'CON',
             'mod.',
+            'mod ',
+            ' mod',
         ):
             with pytest.raises(ValueError, match=r'.+'):
                 self.pm.get_user_model_dir(bad_slug, 'tester')
 
-    @pytest.mark.unit
     def test_dangerous_roots_and_cwe377_shared_models_rejected(self) -> None:
         """Verify dangerous roots fail and `/tmp/shared/models` is avoided."""
         for bad_root in (
@@ -346,20 +342,16 @@ class ProfileManagerTest(unittest.TestCase):
 
         # When profiles_dir sits directly under /tmp, never derive
         # /tmp/shared/models (CWE-377); fall back to SHARED_MODELS_DIR.
-        direct_tmp_profiles = Path(
-            tempfile.mkdtemp(prefix='ohn_cwe377_profiles_')
-        )
-        try:
-            pm_tmp = ProfileManager(profiles_dir=direct_tmp_profiles)
-            assert pm_tmp.global_models_dir == config.SHARED_MODELS_DIR
+        with tempfile.TemporaryDirectory(
+            prefix='ohn_cwe377_profiles_'
+        ) as direct_tmp_dir:
+            pm_tmp = ProfileManager(profiles_dir=Path(direct_tmp_dir))
+            assert pm_tmp.global_models_dir == frontend_config.SHARED_MODELS_DIR
             assert (
                 pm_tmp.global_models_dir
                 != Path(tempfile.gettempdir()) / 'shared' / 'models'
             )
-        finally:
-            _safe_rmtree(direct_tmp_profiles, root=Path(tempfile.gettempdir()))
 
-    @pytest.mark.unit
     def test_symlink_profiles_files_and_safe_rmtree_rejected(self) -> None:
         """Verify symlinks cannot be accessed, overwritten, or deleted."""
         outside = Path(self.temp_dir.name) / 'outside'
@@ -368,7 +360,7 @@ class ProfileManagerTest(unittest.TestCase):
         sentinel.write_text('precious', encoding='utf-8')
 
         link_profile = self.profiles_root / 'evil_user'
-        link_profile.symlink_to(outside, target_is_directory=True)
+        self._make_symlink(link_profile, outside, target_is_directory=True)
         assert not self.pm.account_exists('evil_user')
         with pytest.raises(ValueError, match=r'.+'):
             self.pm.get_profile_dir('evil_user')
@@ -393,12 +385,128 @@ class ProfileManagerTest(unittest.TestCase):
         self.pm.create_account('victim')
         meta_file = self.profiles_root / 'victim' / 'profile.json'
         meta_file.unlink()
-        meta_file.symlink_to(sentinel)
+        self._make_symlink(meta_file, sentinel)
         with pytest.raises(ValueError, match=r'.+'):
             self.pm.save_settings({'default_weather_source': 'era5'}, 'victim')
         assert sentinel.read_text(encoding='utf-8') == 'precious'
 
-    @pytest.mark.unit
+    def test_safe_rmtree_rejects_symlink_ancestor_to_sibling_inside_root(
+        self,
+    ) -> None:
+        """Verify symlink ancestor inside root cannot delete a sibling dir."""
+        sibling = self.profiles_root / 'sibling_keep'
+        nested = sibling / 'sub'
+        nested.mkdir(parents=True, exist_ok=True)
+        sentinel = nested / 'precious.txt'
+        sentinel.write_text('do_not_delete', encoding='utf-8')
+
+        alias = self.profiles_root / 'alias_link'
+        self._make_symlink(alias, sibling, target_is_directory=True)
+
+        with pytest.raises(ValueError, match=r'symlink ancestor'):
+            _safe_rmtree(alias / 'sub', root=self.profiles_root)
+        assert sibling.is_dir()
+        assert sentinel.read_text(encoding='utf-8') == 'do_not_delete'
+
+        # Dangling symlink target is also rejected
+        dangling = self.profiles_root / 'dangling_link'
+        self._make_symlink(
+            dangling,
+            self.profiles_root / 'does_not_exist',
+            target_is_directory=True,
+        )
+        with pytest.raises(ValueError, match=r'.+'):
+            _safe_rmtree(dangling, root=self.profiles_root)
+
+    def test_get_profile_dir_rejects_symlinked_catchments_subdir(
+        self,
+    ) -> None:
+        """Verify provisioning refuses a symlinked subdir without mkdir."""
+        external = Path(self.temp_dir.name) / 'external_catchments'
+        external.mkdir(parents=True, exist_ok=True)
+
+        user_dir = self.profiles_root / 'symlink_sub_user'
+        user_dir.mkdir(parents=True, exist_ok=True)
+        self._make_symlink(
+            user_dir / 'catchments', external, target_is_directory=True
+        )
+
+        with pytest.raises(ValueError, match=r'Symlink not permitted'):
+            self.pm.get_profile_dir('symlink_sub_user')
+        assert list(external.iterdir()) == []
+
+    def test_login_create_and_delete_failures_preserve_active_username(
+        self,
+    ) -> None:
+        """Verify failed login/create/delete never poisons active_username."""
+        self.pm.create_account('valid_user')
+        assert self.pm.active_username == 'valid_user'
+
+        outside = Path(self.temp_dir.name) / 'outside_poison'
+        outside.mkdir(parents=True, exist_ok=True)
+        self._make_symlink(
+            self.profiles_root / 'bad_link_user',
+            outside,
+            target_is_directory=True,
+        )
+        with pytest.raises(ValueError, match=r'.+'):
+            self.pm.login_profile('bad_link_user')
+        assert self.pm.active_username == 'valid_user'
+
+        bad_sub_dir = self.profiles_root / 'bad_sub_user'
+        bad_sub_dir.mkdir(parents=True, exist_ok=True)
+        self._make_symlink(
+            bad_sub_dir / 'catchments', outside, target_is_directory=True
+        )
+        with pytest.raises(ValueError, match=r'.+'):
+            self.pm.create_account('bad_sub_user')
+        assert self.pm.active_username == 'valid_user'
+
+        bad_meta_dir = self.profiles_root / 'bad_meta_user'
+        bad_meta_dir.mkdir(parents=True, exist_ok=True)
+        ext_file = outside / 'meta.json'
+        ext_file.write_text('{}', encoding='utf-8')
+        self._make_symlink(bad_meta_dir / 'profile.json', ext_file)
+        with pytest.raises(ValueError, match=r'.+'):
+            self.pm.login_profile('bad_meta_user')
+        assert self.pm.active_username == 'valid_user'
+
+        with (
+            mock.patch.object(
+                profile_manager,
+                '_safe_rmtree',
+                side_effect=OSError('disk busy'),
+            ),
+            pytest.raises(OSError, match=r'disk busy'),
+        ):
+            self.pm.delete_account('valid_user')
+        assert self.pm.active_username == 'valid_user'
+
+        # Corrupt non-dict settings in profile.json handled safely
+        meta_file = self.profiles_root / 'valid_user' / 'profile.json'
+        meta_file.write_text(
+            json.dumps({'username': 'valid_user', 'settings': 'corrupt'}),
+            encoding='utf-8',
+        )
+        updated = self.pm.save_settings({'theme': 'dark'}, 'valid_user')
+        assert updated['settings'] == {'theme': 'dark'}
+
+        meta_file.write_text(
+            json.dumps({'username': 'valid_user', 'settings': ['bad']}),
+            encoding='utf-8',
+        )
+        logged = self.pm.login_profile(
+            'valid_user', settings={'units': 'metric'}, create_if_missing=False
+        )
+        assert logged['settings'] == {'units': 'metric'}
+
+        # Guest login enforces canonical guest display_name and empty email
+        guest_info = self.pm.login_profile(
+            'guest', email='spoof@example.com', display_name='Spoof Name'
+        )
+        assert guest_info['display_name'] == 'Guest User'
+        assert guest_info['email'] == ''
+
     def test_pretrained_model_symlink_conflict_and_dangling_recovery(
         self,
     ) -> None:
@@ -415,7 +523,8 @@ class ProfileManagerTest(unittest.TestCase):
 
         # Dangling symlink for model_a should be replaced cleanly
         dangling = global_dir / 'model_a'
-        dangling.symlink_to(
+        self._make_symlink(
+            dangling,
             Path(self.temp_dir.name) / 'missing_target',
             target_is_directory=True,
         )
@@ -428,14 +537,13 @@ class ProfileManagerTest(unittest.TestCase):
         with mock.patch.object(
             profile_manager, 'REPO_PRETRAINED_MODELS_DIR', fake_repo_models
         ):
-            ProfileManager._sync_pretrained_model_links(global_dir)  # noqa: SLF001
+            profile_manager._sync_pretrained_model_links(global_dir)  # noqa: SLF001
 
         assert dangling.is_symlink()
         assert dangling.resolve() == m_good.resolve()
         assert not conflict_dir.is_symlink()
         assert local_marker.read_text(encoding='utf-8') == 'keep'
 
-    @pytest.mark.unit
     def test_delete_account(self) -> None:
         """Verify `delete_account` removes the account folder and resets."""
         self.pm.create_account('keeper')
@@ -467,7 +575,6 @@ class ProfileManagerTest(unittest.TestCase):
         assert self.pm.load_watersheds('doomed') == []
         assert not model_file.exists()
 
-    @pytest.mark.unit
     def test_delete_account_rejects_guest_and_unknown_names(self) -> None:
         """Verify `delete_account` rejects `guest` and non-existent accounts."""
         self.pm.save_watersheds(
@@ -485,7 +592,6 @@ class ProfileManagerTest(unittest.TestCase):
         assert len(self.pm.load_watersheds('guest')) == 1
         assert self.pm.active_username == 'guest'
 
-    @pytest.mark.unit
     def test_save_settings_targets_named_profile_without_switching(
         self,
     ) -> None:
@@ -521,7 +627,6 @@ class ProfileManagerTest(unittest.TestCase):
             == 'hydroatlas'
         )
 
-    @pytest.mark.unit
     def test_corrupt_profile_files_isolated_during_listing(self) -> None:
         """Verify corrupt JSON in one profile never crashes listing others."""
         self.pm.create_account('healthy')
@@ -541,7 +646,6 @@ class ProfileManagerTest(unittest.TestCase):
         healthy = next(p for p in profiles if p['username'] == 'healthy')
         assert healthy['watersheds_count'] == 1
 
-    @pytest.mark.unit
     def test_concurrent_account_creation_and_watershed_updates(self) -> None:
         """Verify thread safety of create_account, rename, save, and init."""
         barrier = threading.Barrier(8)
@@ -550,7 +654,7 @@ class ProfileManagerTest(unittest.TestCase):
         lock = threading.Lock()
 
         def _try_create() -> None:
-            barrier.wait()
+            barrier.wait(timeout=10.0)
             try:
                 info = self.pm.create_account('race_user')
                 with lock:
@@ -609,28 +713,29 @@ class ProfileManagerTest(unittest.TestCase):
         assert len(other_ws) == 1
         assert other_ws[0]['id'] == 'b_other'
 
-    @pytest.mark.unit
     def test_get_profile_manager_singleton_thread_safe(self) -> None:
         """Verify concurrent `get_profile_manager()` returns one instance."""
         isolated = Path(self.temp_dir.name) / 'singleton_profiles'
-        with (
-            mock.patch.dict(
-                os.environ, {'OPENHYDRONET_PROFILES_DIR': str(isolated)}
-            ),
-            mock.patch.object(profile_manager, '_GLOBAL_PROFILE_MANAGER', None),
+        with mock.patch.dict(
+            os.environ, {'OPENHYDRONET_PROFILES_DIR': str(isolated)}
         ):
-            barrier = threading.Barrier(6)
+            profile_manager.reset_profile_manager()
+            try:
+                barrier = threading.Barrier(6)
 
-            def _fetch() -> ProfileManager:
-                barrier.wait()
-                return get_profile_manager()
+                def _fetch() -> ProfileManager:
+                    barrier.wait(timeout=10.0)
+                    return get_profile_manager()
 
-            with ThreadPoolExecutor(max_workers=6) as pool:
-                instances = [
-                    f.result() for f in [pool.submit(_fetch) for _ in range(6)]
-                ]
-            assert len({id(inst) for inst in instances}) == 1
-            assert instances[0].profiles_dir == isolated
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    instances = [
+                        f.result()
+                        for f in [pool.submit(_fetch) for _ in range(6)]
+                    ]
+                assert len({id(inst) for inst in instances}) == 1
+                assert instances[0].profiles_dir == isolated
+            finally:
+                profile_manager.reset_profile_manager()
 
 
 if __name__ == '__main__':

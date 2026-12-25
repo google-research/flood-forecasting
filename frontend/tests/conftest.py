@@ -34,8 +34,8 @@ def _isolate_frontend_profiles(
     """Isolate ``OPENHYDRONET_PROFILES_DIR`` and reset singleton/caches."""
     profiles_dir = tmp_path / 'profiles'
     monkeypatch.setenv('OPENHYDRONET_PROFILES_DIR', str(profiles_dir))
-    monkeypatch.setattr(profile_manager, '_GLOBAL_PROFILE_MANAGER', None)
+    profile_manager.reset_profile_manager()
     profile_manager.invalidate_zarr_inspect_cache()
     yield profiles_dir
-    monkeypatch.setattr(profile_manager, '_GLOBAL_PROFILE_MANAGER', None)
+    profile_manager.reset_profile_manager()
     profile_manager.invalidate_zarr_inspect_cache()

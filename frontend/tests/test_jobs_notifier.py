@@ -15,14 +15,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import smtplib
 import ssl
+import sys
 import tempfile
 import threading
 import unittest
 from email.message import EmailMessage
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest import mock
 
 import pytest
@@ -32,17 +35,46 @@ from frontend.config import (
     DEFAULT_LOCAL_SERVER_URL,
     HISTORICAL_MASTER_ZARR_NAME,
     ensure_directories,
+    ensure_flood_forecasting_on_sys_path,
     format_gcs_uri_config_hint,
     resolve_hydrography_paths,
 )
-from frontend.jobs import JobManager, check_current_job_cancelled
+from frontend.jobs import (
+    JobManager,
+    check_current_job_cancelled,
+    get_job_manager,
+    reset_job_manager,
+)
 from frontend.notifier import (
     format_extraction_email,
     send_email,
     send_email_notification,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
+
 _WAIT_TIMEOUT_S = 5.0
+_SMTP_ENV_KEYS = (
+    'SMTP_HOST',
+    'SMTP_PORT',
+    'SMTP_USE_TLS',
+    'SMTP_FROM',
+    'SMTP_USER',
+    'SMTP_PASSWORD',
+)
+
+
+@contextlib.contextmanager
+def _clean_smtp_env(
+    overrides: Mapping[str, str] | None = None,
+) -> Iterator[None]:
+    """Run with all ``SMTP_*`` vars cleared except explicit overrides."""
+    env = {k: v for k, v in os.environ.items() if k not in _SMTP_ENV_KEYS}
+    if overrides:
+        env.update(overrides)
+    with mock.patch.dict(os.environ, env, clear=True):
+        yield
 
 
 @pytest.mark.unit
@@ -87,13 +119,19 @@ class NotifierSecurityAndFormattingTest(unittest.TestCase):
         assert '12.45 MB' in text_body
         assert 'job_test_12345' in html_body
         assert DEFAULT_LOCAL_SERVER_URL in html_body
+        assert '#1e8e3e' in html_body
+        assert '#c5221f' not in html_body
 
-        subj_train, _, html_train = format_extraction_email(
+        subj_train, text_train, html_train = format_extraction_email(
             {'job_id': 'job_train_1', 'job_type': 'model_training'},
             {'status': 'completed'},
         )
         assert 'Model Training COMPLETED' in subj_train
         assert 'Model Training' in html_train
+        assert HISTORICAL_MASTER_ZARR_NAME not in text_train
+        assert HISTORICAL_MASTER_ZARR_NAME not in html_train
+        assert '1 Basins' not in html_train
+        assert 'Full Extent days' not in text_train
 
         subj_custom, _, html_custom = format_extraction_email(
             {'job_id': 'job_lbl_1', 'label': 'Regional Forecast'},
@@ -102,10 +140,44 @@ class NotifierSecurityAndFormattingTest(unittest.TestCase):
         assert 'Regional Forecast COMPLETED' in subj_custom
         assert 'Regional Forecast' in html_custom
 
-        subj_default, _, _ = format_extraction_email(
+        subj_default, text_default, html_default = format_extraction_email(
             {'job_id': 'job_gen_1'}, {}
         )
         assert 'Background Job COMPLETED' in subj_default
+        assert HISTORICAL_MASTER_ZARR_NAME not in text_default
+        assert HISTORICAL_MASTER_ZARR_NAME not in html_default
+
+    def test_format_extraction_email_zero_values_and_error_badges(self) -> None:
+        """Verify 0 basins / 0.0 MB values and red FAILED/CANCELLED badges."""
+        subject, text_body, html_body = format_extraction_email(
+            {'job_id': 'job_zero_1', 'job_type': 'historical_extraction'},
+            {
+                'status': 'completed',
+                'weather_source': 'cpc',
+                'basins_extracted_count': 0,
+                'master_size_mb': 0.0,
+            },
+        )
+        assert '(0 Basins)' in subject
+        assert 'Basins Processed: 0 basin(s)' in text_body
+        assert 'Master Archive Size: 0.0 MB' in text_body
+        assert '0 Basins' in html_body
+        assert '0.0 MB' in html_body
+
+        _, text_none_batch, _ = format_extraction_email(
+            {'job_id': 'job_zero_2', 'job_type': 'historical_extraction'},
+            {'batch': True, 'extracted_basins': None},
+        )
+        assert 'Basins Processed: 0 basin(s)' in text_none_batch
+
+        for err_status in ('failed', 'cancelled'):
+            _, _, err_html = format_extraction_email(
+                {'job_id': 'job_err_1', 'job_type': 'model_training'},
+                {'status': err_status, 'error': 'boom'},
+            )
+            assert '#c5221f' in err_html
+            assert '#fce8e6' in err_html
+            assert '#1e8e3e' not in err_html
 
     def test_format_extraction_email_escapes_html_xss(self) -> None:
         """Verify dynamic HTML fields escape script tags and quotes."""
@@ -129,12 +201,14 @@ class NotifierSecurityAndFormattingTest(unittest.TestCase):
         )
 
     def test_format_extraction_email_rejects_unsafe_server_urls(self) -> None:
-        """Verify javascript: and data: server URLs are omitted."""
+        """Verify unsafe, control-bearing, and malformed URLs are omitted."""
         for bad_url in (
             'javascript:alert(1)',
             'JAVASCRIPT:alert(1)',
             'data:text/html,<script>alert(1)</script>',
             'http://example.com\r\nInjected: yes',
+            'http://example.com/\x85path',
+            'http://[invalid',
             'ftp://example.com/app',
         ):
             _, text_body, html_body = format_extraction_email(
@@ -170,7 +244,7 @@ class NotifierSecurityAndFormattingTest(unittest.TestCase):
             '.leadingdot@example.com',
             'double..dot@example.com',
         )
-        with mock.patch('smtplib.SMTP') as mock_smtp:
+        with _clean_smtp_env(), mock.patch('smtplib.SMTP') as mock_smtp:
             for bad in bad_addresses:
                 assert not send_email(bad, 'Subject', 'Body')
                 assert not send_email(
@@ -187,18 +261,20 @@ class NotifierSecurityAndFormattingTest(unittest.TestCase):
         mock_client = mock.MagicMock()
         mock_smtp.return_value.__enter__.return_value = mock_client
 
-        env = {
-            'SMTP_HOST': 'smtp.example.com',
-            'SMTP_USER': 'mailer',
-            'SMTP_PASSWORD': 'secret-value',
-            'SMTP_FROM': 'noreply@example.com',
-        }
-        with mock.patch.dict(os.environ, env, clear=False):
-            os.environ.pop('SMTP_PORT', None)
-            os.environ.pop('SMTP_USE_TLS', None)
+        with _clean_smtp_env(
+            {
+                'SMTP_HOST': 'smtp.example.com',
+                'SMTP_USER': 'mailer',
+                'SMTP_PASSWORD': 'secret-value',
+                'SMTP_FROM': 'noreply@example.com',
+            }
+        ):
             ok = send_email(
                 to_email='user@example.com',
-                subject='Report\r\nBcc: evil@example.com\x00',
+                subject=(
+                    'Report\r\nBcc: evil@example.com\x00'
+                    '\u2028LineSep\u2029ParaSep'
+                ),
                 text_body='Plain body',
                 html_body='<p>HTML body</p>',
             )
@@ -219,53 +295,69 @@ class NotifierSecurityAndFormattingTest(unittest.TestCase):
         assert '\r' not in sent_msg['Subject']
         assert '\n' not in sent_msg['Subject']
         assert '\x00' not in sent_msg['Subject']
+        assert '\u2028' not in sent_msg['Subject']
+        assert '\u2029' not in sent_msg['Subject']
 
     @mock.patch('smtplib.SMTP_SSL')
     def test_send_email_ssl_mode_and_plain_port_25(
         self,
         mock_smtp_ssl: mock.MagicMock,
     ) -> None:
-        """Verify SMTP_SSL transport and explicit non-TLS port 25."""
+        """Verify SMTP_SSL transport, default plain port 25, and kw-only API."""
         mock_ssl_client = mock.MagicMock()
         mock_smtp_ssl.return_value.__enter__.return_value = mock_ssl_client
 
-        with mock.patch.dict(
-            os.environ,
-            {'SMTP_HOST': 'smtp.example.com', 'SMTP_USE_TLS': 'ssl'},
-            clear=False,
+        with _clean_smtp_env(
+            {'SMTP_HOST': 'smtp.example.com', 'SMTP_USE_TLS': 'ssl'}
         ):
-            os.environ.pop('SMTP_PORT', None)
-            os.environ.pop('SMTP_USER', None)
             assert send_email('user@example.com', 'Hi', 'Body') is True
         assert mock_smtp_ssl.call_args.args[:2] == ('smtp.example.com', 465)
 
         with (
             mock.patch('smtplib.SMTP') as mock_smtp,
-            mock.patch.dict(
-                os.environ,
-                {
-                    'SMTP_HOST': 'localhost',
-                    'SMTP_PORT': '25',
-                    'SMTP_USE_TLS': 'none',
-                },
-                clear=False,
-            ),
+            _clean_smtp_env({'SMTP_HOST': 'localhost', 'SMTP_USE_TLS': 'none'}),
         ):
-            os.environ.pop('SMTP_USER', None)
             mock_plain = mock.MagicMock()
             mock_smtp.return_value.__enter__.return_value = mock_plain
             assert send_email_notification(
                 'user@example.com',
                 {'job_id': 'job_123'},
                 {'status': 'success', 'weather_source': 'era5'},
+                server_url=DEFAULT_LOCAL_SERVER_URL,
+                sender_email='noreply@example.com',
             )
             mock_smtp.assert_called_once_with('localhost', 25, timeout=10)
             mock_plain.starttls.assert_not_called()
             mock_plain.send_message.assert_called_once()
 
+        with pytest.raises(TypeError):
+            send_email_notification(  # type: ignore[misc]
+                'user@example.com',
+                {'job_id': 'job_123'},
+                {'status': 'success'},
+                'https://example.com',
+            )
+
+    def test_send_email_refuses_cleartext_auth_when_tls_none(self) -> None:
+        """Verify SMTP_USE_TLS=none refuses SMTP_USER login (CWE-319)."""
+        with (
+            mock.patch('smtplib.SMTP') as mock_smtp,
+            _clean_smtp_env(
+                {
+                    'SMTP_HOST': 'smtp.example.com',
+                    'SMTP_USE_TLS': 'none',
+                    'SMTP_USER': 'mailer',
+                    'SMTP_PASSWORD': 'secret',
+                }
+            ),
+        ):
+            assert send_email('user@example.com', 'Hi', 'Body') is False
+            mock_smtp.assert_not_called()
+
     def test_send_email_handles_malformed_env_and_smtp_errors(self) -> None:
         """Verify malformed SMTP env vars and transport errors return False."""
         bad_envs = (
+            {'SMTP_HOST': 'smtp\x85.example.com'},
             {'SMTP_PORT': 'not-a-number'},
             {'SMTP_PORT': '70000'},
             {'SMTP_PORT': '0'},
@@ -274,7 +366,7 @@ class NotifierSecurityAndFormattingTest(unittest.TestCase):
         )
         with mock.patch('smtplib.SMTP') as mock_smtp:
             for env in bad_envs:
-                with mock.patch.dict(os.environ, env, clear=False):
+                with _clean_smtp_env(env):
                     assert not send_email('user@example.com', 'Hi', 'Body')
             mock_smtp.assert_not_called()
 
@@ -283,19 +375,27 @@ class NotifierSecurityAndFormattingTest(unittest.TestCase):
                 'smtplib.SMTP',
                 side_effect=smtplib.SMTPConnectError(421, b'unavailable'),
             ),
-            mock.patch.dict(
-                os.environ,
-                {'SMTP_HOST': 'smtp.example.com', 'SMTP_USE_TLS': 'starttls'},
-                clear=False,
+            _clean_smtp_env(
+                {'SMTP_HOST': 'smtp.example.com', 'SMTP_USE_TLS': 'starttls'}
             ),
         ):
-            os.environ.pop('SMTP_PORT', None)
             assert not send_email('user@example.com', 'Hi', 'Body')
 
 
 @pytest.mark.unit
 class JobManagerLifecycleTest(unittest.TestCase):
     """Verify deterministic JobManager concurrency, bounds, and isolation."""
+
+    def test_init_rejects_bool_and_non_positive_capacities(self) -> None:
+        """Verify boolean and non-positive capacities raise ValueError."""
+        for kwargs in (
+            {'max_workers': True},
+            {'max_pending_jobs': True},
+            {'max_history': False},
+            {'max_workers': 0},
+        ):
+            with pytest.raises(ValueError, match='integer >= 1'):
+                JobManager(**kwargs)  # type: ignore[arg-type]
 
     def test_async_execution_and_deepcopy_isolation(self) -> None:
         """Verify deterministic completion and deep-copy snapshot isolation."""
@@ -344,7 +444,9 @@ class JobManagerLifecycleTest(unittest.TestCase):
 
             listed = manager.list_jobs(limit=10)
             listed[0]['metadata']['tags'].append('tampered_list')
-            assert manager.get_job(job_id)['metadata'] == {'tags': ['initial']}
+            after_list = manager.get_job(job_id)
+            assert after_list is not None
+            assert after_list['metadata'] == {'tags': ['initial']}
 
     def test_cancel_job_and_cancel_all_set_completed_at(self) -> None:
         """Verify running and queued cancelled jobs record ``completed_at``."""
@@ -387,6 +489,7 @@ class JobManagerLifecycleTest(unittest.TestCase):
             assert final_queued is not None
             assert final_queued['status'] == 'cancelled'
             assert final_queued['completed_at'] is not None
+            assert final_running['error'] == final_queued['error']
 
     def test_shutdown_rejects_and_rolls_back_submissions(self) -> None:
         """Verify shutdown rejects new jobs cleanly with no leaked entries."""
@@ -497,6 +600,35 @@ class JobManagerLifecycleTest(unittest.TestCase):
             assert rec['error'] == 'bad input'
             assert rec['completed_at'] is not None
 
+    def test_non_deepcopyable_result_fails_and_cleans_handles(self) -> None:
+        """Verify non-deepcopyable task results fail cleanly without leaks."""
+
+        def uncopyable_task() -> dict[str, object]:
+            return {'lock': threading.Lock()}
+
+        with JobManager(max_workers=1) as manager:
+            jid = manager.submit_job('uncopyable', uncopyable_task)
+            manager.shutdown(wait=True)
+            rec = manager.get_job(jid)
+            assert rec is not None
+            assert rec['status'] == 'failed'
+            assert rec['error']
+            assert rec['completed_at'] is not None
+            assert not manager._futures  # noqa: SLF001
+            assert not manager._cancel_events  # noqa: SLF001
+
+    def test_reset_job_manager_recreates_singleton(self) -> None:
+        """Verify reset_job_manager shuts down and clears the singleton."""
+        reset_job_manager()
+        try:
+            first = get_job_manager()
+            assert get_job_manager() is first
+            reset_job_manager()
+            second = get_job_manager()
+            assert second is not first
+        finally:
+            reset_job_manager()
+
 
 @pytest.mark.unit
 class ConfigPolicyTest(unittest.TestCase):
@@ -539,6 +671,9 @@ class ConfigPolicyTest(unittest.TestCase):
 
         assert 'gs://open-multimet-public/' in format_gcs_uri_config_hint('CPC')
         assert 'open-multimet-public' not in format_gcs_uri_config_hint('HRES')
+        era5_hint = format_gcs_uri_config_hint('era5-land')
+        assert 'OPENHYDRONET_ERA5_ARCHIVE_URI' in era5_hint
+        assert 'gs://' in era5_hint
 
     def test_resolve_hydrography_paths_supports_nested_layouts(self) -> None:
         """Verify nested pfaf_level_02 and rglob shapefile discovery."""
@@ -578,12 +713,47 @@ class ConfigPolicyTest(unittest.TestCase):
                 assert paths['merit_catchments_dir'] == merit_local
                 assert paths['hydrobasins_dir'] == hb_local
 
+    def test_ensure_flood_forecasting_on_sys_path_rejects_file(self) -> None:
+        """Verify non-directory file paths return False."""
+        with tempfile.TemporaryDirectory() as tmp:
+            regular_file = Path(tmp) / 'not_a_dir.txt'
+            regular_file.write_text('hello', encoding='utf-8')
+            assert (
+                ensure_flood_forecasting_on_sys_path(repo_dir=regular_file)
+                is False
+            )
+
     def test_ensure_directories_rejects_dangerous_roots(self) -> None:
-        """Verify ensure_directories refuses filesystem and system roots."""
-        with pytest.raises(ValueError, match='unsafe root'):
-            ensure_directories(directories=(Path('/'),))
-        with pytest.raises(ValueError, match=r'unsafe root|system path'):
-            ensure_directories(directories=(Path('/etc/openhydronet_test'),))
+        """Verify ensure_directories refuses unsafe roots across platforms."""
+        for unsafe_root in (
+            Path('/'),
+            Path.home(),
+            Path(tempfile.gettempdir()),
+            Path.cwd(),
+        ):
+            with pytest.raises(ValueError, match='unsafe root'):
+                ensure_directories(directories=(unsafe_root,))
+
+        if os.name == 'posix':
+            for sys_path in (
+                Path('/etc/openhydronet_test'),
+                Path('/bin/openhydronet_test'),
+            ):
+                with pytest.raises(
+                    ValueError, match=r'unsafe root|system path'
+                ):
+                    ensure_directories(directories=(sys_path,))
+        elif sys.platform == 'win32':
+            win_root = (
+                os.environ.get('SYSTEMROOT') or os.environ.get('WINDIR') or ''
+            ).strip()
+            if win_root:
+                with pytest.raises(
+                    ValueError, match=r'unsafe root|system path'
+                ):
+                    ensure_directories(
+                        directories=(Path(win_root) / 'openhydronet_test',)
+                    )
 
 
 if __name__ == '__main__':

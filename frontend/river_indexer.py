@@ -14,13 +14,14 @@
 
 """Frontend river network map layer indexer.
 
-Uses in-memory `z2`/`z4` simplified pyramids for global/continental slippy-map
-views (`zoom <= 4`) and delegates regional/local spatial queries (`zoom >= 5`)
-to `openhydronet.multimet.catchment_delineation.RiverNetwork`.
+Uses in-memory ``z2``/``z4`` simplified pyramids for global/continental
+slippy-map views (``zoom <= 4``) and delegates regional/local spatial queries
+(``zoom >= 5``) to ``openhydronet.multimet.catchment_delineation.RiverNetwork``.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import math
@@ -33,8 +34,11 @@ import numpy as np
 from shapely.geometry import mapping
 
 import frontend.config as _frontend_config
-from frontend.config import HYDRO_DATASETS, resolve_hydro_dataset_id
-from frontend.delineator import get_river_network
+from frontend.delineator import (
+    format_reach_properties,
+    get_river_network,
+    normalize_dataset_id,
+)
 
 if TYPE_CHECKING:
     from openhydronet.multimet.catchment_delineation.hydrography import Reach
@@ -55,6 +59,7 @@ _MAX_LAT_DEG: float = 90.0
 _MAX_LON_DEG: float = 180.0
 _FULL_LON_SPAN_DEG: float = 360.0
 _MIN_COORD_DIMS: int = 2
+_MAX_INT16: int = 32767
 _Z4_RESOLUTION_LABEL = 'Simplified z4 overview pyramid (0.008 deg tolerance)'
 _ZOOM_ORDER_THRESHOLDS: tuple[tuple[int, int], ...] = (
     (5, 5),
@@ -62,15 +67,25 @@ _ZOOM_ORDER_THRESHOLDS: tuple[tuple[int, int], ...] = (
     (9, 3),
     (11, 2),
 )
+# Maximum allowed bbox span (degrees) for full shapefile queries by effective
+# minimum Strahler stream order; orders >= 6 are sparse enough for global views
+# unless further constrained by high-zoom thresholds.
+_ORDER_MAX_SPAN_DEG: dict[int, float] = {
+    1: 15.0,
+    2: 15.0,
+    3: 35.0,
+    4: 70.0,
+    5: 140.0,
+}
 
 
 @dataclass(frozen=True)
 class _RiverDatasetProfile:
-    """Per-dataset zoom LOD thresholds, pyramid keys, and UI labels."""
+    """Per-dataset zoom LOD thresholds, pyramid layout, and UI labels."""
 
     theme: str
-    z2_key: str
-    z4_key: str
+    pyramid_file_prefix: str
+    pyramid_search_roots: tuple[tuple[str, str], ...]
     z2_order: int
     z3_order: int
     z4_complete_min_order: int
@@ -82,26 +97,30 @@ class _RiverDatasetProfile:
 _DATASET_PROFILES: dict[str, _RiverDatasetProfile] = {
     'hydroatlas': _RiverDatasetProfile(
         theme='eco-hydrology',
-        z2_key='hydroatlas_z2',
-        z4_key='hydroatlas_z4',
+        pyramid_file_prefix='global_rivers_fast',
+        pyramid_search_roots=(('river', 'global_pyramids'), ('cache', '')),
         z2_order=9,
         z3_order=8,
         z4_complete_min_order=7,
         resolution_label='15/30 arc-sec (~500m/1km)',
-        source_label='Authentic HydroSHEDS / HydroATLAS Database',
+        source_label='HydroSHEDS / HydroATLAS Database',
         z4_source_label=(
             'HydroATLAS z4 pyramid (in-memory, simplified geometry)'
         ),
     ),
     'merit-hydro': _RiverDatasetProfile(
         theme='hydro-dynamics',
-        z2_key='merit_z2',
-        z4_key='merit_z4',
+        pyramid_file_prefix='merit_rivers_fast',
+        pyramid_search_roots=(
+            ('river', 'global_pyramids'),
+            ('river', ''),
+            ('cache', 'merit_basins'),
+        ),
         z2_order=8,
         z3_order=7,
         z4_complete_min_order=6,
         resolution_label='~90m (3 arc-sec)',
-        source_label='Authentic MERIT-Basins 90m Hydrography',
+        source_label='MERIT-Basins 90m Hydrography',
         z4_source_label=(
             'MERIT-Basins z4 pyramid (in-memory, simplified geometry)'
         ),
@@ -119,35 +138,51 @@ class _PyramidSnapshot:
 
 
 def _feature_stream_order(feat: dict[str, Any]) -> int:
-    """Extract numeric Strahler `stream_order` without inverted fallbacks."""
+    """Extract numeric Strahler ``stream_order`` clamped to ``[0, 32767]``."""
     props = feat.get('properties')
     raw = props.get('stream_order') if isinstance(props, dict) else None
     if raw is None or isinstance(raw, bool):
         return 0
     try:
-        return int(raw)
-    except (TypeError, ValueError):
+        order = int(raw)
+    except (TypeError, ValueError, OverflowError):
         return 0
+    return max(0, min(_MAX_INT16, order))
 
 
-def _resolve_pyramid_path(key: str) -> Path | None:
-    """Return the first existing GeoJSON pyramid file for `key`, or `None`."""
-    river_dir = Path(_frontend_config.RIVER_NETWORKS_DIR)
-    cache_dir = Path(_frontend_config.CACHE_DIR)
-    prefix, level = key.rsplit('_', 1)
-    if prefix == 'hydroatlas':
-        fname = f'global_rivers_fast_{level}.geojson'
-        candidates = (river_dir / 'global_pyramids' / fname, cache_dir / fname)
-    elif prefix == 'merit':
-        fname = f'merit_rivers_fast_{level}.geojson'
-        candidates = (
-            river_dir / 'global_pyramids' / fname,
-            river_dir / fname,
-            cache_dir / 'merit_basins' / fname,
-        )
-    else:
+def _resolve_pyramid_path(dataset_id: str, level: str) -> Path | None:
+    """Return the first existing GeoJSON pyramid file for ``dataset_id``."""
+    profile = _DATASET_PROFILES.get(dataset_id)
+    if profile is None:
         return None
-    return next((c for c in candidates if c.is_file()), None)
+    roots = {
+        'river': Path(_frontend_config.RIVER_NETWORKS_DIR),
+        'cache': Path(_frontend_config.CACHE_DIR),
+    }
+    fname = f'{profile.pyramid_file_prefix}_{level}.geojson'
+    for root_key, subdir in profile.pyramid_search_roots:
+        candidate = (
+            roots[root_key] / subdir / fname
+            if subdir
+            else roots[root_key] / fname
+        )
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _extract_feature_coords(geom: dict[str, Any]) -> list[Any]:
+    """Safely extract 2D coordinate points from a GeoJSON line geometry."""
+    coords = geom.get('coordinates')
+    if not isinstance(coords, list):
+        return []
+    if geom.get('type') != 'MultiLineString':
+        return coords
+    flattened: list[Any] = []
+    for part in coords:
+        if isinstance(part, list):
+            flattened.extend(part)
+    return flattened
 
 
 def _build_pyramid_index(
@@ -159,18 +194,11 @@ def _build_pyramid_index(
     for i, feat in enumerate(feats):
         geom = feat.get('geometry')
         if isinstance(geom, dict):
-            coords = geom.get('coordinates') or []
-            if geom.get('type') == 'MultiLineString':
-                coords = [
-                    pt
-                    for part in coords
-                    if isinstance(part, list)
-                    for pt in part
-                ]
+            coords = _extract_feature_coords(geom)
             if coords:
                 try:
                     xy = np.asarray(coords, dtype=float)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     xy = np.empty((0, 2), dtype=float)
                 if (
                     xy.ndim == _MIN_COORD_DIMS
@@ -189,7 +217,7 @@ def _build_pyramid_index(
 
 
 def _load_pyramid_features(path: Path) -> tuple[dict[str, Any], ...] | None:
-    """Safely load and validate a GeoJSON FeatureCollection from `path`."""
+    """Safely load and validate a GeoJSON FeatureCollection from ``path``."""
     try:
         with path.open('r', encoding='utf-8') as f:
             payload = json.load(f)
@@ -211,7 +239,7 @@ class _RiverIndexerState:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._pyramids: dict[str, _PyramidSnapshot] = {}
+        self._pyramids: dict[tuple[str, str], _PyramidSnapshot] = {}
         self._indexers: dict[str, HydroRiverNetwork] = {}
 
     def reset(self) -> None:
@@ -221,29 +249,30 @@ class _RiverIndexerState:
             self._indexers.clear()
 
     def get_pyramid(
-        self, key: str, *, indexed: bool = False
+        self, dataset_id: str, level: str, *, indexed: bool = False
     ) -> _PyramidSnapshot | None:
-        """Lazily load and return an atomic snapshot for `key` only."""
+        """Lazily load and return an atomic pyramid snapshot."""
+        cache_key = (dataset_id, level)
         with self._lock:
-            snap = self._pyramids.get(key)
+            snap = self._pyramids.get(cache_key)
             if snap is None:
-                path = _resolve_pyramid_path(key)
+                path = _resolve_pyramid_path(dataset_id, level)
                 if (
                     path is None
                     or (feats := _load_pyramid_features(path)) is None
                 ):
                     return None
                 snap = _PyramidSnapshot(features=feats)
-                self._pyramids[key] = snap
+                self._pyramids[cache_key] = snap
             if indexed and snap.boxes is None:
                 boxes, orders = _build_pyramid_index(snap.features)
                 snap = _PyramidSnapshot(snap.features, boxes, orders)
-                self._pyramids[key] = snap
+                self._pyramids[cache_key] = snap
             return snap
 
     def get_indexer(self, dataset_id: str) -> HydroRiverNetwork:
-        """Return or lazily construct a cached `HydroRiverNetwork`."""
-        resolved_id = resolve_hydro_dataset_id(dataset_id)
+        """Return or lazily construct a cached ``HydroRiverNetwork``."""
+        resolved_id = normalize_dataset_id(dataset_id)
         with self._lock:
             if resolved_id not in self._indexers:
                 self._indexers[resolved_id] = HydroRiverNetwork(resolved_id)
@@ -254,7 +283,7 @@ _STATE = _RiverIndexerState()
 
 
 def reset_river_indexer_caches() -> None:
-    """Clear in-memory pyramid caches and cached `HydroRiverNetwork` objects."""
+    """Clear in-memory pyramid caches and cached ``HydroRiverNetwork`` items."""
     _STATE.reset()
 
 
@@ -299,40 +328,51 @@ def _normalize_bboxes(
     return ((w_min, lat0, w_max, lat1),)
 
 
-def _check_high_zoom_span(
-    sub_bboxes: tuple[tuple[float, float, float, float], ...], zoom: int
+def _check_bbox_span(
+    sub_bboxes: tuple[tuple[float, float, float, float], ...],
+    zoom: int,
+    effective_order: int,
 ) -> None:
-    """Reject excessively wide viewport bboxes at high zoom to prevent OOM."""
-    if zoom < _HIGH_ZOOM_SPAN_GUARD_MIN_ZOOM:
+    """Reject overly wide bboxes for low stream orders or high zoom levels."""
+    caps: list[float] = []
+    if (order_cap := _ORDER_MAX_SPAN_DEG.get(effective_order)) is not None:
+        caps.append(order_cap)
+    if zoom >= _HIGH_ZOOM_SPAN_GUARD_MIN_ZOOM:
+        caps.append(
+            max(
+                _MIN_HIGH_ZOOM_SPAN_DEG,
+                _FULL_LON_SPAN_DEG / float(1 << (zoom - _CONTINENTAL_ZOOM)),
+            )
+        )
+    if not caps:
         return
-    max_span = max(
-        _MIN_HIGH_ZOOM_SPAN_DEG,
-        _FULL_LON_SPAN_DEG / float(1 << (zoom - _CONTINENTAL_ZOOM)),
-    )
+    max_span = min(caps)
     lon_span = sum(b[2] - b[0] for b in sub_bboxes)
     lat_span = sub_bboxes[0][3] - sub_bboxes[0][1]
     if lon_span > max_span or lat_span > max_span:
         raise ValueError(
             f'Bounding box span ({lon_span:.2f}° x {lat_span:.2f}°) exceeds '
-            f'maximum {max_span:.2f}° allowed at zoom {zoom}.'
+            f'maximum {max_span:.2f}° allowed at zoom {zoom} '
+            f'(min_stream_order={effective_order}).'
         )
 
 
 def reach_to_ui_feature(reach: Reach) -> dict[str, Any]:
-    """Format a backend `Reach` object into a GeoJSON Feature for the map UI."""
+    """Format a backend ``Reach`` object into a GeoJSON Feature for the map UI.
+
+    Args:
+        reach: Normalized river reach from
+            ``openhydronet.multimet.catchment_delineation``.
+
+    Returns:
+        GeoJSON ``Feature`` dictionary with serialized geometry and UI
+        properties including ``theme`` and formatted ``river_name``.
+    """
+    props = format_reach_properties(reach)
     is_merit = reach.dataset == 'merit-hydro'
-    reach_id = f'{"MERIT" if is_merit else "HYRIV"}_{reach.reach_id}'
-    up_area = round(float(reach.upstream_area_km2), 1)
-    props: dict[str, Any] = {
-        'reach_id': reach_id,
-        'dataset': reach.dataset,
-        'stream_order': reach.stream_order,
-        'upstream_area_km2': up_area,
-        'length_km': round(float(reach.length_km), 2),
-        'next_down': reach.next_down,
-        'theme': 'hydro-dynamics' if is_merit else 'eco-hydrology',
-    }
+    props['theme'] = 'hydro-dynamics' if is_merit else 'eco-hydrology'
     if is_merit:
+        up_area = props['upstream_area_km2']
         label = (
             'Main Stem'
             if up_area > _MAIN_STEM_AREA_KM2
@@ -342,68 +382,76 @@ def reach_to_ui_feature(reach: Reach) -> dict[str, Any]:
                 else 'Tributary Reach'
             )
         )
-        props.update(
-            {
-                'river_name': f'MERIT {label} ({reach_id})',
-                'sinuosity': round(float(reach.extra.get('sinuosity', 1.0)), 2),
-                'slope': round(float(reach.extra.get('slope', 0.0)), 4),
-            }
-        )
-    else:
-        r_cls = int(reach.extra.get('river_class', reach.stream_order))
-        hybas = int(reach.extra.get('hydrobasins_unit', 0))
-        props.update(
-            {
-                'river_name': f'HydroATLAS Sub-Basin {hybas} (Class {r_cls})',
-                'river_class': r_cls,
-                'hydrobasins_unit': hybas,
-                'local_catchment_km2': round(
-                    float(reach.extra.get('local_catchment_km2', 0.0)), 2
-                ),
-                'mean_discharge_m3s': round(
-                    float(reach.extra.get('mean_discharge_m3s', 0.0)), 2
-                ),
-                'dist_to_ocean_km': round(
-                    float(reach.extra.get('dist_to_ocean_km', 0.0)), 1
-                ),
-                'main_river': int(reach.extra.get('main_river', 0)),
-            }
-        )
+        props['river_name'] = f'MERIT {label} ({props["reach_id"]})'
     return {
         'type': 'Feature',
-        'id': reach_id,
+        'id': props['reach_id'],
         'geometry': mapping(reach.geometry),
         'properties': props,
     }
 
 
 def zoom_to_min_stream_order(zoom: int) -> int:
-    """Map slippy-map zoom level (`zoom >= 5`) to minimum Strahler order."""
+    """Map slippy-map zoom level (``zoom >= 5``) to minimum Strahler order.
+
+    Args:
+        zoom: Slippy-map zoom level.
+
+    Returns:
+        Minimum Strahler stream order displayed at ``zoom``.
+    """
     return next(
         (order for max_z, order in _ZOOM_ORDER_THRESHOLDS if zoom <= max_z), 1
     )
 
 
 class HydroRiverNetwork:
-    """Frontend map layer provider for MERIT-Hydro and HydroATLAS networks."""
+    """Frontend map layer provider for MERIT-Hydro and HydroATLAS networks.
+
+    Attributes:
+        dataset_id: Canonical hydrography dataset identifier
+            (``'hydroatlas'`` or ``'merit-hydro'``).
+        dataset_meta: Metadata dictionary from ``HYDRO_DATASETS``.
+        is_merit: Whether ``dataset_id`` is ``'merit-hydro'``.
+    """
 
     def __init__(self, dataset_id: str = 'hydroatlas') -> None:
-        """Initialize the river network indexer for `dataset_id`."""
-        resolved_id = resolve_hydro_dataset_id(dataset_id)
-        if resolved_id not in HYDRO_DATASETS:
-            raise ValueError(f"Unknown dataset '{dataset_id}'")
+        """Initialize the river network indexer for ``dataset_id``.
+
+        Args:
+            dataset_id: Canonical dataset ID or DEM alias (defaults to
+                ``'hydroatlas'``).
+
+        Raises:
+            ValueError: If ``dataset_id`` is unknown.
+        """
+        resolved_id = normalize_dataset_id(dataset_id)
         self.dataset_id = resolved_id
-        self.dataset_meta = HYDRO_DATASETS[resolved_id]
+        self.dataset_meta = _frontend_config.HYDRO_DATASETS[resolved_id]
         self.is_merit = resolved_id == 'merit-hydro'
         self._profile = _DATASET_PROFILES[resolved_id]
+
+    def _resolve_effective_order(
+        self, zoom: int, min_stream_order: int | None
+    ) -> int:
+        """Return effective minimum Strahler order for ``zoom``."""
+        if min_stream_order is not None:
+            return min_stream_order
+        if zoom <= _Z2_MAX_ZOOM:
+            return self._profile.z2_order
+        if zoom <= _GLOBAL_MAX_ZOOM:
+            return self._profile.z3_order
+        if zoom == _CONTINENTAL_ZOOM:
+            return self._profile.z4_complete_min_order
+        return zoom_to_min_stream_order(zoom)
 
     def _build_collection(
         self,
         features: list[dict[str, Any]],
         zoom: int,
-        **extra_props: Any,  # noqa: ANN401
+        **extra_props: object,
     ) -> dict[str, Any]:
-        """Build a capped, standardized GeoJSON `FeatureCollection`."""
+        """Build a capped, standardized GeoJSON ``FeatureCollection``."""
         truncated = len(features) > MAX_RIVER_FEATURES
         if truncated:
             features = features[:MAX_RIVER_FEATURES]
@@ -430,7 +478,7 @@ class HydroRiverNetwork:
         cached_features: tuple[dict[str, Any], ...] | list[dict[str, Any]],
         target_order: int,
     ) -> list[dict[str, Any]]:
-        """Filter cached pyramid features by minimum Strahler `stream_order`."""
+        """Filter cached pyramid features by minimum Strahler stream order."""
         return [
             f
             for f in cached_features
@@ -442,8 +490,8 @@ class HydroRiverNetwork:
         sub_bboxes: tuple[tuple[float, float, float, float], ...],
         min_order: int,
     ) -> list[dict[str, Any]] | None:
-        """Query the z4 in-memory pyramid atomically across `sub_bboxes`."""
-        snap = _STATE.get_pyramid(self._profile.z4_key, indexed=True)
+        """Query the z4 in-memory pyramid atomically across ``sub_bboxes``."""
+        snap = _STATE.get_pyramid(self.dataset_id, 'z4', indexed=True)
         if snap is None or snap.boxes is None or snap.orders is None:
             return None
         boxes = snap.boxes
@@ -483,17 +531,9 @@ class HydroRiverNetwork:
             )
 
         if zoom <= _GLOBAL_MAX_ZOOM:
-            if (snap := _STATE.get_pyramid(self._profile.z2_key)) is None:
+            if (snap := _STATE.get_pyramid(self.dataset_id, 'z2')) is None:
                 return None
-            order = (
-                min_stream_order
-                if min_stream_order is not None
-                else (
-                    self._profile.z2_order
-                    if zoom <= _Z2_MAX_ZOOM
-                    else self._profile.z3_order
-                )
-            )
+            order = self._resolve_effective_order(zoom, min_stream_order)
             return self._build_collection(
                 self._filter_cached_by_order(snap.features, order), zoom
             )
@@ -502,7 +542,7 @@ class HydroRiverNetwork:
             order = self._profile.z4_complete_min_order
             if (z4 := self._query_z4_pyramid(sub_bboxes, order)) is not None:
                 return self._build_collection(z4, zoom)
-            if (z2 := _STATE.get_pyramid(self._profile.z2_key)) is not None:
+            if (z2 := _STATE.get_pyramid(self.dataset_id, 'z2')) is not None:
                 return self._build_collection(
                     self._filter_cached_by_order(z2.features, order), zoom
                 )
@@ -516,9 +556,42 @@ class HydroRiverNetwork:
         max_lat: float,
         zoom: int = 2,
         min_stream_order: int | None = None,
-        prefer_cache: bool = False,  # noqa: FBT001, FBT002
+        *,
+        prefer_cache: bool = False,
     ) -> dict[str, Any]:
-        """Retrieve river reaches in a bounding box filtered by zoom LOD."""
+        """Retrieve river reaches in a bounding box filtered by zoom LOD.
+
+        At global overview zooms (``zoom <= 3``), returns the entire in-memory
+        ``z2`` global pyramid filtered by Strahler ``stream_order`` without
+        viewport clipping because the overview file covers the globe compactly.
+        At ``zoom == 4`` (when ``min_stream_order`` is omitted), queries the
+        spatially indexed ``z4`` pyramid. Higher zooms (or uncached requests)
+        validate bbox spans against the effective stream order before querying
+        full-resolution shapefiles, falling back to a degraded ``z4`` overview
+        if local shapefiles are absent.
+
+        Args:
+            min_lon: Western bounding-box longitude in degrees (supports
+                unwrapped Leaflet longitudes and antimeridian-crossing spans).
+            min_lat: Southern bounding-box latitude in degrees (``[-90, 90]``).
+            max_lon: Eastern bounding-box longitude in degrees.
+            max_lat: Northern bounding-box latitude in degrees (``[-90, 90]``).
+            zoom: Slippy-map zoom level in ``[0, 22]``.
+            min_stream_order: Optional minimum Strahler stream order
+                (``>= 1``). When omitted, derived from ``zoom`` and dataset
+                profile thresholds.
+            prefer_cache: If ``True`` and ``min_stream_order`` is covered by
+                the ``z4`` pyramid, serve directly from the in-memory ``z4``
+                pyramid instead of full shapefiles.
+
+        Returns:
+            GeoJSON ``FeatureCollection`` capped at ``MAX_RIVER_FEATURES``.
+
+        Raises:
+            ValueError: If ``zoom``, ``min_stream_order``, or bbox coordinates
+                are invalid, or if the bbox span exceeds the safe limit for the
+                effective stream order / zoom level.
+        """
         if (
             isinstance(zoom, bool)
             or not isinstance(zoom, int)
@@ -530,9 +603,10 @@ class HydroRiverNetwork:
         if min_stream_order is not None and (
             isinstance(min_stream_order, bool)
             or not isinstance(min_stream_order, int)
+            or min_stream_order < 1
         ):
             raise ValueError(
-                'min_stream_order must be int or None; '
+                'min_stream_order must be an int >= 1 or None; '
                 f'got {min_stream_order!r}.'
             )
 
@@ -543,47 +617,45 @@ class HydroRiverNetwork:
         if cached_res is not None:
             return cached_res
 
-        _check_high_zoom_span(sub_bboxes, zoom)
-        order = (
-            min_stream_order
-            if min_stream_order is not None
-            else zoom_to_min_stream_order(zoom)
-        )
+        effective_order = self._resolve_effective_order(zoom, min_stream_order)
+        _check_bbox_span(sub_bboxes, zoom, effective_order)
 
         if (network := get_river_network(self.dataset_id)) is not None:
-            by_id = {
-                r.reach_id: r
-                for bbox in sub_bboxes
-                for r in network.query_reaches(
-                    bbox=bbox, min_stream_order=int(order)
-                )
-            }
-            features = [reach_to_ui_feature(r) for r in by_id.values()]
+            by_id: dict[int, Reach] = {}
+            for bbox in sub_bboxes:
+                for reach in network.query_reaches(
+                    bbox=bbox, min_stream_order=effective_order
+                ):
+                    by_id[reach.reach_id] = reach
+            capped_reaches = itertools.islice(
+                by_id.values(), MAX_RIVER_FEATURES + 1
+            )
+            features = [reach_to_ui_feature(reach) for reach in capped_reaches]
             return self._build_collection(
                 features,
                 zoom,
                 resolution=self._profile.resolution_label,
-                min_stream_order_applied=order,
+                min_stream_order_applied=effective_order,
                 source=self._profile.source_label,
             )
 
-        eff_order = max(int(order), self._profile.z4_complete_min_order)
-        if (z4 := self._query_z4_pyramid(sub_bboxes, eff_order)) is not None:
-            tagged = [
-                {
-                    **f,
-                    'properties': {
-                        **f.get('properties', {}),
-                        'simplified': True,
-                    },
-                }
-                for f in z4
-            ]
+        degraded_order = max(
+            effective_order, self._profile.z4_complete_min_order
+        )
+        if (
+            z4 := self._query_z4_pyramid(sub_bboxes, degraded_order)
+        ) is not None:
+            tagged: list[dict[str, Any]] = []
+            for feat in z4:
+                raw_props = feat.get('properties')
+                props = dict(raw_props) if isinstance(raw_props, dict) else {}
+                props['simplified'] = True
+                tagged.append({**feat, 'properties': props})
             return self._build_collection(
                 tagged,
                 zoom,
                 resolution=_Z4_RESOLUTION_LABEL,
-                min_stream_order_applied=eff_order,
+                min_stream_order_applied=degraded_order,
                 degraded=True,
                 source=self._profile.z4_source_label,
             )
@@ -592,7 +664,18 @@ class HydroRiverNetwork:
 
 
 def get_river_indexer(dataset_id: str = 'hydroatlas') -> HydroRiverNetwork:
-    """Lazily instantiate and return a cached `HydroRiverNetwork` indexer."""
+    """Lazily instantiate and return a cached ``HydroRiverNetwork`` indexer.
+
+    Args:
+        dataset_id: Canonical dataset ID or DEM alias (defaults to
+            ``'hydroatlas'``).
+
+    Returns:
+        Process-cached :class:`HydroRiverNetwork` for ``dataset_id``.
+
+    Raises:
+        ValueError: If ``dataset_id`` is unknown.
+    """
     return _STATE.get_indexer(dataset_id)
 
 

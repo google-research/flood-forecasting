@@ -20,6 +20,7 @@ import json
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -59,7 +60,7 @@ def _make_feature(
 
 
 def _write_fc(path: Path, features: list[dict[str, Any]]) -> None:
-    """Write a GeoJSON FeatureCollection to `path`."""
+    """Write a GeoJSON FeatureCollection to ``path``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps({'type': 'FeatureCollection', 'features': features}),
@@ -67,6 +68,7 @@ def _write_fc(path: Path, features: list[dict[str, Any]]) -> None:
     )
 
 
+@pytest.mark.unit
 class RiverIndexerTest(unittest.TestCase):
     """Tests covering validation, antimeridian, filtering, caps, and threads."""
 
@@ -97,6 +99,12 @@ class RiverIndexerTest(unittest.TestCase):
 
     def test_bbox_zoom_and_span_validation(self) -> None:
         """Verify NaN, Inf, inverted lat, invalid zoom, and DoS spans raise."""
+        for bad_ds in ('unknown_dataset', '', '   '):
+            with pytest.raises(ValueError, match='Unknown dataset'):
+                HydroRiverNetwork(bad_ds)
+            with pytest.raises(ValueError, match='Unknown dataset'):
+                get_river_indexer(bad_ds)
+
         net = HydroRiverNetwork('hydroatlas')
 
         for bad_bbox in (
@@ -124,14 +132,30 @@ class RiverIndexerTest(unittest.TestCase):
                     zoom=bad_zoom,  # type: ignore[arg-type]
                 )
 
-        with pytest.raises(ValueError, match='min_stream_order'):
-            net.get_rivers_in_bbox(
-                -10.0, -10.0, 10.0, 10.0, zoom=4, min_stream_order=True
-            )
+        for bad_order in (True, False, 0, -1):
+            with pytest.raises(ValueError, match='min_stream_order'):
+                net.get_rivers_in_bbox(
+                    -10.0,
+                    -10.0,
+                    10.0,
+                    10.0,
+                    zoom=4,
+                    min_stream_order=bad_order,
+                )
 
         # High-zoom global query must be blocked before full-res shapefile scan.
         with pytest.raises(ValueError, match='exceeds maximum'):
             net.get_rivers_in_bbox(-180.0, -85.0, 180.0, 85.0, zoom=14)
+
+        # Low-zoom + low min_stream_order global query must also be blocked.
+        with mock.patch.object(
+            _river_indexer, 'get_river_network'
+        ) as mock_get_net:
+            with pytest.raises(ValueError, match='exceeds maximum'):
+                net.get_rivers_in_bbox(
+                    -180.0, -85.0, 180.0, 85.0, zoom=5, min_stream_order=1
+                )
+            mock_get_net.assert_not_called()
 
     def test_antimeridian_and_unwrapped_leaflet_bboxes(self) -> None:
         """Verify antimeridian and unwrapped longitudes return both sides."""
@@ -200,7 +224,7 @@ class RiverIndexerTest(unittest.TestCase):
     def test_order_filter_returns_empty_and_ignores_inverted_river_class(
         self,
     ) -> None:
-        """Verify empty filter returns `[]` and never uses inverted ORD_CLAS."""
+        """Verify empty filter returns ``[]`` and ignores inverted ORD_CLAS."""
         with ExitStack() as stack:
             root = self._enter_isolated_dirs(stack)
             feats = [
@@ -237,7 +261,7 @@ class RiverIndexerTest(unittest.TestCase):
             assert fc_z4['features'] == []
 
     def test_max_river_features_cap_and_truncation_metadata(self) -> None:
-        """Verify `MAX_RIVER_FEATURES` truncates and flags responses."""
+        """Verify ``MAX_RIVER_FEATURES`` caps serialization and flags output."""
         with ExitStack() as stack:
             root = self._enter_isolated_dirs(stack)
             feats = [
@@ -264,6 +288,39 @@ class RiverIndexerTest(unittest.TestCase):
             assert fc['properties']['truncated'] is True
             assert fc['properties']['max_features'] == 5
 
+            # Full RiverNetwork path must slice before reach_to_ui_feature().
+            reaches = [
+                Reach(
+                    reach_id=i,
+                    dataset='hydroatlas',
+                    stream_order=5,
+                    upstream_area_km2=100.0,
+                    next_down=0,
+                    length_km=5.0,
+                    geometry=LineString([(0.0, 0.0), (0.5, 0.5)]),
+                    extra={'river_class': 2, 'hydrobasins_unit': i},
+                )
+                for i in range(12)
+            ]
+            fake_net = mock.Mock()
+            fake_net.query_reaches.return_value = reaches
+            with (
+                mock.patch.object(
+                    _river_indexer, 'get_river_network', return_value=fake_net
+                ),
+                mock.patch.object(
+                    _river_indexer,
+                    'reach_to_ui_feature',
+                    wraps=_river_indexer.reach_to_ui_feature,
+                ) as spy_format,
+            ):
+                fc_net = HydroRiverNetwork('hydroatlas').get_rivers_in_bbox(
+                    -1.0, -1.0, 1.0, 1.0, zoom=8
+                )
+            assert len(fc_net['features']) == 5
+            assert fc_net['properties']['truncated'] is True
+            assert spy_format.call_count == 6
+
     def test_corrupt_geojson_is_isolated(self) -> None:
         """Verify corrupt JSON and invalid GeoJSON schemas fail gracefully."""
         with ExitStack() as stack:
@@ -284,6 +341,83 @@ class RiverIndexerTest(unittest.TestCase):
                 assert fc['type'] == 'FeatureCollection'
                 assert fc['features'] == []
                 assert fc['properties']['dataset'] == 'hydroatlas'
+
+    def test_null_properties_and_corrupt_pyramid_features_do_not_crash(
+        self,
+    ) -> None:
+        """Verify RFC 7946 null properties and bad coords/orders are safe."""
+        with ExitStack() as stack:
+            root = self._enter_isolated_dirs(stack)
+            feats: list[dict[str, Any]] = [
+                # Valid RFC 7946 feature with null properties.
+                {
+                    'type': 'Feature',
+                    'geometry': {
+                        'type': 'LineString',
+                        'coordinates': [[0.0, 0.0], [1.0, 1.0]],
+                    },
+                    'properties': None,
+                },
+                # Corrupt non-list coordinates on LineString & MultiLineString.
+                {
+                    'type': 'Feature',
+                    'geometry': {'type': 'LineString', 'coordinates': 123},
+                    'properties': {'reach_id': 'BAD_LS', 'stream_order': 8},
+                },
+                {
+                    'type': 'Feature',
+                    'geometry': {'type': 'MultiLineString', 'coordinates': 123},
+                    'properties': {'reach_id': 'BAD_MLS', 'stream_order': 8},
+                },
+                # Non-finite and int16-overflowing stream_order values.
+                {
+                    'type': 'Feature',
+                    'geometry': {
+                        'type': 'LineString',
+                        'coordinates': [[0.0, 0.0], [1.0, 1.0]],
+                    },
+                    'properties': {
+                        'reach_id': 'INF_ORD',
+                        'stream_order': float('inf'),
+                    },
+                },
+                {
+                    'type': 'Feature',
+                    'geometry': {
+                        'type': 'LineString',
+                        'coordinates': [[0.0, 0.0], [1.0, 1.0]],
+                    },
+                    'properties': {
+                        'reach_id': 'HUGE_ORD',
+                        'stream_order': 99999,
+                    },
+                },
+            ]
+            _write_fc(
+                root / 'global_pyramids' / 'global_rivers_fast_z4.geojson',
+                feats,
+            )
+
+            net = HydroRiverNetwork('hydroatlas')
+            fc = net.get_rivers_in_bbox(-5.0, -5.0, 5.0, 5.0, zoom=4)
+            ids = {f['properties']['reach_id'] for f in fc['features']}
+            assert ids == {'HUGE_ORD'}
+
+            # Degraded z4 fallback must copy RFC 7946 null properties cleanly.
+            null_feat = {
+                'type': 'Feature',
+                'geometry': {
+                    'type': 'LineString',
+                    'coordinates': [[0.0, 0.0], [1.0, 1.0]],
+                },
+                'properties': None,
+            }
+            with mock.patch.object(
+                net, '_query_z4_pyramid', return_value=[null_feat]
+            ):
+                fc_deg = net.get_rivers_in_bbox(-5.0, -5.0, 5.0, 5.0, zoom=6)
+            assert fc_deg['properties']['degraded'] is True
+            assert fc_deg['features'][0]['properties'] == {'simplified': True}
 
     def test_lazy_per_dataset_pyramid_loading(self) -> None:
         """Verify querying hydroatlas never opens MERIT pyramid files."""
@@ -346,37 +480,31 @@ class RiverIndexerTest(unittest.TestCase):
                 feats,
             )
 
-            errors: list[BaseException] = []
             stop = threading.Event()
             net = HydroRiverNetwork('hydroatlas')
 
-            def _reader() -> None:
-                try:
-                    for _ in range(40):
-                        fc = net.get_rivers_in_bbox(
-                            0.0, 0.0, 25.0, 15.0, zoom=4
-                        )
-                        assert len(fc['features']) == len(feats)
-                except BaseException as exc:  # noqa: BLE001
-                    errors.append(exc)
+            def _reader() -> int:
+                for _ in range(40):
+                    fc = net.get_rivers_in_bbox(0.0, 0.0, 25.0, 15.0, zoom=4)
+                    assert len(fc['features']) == len(feats)
+                return 40
 
             def _resetter() -> None:
-                try:
-                    while not stop.is_set():
-                        reset_river_indexer_caches()
-                except BaseException as exc:  # noqa: BLE001
-                    errors.append(exc)
+                while not stop.is_set():
+                    reset_river_indexer_caches()
 
-            readers = [threading.Thread(target=_reader) for _ in range(4)]
-            resetter = threading.Thread(target=_resetter)
-            resetter.start()
-            for t in readers:
-                t.start()
-            for t in readers:
-                t.join(timeout=15.0)
-            stop.set()
-            resetter.join(timeout=5.0)
-            assert not errors
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                reset_fut = pool.submit(_resetter)
+                reader_futs = [pool.submit(_reader) for _ in range(4)]
+                try:
+                    completed = [
+                        fut.result(timeout=15.0) for fut in reader_futs
+                    ]
+                finally:
+                    stop.set()
+                reset_fut.result(timeout=5.0)
+
+            assert completed == [40, 40, 40, 40]
 
 
 if __name__ == '__main__':

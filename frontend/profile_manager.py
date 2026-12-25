@@ -13,15 +13,28 @@
 # limitations under the License.
 """User profile manager for OpenHydroNet Web.
 
-Manages local user profiles, allowing users to log in or work as guests.
-Persists active watersheds, Zarr archives, and settings per profile so data
-populates upon logging in.
+Manages local user profiles, watershed persistence, and per-account directory
+sandboxing across both legacy directories (``polygons/``, ``attributes/``,
+``historical/``, ``forecast/``, ``archives/``) and the 13-category v2 layout
+(``catchments/``, ``statics/``, ``dynamics/``, ``realtime/``, ``targets/``,
+``assimilation/``, ``models/``, ``forecasts/``, ``maas/``, ``jobs/``).
+
+Shared models live under a single global directory (``SHARED_MODELS_DIR`` by
+default) and, when using the default workspace roots, safely symlink bundled
+repository ``pretrained-models/`` directories as a read-only fallback.
+
+Concurrency & API guidance:
+    Passing ``username=None`` resolves against the mutable process-global
+    ``ProfileManager.active_username``. Web request handlers and background
+    workers should always pass ``username=`` explicitly to avoid cross-request
+    profile coupling.
 """
 
 from __future__ import annotations
 
 import contextlib
 import copy
+import fnmatch
 import json
 import logging
 import math
@@ -31,16 +44,16 @@ import shutil
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 
 from frontend.config import (
-    DATA_DIR,
     FLOOD_FORECASTING_REPO_DIR,
     OPENHYDRONET_PROFILES_DIR_ENV,
+    PROFILES_DIR,
     SHARED_MODELS_DIR,
     STREAMFLOW_REALTIME_ZARR_NAME,
 )
@@ -50,13 +63,15 @@ from openhydronet.utils.file_paths import (
     TIMESERIES_ZARR_NAME,
     atomic_write_path,
     is_dangerous_root,
+    is_zarr_dir,
     validate_safe_path_segment,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import AbstractSet, Mapping, Sequence
+
 logger = logging.getLogger(__name__)
 
-PROFILES_DIR = DATA_DIR / 'profiles'
-GLOBAL_MODELS_DIR = SHARED_MODELS_DIR
 REPO_PRETRAINED_MODELS_DIR = FLOOD_FORECASTING_REPO_DIR / 'pretrained-models'
 _RESERVED_MODEL_SUBDIRS = frozenset({'hot_start', 'runs'})
 
@@ -75,18 +90,6 @@ LEGACY_PROFILE_SUBDIRS = (
     'archives',
 )
 DYNAMICS_PRODUCTS = ('ERA5_LAND', 'CPC', 'IMERG', 'HRES', 'GRAPHCAST')
-V2_PROFILE_TOP_DIRS = (
-    'catchments',
-    'statics',
-    'dynamics',
-    'realtime',
-    'targets',
-    'assimilation',
-    'models',
-    'forecasts',
-    'maas',
-    'jobs',
-)
 _PROFILE_SUBDIRS: tuple[str, ...] = (
     *LEGACY_PROFILE_SUBDIRS,
     'catchments/shapes',
@@ -120,7 +123,6 @@ _HIGHLIGHT_ATTRIBUTE_COLS = (
     'gwt_cm_sav',
 )
 _ATTR_ID_COLS = ('gauge_id', 'basin_id', 'catchment_id', 'id')
-_UPLOAD_ID_COLS = ('basin', 'basin_id', 'catchment_id', 'gauge_id')
 _BASIN_COORD_KEYS = ('basin', 'basin_id', 'catchment_id', 'gauge_id')
 _METADATA_JSON_KEYS = frozenset(
     {
@@ -146,7 +148,7 @@ _TWO_BASINS = 2
 MAX_WATERSHED_NAME_LEN: int = 120
 _ASCII_PRINTABLE_MIN: int = 32
 _ASCII_DEL: int = 127
-_ZARR_IO_ERRORS = (OSError, KeyError, ValueError, RuntimeError, TypeError)
+_ZARR_IO_ERRORS = (OSError, KeyError, ValueError)
 _CSV_IO_ERRORS = (
     OSError,
     pd.errors.ParserError,
@@ -173,30 +175,38 @@ def invalidate_zarr_inspect_cache(prefix: Path | None = None) -> None:
             _ZARR_INSPECT_CACHE.pop(key, None)
 
 
+def _abspath_no_resolve(path: Path) -> Path:
+    """Return an absolute ``Path`` without dereferencing symlinks."""
+    return Path(os.path.abspath(path))  # noqa: PTH100
+
+
 def _safe_rmtree(target: Path, *, root: Path) -> None:
     """Recursively delete ``target`` strictly under ``root`` without links."""
-    if is_dangerous_root(target) or target.is_symlink():
+    if target.is_symlink() or '..' in target.parts:
         raise ValueError(f'Refusing to delete unsafe target: {target}')
+    if root.is_symlink():
+        raise ValueError(f'Refusing to delete under symlink root: {root}')
     resolved_root = root.resolve()
-    try:
-        rel, base = target.relative_to(root), root
-    except ValueError:
-        try:
-            rel, base = (
-                target.resolve().relative_to(resolved_root),
-                resolved_root,
-            )
-        except ValueError as exc:
-            raise ValueError(f'Target {target} escapes root {root}') from exc
-    cur = base
-    for part in rel.parts:
-        cur = cur / part
+    stop_roots = {resolved_root, _abspath_no_resolve(root)}
+    cur = _abspath_no_resolve(target)
+    reached_root = False
+    while True:
+        if cur in stop_roots:
+            reached_root = True
+            break
         if cur.is_symlink():
             raise ValueError(f'Refusing to traverse symlink ancestor: {cur}')
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    if not reached_root:
+        raise ValueError(f'Target {target} escapes root {root}')
     resolved_target = target.resolve()
     if (
         not resolved_target.is_relative_to(resolved_root)
         or resolved_target == resolved_root
+        or is_dangerous_root(resolved_target)
     ):
         raise ValueError(f'Target {target} must be strictly inside {root}')
     if target.exists():
@@ -219,6 +229,15 @@ def _safe_child(
     return child
 
 
+def _ensure_safe_subdir(base: Path, rel_path: str) -> Path:
+    """Provision each segment of ``rel_path`` under ``base`` without links."""
+    cur = base
+    for part in rel_path.split('/'):
+        cur = _safe_child(cur, part, label='subdir', validate=False)
+        cur.mkdir(exist_ok=True)
+    return cur
+
+
 def _atomic_write_text(dest: Path, content: str) -> None:
     """Atomically write UTF-8 text to ``dest``, rejecting symlinks."""
     if dest.is_symlink():
@@ -227,9 +246,26 @@ def _atomic_write_text(dest: Path, content: str) -> None:
         tmp_path.write_text(content, encoding='utf-8')
 
 
+def _sanitize_json_value(value: object) -> object:
+    """Recursively replace non-finite floats with ``None`` for RFC 8259."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, np.floating):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    return value
+
+
 def _atomic_write_json(dest: Path, payload: object) -> None:
-    """Atomically write ``payload`` as indented JSON to ``dest``."""
-    _atomic_write_text(dest, json.dumps(payload, indent=2))
+    """Atomically write ``payload`` as strict RFC 8259 indented JSON."""
+    sanitized = _sanitize_json_value(payload)
+    _atomic_write_text(dest, json.dumps(sanitized, indent=2, allow_nan=False))
 
 
 def find_zarr_dirs(base_d: Path) -> list[Path]:
@@ -243,9 +279,6 @@ def find_zarr_dirs(base_d: Path) -> list[Path]:
         found.extend(root_path / d for d in real_dirs if d.endswith('.zarr'))
         dirs[:] = [d for d in real_dirs if not d.endswith('.zarr')]
     return sorted(found)
-
-
-_find_zarr_dirs = find_zarr_dirs
 
 
 def _max_meta_mtime_ns(directory: Path, names: tuple[str, ...]) -> int:
@@ -288,10 +321,9 @@ def zarr_cache_signature(zarr_path: Path) -> tuple[str, int, int, int]:
     return (resolved, zarr_mtime, meta_mtime, child_mtime)
 
 
-_zarr_cache_signature = zarr_cache_signature
-
-
-def _walk_file_bytes(root_dir: Path, skip_dirs: set[str] | None = None) -> int:
+def _walk_file_bytes(
+    root_dir: Path, skip_dirs: AbstractSet[str] | None = None
+) -> int:
     """Sum non-symlink file sizes under ``root_dir`` excluding ``skip_dirs``."""
     if root_dir.is_symlink() or not root_dir.is_dir():
         return 0
@@ -383,7 +415,7 @@ def _extract_basin_id(feature: dict[str, Any], idx: int = 0) -> str:
 
 
 def _deduplicate_features(
-    features: list[dict[str, Any]], *, validate_ids: bool = True
+    features: Sequence[dict[str, Any]], *, validate_ids: bool = True
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Deduplicate features by basin ID (latest wins), optionally validating."""
     by_id: dict[str, dict[str, Any]] = {}
@@ -401,22 +433,35 @@ def _deduplicate_features(
     return [by_id[b] for b in order], order
 
 
+def _build_feature_collection(
+    deduped: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build a GeoJSON FeatureCollection envelope for ``deduped`` features."""
+    return {
+        'type': 'FeatureCollection',
+        'count': len(deduped),
+        'updated_at': datetime.now(UTC).isoformat(),
+        'features': list(deduped),
+    }
+
+
 def _partition_basin_ids(
-    basin_ids: list[str],
+    basin_ids: Sequence[str],
 ) -> tuple[list[str], list[str], list[str]]:
     """Partition basin IDs into disjoint train, validation, and test splits."""
-    n = len(basin_ids)
+    ids = list(basin_ids)
+    n = len(ids)
     if n <= 1:
-        return list(basin_ids), [], []
+        return ids, [], []
     if n == _TWO_BASINS:
-        return [basin_ids[0]], [], [basin_ids[1]]
+        return [ids[0]], [], [ids[1]]
     n_test = max(1, n // 5)
     n_val = max(1, (n - n_test) // 4)
     n_train = n - n_val - n_test
     return (
-        basin_ids[:n_train],
-        basin_ids[n_train : n_train + n_val],
-        basin_ids[n_train + n_val :],
+        ids[:n_train],
+        ids[n_train : n_train + n_val],
+        ids[n_train + n_val :],
     )
 
 
@@ -434,8 +479,34 @@ def _decode_coord(val: object) -> str:
     return str(val)
 
 
+def _extract_existing_chunks(ds: xr.Dataset) -> dict[str, int]:
+    """Extract positive per-dimension chunk sizes from dataset variables."""
+    existing_chunks: dict[str, int] = {}
+    for var in ds.data_vars.values():
+        var_chunks = var.encoding.get('chunks')
+        if not var_chunks or len(var_chunks) != len(var.dims):
+            continue
+        for dim, csize in zip(var.dims, var_chunks, strict=True):
+            if isinstance(csize, int) and csize > 0:
+                existing_chunks[str(dim)] = csize
+    return existing_chunks
+
+
+def _count_profile_archives(entry: Path) -> int:
+    """Count unique non-symlink ``*.zarr`` archive names in a profile dir."""
+    archives: set[str] = set()
+    for sub in ('historical', 'forecast', 'archives'):
+        sub_dir = entry / sub
+        if sub_dir.is_symlink() or not sub_dir.is_dir():
+            continue
+        for archive in sub_dir.glob('*.zarr'):
+            if not archive.is_symlink():
+                archives.add(archive.name)
+    return len(archives)
+
+
 def _compute_prune_chunks(
-    ds: xr.Dataset, existing_chunks: dict[str, int]
+    ds: xr.Dataset, existing_chunks: Mapping[str, int]
 ) -> dict[str, int]:
     """Compute sensible chunk sizes for a pruned Dataset (never ``date=1``)."""
     chunks: dict[str, int] = {}
@@ -477,7 +548,9 @@ def _sanitize_preview_cell(val: object) -> float | str | None:
     return None if sval.lower() in _NON_FINITE_STRINGS else sval
 
 
-def _filename_matches_any_basin(filename: str, basin_ids: set[str]) -> bool:
+def _filename_matches_any_basin(
+    filename: str, basin_ids: AbstractSet[str]
+) -> bool:
     """Return True if any ID in ``basin_ids`` is a delimited token in name."""
     stem = Path(filename).stem
     return any(
@@ -557,7 +630,7 @@ def _extract_time_meta(ds: xr.Dataset) -> tuple[int, str | None, str | None]:
 
 
 def _format_store_summary(
-    stores: list[dict[str, Any]], *, is_forecast: bool = False
+    stores: Sequence[Mapping[str, Any]], *, is_forecast: bool = False
 ) -> str | None:
     """Format a short one-line summary for historical or forecast stores."""
     if not stores:
@@ -584,37 +657,51 @@ def _scan_files_meta(
     *,
     recursive: bool = True,
     skip_empty_txt: bool = False,
-) -> list[tuple[Path, dict[str, Any]]]:
-    """Scan non-symlink files matching ``patterns`` with size metadata."""
-    results: list[tuple[Path, dict[str, Any]]] = []
+) -> list[tuple[Path, int, dict[str, Any]]]:
+    """Scan non-symlink files matching ``patterns``, skipping ``*.zarr``."""
+    results: list[tuple[Path, int, dict[str, Any]]] = []
     seen: set[str] = set()
     for base_d in dirs:
         if base_d.is_symlink() or not base_d.is_dir():
             continue
-        for pat in patterns:
-            it = base_d.rglob(pat) if recursive else base_d.glob(pat)
-            for fpath in sorted(it):
+        for root, dirnames, filenames in os.walk(base_d, followlinks=False):
+            dirpath = Path(root)
+            if recursive:
+                dirnames[:] = sorted(
+                    d
+                    for d in dirnames
+                    if not d.endswith('.zarr')
+                    and not (dirpath / d).is_symlink()
+                )
+            else:
+                dirnames[:] = []
+            for fname in sorted(filenames):
+                if not any(fnmatch.fnmatch(fname, pat) for pat in patterns):
+                    continue
+                fpath = dirpath / fname
                 key = str(fpath)
                 if fpath.is_symlink() or not fpath.is_file() or key in seen:
                     continue
                 seen.add(key)
-                with contextlib.suppress(OSError):
+                try:
                     sz = fpath.stat().st_size
-                    if skip_empty_txt and sz == 0 and fpath.suffix == '.txt':
-                        continue
-                    results.append(
-                        (
-                            fpath,
-                            {
-                                'filename': fpath.name,
-                                'rel_path': str(fpath.relative_to(p_dir)),
-                                'path': str(fpath),
-                                'size_kb': round(sz / 1024.0, 2),
-                                'size_mb': round(sz / (1024.0 * 1024.0), 3),
-                                '_sz': sz,
-                            },
-                        )
+                except OSError:
+                    continue
+                if skip_empty_txt and sz == 0 and fpath.suffix == '.txt':
+                    continue
+                results.append(
+                    (
+                        fpath,
+                        sz,
+                        {
+                            'filename': fpath.name,
+                            'rel_path': str(fpath.relative_to(p_dir)),
+                            'path': str(fpath),
+                            'size_kb': round(sz / 1024.0, 2),
+                            'size_mb': round(sz / (1024.0 * 1024.0), 3),
+                        },
                     )
+                )
     return results
 
 
@@ -624,15 +711,15 @@ def _list_files_meta(
     """Return compact file metadata dicts under ``base_dir``."""
     return [
         {k: m[k] for k in ('filename', 'rel_path', 'size_kb')}
-        for _, m in _scan_files_meta(
+        for _, _, m in _scan_files_meta(
             (base_dir,), p_dir, (pattern,), recursive=recursive
         )
     ]
 
 
 def _filter_json_payload(
-    obj: dict[str, Any],
-    keep_basin_ids: set[str],
+    obj: Mapping[str, Any],
+    keep_basin_ids: AbstractSet[str],
     *,
     is_return_periods: bool,
 ) -> tuple[str, dict[str, Any] | None]:
@@ -668,7 +755,10 @@ def _filter_json_payload(
 
 
 def _prune_json_file(
-    jf: Path, keep_basin_ids: set[str], *, is_return_periods: bool = False
+    jf: Path,
+    keep_basin_ids: AbstractSet[str],
+    *,
+    is_return_periods: bool = False,
 ) -> None:
     """Prune basin entries from ``jf`` while preserving metadata siblings."""
     if jf.is_symlink() or not jf.is_file():
@@ -678,8 +768,8 @@ def _prune_json_file(
         if not raw_text:
             return
         obj, _ = json.JSONDecoder().raw_decode(raw_text)
-    except (OSError, json.JSONDecodeError, ValueError):
-        logger.warning('Failed to read JSON for pruning: %s', jf)
+    except (OSError, ValueError) as exc:
+        logger.warning('Failed to read JSON for pruning %s: %s', jf, exc)
         return
     if not isinstance(obj, dict):
         return
@@ -694,7 +784,7 @@ def _prune_json_file(
 
 def _prune_csv_file(
     cf: Path,
-    keep_basin_ids: set[str],
+    keep_basin_ids: AbstractSet[str],
     *,
     id_candidates: tuple[str, ...],
     fallback_first_col: bool,
@@ -710,8 +800,8 @@ def _prune_csv_file(
         df, id_col = _read_csv_preserving_ids(
             cf, id_candidates, fallback_first_col=fallback_first_col
         )
-    except _CSV_IO_ERRORS:
-        logger.warning('Failed to read CSV for pruning: %s', cf)
+    except _CSV_IO_ERRORS as exc:
+        logger.warning('Failed to read CSV for pruning %s: %s', cf, exc)
         return
     if df.empty:
         cf.unlink(missing_ok=True)
@@ -731,8 +821,8 @@ def _prune_csv_file(
         try:
             with atomic_write_path(cf, suffix='.csv.tmp') as tmp_path:
                 df[mask].to_csv(tmp_path, index=False)
-        except (OSError, ValueError):
-            logger.warning('Failed to write pruned CSV %s', cf)
+        except (OSError, ValueError) as exc:
+            logger.warning('Failed to write pruned CSV %s: %s', cf, exc)
 
 
 def _build_catchment_entry(
@@ -813,19 +903,261 @@ def _empty_zarr_meta(
 
 
 def _store_section(
-    stores: list[dict[str, Any]], basin_count: int, **extra: object
+    stores: Sequence[Mapping[str, Any]], basin_count: int, **extra: object
 ) -> dict[str, Any]:
     """Build an inventory summary section for a category of Zarr stores."""
     return {
         'store_count': len(stores),
         'basin_count': basin_count,
-        'stores': stores,
+        'stores': list(stores),
         **extra,
     }
 
 
+def _sync_pretrained_model_links(global_dir: Path) -> None:
+    """Link repo pretrained model directories into ``global_dir`` safely."""
+    for entry in sorted(REPO_PRETRAINED_MODELS_DIR.iterdir()):
+        if (
+            entry.is_symlink()
+            or not entry.is_dir()
+            or entry.name.startswith('.')
+            or not (entry / 'config.yml').is_file()
+        ):
+            continue
+        try:
+            safe_name = validate_safe_path_segment(entry.name, label='model')
+        except ValueError as exc:
+            logger.debug(
+                'Skipping unsafe pretrained model dir %s: %s', entry, exc
+            )
+            continue
+        link = global_dir / safe_name
+        if link.is_symlink():
+            if link.exists():
+                continue
+            try:
+                link.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.debug(
+                    'Failed to remove dangling model link %s: %s', link, exc
+                )
+                continue
+        elif link.exists():
+            logger.warning('Skipping link %s: non-symlink exists', link)
+            continue
+        try:
+            link.symlink_to(entry.resolve(), target_is_directory=True)
+        except OSError as exc:
+            logger.debug(
+                'Failed to symlink pretrained model %s -> %s: %s',
+                link,
+                entry,
+                exc,
+            )
+
+
+def _write_and_swap_zarr(
+    ds_filtered: xr.Dataset,
+    z_path: Path,
+    *,
+    p_dir: Path,
+    existing_chunks: Mapping[str, int],
+    zarr_format: int,
+) -> None:
+    """Write ``ds_filtered`` to a staging store and 3-way swap safely."""
+    tmp_z = z_path.with_name(f'.{z_path.name}.tmp_prune')
+    bak_z = z_path.with_name(f'.{z_path.name}.bak_prune')
+    for stale in (tmp_z, bak_z):
+        if stale.is_symlink() or stale.exists():
+            _safe_rmtree(stale, root=p_dir)
+    for var in list(ds_filtered.variables.values()):
+        var.encoding.clear()
+    chunks = _compute_prune_chunks(ds_filtered, existing_chunks)
+    if chunks:
+        ds_filtered = ds_filtered.chunk(chunks)
+    try:
+        ds_filtered.to_zarr(
+            tmp_z,
+            mode='w',
+            zarr_format=zarr_format,
+            consolidated=(zarr_format == _ZARR_FORMAT_V2),
+        )
+        z_path.replace(bak_z)
+        try:
+            tmp_z.replace(z_path)
+        except OSError:
+            if not z_path.exists() and bak_z.exists():
+                bak_z.replace(z_path)
+            raise
+        _safe_rmtree(bak_z, root=p_dir)
+    except _ZARR_IO_ERRORS as exc:
+        logger.warning('Failed to prune Zarr store %s: %s', z_path, exc)
+    finally:
+        if tmp_z.is_symlink() or tmp_z.exists():
+            _safe_rmtree(tmp_z, root=p_dir)
+
+
+def _populate_zarr_ds_meta(
+    ds: xr.Dataset, zarr_path: Path, meta: dict[str, Any]
+) -> None:
+    """Populate dataset dimensions, coords, and attributes onto ``meta``."""
+    meta['dimensions'] = {str(k): int(v) for k, v in ds.sizes.items()}
+    b_key = next((k for k in _BASIN_COORD_KEYS if k in ds.coords), None)
+    if b_key is not None:
+        meta['basins'] = list(
+            dict.fromkeys(_decode_coord(b) for b in ds.coords[b_key].to_numpy())
+        )
+    meta['total_basins'] = len(meta['basins'])
+    n_steps, start_date, end_date = _extract_time_meta(ds)
+    meta.update(n_timesteps=n_steps, start_date=start_date, end_date=end_date)
+    if 'lead_time' in ds.sizes:
+        meta['lead_time_days'] = int(ds.sizes['lead_time'])
+    all_vars = sorted(str(v) for v in ds.data_vars)
+    static_vars = [
+        v
+        for v in all_vars
+        if v.startswith('static_')
+        or v in ('basin_area', 'area_km2', 'latitude', 'longitude')
+    ]
+    attrs = dict(ds.attrs or {})
+    meta.update(
+        all_variables=all_vars,
+        dynamic_variables=[v for v in all_vars if v not in static_vars],
+        static_variables=static_vars,
+        title=attrs.get('title'),
+        source_dataset=(
+            attrs.get('source_dataset')
+            or attrs.get('models')
+            or attrs.get('source_platform')
+            or (
+                zarr_path.parent.name
+                if zarr_path.parent.name in DYNAMICS_PRODUCTS
+                else None
+            )
+        ),
+        temporal_resolution=attrs.get('temporal_resolution', '1D'),
+        issue_date=(
+            attrs.get('issue_date')
+            or attrs.get('initialization_time')
+            or start_date
+        ),
+    )
+
+
+def _read_model_meta_file(model_dir: Path) -> dict[str, Any]:
+    """Read optional ``model_meta.json`` from ``model_dir``."""
+    meta_path = model_dir.resolve() / 'model_meta.json'
+    if meta_path.is_symlink() or not meta_path.is_file():
+        return {}
+    try:
+        loaded = json.loads(meta_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        logger.warning('Failed to read model metadata %s: %s', meta_path, exc)
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _find_checkpoint_names(model_dir: Path) -> list[str]:
+    """Return sorted non-symlink ``*.pt`` checkpoint filenames."""
+    resolved = model_dir.resolve()
+    if not resolved.is_dir():
+        return []
+    checkpoints: list[str] = []
+    for root, dirnames, filenames in os.walk(resolved, followlinks=False):
+        dirpath = Path(root)
+        dirnames[:] = [d for d in dirnames if not (dirpath / d).is_symlink()]
+        for fname in filenames:
+            if fname.endswith('.pt'):
+                fpath = dirpath / fname
+                if not fpath.is_symlink() and fpath.is_file():
+                    checkpoints.append(fname)
+    return sorted(checkpoints)
+
+
+def _is_populated_model_dir(model_dir: Path) -> bool:
+    """Return True if ``model_dir`` holds model weights, config, or meta."""
+    if (
+        not model_dir.is_dir()
+        or model_dir.name.startswith('.')
+        or model_dir.name.lower() in _RESERVED_MODEL_SUBDIRS
+    ):
+        return False
+    resolved = model_dir.resolve()
+    cfg = resolved / 'config.yml'
+    meta = resolved / 'model_meta.json'
+    return (
+        (not cfg.is_symlink() and cfg.is_file())
+        or (not meta.is_symlink() and meta.is_file())
+        or bool(_find_checkpoint_names(resolved))
+    )
+
+
+def _inspect_model_dir_summary(
+    model_dir: Path,
+    base_dir: Path,
+    *,
+    is_global: bool = False,
+    meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Inspect a user or global model directory and return summary info."""
+    meta_map = _read_model_meta_file(model_dir) if meta is None else meta
+    slug = model_dir.name
+    raw_id = str(meta_map.get('model_id') or meta_map.get('id') or '').strip()
+    model_id = (
+        (raw_id or slug)
+        if is_global
+        else (raw_id or (slug if slug.startswith('user_') else f'user_{slug}'))
+    )
+    meta_name = str(meta_map.get('name') or '').strip()
+    meta_label = str(meta_map.get('label') or '').strip()
+    name = meta_name or slug
+    default_label = slug if is_global else f'User Model: {slug}'
+    resolved = model_dir.resolve()
+    cfg = resolved / 'config.yml'
+    return {
+        'model_id': model_id,
+        'run_id': slug,
+        'name': name,
+        'label': meta_label or meta_name or default_label,
+        'rel_path': (
+            str(model_dir.relative_to(base_dir))
+            if model_dir.is_relative_to(base_dir)
+            else slug
+        ),
+        'path': str(model_dir),
+        'size_mb': round(_walk_file_bytes(resolved) / (1024.0 * 1024.0), 3),
+        'checkpoints': _find_checkpoint_names(resolved),
+        'has_config': not cfg.is_symlink() and cfg.is_file(),
+        'is_user_model': not is_global,
+        'is_global_model': is_global,
+        'source_basin_id': meta_map.get('source_basin_id'),
+        'source_model_id': meta_map.get('source_model_id'),
+        'source_epoch': meta_map.get('source_epoch'),
+        'saved_at': meta_map.get('saved_at'),
+    }
+
+
 class ProfileManager:
-    """Manage user profiles, state persistence, and directory sandboxing."""
+    """Manage local user profiles, watershed state, and directory sandboxing.
+
+    Each profile owns an isolated directory under ``profiles_dir`` provisioned
+    with both legacy folders (``polygons/``, ``attributes/``, ``historical/``,
+    ``forecast/``, ``archives/``) and the 13-category v2 storage tree.
+
+    Directory aliases & model fallback:
+        * ``get_archives_dir()`` aliases ``historical/`` (legacy historical
+          archives).
+        * ``get_realtime_dir()`` aliases legacy ``forecast/``; use
+          ``get_realtime_dir_v2()`` for the v2 ``realtime/`` directory tree.
+        * ``get_global_models_dir()`` and ``list_global_models()`` fall back to
+          linking/listing bundled repository ``pretrained-models/`` when using
+          the default ``PROFILES_DIR`` and ``SHARED_MODELS_DIR``.
+
+    Warning:
+        Every method accepting ``username: str | None = None`` resolves
+        ``None`` against the mutable process-global ``active_username``.
+        Concurrent web handlers should always pass ``username=`` explicitly.
+    """
 
     def __init__(
         self,
@@ -867,7 +1199,7 @@ class ProfileManager:
 
     @property
     def active_username(self) -> str:
-        """Return the currently active profile username."""
+        """Currently active profile username."""
         with self._lock:
             return self._active_username
 
@@ -880,11 +1212,7 @@ class ProfileManager:
     def _sub(self, username: str | None, rel_path: str) -> Path:
         """Return a validated profile subdirectory, creating it if absent."""
         with self._lock:
-            cur = self.get_profile_dir(username)
-            for part in rel_path.split('/'):
-                cur = _safe_child(cur, part, label='subdir', validate=False)
-            cur.mkdir(parents=True, exist_ok=True)
-            return cur
+            return _ensure_safe_subdir(self.get_profile_dir(username), rel_path)
 
     def _product_dir(
         self, username: str | None, rel_root: str, product: str
@@ -967,12 +1295,12 @@ class ProfileManager:
             account_dir = _safe_child(
                 self.profiles_dir, clean_user, label='username'
             )
-            if self._active_username == clean_user:
-                self._active_username = 'guest'
             _safe_rmtree(account_dir, root=self.profiles_dir)
             invalidate_zarr_inspect_cache(account_dir)
             if self.account_exists(clean_user):
                 raise OSError(f"Couldn't delete {account_dir}.")
+            if self._active_username == clean_user:
+                self._active_username = 'guest'
         logger.info("Deleted account '%s'", clean_user)
         return clean_user
 
@@ -983,7 +1311,7 @@ class ProfileManager:
             p_dir = _safe_child(self.profiles_dir, user, label='username')
             p_dir.mkdir(parents=True, exist_ok=True)
             for rel in _PROFILE_SUBDIRS:
-                (p_dir / rel).mkdir(parents=True, exist_ok=True)
+                _ensure_safe_subdir(p_dir, rel)
             return p_dir
 
     # --- Legacy & 13-Category Directory Accessors ---
@@ -1005,11 +1333,11 @@ class ProfileManager:
         return self._sub(username, 'forecast')
 
     def get_realtime_dir(self, username: str | None = None) -> Path:
-        """Return legacy ``forecast/`` dir (``get_realtime_dir_v2`` for v2)."""
+        """Return legacy ``forecast/`` dir (use ``get_realtime_dir_v2``)."""
         return self.get_forecast_dir(username)
 
     def get_archives_dir(self, username: str | None = None) -> Path:
-        """Return the primary historical archives directory."""
+        """Return legacy ``historical/`` archives directory alias."""
         return self.get_historical_dir(username)
 
     def get_catchments_dir(self, username: str | None = None) -> Path:
@@ -1112,64 +1440,43 @@ class ProfileManager:
         self, model_slug: str, username: str | None = None
     ) -> Path:
         """Return the individual model directory inside a user's account."""
-        raw = model_slug.strip() if isinstance(model_slug, str) else ''
         if (
-            not raw
-            or any(tok in raw for tok in ('/', '\\', '..'))
-            or raw.startswith('.')
-            or raw.endswith(('.', ' '))
+            not isinstance(model_slug, str)
+            or not model_slug
+            or model_slug != model_slug.strip()
+            or any(tok in model_slug for tok in ('/', '\\', '..', '\x00'))
+            or model_slug.startswith('.')
+            or model_slug.endswith('.')
         ):
             raise ValueError(f'Invalid user model identifier: {model_slug!r}')
-        clean = re.sub(r'[^a-zA-Z0-9._-]+', '_', raw).strip('._-')
+        clean = re.sub(r'[^a-zA-Z0-9._-]+', '_', model_slug).strip('._-')
         if not clean or clean.lower() in _RESERVED_MODEL_SUBDIRS:
             raise ValueError(f'Invalid user model identifier: {model_slug!r}')
-        validate_safe_path_segment(clean, label='model_slug')
         return _safe_child(
             self.get_models_dir(username), clean, label='model_slug'
         )
 
-    @staticmethod
-    def _sync_pretrained_model_links(global_dir: Path) -> None:
-        """Link repo pretrained model directories into ``global_dir`` safely."""
-        for entry in sorted(REPO_PRETRAINED_MODELS_DIR.iterdir()):
-            if (
-                entry.is_symlink()
-                or not entry.is_dir()
-                or entry.name.startswith('.')
-                or not (entry / 'config.yml').is_file()
-            ):
-                continue
-            try:
-                safe_name = validate_safe_path_segment(
-                    entry.name, label='model'
-                )
-            except ValueError:
-                continue
-            link = global_dir / safe_name
-            if link.is_symlink():
-                if link.exists():
-                    continue
-                with contextlib.suppress(OSError):
-                    link.unlink(missing_ok=True)
-            elif link.exists():
-                logger.warning('Skipping link %s: non-symlink exists', link)
-                continue
-            with contextlib.suppress(OSError):
-                link.symlink_to(entry.resolve(), target_is_directory=True)
+    def _uses_repo_pretrained_models(self, gdir: Path) -> bool:
+        """Return True when default global models include repo models."""
+        return (
+            self.profiles_dir.resolve() == PROFILES_DIR.resolve()
+            and gdir.resolve() == SHARED_MODELS_DIR.resolve()
+            and REPO_PRETRAINED_MODELS_DIR.is_dir()
+        )
 
     def get_global_models_dir(self) -> Path:
-        """Return the global models directory available to all accounts."""
+        """Return the shared global models directory available to all users.
+
+        When rooted at the default ``PROFILES_DIR`` and ``SHARED_MODELS_DIR``,
+        bundled repository ``pretrained-models/`` entries are symlinked in.
+        """
         with self._lock:
             gdir = self.global_models_dir
             if gdir.is_symlink() or is_dangerous_root(gdir):
                 raise ValueError(f'Invalid global models dir: {gdir}')
             gdir.mkdir(parents=True, exist_ok=True)
-            if (
-                self.profiles_dir.resolve() == PROFILES_DIR.resolve()
-                and gdir.resolve() == SHARED_MODELS_DIR.resolve()
-                and REPO_PRETRAINED_MODELS_DIR.is_dir()
-            ):
-                self._sync_pretrained_model_links(gdir)
+            if self._uses_repo_pretrained_models(gdir):
+                _sync_pretrained_model_links(gdir)
             return gdir
 
     def get_hot_start_dir(self, username: str | None = None) -> Path:
@@ -1215,8 +1522,10 @@ class ProfileManager:
             ):
                 try:
                     data = json.loads(meta_file.read_text(encoding='utf-8'))
-                except (OSError, json.JSONDecodeError, ValueError):
-                    logger.warning('Corrupt profile metadata in %s', meta_file)
+                except (OSError, ValueError) as exc:
+                    logger.warning(
+                        'Corrupt profile metadata in %s: %s', meta_file, exc
+                    )
                 else:
                     if isinstance(data, dict):
                         data.update(username=user, is_guest=(user == 'guest'))
@@ -1245,7 +1554,7 @@ class ProfileManager:
         username: str,
         email: str | None = None,
         display_name: str | None = None,
-        settings: dict[str, Any] | None = None,
+        settings: Mapping[str, Any] | None = None,
         *,
         create_if_missing: bool = True,
     ) -> dict[str, Any]:
@@ -1254,21 +1563,27 @@ class ProfileManager:
         with self._lock:
             if not create_if_missing and not self.account_exists(clean_user):
                 raise LookupError(f"No account named '{clean_user}'.")
-            self._active_username = clean_user
+            p_dir = self.get_profile_dir(clean_user)
             info = self.get_profile_info(clean_user)
             info.update(
                 last_login=datetime.now(UTC).isoformat(),
                 is_guest=(clean_user == 'guest'),
             )
-            if email:
-                info['email'] = email.strip()
-            if display_name:
-                info['display_name'] = display_name.strip()
+            if clean_user == 'guest':
+                info.update(display_name='Guest User', email='')
+            else:
+                if email:
+                    info['email'] = email.strip()
+                if display_name:
+                    info['display_name'] = display_name.strip()
             if settings:
-                info['settings'] = {**info.get('settings', {}), **settings}
-            _atomic_write_json(
-                self.get_profile_dir(clean_user) / 'profile.json', info
-            )
+                cur_settings = info.get('settings')
+                cur_settings = (
+                    cur_settings if isinstance(cur_settings, dict) else {}
+                )
+                info['settings'] = {**cur_settings, **settings}
+            _atomic_write_json(p_dir / 'profile.json', info)
+            self._active_username = clean_user
         logger.info("Active profile set to '%s'", clean_user)
         return info
 
@@ -1301,17 +1616,15 @@ class ProfileManager:
                 try:
                     info = self.get_profile_info(entry.name)
                     watersheds = self.load_watersheds(entry.name)
-                    archives = {
-                        a.name
-                        for sub in ('historical', 'forecast', 'archives')
-                        for a in (entry / sub).glob('*.zarr')
-                    }
-                except (OSError, ValueError, json.JSONDecodeError):
-                    logger.warning('Skipping unreadable profile: %s', entry)
+                    archives_count = _count_profile_archives(entry)
+                except (OSError, ValueError) as exc:
+                    logger.warning(
+                        'Skipping unreadable profile %s: %s', entry, exc
+                    )
                     continue
                 info.update(
                     watersheds_count=len(watersheds),
-                    archives_count=len(archives),
+                    archives_count=archives_count,
                     is_active=(entry.name == self._active_username),
                 )
                 profiles.append(info)
@@ -1343,78 +1656,100 @@ class ProfileManager:
                     continue
                 try:
                     data = json.loads(cand.read_text(encoding='utf-8'))
-                except (OSError, json.JSONDecodeError, ValueError):
-                    logger.warning('Corrupt watershed file: %s', cand)
+                except (OSError, ValueError) as exc:
+                    logger.warning('Corrupt watershed file %s: %s', cand, exc)
                     continue
                 normalized = _normalize_loaded_features(data)
                 if normalized is not None:
                     return normalized
             return []
 
-    def sync_catchment_artifacts(
-        self, features: list[dict[str, Any]], username: str | None = None
+    def _write_catchment_artifacts(
+        self,
+        user: str,
+        deduped: Sequence[dict[str, Any]],
+        basin_ids: Sequence[str],
+        *,
+        envelope: Mapping[str, Any],
+        prune: bool,
     ) -> list[str]:
-        """Synchronize ``catchments/`` GeoJSONs and disjoint basin splits."""
+        """Write ``catchments/`` shapes/splits and optionally prune basins."""
+        shapes_dir = self.get_catchment_shapes_dir(user)
+        lists_dir = self.get_basin_lists_dir(user)
+        _atomic_write_json(
+            self.get_catchments_dir(user) / 'watersheds.geojson',
+            envelope,
+        )
+        expected: set[str] = set()
+        for feat, bid in zip(deduped, basin_ids, strict=True):
+            raw_props = feat.get('properties')
+            props = dict(raw_props) if isinstance(raw_props, dict) else {}
+            for k in ('id', 'basin_id', 'catchment_id'):
+                props.setdefault(k, bid)
+            sfile = _safe_child(
+                shapes_dir,
+                f'{bid}.geojson',
+                label='basin_id',
+                validate=False,
+            )
+            expected.add(sfile.name)
+            _atomic_write_json(
+                sfile,
+                {
+                    **feat,
+                    'type': 'Feature',
+                    'id': bid,
+                    'properties': props,
+                    'geometry': feat.get('geometry'),
+                },
+            )
+        for existing in shapes_dir.glob('*.geojson'):
+            if not existing.is_symlink() and existing.name not in expected:
+                existing.unlink(missing_ok=True)
+        train_ids, val_ids, test_ids = _partition_basin_ids(basin_ids)
+        for name, ids in (
+            ('all_basins.txt', basin_ids),
+            ('basins.txt', basin_ids),
+            ('train_basins.txt', train_ids),
+            ('val_basins.txt', val_ids),
+            ('test_basins.txt', test_ids),
+        ):
+            _atomic_write_text(
+                lists_dir / name, ('\n'.join(ids) + '\n') if ids else ''
+            )
+        if prune:
+            self.prune_basin_data(username=user, keep_basin_ids=set(basin_ids))
+        return list(basin_ids)
+
+    def sync_catchment_artifacts(
+        self,
+        features: Sequence[dict[str, Any]],
+        username: str | None = None,
+        *,
+        prune: bool = True,
+    ) -> list[str]:
+        """Synchronize ``catchments/`` GeoJSONs and disjoint basin splits.
+
+        Warning:
+            When ``prune=True`` (the default), any previously stored basin
+            omitted from ``features`` has its Zarr, CSV, JSON, and auxiliary
+            artifact data permanently removed/pruned from disk. Pass
+            ``prune=False`` to update GeoJSON/split files without pruning.
+        """
         with self._lock:
             user = self._resolve_username(username)
             deduped, basin_ids = _deduplicate_features(
                 features, validate_ids=True
             )
-            shapes_dir = self.get_catchment_shapes_dir(user)
-            lists_dir = self.get_basin_lists_dir(user)
-            _atomic_write_json(
-                self.get_catchments_dir(user) / 'watersheds.geojson',
-                {
-                    'type': 'FeatureCollection',
-                    'count': len(deduped),
-                    'updated_at': datetime.now(UTC).isoformat(),
-                    'features': deduped,
-                },
+            envelope = _build_feature_collection(deduped)
+            return self._write_catchment_artifacts(
+                user, deduped, basin_ids, envelope=envelope, prune=prune
             )
-            expected: set[str] = set()
-            for feat, bid in zip(deduped, basin_ids, strict=True):
-                raw_props = feat.get('properties')
-                props = dict(raw_props) if isinstance(raw_props, dict) else {}
-                for k in ('id', 'basin_id', 'catchment_id'):
-                    props.setdefault(k, bid)
-                sfile = _safe_child(
-                    shapes_dir,
-                    f'{bid}.geojson',
-                    label='basin_id',
-                    validate=False,
-                )
-                expected.add(sfile.name)
-                _atomic_write_json(
-                    sfile,
-                    {
-                        **feat,
-                        'type': 'Feature',
-                        'id': bid,
-                        'properties': props,
-                        'geometry': feat.get('geometry'),
-                    },
-                )
-            for existing in shapes_dir.glob('*.geojson'):
-                if not existing.is_symlink() and existing.name not in expected:
-                    existing.unlink(missing_ok=True)
-            train_ids, val_ids, test_ids = _partition_basin_ids(basin_ids)
-            for name, ids in (
-                ('all_basins.txt', basin_ids),
-                ('basins.txt', basin_ids),
-                ('train_basins.txt', train_ids),
-                ('val_basins.txt', val_ids),
-                ('test_basins.txt', test_ids),
-            ):
-                _atomic_write_text(
-                    lists_dir / name, ('\n'.join(ids) + '\n') if ids else ''
-                )
-            self.prune_basin_data(username=user, keep_basin_ids=set(basin_ids))
-            return basin_ids
 
     # --- Basin Data Pruning ---
 
     def _prune_attribute_files(
-        self, user: str, keep_basin_ids: set[str]
+        self, user: str, keep_basin_ids: AbstractSet[str]
     ) -> None:
         """Prune JSON and CSV static attribute files for ``user``."""
         for attr_base in (
@@ -1424,7 +1759,9 @@ class ProfileManager:
             if attr_base.is_symlink() or not attr_base.exists():
                 continue
             for jf in list(attr_base.rglob('*.json')):
-                if '.zarr' not in str(jf):
+                if not any(
+                    p.endswith('.zarr') for p in jf.relative_to(attr_base).parts
+                ):
                     _prune_json_file(jf, keep_basin_ids)
             for cf in list(attr_base.rglob('*.csv')):
                 _prune_csv_file(
@@ -1434,7 +1771,9 @@ class ProfileManager:
                     fallback_first_col=True,
                 )
 
-    def _prune_basin_files(self, user: str, keep_basin_ids: set[str]) -> None:
+    def _prune_basin_files(
+        self, user: str, keep_basin_ids: AbstractSet[str]
+    ) -> None:
         """Prune per-basin auxiliary files and forecast subdirectories."""
         for aux_dir in (
             self.get_zonal_weights_dir(user),
@@ -1466,7 +1805,9 @@ class ProfileManager:
                 ):
                     _safe_rmtree(sub, root=fc_dir)
 
-    def _prune_upload_csvs(self, user: str, keep_basin_ids: set[str]) -> None:
+    def _prune_upload_csvs(
+        self, user: str, keep_basin_ids: AbstractSet[str]
+    ) -> None:
         """Prune uploaded target and assimilation CSVs for ``user``."""
         for up_dir in (
             self.get_targets_dir(user) / 'uploads',
@@ -1478,54 +1819,13 @@ class ProfileManager:
                 _prune_csv_file(
                     uf,
                     keep_basin_ids,
-                    id_candidates=_UPLOAD_ID_COLS,
+                    id_candidates=_BASIN_COORD_KEYS,
                     fallback_first_col=False,
                     fallback_filename=True,
                 )
 
-    @staticmethod
-    def _write_and_swap_zarr(
-        ds_filtered: xr.Dataset,
-        z_path: Path,
-        *,
-        p_dir: Path,
-        existing_chunks: dict[str, int],
-        zarr_format: int,
-    ) -> None:
-        """Write ``ds_filtered`` to a staging store and 3-way swap safely."""
-        tmp_z = z_path.with_name(f'.{z_path.name}.tmp_prune')
-        bak_z = z_path.with_name(f'.{z_path.name}.bak_prune')
-        for stale in (tmp_z, bak_z):
-            if stale.exists():
-                _safe_rmtree(stale, root=p_dir)
-        for var in list(ds_filtered.variables.values()):
-            var.encoding.clear()
-        chunks = _compute_prune_chunks(ds_filtered, existing_chunks)
-        if chunks:
-            ds_filtered = ds_filtered.chunk(chunks)
-        try:
-            ds_filtered.to_zarr(
-                tmp_z,
-                mode='w',
-                zarr_format=zarr_format,
-                consolidated=(zarr_format == _ZARR_FORMAT_V2),
-            )
-            z_path.replace(bak_z)
-            try:
-                tmp_z.replace(z_path)
-            except OSError:
-                if not z_path.exists() and bak_z.exists():
-                    bak_z.replace(z_path)
-                raise
-            _safe_rmtree(bak_z, root=p_dir)
-        except _ZARR_IO_ERRORS:
-            logger.warning('Failed to prune Zarr store %s', z_path)
-        finally:
-            if tmp_z.exists():
-                _safe_rmtree(tmp_z, root=p_dir)
-
     def _prune_zarr_store(
-        self, z_path: Path, p_dir: Path, keep_basin_ids: set[str]
+        self, z_path: Path, p_dir: Path, keep_basin_ids: AbstractSet[str]
     ) -> None:
         """Prune removed basins from one Zarr store preserving format/chunks."""
         if z_path.is_symlink():
@@ -1547,24 +1847,17 @@ class ProfileManager:
                 mask = np.array([b in keep_basin_ids for b in basins], bool)
                 if mask.all():
                     return
-                existing_chunks = {
-                    str(dim): csize
-                    for var in ds.data_vars.values()
-                    if (vc := var.encoding.get('chunks'))
-                    and len(vc) == len(var.dims)
-                    for dim, csize in zip(var.dims, vc, strict=True)
-                    if isinstance(csize, int) and csize > 0
-                }
+                existing_chunks = _extract_existing_chunks(ds)
                 ds_filtered = (
                     ds.isel({b_key: mask}).load() if mask.any() else None
                 )
-        except _ZARR_IO_ERRORS:
-            logger.warning('Failed to read Zarr store %s', z_path)
+        except _ZARR_IO_ERRORS as exc:
+            logger.warning('Failed to read Zarr store %s: %s', z_path, exc)
             return
         if ds_filtered is None:
             _safe_rmtree(z_path, root=p_dir)
             return
-        self._write_and_swap_zarr(
+        _write_and_swap_zarr(
             ds_filtered,
             z_path,
             p_dir=p_dir,
@@ -1575,7 +1868,7 @@ class ProfileManager:
     def prune_basin_data(
         self,
         username: str | None = None,
-        keep_basin_ids: set[str] | None = None,
+        keep_basin_ids: AbstractSet[str] | None = None,
     ) -> None:
         """Remove downstream data for basins no longer in ``keep_basin_ids``."""
         with self._lock:
@@ -1614,25 +1907,35 @@ class ProfileManager:
             invalidate_zarr_inspect_cache(p_dir)
 
     def save_watersheds(
-        self, features: list[dict[str, Any]], username: str | None = None
+        self,
+        features: Sequence[dict[str, Any]],
+        username: str | None = None,
+        *,
+        prune: bool = True,
     ) -> bool:
-        """Persist GeoJSON watershed features and sync catchment artifacts."""
+        """Persist GeoJSON watershed features and sync catchment artifacts.
+
+        Warning:
+            When ``prune=True`` (the default), any previously stored basin
+            omitted from ``features`` has its Zarr, CSV, JSON, and auxiliary
+            artifact data permanently removed/pruned from disk. Pass
+            ``prune=False`` for metadata-only updates (such as renames).
+        """
         with self._lock:
             user = self._resolve_username(username)
-            deduped, _ = _deduplicate_features(features, validate_ids=True)
+            deduped, basin_ids = _deduplicate_features(
+                features, validate_ids=True
+            )
+            envelope = _build_feature_collection(deduped)
             root_ws = self.get_profile_dir(user) / 'watersheds.json'
             if not root_ws.is_symlink() and root_ws.exists():
                 root_ws.unlink(missing_ok=True)
             _atomic_write_json(
-                self.get_polygons_dir(user) / 'watersheds.json',
-                {
-                    'type': 'FeatureCollection',
-                    'count': len(deduped),
-                    'updated_at': datetime.now(UTC).isoformat(),
-                    'features': deduped,
-                },
+                self.get_polygons_dir(user) / 'watersheds.json', envelope
             )
-            self.sync_catchment_artifacts(deduped, username=user)
+            self._write_catchment_artifacts(
+                user, deduped, basin_ids, envelope=envelope, prune=prune
+            )
             return True
 
     def rename_watershed(
@@ -1650,84 +1953,37 @@ class ProfileManager:
             user = self._resolve_username(username)
             features = self.load_watersheds(username=user)
             for idx, feat in enumerate(features):
-                raw_id = str(
-                    feat.get('properties', {}).get('catchment_id')
-                    or feat.get('id')
-                    or ''
-                )
+                if not isinstance(feat, dict):
+                    continue
+                raw_props = feat.get('properties')
+                props = raw_props if isinstance(raw_props, dict) else {}
+                raw_id = str(props.get('catchment_id') or feat.get('id') or '')
                 if clean_id in {_extract_basin_id(feat, idx), raw_id}:
-                    if not isinstance(feat.get('properties'), dict):
+                    if not isinstance(raw_props, dict):
                         feat['properties'] = {}
                     feat['properties']['name'] = clean_name
-                    self.save_watersheds(features, username=user)
+                    self.save_watersheds(features, username=user, prune=False)
                     return feat
         raise KeyError(f'Watershed not found: {clean_id}')
 
     def save_settings(
-        self, settings: dict[str, Any], username: str | None = None
+        self, settings: Mapping[str, Any], username: str | None = None
     ) -> dict[str, Any]:
         """Update user preferences and settings for a profile."""
         with self._lock:
             user = self._resolve_username(username)
             info = self.get_profile_info(user)
-            info['settings'] = {**info.get('settings', {}), **settings}
+            cur_settings = info.get('settings')
+            cur_settings = (
+                cur_settings if isinstance(cur_settings, dict) else {}
+            )
+            info['settings'] = {**cur_settings, **settings}
             _atomic_write_json(
                 self.get_profile_dir(user) / 'profile.json', info
             )
             return info
 
     # --- Zarr Inspection & Account Inventory ---
-
-    @staticmethod
-    def _populate_zarr_ds_meta(
-        ds: xr.Dataset, zarr_path: Path, meta: dict[str, Any]
-    ) -> None:
-        """Populate dataset dimensions, coords, and attributes onto ``meta``."""
-        meta['dimensions'] = {str(k): int(v) for k, v in ds.sizes.items()}
-        b_key = next((k for k in _BASIN_COORD_KEYS if k in ds.coords), None)
-        if b_key is not None:
-            meta['basins'] = list(
-                dict.fromkeys(
-                    _decode_coord(b) for b in ds.coords[b_key].to_numpy()
-                )
-            )
-        meta['total_basins'] = len(meta['basins'])
-        n_steps, start_date, end_date = _extract_time_meta(ds)
-        meta.update(
-            n_timesteps=n_steps, start_date=start_date, end_date=end_date
-        )
-        if 'lead_time' in ds.sizes:
-            meta['lead_time_days'] = int(ds.sizes['lead_time'])
-        all_vars = sorted(str(v) for v in ds.data_vars)
-        static_vars = [
-            v
-            for v in all_vars
-            if v.startswith('static_')
-            or v in ('basin_area', 'area_km2', 'latitude', 'longitude')
-        ]
-        attrs = dict(ds.attrs or {})
-        meta.update(
-            all_variables=all_vars,
-            dynamic_variables=[v for v in all_vars if v not in static_vars],
-            static_variables=static_vars,
-            title=attrs.get('title'),
-            source_dataset=(
-                attrs.get('source_dataset')
-                or attrs.get('models')
-                or attrs.get('source_platform')
-                or (
-                    zarr_path.parent.name
-                    if zarr_path.parent.name in DYNAMICS_PRODUCTS
-                    else None
-                )
-            ),
-            temporal_resolution=attrs.get('temporal_resolution', '1D'),
-            issue_date=(
-                attrs.get('issue_date')
-                or attrs.get('initialization_time')
-                or start_date
-            ),
-        )
 
     def inspect_zarr_store(
         self,
@@ -1768,14 +2024,7 @@ class ProfileManager:
             _walk_file_bytes(zarr_path),
             mtime_iso,
         )
-        if (
-            zarr_path.is_symlink()
-            or not zarr_path.is_dir()
-            or not any(
-                (zarr_path / m).exists()
-                for m in ('.zmetadata', '.zgroup', 'zarr.json')
-            )
-        ):
+        if zarr_path.is_symlink() or not is_zarr_dir(zarr_path):
             return meta
 
         _, open_consolidated = _detect_zarr_format(zarr_path)
@@ -1785,9 +2034,11 @@ class ProfileManager:
                 consolidated=open_consolidated,
                 decode_timedelta=False,
             ) as ds:
-                self._populate_zarr_ds_meta(ds, zarr_path, meta)
-        except _ZARR_IO_ERRORS:
-            logger.warning('Failed to inspect Zarr store %s', zarr_path)
+                _populate_zarr_ds_meta(ds, zarr_path, meta)
+        except _ZARR_IO_ERRORS as exc:
+            logger.warning(
+                'Failed to inspect Zarr store %s: %s', zarr_path, exc
+            )
             return meta
 
         if cache_sig[1] > 0:
@@ -1803,17 +2054,11 @@ class ProfileManager:
                 )
         return meta
 
-    _inspect_zarr_store = inspect_zarr_store
-
     def _summarize_polygons(
         self, user: str, p_dir: Path
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], float]:
         """Collect catchment summaries and polygon files for ``user``."""
         features = self.load_watersheds(user)
-        catch_ws = self.get_catchments_dir(user) / 'watersheds.geojson'
-        if features and not catch_ws.exists():
-            with contextlib.suppress(ValueError):
-                self.sync_catchment_artifacts(features, username=user)
         deduped, order = _deduplicate_features(features, validate_ids=False)
         pairs = [
             _build_catchment_entry(cid, feat)
@@ -1826,11 +2071,8 @@ class ProfileManager:
             skip_empty_txt=True,
         )
         poly_files = [
-            {
-                **{k: v for k, v in m.items() if k != '_sz'},
-                'size_mb': round(m['_sz'] / (1024.0 * 1024.0), 4),
-            }
-            for _, m in scanned
+            {**m, 'size_mb': round(sz / (1024.0 * 1024.0), 4)}
+            for _, sz, m in scanned
         ]
         return [e for e, _ in pairs], poly_files, sum(a for _, a in pairs)
 
@@ -1844,8 +2086,8 @@ class ProfileManager:
             df, id_col = _read_csv_preserving_ids(
                 csv_file, _ATTR_ID_COLS, fallback_first_col=True
             )
-        except _CSV_IO_ERRORS:
-            logger.warning('Failed to read attribute CSV %s', csv_file)
+        except _CSV_IO_ERRORS as exc:
+            logger.warning('Failed to read attribute CSV %s: %s', csv_file, exc)
             return [], [], []
         if df.empty or id_col is None:
             return [], [], []
@@ -1859,30 +2101,32 @@ class ProfileManager:
         if len(key_cols) < _MIN_KEY_COLS:
             key_cols.extend(c for c in attr_vars if c not in key_cols)
         key_cols = key_cols[:_MAX_KEY_COLS]
-        previews = [
-            {
-                'basin_id': str(row[id_col]).strip(),
-                'variable_count': int(row.drop(labels=[id_col]).notna().sum()),
-                'highlights': {
-                    kc: val
-                    for kc in key_cols
-                    if (val := _sanitize_preview_cell(row[kc])) is not None
-                },
+        previews: list[dict[str, Any]] = []
+        for _, row in df.head(50).iterrows():
+            highlights = {
+                kc: val
+                for kc in key_cols
+                if (val := _sanitize_preview_cell(row[kc])) is not None
             }
-            for _, row in df.head(50).iterrows()
-        ]
+            previews.append(
+                {
+                    'basin_id': str(row[id_col]).strip(),
+                    'variable_count': int(
+                        row.drop(labels=[id_col]).notna().sum()
+                    ),
+                    'highlights': highlights,
+                }
+            )
         return attr_basins, attr_vars, previews
 
     def _summarize_attributes(self, user: str, p_dir: Path) -> dict[str, Any]:
         """Collect static attribute files, basins, variables, and previews."""
         attr_files, attr_basins, attr_vars, previews = [], [], [], []
-        for af, m in _scan_files_meta(
+        for af, sz, entry in _scan_files_meta(
             (self.get_attributes_dir(user), self.get_statics_dir(user)),
             p_dir,
             ('*.csv', '*.json', '*.parquet', '*.nc'),
         ):
-            sz = m['_sz']
-            entry = {k: v for k, v in m.items() if k != '_sz'}
             entry['download_url'] = (
                 f'/api/attributes/csv?username={user}'
                 if af.suffix == '.csv'
@@ -1947,82 +2191,15 @@ class ProfileManager:
                 )
         return stores
 
-    @staticmethod
-    def _read_model_meta_file(model_dir: Path) -> dict[str, Any]:
-        """Read optional ``model_meta.json`` from ``model_dir``."""
-        meta_path = model_dir / 'model_meta.json'
-        if meta_path.is_symlink() or not meta_path.is_file():
-            return {}
-        try:
-            loaded = json.loads(meta_path.read_text(encoding='utf-8'))
-        except (OSError, ValueError, TypeError):
-            return {}
-        return loaded if isinstance(loaded, dict) else {}
-
-    @classmethod
-    def _is_populated_model_dir(cls, model_dir: Path) -> bool:
-        """Return True if ``model_dir`` holds model weights, config, or meta."""
-        return (
-            model_dir.is_dir()
-            and not model_dir.name.startswith('.')
-            and model_dir.name.lower() not in _RESERVED_MODEL_SUBDIRS
-            and (
-                (model_dir / 'config.yml').is_file()
-                or (model_dir / 'model_meta.json').is_file()
-                or any(model_dir.rglob('*.pt'))
-            )
-        )
-
-    @classmethod
-    def _inspect_model_dir_summary(
-        cls, model_dir: Path, base_dir: Path, *, is_global: bool = False
-    ) -> dict[str, Any]:
-        """Inspect a user or global model directory and return summary info."""
-        meta = cls._read_model_meta_file(model_dir)
-        slug = model_dir.name
-        raw_id = str(meta.get('model_id') or meta.get('id') or '').strip()
-        model_id = (
-            (raw_id or slug)
-            if is_global
-            else (
-                raw_id or (slug if slug.startswith('user_') else f'user_{slug}')
-            )
-        )
-        name = str(meta.get('name') or slug).strip() or slug
-        default_label = slug if is_global else f'User Model: {slug}'
-        return {
-            'model_id': model_id,
-            'run_id': slug,
-            'name': name,
-            'label': str(meta.get('label') or name or default_label).strip(),
-            'rel_path': (
-                str(model_dir.relative_to(base_dir))
-                if model_dir.is_relative_to(base_dir)
-                else slug
-            ),
-            'path': str(model_dir),
-            'size_mb': round(
-                _walk_file_bytes(model_dir.resolve()) / (1024.0 * 1024.0), 3
-            ),
-            'checkpoints': sorted(f.name for f in model_dir.rglob('*.pt')),
-            'has_config': (model_dir / 'config.yml').is_file(),
-            'is_user_model': not is_global,
-            'is_global_model': is_global,
-            'source_basin_id': meta.get('source_basin_id'),
-            'source_model_id': meta.get('source_model_id'),
-            'source_epoch': meta.get('source_epoch'),
-            'saved_at': meta.get('saved_at'),
-        }
-
     def list_global_models(self) -> list[dict[str, Any]]:
-        """List unique global models available across all user accounts."""
+        """List unique global models available across all user accounts.
+
+        Falls back to scanning repository ``pretrained-models/`` when using
+        the default ``PROFILES_DIR`` and ``SHARED_MODELS_DIR``.
+        """
         gdir = self.get_global_models_dir()
         roots = [gdir]
-        if (
-            self.profiles_dir.resolve() == PROFILES_DIR.resolve()
-            and gdir.resolve() == SHARED_MODELS_DIR.resolve()
-            and REPO_PRETRAINED_MODELS_DIR.is_dir()
-        ):
+        if self._uses_repo_pretrained_models(gdir):
             roots.append(REPO_PRETRAINED_MODELS_DIR)
         seen: set[str] = set()
         models: list[dict[str, Any]] = []
@@ -2030,11 +2207,9 @@ class ProfileManager:
             if not root.is_dir():
                 continue
             for entry in sorted(root.iterdir()):
-                if not self._is_populated_model_dir(entry):
+                if not _is_populated_model_dir(entry):
                     continue
-                info = self._inspect_model_dir_summary(
-                    entry, root, is_global=True
-                )
+                info = _inspect_model_dir_summary(entry, root, is_global=True)
                 keys = {
                     str(info['model_id']).strip().lower(),
                     entry.name.strip().lower(),
@@ -2044,41 +2219,44 @@ class ProfileManager:
                     models.append(info)
         return models
 
+    def _iter_user_model_entries(
+        self, user: str
+    ) -> list[tuple[Path, dict[str, Any]]]:
+        """Return deduplicated ``(model_dir, meta)`` pairs for ``user``."""
+        global_keys: set[str] = set()
+        for gm in self.list_global_models():
+            global_keys.add(str(gm['model_id']).strip().lower())
+            global_keys.add(str(gm['run_id']).strip().lower())
+        seen: set[str] = set()
+        entries: list[tuple[Path, dict[str, Any]]] = []
+        for root_dir in (
+            self.get_models_dir(user),
+            self.get_model_runs_dir(user),
+        ):
+            if not root_dir.is_dir():
+                continue
+            for c_dir in sorted(root_dir.iterdir()):
+                if c_dir.is_symlink() or not _is_populated_model_dir(c_dir):
+                    continue
+                meta = _read_model_meta_file(c_dir)
+                slug = c_dir.name.strip().lower()
+                raw_id = str(
+                    meta.get('model_id') or meta.get('id') or ''
+                ).strip()
+                mid = raw_id.lower() or (
+                    slug if slug.startswith('user_') else f'user_{slug}'
+                )
+                keys = {slug, mid}
+                if not ((keys & global_keys) or (keys & seen)):
+                    seen.update(keys)
+                    entries.append((c_dir, meta))
+        return entries
+
     def iter_user_model_dirs(self, username: str | None = None) -> list[Path]:
         """Return unique user model directories deduplicated by (slug, id)."""
         with self._lock:
             user = self._resolve_username(username)
-            global_keys = {
-                str(gm[k]).strip().lower()
-                for gm in self.list_global_models()
-                for k in ('model_id', 'run_id')
-            }
-            seen: set[str] = set()
-            unique: list[Path] = []
-            for root_dir in (
-                self.get_models_dir(user),
-                self.get_model_runs_dir(user),
-            ):
-                if not root_dir.is_dir():
-                    continue
-                for c_dir in sorted(root_dir.iterdir()):
-                    if c_dir.is_symlink() or not self._is_populated_model_dir(
-                        c_dir
-                    ):
-                        continue
-                    meta = self._read_model_meta_file(c_dir)
-                    slug = c_dir.name.strip().lower()
-                    raw_id = str(
-                        meta.get('model_id') or meta.get('id') or ''
-                    ).strip()
-                    mid = raw_id.lower() or (
-                        slug if slug.startswith('user_') else f'user_{slug}'
-                    )
-                    keys = {slug, mid}
-                    if not ((keys & global_keys) or (keys & seen)):
-                        seen.update(keys)
-                        unique.append(c_dir)
-            return unique
+            return [c_dir for c_dir, _ in self._iter_user_model_entries(user)]
 
     def list_user_models(
         self, username: str | None = None
@@ -2088,21 +2266,23 @@ class ProfileManager:
             user = self._resolve_username(username)
             p_dir = self.get_profile_dir(user)
             return [
-                self._inspect_model_dir_summary(m, p_dir, is_global=False)
-                for m in self.iter_user_model_dirs(user)
+                _inspect_model_dir_summary(m, p_dir, is_global=False, meta=meta)
+                for m, meta in self._iter_user_model_entries(user)
             ]
 
     def _build_basin_coverage_matrix(
         self,
-        catchments: list[dict[str, Any]],
-        attr_sum: dict[str, Any],
-        stores_by_kind: dict[str, list[dict[str, Any]]],
-        rp_data: dict[str, Any],
+        catchments: Sequence[Mapping[str, Any]],
+        attr_sum: Mapping[str, Any],
+        stores_by_kind: Mapping[str, Sequence[Mapping[str, Any]]],
+        rp_data: Mapping[str, Any],
     ) -> list[dict[str, Any]]:
         """Assemble the per-basin data coverage matrix across all categories."""
         attr_basins = set(attr_sum['basins'])
         n_attr_vars = len(attr_sum['variable_names'])
         previews = {p['basin_id']: p for p in attr_sum['basin_previews']}
+        raw_rp_by_id = rp_data.get('results_by_id')
+        rp_by_id = raw_rp_by_id if isinstance(raw_rp_by_id, dict) else {}
         rows: list[dict[str, Any]] = []
         for p_info in catchments:
             bid = p_info['catchment_id']
@@ -2140,7 +2320,7 @@ class ProfileManager:
                     ),
                     'has_streamflow_targets': bool(ts),
                     'streamflow_targets_info': targ_str,
-                    'has_return_periods': bid in rp_data,
+                    'has_return_periods': bid in rp_data or bid in rp_by_id,
                     'has_realtime_forecast': bool(matched['forecast']),
                     'realtime_forecast_info': _format_store_summary(
                         matched['forecast'], is_forecast=True
@@ -2159,8 +2339,8 @@ class ProfileManager:
             if rp_file.stat().st_size == 0:
                 return {}
             loaded = json.loads(rp_file.read_text(encoding='utf-8'))
-        except (OSError, json.JSONDecodeError, ValueError):
-            logger.warning('Corrupt return periods JSON: %s', rp_file)
+        except (OSError, ValueError) as exc:
+            logger.warning('Corrupt return periods JSON %s: %s', rp_file, exc)
             return {}
         return loaded if isinstance(loaded, dict) else {}
 
@@ -2218,7 +2398,7 @@ class ProfileManager:
     def get_account_summary(
         self, username: str | None = None
     ) -> dict[str, Any]:
-        """Return a comprehensive inventory of all account data."""
+        """Return a read-only comprehensive inventory of all account data."""
         with self._lock:
             user = self._resolve_username(username)
             p_dir = self.get_profile_dir(user)
@@ -2251,22 +2431,16 @@ class ProfileManager:
                 self.get_hot_start_dir(user), p_dir, '*', recursive=True
             )
             global_models = self.list_global_models()
-            b_counts = {
-                k: len(
-                    {
-                        b
-                        for s in slist
-                        for b in s.get('basins', ())
-                        if b in active_set
-                    }
-                )
-                for k, slist in stores.items()
-            }
-            total_bytes = sum(
-                int(st.get('size_bytes', 0))
-                for group in stores.values()
-                for st in group
-            ) + _walk_file_bytes(p_dir, skip_dirs=seen_zarrs)
+            b_counts: dict[str, int] = {}
+            total_bytes = _walk_file_bytes(p_dir, skip_dirs=seen_zarrs)
+            for kind, slist in stores.items():
+                matched_basins: set[str] = set()
+                for st in slist:
+                    total_bytes += int(st.get('size_bytes', 0))
+                    for bid in st.get('basins', ()):
+                        if bid in active_set:
+                            matched_basins.add(bid)
+                b_counts[kind] = len(matched_basins)
             safe_area = round(_finite_float(raw_area) or 0.0, 2)
             n_poly, n_vars, n_models = (
                 len(catchments),
@@ -2345,17 +2519,23 @@ class ProfileManager:
             }
 
 
-_GLOBAL_PROFILE_MANAGER: ProfileManager | None = None
+_PROFILE_MANAGER_STATE: dict[str, ProfileManager | None] = {'instance': None}
+
+
+def reset_profile_manager() -> None:
+    """Reset the process-global ``ProfileManager`` singleton."""
+    with _PROFILE_MANAGER_INIT_LOCK:
+        _PROFILE_MANAGER_STATE['instance'] = None
 
 
 def get_profile_manager() -> ProfileManager:
-    """Return the global ``ProfileManager`` singleton."""
-    global _GLOBAL_PROFILE_MANAGER  # noqa: PLW0603
-    if _GLOBAL_PROFILE_MANAGER is None:
+    """Return the process-global ``ProfileManager`` singleton."""
+    instance = _PROFILE_MANAGER_STATE['instance']
+    if instance is None:
         with _PROFILE_MANAGER_INIT_LOCK:
-            if _GLOBAL_PROFILE_MANAGER is None:
+            instance = _PROFILE_MANAGER_STATE['instance']
+            if instance is None:
                 env_dir = os.environ.get(OPENHYDRONET_PROFILES_DIR_ENV)
-                _GLOBAL_PROFILE_MANAGER = ProfileManager(
-                    profiles_dir=env_dir or None
-                )
-    return _GLOBAL_PROFILE_MANAGER
+                instance = ProfileManager(profiles_dir=env_dir or None)
+                _PROFILE_MANAGER_STATE['instance'] = instance
+    return instance

@@ -20,6 +20,7 @@ import copy
 import logging
 import threading
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Self
 
@@ -38,34 +39,49 @@ _DEFAULT_MAX_HISTORY = 500
 _MAX_LIST_JOBS_LIMIT = 500
 _ACTIVE_STATUSES = frozenset({'queued', 'running'})
 _TERMINAL_STATUSES = frozenset({'completed', 'failed', 'cancelled'})
+_CANCELLED_ERROR_MSG = 'Background job cancelled by user.'
 
 _JOB_THREAD_LOCAL = threading.local()
 
 
 class JobCancelledError(RuntimeError):
-    """Raised when a background job is cancelled by the user."""
+    """Exception raised when an active background job is cancelled."""
 
 
 def check_current_job_cancelled() -> None:
-    """Raise ``JobCancelledError`` if the active thread's job was cancelled."""
+    """Raise ``JobCancelledError`` if the active worker job was cancelled.
+
+    Raises:
+        JobCancelledError: When the current worker thread's job has a set
+            cancellation event.
+    """
     cancel_ev: threading.Event | None = getattr(
         _JOB_THREAD_LOCAL, 'cancel_event', None
     )
     if cancel_ev is not None and cancel_ev.is_set():
-        raise JobCancelledError('Background job cancelled by user.')
+        raise JobCancelledError(_CANCELLED_ERROR_MSG)
 
 
 def _normalize_notify_email(notify_email: str | None) -> str | None:
     """Normalize optional email input, mapping empty/whitespace to ``None``."""
     if notify_email is None or not notify_email.strip():
         return None
-    if '\r' in notify_email or '\n' in notify_email:
-        return notify_email
-    return notify_email.strip()
+    # Strip only horizontal spaces/tabs so CR, LF, and other control or line
+    # separator characters remain intact for ``notifier._is_valid_email`` to
+    # detect and reject header-injection payloads rather than silently cleaning
+    # them.
+    return notify_email.strip(' \t')
 
 
 class JobManager:
-    """Manage background processing jobs and completion notifications."""
+    """Manage background processing jobs and completion notifications.
+
+    Attributes:
+        max_workers: Maximum number of concurrent worker threads.
+        max_pending_jobs: Maximum number of simultaneously queued or running
+            jobs allowed before rejecting new submissions.
+        max_history: Maximum number of terminal job records retained in memory.
+    """
 
     def __init__(
         self,
@@ -73,11 +89,30 @@ class JobManager:
         max_pending_jobs: int = _DEFAULT_MAX_PENDING_JOBS,
         max_history: int = _DEFAULT_MAX_HISTORY,
     ) -> None:
-        """Initialize the thread pool and bounded job registry."""
-        if max_workers < 1 or max_pending_jobs < 1 or max_history < 1:
-            raise ValueError(
-                'max_workers, max_pending_jobs, and max_history must be >= 1'
-            )
+        """Initialize the thread pool and bounded job registry.
+
+        Args:
+            max_workers: Worker thread count (integer >= 1, not ``bool``).
+            max_pending_jobs: Active job cap (integer >= 1, not ``bool``).
+            max_history: Retained finished job cap (integer >= 1, not ``bool``).
+
+        Raises:
+            ValueError: If any capacity argument is a ``bool``, non-integer,
+                or less than ``1``.
+        """
+        for name, value in (
+            ('max_workers', max_workers),
+            ('max_pending_jobs', max_pending_jobs),
+            ('max_history', max_history),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 1
+            ):
+                raise ValueError(
+                    f'{name} must be an integer >= 1, got {value!r}.'
+                )
         self.max_workers = max_workers
         self.max_pending_jobs = max_pending_jobs
         self.max_history = max_history
@@ -106,9 +141,16 @@ class JobManager:
     def shutdown(
         self,
         wait: bool = True,  # noqa: FBT001, FBT002
-        cancel_futures: bool = False,  # noqa: FBT001, FBT002
+        *,
+        cancel_futures: bool = False,
     ) -> None:
-        """Shut down the executor and reject subsequent submissions."""
+        """Shut down the executor and reject subsequent submissions.
+
+        Args:
+            wait: Whether to block until running worker threads finish.
+            cancel_futures: Whether to cancel queued/running jobs and pending
+                futures before shutting down the pool (keyword-only).
+        """
         with self._lock:
             self._closed = True
             if cancel_futures:
@@ -121,11 +163,33 @@ class JobManager:
         task_fn: Callable[..., dict[str, Any]],
         *args: Any,  # noqa: ANN401
         notify_email: str | None = None,
-        metadata: dict[str, Any] | None = None,
+        metadata: Mapping[str, Any] | None = None,
         server_url: str = DEFAULT_LOCAL_SERVER_URL,
         **kwargs: Any,  # noqa: ANN401
     ) -> str:
-        """Submit ``task_fn`` to run asynchronously on a worker thread."""
+        """Submit ``task_fn`` to run asynchronously on a worker thread.
+
+        If ``notify_email`` is provided, a completion email is dispatched after
+        the task succeeds; email delivery errors are logged and never mark a
+        completed job as failed. Tasks can support cooperative cancellation by
+        periodically calling :func:`check_current_job_cancelled`.
+
+        Args:
+            job_type: Logical job category (e.g. ``'historical_extraction'``).
+            task_fn: Callable returning a deep-copyable result mapping.
+            *args: Positional arguments forwarded to ``task_fn``.
+            notify_email: Optional recipient address notified on completion.
+            metadata: Optional caller metadata deep-copied into the job record.
+            server_url: Dashboard URL included in completion notifications.
+            **kwargs: Keyword arguments forwarded to ``task_fn``.
+
+        Returns:
+            Unique identifier for the submitted job.
+
+        Raises:
+            RuntimeError: If the manager has been shut down or the active job
+                count has reached ``max_pending_jobs``.
+        """
         job_id = f'job_{uuid.uuid4().hex[:10]}'
         clean_email = _normalize_notify_email(notify_email)
         job_record: dict[str, Any] = {
@@ -137,7 +201,9 @@ class JobManager:
             'completed_at': None,
             'notify_email': clean_email,
             'server_url': server_url,
-            'metadata': copy.deepcopy(metadata) if metadata is not None else {},
+            'metadata': (
+                copy.deepcopy(dict(metadata)) if metadata is not None else {}
+            ),
             'result': None,
             'error': None,
             'email_sent': False,
@@ -216,6 +282,7 @@ class JobManager:
                 cancel_ev is not None and cancel_ev.is_set()
             ):
                 job['status'] = 'cancelled'
+                job['error'] = job.get('error') or _CANCELLED_ERROR_MSG
                 job['completed_at'] = (
                     job.get('completed_at') or datetime.now(UTC).isoformat()
                 )
@@ -241,39 +308,39 @@ class JobManager:
     def _record_completion(
         self,
         job_id: str,
-        result: dict[str, Any],
-        notify_email: str | None,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """Mark job completed under lock and return email snapshots."""
+        result_copy: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Mark job completed under lock and return an email snapshot."""
         completed_at = datetime.now(UTC).isoformat()
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None or job.get('status') == 'cancelled':
-                if job is not None and not job.get('completed_at'):
-                    job['completed_at'] = completed_at
                 self._cleanup_finished_locked(job_id)
-                return None, None
+                return None
             job['status'] = 'completed'
             job['completed_at'] = completed_at
-            job['result'] = copy.deepcopy(result)
-            job_snap = copy.deepcopy(job) if notify_email else None
-            res_snap = copy.deepcopy(result) if notify_email else None
+            job['result'] = result_copy
+            job_snap = copy.deepcopy(job) if job.get('notify_email') else None
             self._cleanup_finished_locked(job_id)
-            return job_snap, res_snap
+            return job_snap
 
     def _dispatch_email(
         self,
         job_id: str,
         notify_email: str,
         job_snap: dict[str, Any],
-        res_snap: dict[str, Any],
     ) -> None:
         """Send completion email without letting errors affect job status."""
+        result_payload = job_snap.get('result')
         try:
             email_sent = send_email_notification(
                 to_email=notify_email,
                 job_info=job_snap,
-                result=res_snap,
+                result=(
+                    result_payload
+                    if isinstance(result_payload, Mapping)
+                    else {}
+                ),
                 server_url=job_snap.get('server_url'),
             )
         except Exception:
@@ -299,6 +366,7 @@ class JobManager:
         _JOB_THREAD_LOCAL.cancel_event = cancel_ev
         try:
             result = task_fn(*args, **kwargs)
+            result_copy = copy.deepcopy(result)
         except JobCancelledError as exc:
             self._record_failure(job_id, status='cancelled', error=str(exc))
             return
@@ -309,11 +377,9 @@ class JobManager:
         finally:
             _JOB_THREAD_LOCAL.cancel_event = None
 
-        job_snap, res_snap = self._record_completion(
-            job_id, result, notify_email
-        )
+        job_snap = self._record_completion(job_id, result_copy)
         if notify_email and job_snap is not None:
-            self._dispatch_email(job_id, notify_email, job_snap, res_snap or {})
+            self._dispatch_email(job_id, notify_email, job_snap)
 
     def _cancel_job_locked(
         self, job_id: str, now_iso: str
@@ -332,9 +398,7 @@ class JobManager:
         if job.get('status') in _ACTIVE_STATUSES:
             job['status'] = 'cancelled'
             job['completed_at'] = now_iso
-            job['error'] = 'Cancelled by user'
-        elif job.get('status') == 'cancelled' and not job.get('completed_at'):
-            job['completed_at'] = now_iso
+            job['error'] = _CANCELLED_ERROR_MSG
         snapshot = copy.deepcopy(job)
         if fut_cancelled:
             self._cleanup_finished_locked(job_id)
@@ -353,25 +417,52 @@ class JobManager:
         return active_ids
 
     def cancel_job(self, job_id: str) -> dict[str, Any] | None:
-        """Cancel a queued or running job and return a deep-copied snapshot."""
+        """Cancel a queued or running job and return a deep-copied snapshot.
+
+        Args:
+            job_id: Identifier of the job to cancel.
+
+        Returns:
+            Deep-copied snapshot of the job record, or ``None`` if unknown.
+        """
         with self._lock:
             return self._cancel_job_locked(
                 job_id, datetime.now(UTC).isoformat()
             )
 
     def cancel_all_active_jobs(self) -> list[str]:
-        """Cancel all currently queued or running background jobs."""
+        """Cancel all currently queued or running background jobs.
+
+        Returns:
+            List of job identifiers that were transitioned to ``'cancelled'``.
+        """
         with self._lock:
             return self._cancel_all_locked()
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
-        """Retrieve a deep-copied snapshot of a job record, or ``None``."""
+        """Retrieve a deep-copied snapshot of a job record, or ``None``.
+
+        Args:
+            job_id: Identifier of the job to fetch.
+
+        Returns:
+            Deep-copied job dictionary if found, otherwise ``None``.
+        """
         with self._lock:
             job = self._jobs.get(job_id)
             return copy.deepcopy(job) if job is not None else None
 
     def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
-        """Return recent jobs ordered newest-first with clamped ``limit``."""
+        """Return recent jobs ordered newest-first with clamped ``limit``.
+
+        Args:
+            limit: Maximum number of records to return (clamped to ``500``;
+                values ``<= 0`` return an empty list).
+
+        Returns:
+            Deep-copied list of job records sorted by descending submission
+            timestamp.
+        """
         if limit <= 0:
             return []
         capped_limit = min(limit, _MAX_LIST_JOBS_LIMIT)
@@ -389,10 +480,33 @@ _JOB_MANAGER_INIT_LOCK = threading.Lock()
 
 
 def get_job_manager() -> JobManager:
-    """Return the thread-safe process singleton ``JobManager`` instance."""
+    """Return the thread-safe process singleton ``JobManager`` instance.
+
+    Returns:
+        The shared process-level :class:`JobManager`.
+    """
     global _GLOBAL_JOB_MANAGER  # noqa: PLW0603
     if _GLOBAL_JOB_MANAGER is None:
         with _JOB_MANAGER_INIT_LOCK:
             if _GLOBAL_JOB_MANAGER is None:
                 _GLOBAL_JOB_MANAGER = JobManager()
     return _GLOBAL_JOB_MANAGER
+
+
+def reset_job_manager(
+    *,
+    wait: bool = True,
+    cancel_futures: bool = False,
+) -> None:
+    """Shut down and clear the process singleton ``JobManager``, if initialized.
+
+    Args:
+        wait: Whether to block until running worker threads finish.
+        cancel_futures: Whether to cancel queued jobs before shutdown.
+    """
+    global _GLOBAL_JOB_MANAGER  # noqa: PLW0603
+    with _JOB_MANAGER_INIT_LOCK:
+        manager = _GLOBAL_JOB_MANAGER
+        _GLOBAL_JOB_MANAGER = None
+    if manager is not None:
+        manager.shutdown(wait=wait, cancel_futures=cancel_futures)

@@ -28,7 +28,8 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from frontend import config, profile_manager
+from frontend import config
+from frontend import profile_manager as pm
 from frontend.profile_manager import ProfileManager, find_zarr_dirs
 
 _EXPECTED_BASINS_COUNT = 3
@@ -68,13 +69,18 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         """Create an isolated temporary profiles directory."""
         super().setUp()
         self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
         self.profiles_root = Path(self.temp_dir.name) / 'users'
         self.pm = ProfileManager(profiles_dir=self.profiles_root)
 
-    def tearDown(self) -> None:
-        """Clean up the temporary profiles directory."""
-        self.temp_dir.cleanup()
-        super().tearDown()
+    def _make_symlink(
+        self, link: Path, target: Path, *, target_is_directory: bool = False
+    ) -> None:
+        """Create a symlink or skip the test when unsupported by the OS."""
+        try:
+            link.symlink_to(target, target_is_directory=target_is_directory)
+        except OSError as exc:
+            self.skipTest(f'Symlinks unsupported in this environment: {exc}')
 
     def test_config_shared_and_legacy_constants_preserved(self) -> None:
         """Verify shared and legacy directory constants in frontend.config."""
@@ -827,24 +833,24 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
 
         # Bump nested array zarr.json mtime past max sibling mtime
         child_meta = v3_path / 'precip' / 'zarr.json'
-        sig1 = profile_manager.zarr_cache_signature(v3_path)
+        sig1 = pm.zarr_cache_signature(v3_path)
         st = child_meta.stat()
         newer_ns = max(sig1[3], st.st_mtime_ns) + 1_000_000_000
         os.utime(child_meta, ns=(st.st_atime_ns, newer_ns))
-        sig2 = profile_manager.zarr_cache_signature(v3_path)
+        sig2 = pm.zarr_cache_signature(v3_path)
         assert sig2 != sig1
 
         # Verify prune_basin_data, clear_guest_data, delete_account evict cache
         self.pm.inspect_zarr_store(v3_path, p_dir)
         resolved_v3 = str(v3_path.resolve())
-        assert resolved_v3 in profile_manager._ZARR_INSPECT_CACHE  # noqa: SLF001
+        assert resolved_v3 in pm._ZARR_INSPECT_CACHE  # noqa: SLF001
         self.pm.prune_basin_data(username='cache_user', keep_basin_ids={'b1'})
-        assert resolved_v3 not in profile_manager._ZARR_INSPECT_CACHE  # noqa: SLF001
+        assert resolved_v3 not in pm._ZARR_INSPECT_CACHE  # noqa: SLF001
 
         self.pm.inspect_zarr_store(v3_path, p_dir)
-        assert resolved_v3 in profile_manager._ZARR_INSPECT_CACHE  # noqa: SLF001
+        assert resolved_v3 in pm._ZARR_INSPECT_CACHE  # noqa: SLF001
         self.pm.delete_account('cache_user')
-        assert resolved_v3 not in profile_manager._ZARR_INSPECT_CACHE  # noqa: SLF001
+        assert resolved_v3 not in pm._ZARR_INSPECT_CACHE  # noqa: SLF001
 
         # Re-create user for symlink non-traversal check
         self.pm.login_profile('cache_user')
@@ -853,10 +859,12 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         external_zarr.mkdir(parents=True, exist_ok=True)
         (external_zarr / '.zgroup').write_text('{}', encoding='utf-8')
         hist_dir = self.pm.get_historical_dir('cache_user')
-        (hist_dir / 'linked.zarr').symlink_to(
-            external_zarr, target_is_directory=True
+        self._make_symlink(
+            hist_dir / 'linked.zarr', external_zarr, target_is_directory=True
         )
-        (hist_dir / 'loop_link').symlink_to(hist_dir, target_is_directory=True)
+        self._make_symlink(
+            hist_dir / 'loop_link', hist_dir, target_is_directory=True
+        )
         assert find_zarr_dirs(hist_dir) == []
 
     def test_data_integrity_2d_valid_time_nan_inf_corrupt_and_dupes(
@@ -1007,6 +1015,138 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         assert bob_summary['totals']['models_count'] == 0
         assert bob_summary['totals']['user_models_count'] == 0
         assert bob_summary['totals']['global_models_count'] == 1
+
+    def test_get_account_summary_readonly_and_zarr_v3_statics_clean(
+        self,
+    ) -> None:
+        """Verify summary never prunes/writes and ignores Zarr v3 internals."""
+        self.pm.login_profile('readonly_user')
+        self.pm.save_watersheds([_make_feature('b1')], username='readonly_user')
+
+        # Seed extra basin b2 in dynamics Zarr, attributes CSV, and return
+        # periods JSON (using results_by_id structure)
+        dates = pd.date_range('2024-01-01', periods=5, freq='D')
+        dyn_zarr = self.pm.get_dynamics_zarr_path('readonly_user', 'ERA5_LAND')
+        xr.Dataset(
+            {'precip': (('basin', 'date'), np.ones((2, 5), dtype=np.float32))},
+            coords={'basin': ['b1', 'b2'], 'date': dates},
+        ).to_zarr(dyn_zarr, mode='w', zarr_format=2, consolidated=True)
+
+        attr_csv = self.pm.get_attributes_dir('readonly_user') / 'attrs.csv'
+        attr_csv.write_text(
+            'basin_id,ele_mt_sav\nb1,100.0\nb2,200.0\n', encoding='utf-8'
+        )
+        rp_path = self.pm.get_return_periods_path('readonly_user')
+        rp_path.write_text(
+            json.dumps(
+                {
+                    'source': 'test',
+                    'results_by_id': {
+                        'b1': {'Q2': 45.0},
+                        'b2': {'Q2': 80.0},
+                    },
+                }
+            ),
+            encoding='utf-8',
+        )
+
+        # Seed a Zarr v3 store at statics/attributes.zarr (contains zarr.json)
+        statics_zarr = self.pm.get_statics_zarr_path('readonly_user')
+        xr.Dataset(
+            {'ele_mt_sav': (('basin',), np.array([100.0], dtype=np.float32))},
+            coords={'basin': pd.Index(['b1'], dtype=object)},
+        ).to_zarr(statics_zarr, mode='w', zarr_format=3, consolidated=False)
+        assert (statics_zarr / 'zarr.json').is_file()
+
+        # Remove watersheds.geojson so summary must stay strictly read-only
+        catch_ws = (
+            self.pm.get_catchments_dir('readonly_user') / 'watersheds.geojson'
+        )
+        catch_ws.unlink()
+        assert not catch_ws.exists()
+
+        summary = self.pm.get_account_summary('readonly_user')
+
+        # Strictly read-only: watersheds.geojson NOT recreated, b2 NOT pruned
+        assert not catch_ws.exists()
+        with xr.open_zarr(
+            dyn_zarr, consolidated=True, decode_timedelta=False
+        ) as ds_after:
+            assert list(ds_after.coords['basin'].to_numpy()) == ['b1', 'b2']
+        assert 'b2' in attr_csv.read_text(encoding='utf-8')
+        assert (
+            'b2'
+            in json.loads(rp_path.read_text(encoding='utf-8'))['results_by_id']
+        )
+
+        # Zarr v3 internal zarr.json files must NOT pollute attributes['files']
+        attr_files = summary['attributes']['files']
+        assert any(f['filename'] == 'attributes.zarr' for f in attr_files)
+        assert not any(
+            'zarr.json' in f['filename'] or 'zarr.json' in f['rel_path']
+            for f in attr_files
+        )
+
+        # has_return_periods recognizes results_by_id entries
+        coverage = {row['basin_id']: row for row in summary['basin_coverage']}
+        assert coverage['b1']['has_return_periods'] is True
+
+    def test_rename_watershed_skips_pruning_and_handles_non_dict_props(
+        self,
+    ) -> None:
+        """Verify rename_watershed uses prune=False and preserves Zarrs."""
+        self.pm.login_profile('rename_user')
+        self.pm.save_watersheds(
+            [_make_feature('b1', name='Original Name')],
+            username='rename_user',
+        )
+
+        # Add an extra basin in Zarr that would be pruned if prune=True ran
+        dates = pd.date_range('2024-02-01', periods=4, freq='D')
+        dyn_zarr = self.pm.get_dynamics_zarr_path('rename_user', 'ERA5_LAND')
+        xr.Dataset(
+            {'precip': (('basin', 'date'), np.ones((2, 4), dtype=np.float32))},
+            coords={'basin': ['b1', 'b_extra'], 'date': dates},
+        ).to_zarr(dyn_zarr, mode='w', zarr_format=2, consolidated=True)
+
+        with mock.patch.object(
+            self.pm, 'save_watersheds', wraps=self.pm.save_watersheds
+        ) as spy_save:
+            renamed = self.pm.rename_watershed(
+                'b1', 'Renamed River', username='rename_user'
+            )
+
+        assert renamed['properties']['name'] == 'Renamed River'
+        spy_save.assert_called_once()
+        assert spy_save.call_args.kwargs.get('prune') is False
+
+        loaded = self.pm.load_watersheds('rename_user')
+        assert loaded[0]['properties']['name'] == 'Renamed River'
+        with xr.open_zarr(
+            dyn_zarr, consolidated=True, decode_timedelta=False
+        ) as ds_after:
+            assert list(ds_after.coords['basin'].to_numpy()) == [
+                'b1',
+                'b_extra',
+            ]
+
+        # Non-dict properties in stored GeoJSON does not crash rename_watershed
+        ws_file = self.pm.get_polygons_dir('rename_user') / 'watersheds.json'
+        ws_file.write_text(
+            json.dumps(
+                {
+                    'type': 'FeatureCollection',
+                    'features': [
+                        {'type': 'Feature', 'id': 'b1', 'properties': None}
+                    ],
+                }
+            ),
+            encoding='utf-8',
+        )
+        re_renamed = self.pm.rename_watershed(
+            'b1', 'Recovered Name', username='rename_user'
+        )
+        assert re_renamed['properties']['name'] == 'Recovered Name'
 
 
 if __name__ == '__main__':
