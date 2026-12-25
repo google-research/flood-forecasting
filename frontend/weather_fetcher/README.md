@@ -76,11 +76,12 @@ pip install -e ".[frontend,dynamical]"
 The `dynamical` extra adds the download dependencies: `dynamical-catalog`,
 `pystac`, and `icechunk` (dynamical.org catalog and stores), plus `eccodes`
 (GRIB2 decoding of ECMWF Open Data; `rasterio` is used automatically when
-`eccodes` is not installed). The `frontend` extra installs `Pillow`.
-Downloading also uses `xarray`, `zarr`, `gcsfs`, `psutil`, and `netCDF4` from
-the `openhydronet` environment and needs network access; no API keys are
-required. Reading synced data uses `numpy`, `shapely`, `geopandas`, `pyproj`,
-and `scipy`.
+`eccodes` is not installed). The `frontend` extra installs `Pillow`, and
+`pip install -e ".[frontend,dynamical]"` also installs `psutil` from
+`pyproject.toml`. Downloading also uses `xarray`, `zarr`, `gcsfs`, and
+`netCDF4` from the `openhydronet` environment and needs network access; no API
+keys are required. Reading synced data uses `numpy`, `shapely`, `geopandas`,
+`pyproj`, and `scipy`.
 
 ---
 
@@ -191,7 +192,7 @@ with WeatherDataFetcher(data_dir=data_dir) as fetcher:
 | :--- | :--- | :--- |
 | `to_xarray(model_key, variables=None)` | `xarray.Dataset` containing all stored leads on a `(lead_time, latitude, longitude)` physical grid, plus `valid_time`. When `variables=None`, selects only variables actually synced for `model_key` (including precip-only models such as `nasa_imerg` and `noaa_cpc`). | masked cells are `NaN`. Coordinates and data arrays have standard CF `units` and `long_name` attrs. |
 | `fetch_forecast_grid(model_key, var_key, step_idx=None, lead_hours=None, lats=None, lons=None, bilinear=False)` | `float32` array, shape `(721, 1440)` or `(len(lats), len(lons))` | `None` when the lead is beyond the run, or when temperature/pressure is not stored at exactly that lead; masked cells are `NaN` |
-| `fetch_wind_grid(model_key, step_idx=None, lead_hours=None, resolution_deg=None, subsample=2, bbox=None, bilinear=False)` | `{"header": {...}, "u": [...], "v": [...]}` with `nx * ny` values on a `1° × subsample` grid (`subsample` 1 to 4) or custom `resolution_deg > 0` | masked cells are `None`; `header["missing_count"]` counts them; `ValueError` when wind is not stored at that lead |
+| `fetch_wind_grid(model_key, step_idx=None, lead_hours=None, resolution_deg=None, subsample=2, bbox=None, bilinear=False)` | `{"header": {...}, "u": [...], "v": [...]}` with `nx * ny` values on a `1° × subsample` grid (`subsample` 1 to 4) or custom `resolution_deg >= 0.25` | masked cells are `None`; `header["missing_count"]` counts them; `ValueError` when wind is not stored at that lead |
 | `fetch_point_timeseries(lat, lon, models=None, strict=True)` | `lead_hours` (0 to 240 h, step 3 h) and, per model, `precip_rate_mmh`, `accum_precip_mm`, `temp_c`, `wind_speed_mps`, `wind_direction_deg`, `pressure_hpa`, `stored_lead_hours`, `init_time`, `max_lead_hours` | `None` entries at leads the model did not store, beyond its horizon, or over masked cells |
 | `fetch_catchment_summary(geojson_feature, model_key, step_idx=None, lead_hours=None)` | `catchment_id`, `area_km2`, `area_km2_source`, `basin_mean_precip_mmh`, `basin_max_precip_mmh`, `basin_accumulated_10d_mm`, `basin_mean_temp_c`, `missing_area_fraction`, `grid_cells`, `centroid`, `valid_time_utc`, `accumulation_hours` | a statistic is `None` when less than 80% of the basin area has data at that lead |
 | `get_model_info(model_key)` / `get_all_models_info()` | `data_source` (`"archived_run"` or `"unavailable"`), `init_time`, `stored_lead_hours`, `max_lead_hours`, `real_variables`, `missing_variables` | empty lists / `None` when the model is not synced |
@@ -236,9 +237,9 @@ in the metadata, 1000 hPa), `u10` and `v10` (m/s).
   model keys, or bad `step_idx`/`subsample`/`resolution_deg` values raise
   `ValueError`; a catchment feature without an id raises `KeyError`.
 * **Antimeridian.** Wind `bbox` values may cross the antimeridian
-  (`min_lon > max_lon`); the returned header `lo1` continues past 180.
-  Catchment polygons spanning more than 180° of longitude are rejected: split
-  them at ±180 first.
+  (`min_lon > max_lon`); `lo1` stays at `min_lon` while the grid longitude
+  progression (`lo1 + i * dx`) continues past 180°. Catchment polygons spanning
+  more than 180° of longitude are rejected: split them at ±180 first.
 * **Corrupt or inconsistent runs are refused.** A `.bin` file whose size is not
   a whole number of planes, or that does not match the lead hours in
   `latest_dynamical_meta.json`, raises `ValueError` when the fetcher opens the
@@ -303,5 +304,5 @@ From the repository root:
 pytest frontend/tests/test_weather_fetcher.py frontend/tests/test_weather_fetcher_sync.py -v
 
 # Also run the live check against the dynamical.org catalog (needs network):
-pytest frontend/tests/test_weather_fetcher.py -m canary
+OPENHYDRONET_RUN_CANARY=1 pytest frontend/tests/test_weather_fetcher.py -m canary
 ```

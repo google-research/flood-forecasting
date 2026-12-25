@@ -15,10 +15,11 @@
 
 from __future__ import annotations
 
-import json
+import contextlib
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -32,8 +33,14 @@ import xarray as xr
 
 from frontend import weather_engine as we
 from frontend import weather_sync as ws
+from frontend.tests.conftest import make_symlink
+from frontend.tests.test_weather_viewer import (
+    restore_env,
+    setup_isolated_weather_engine,
+    write_synthetic_weather_run,
+)
 from frontend.weather_fetcher.config import N_LAT, N_LON
-from frontend.weather_fetcher.sync import _sync_lock, swap_current_symlink
+from frontend.weather_fetcher.sync import _sync_lock
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -78,13 +85,6 @@ def _fake_forecast(
     )
 
 
-def _restore_env(name: str, previous: str | None) -> None:
-    if previous is None:
-        os.environ.pop(name, None)
-    else:
-        os.environ[name] = previous
-
-
 @pytest.mark.unit
 class WeatherSyncDriverTest(unittest.TestCase):
     """Tests ``frontend.weather_sync`` delegation, shared lock, and CLI."""
@@ -123,7 +123,13 @@ class WeatherSyncDriverTest(unittest.TestCase):
         }
         models = ['noaa_gfs', 'ecmwf_aifs']
 
-        status = self._sync(models, lambda _c, d: catalogs[d])
+        with mock.patch.object(
+            ws,
+            '_write_json_atomic',
+            side_effect=AssertionError('unexpected unlocked status write'),
+        ) as mock_write:
+            status = self._sync(models, lambda _c, d: catalogs[d])
+        assert mock_write.call_count == 0
         assert status['last_result'] == 'updated'
         assert status['errors'] == {}
         assert status['check_interval_minutes'] == ws.CHECK_INTERVAL_MINUTES
@@ -164,15 +170,31 @@ class WeatherSyncDriverTest(unittest.TestCase):
             self._sync(['graphcast'], lambda _c, _i: None)
 
     def test_env_data_root_and_removed_legacy_symbols(self) -> None:
-        """Verify env override and removal of dead CLI/module artifacts."""
+        """Verify env override and removal of unused pass-through exports."""
         env_var = 'OPENHYDRONET_WEATHER_DATA_DIR'
-        self.addCleanup(_restore_env, env_var, os.environ.get(env_var))
+        self.addCleanup(restore_env, env_var, os.environ.get(env_var))
         os.environ[env_var] = self.root
         assert ws.weather_data_root() == str(Path(self.root).resolve())
-        assert not hasattr(ws, 'SYNC_INTERVAL_HOURS')
+        for removed in (
+            'SYNC_INTERVAL_HOURS',
+            'MSLP_OFFSET_HPA',
+            'RUN_METADATA_FILE',
+            'IncompleteRunError',
+            'aggregate_rates',
+            'output_lead_hours',
+            'to_stored_units',
+        ):
+            assert not hasattr(ws, removed)
+            assert removed not in ws.__all__
         parser = ws._build_parser()  # noqa: SLF001
         with pytest.raises(SystemExit):
             parser.parse_args(['--fetch-latest'])
+
+    def test_cli_main_returns_exit_code_2_on_value_error(self) -> None:
+        """Verify CLI returns exit code 2 on invalid models or unsafe root."""
+        assert ws.main(['--data-root', self.root, '--models', '']) == 2
+        assert ws.main(['--data-root', self.root, '--models', 'nope']) == 2
+        assert ws.main(['--data-root', str(Path('/').resolve())]) == 2
 
 
 @pytest.mark.unit
@@ -185,54 +207,19 @@ class WeatherEngineReloadAndFramesTest(unittest.TestCase):
         temp_dir = tempfile.TemporaryDirectory(prefix='ohn_weather_engine_')
         self.addCleanup(temp_dir.cleanup)
         self.root = Path(temp_dir.name)
-
-        saved_dirs = list(we.CANDIDATE_DATA_DIRS)
-        saved_warm = os.environ.get('OPENHYDRONET_WEATHER_WARM_CACHE')
-
-        def _restore_engine() -> None:
-            we._install_streams(None)  # noqa: SLF001
-            we.CANDIDATE_DATA_DIRS[:] = saved_dirs
-            _restore_env('OPENHYDRONET_WEATHER_WARM_CACHE', saved_warm)
-            we._INITIALIZED = False  # noqa: SLF001
-
-        self.addCleanup(_restore_engine)
-        os.environ['OPENHYDRONET_WEATHER_WARM_CACHE'] = '0'
-        we.CANDIDATE_DATA_DIRS[:] = [self.root / 'current']
-        we._INITIALIZED = False  # noqa: SLF001
-        we._install_streams(None)  # noqa: SLF001
-        for thread in threading.enumerate():
-            if thread.name == 'weather-cache-warmup':
-                thread.join(timeout=60)
-        we._INITIALIZED = False  # noqa: SLF001
+        setup_isolated_weather_engine(self, self.root)
 
     def _write_run(self, name: str, init_time: str, rain_mmh: float) -> None:
-        run = self.root / 'runs' / name
-        run.mkdir(parents=True)
-        leads = [0, 6, 12, 18, 24]
-        plane = (we.N_LAT, we.N_LON)
-        precip = np.zeros((len(leads), *plane), np.float16)
-        precip[1:, 300:400, 500:700] = rain_mmh
-        precip.tofile(run / 'ecmwf_aifs_precip.bin')
-        temp = np.full((len(leads), *plane), 15.0, np.float16)
-        temp.tofile(run / 'ecmwf_aifs_temp.bin')
-        mslp = np.full((len(leads), *plane), 13.0, np.float16)
-        mslp.tofile(run / 'ecmwf_aifs_mslp.bin')
-        meta = {
-            'datasets': {
-                'ecmwf_aifs_single_forecast': {
-                    'model': 'ecmwf_aifs',
-                    'init_time': init_time,
-                    'lead_steps': len(leads),
-                    'lead_hours': leads,
-                    'streams': ['precip', 'temp', 'mslp'],
-                    'downloaded_utc': '2026-09-29T20:00:00Z',
-                }
-            }
-        }
-        (run / we.RUN_METADATA_FILE).write_text(
-            json.dumps(meta), encoding='utf-8'
+        write_synthetic_weather_run(
+            self.root,
+            name,
+            init_time=init_time,
+            rain_mmh=rain_mmh,
+            leads=(0, 6, 12, 18, 24),
+            include_mslp=True,
+            downloaded_utc='2026-09-29T20:00:00Z',
+            localized_rain=True,
         )
-        swap_current_symlink(self.root, name)
 
     def test_frames_skip_duplicate_steps_and_reload_picks_up_new_run(
         self,
@@ -266,11 +253,10 @@ class WeatherEngineReloadAndFramesTest(unittest.TestCase):
         )
         pressure_png = we.generate_weather_frame('ecmwf_aifs', 'pressure', 2)
         assert pressure_png.startswith(b'\x89PNG')
-        point = we._point_value(  # noqa: SLF001
-            'ecmwf_aifs', 'pressure', 6, 0.0, 0.0
-        )
-        assert point is not None
-        assert round(point, 1) == _EXPECTED_PRESSURE_POINT_HPA
+        probe = we.get_weather_probe(0.0, 0.0)
+        pressure_at_6h = probe['models']['ecmwf_aifs']['pressure_hpa'][2]
+        assert pressure_at_6h is not None
+        assert round(pressure_at_6h, 1) == _EXPECTED_PRESSURE_POINT_HPA
 
         assert not we.reload_if_changed()
         self._write_run('r2', '2026-09-29T12:00:00', 8.0)
@@ -322,13 +308,74 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
         assert cmd[:3] == ['fake_python', '-m', 'frontend.weather_sync']
         assert '--data-root' in cmd
         assert str(Path(self.root).resolve()) in cmd
-        assert '--models' in cmd
-        assert 'ecmwf_hres,noaa_gfs' in cmd
+        assert '--models=ecmwf_hres,noaa_gfs' in cmd
         assert '--force' in cmd
         expected_repo_root = str(Path(ws.__file__).resolve().parent.parent)
         assert mock_run.call_args.kwargs['cwd'] == expected_repo_root
         assert mock_run.call_args.kwargs['timeout'] == ws.SUBPROCESS_TIMEOUT_S
         assert mock_run.call_args.kwargs['capture_output'] is True
+
+    @mock.patch('subprocess.run')
+    def test_run_sync_subprocess_rejects_unsafe_root_empty_and_flags(
+        self, mock_run: mock.MagicMock
+    ) -> None:
+        """Verify root validation, empty models=[], and flag injection block."""
+        with pytest.raises(ValueError, match=r'dangerous|protected|root'):
+            ws.run_sync_subprocess(root='/', python='fake_python')
+        with pytest.raises(ValueError, match=r'dangerous|protected|root'):
+            ws.sync_latest(root='/', catalog=object(), open_dataset=None)
+        if sys.platform != 'win32':
+            with pytest.raises(ValueError, match='system directory'):
+                ws.run_sync_subprocess(
+                    root='/etc/ohn_weather', python='fake_python'
+                )
+
+        real_dir = Path(self.root) / 'real'
+        real_dir.mkdir()
+        sym_dir = Path(self.root) / 'sym'
+        make_symlink(sym_dir, real_dir)
+        with pytest.raises(ValueError, match='symlink'):
+            ws.run_sync_subprocess(root=sym_dir, python='fake_python')
+        with pytest.raises(ValueError, match='symlink'):
+            ws.run_sync_subprocess(root=sym_dir / 'sub', python='fake_python')
+
+        with pytest.raises(ValueError, match='at least one model'):
+            ws.run_sync_subprocess(
+                root=self.root, python='fake_python', models=[]
+            )
+        for bad_models in (['-h'], ['--force'], ['ecmwf_hres', '-v']):
+            with pytest.raises(ValueError, match='Unsupported weather model'):
+                ws.run_sync_subprocess(
+                    root=self.root, python='fake_python', models=bad_models
+                )
+        assert not mock_run.called
+
+    @mock.patch('subprocess.run')
+    def test_run_sync_subprocess_recovers_from_corrupt_sync_status(
+        self, mock_run: mock.MagicMock
+    ) -> None:
+        """Verify corrupt/truncated sync_status.json never crashes runner."""
+        status_path = Path(self.root) / 'sync_status.json'
+        status_path.write_text('{truncated', encoding='utf-8')
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=1, stdout='', stderr='upstream failed\n'
+        )
+        status = ws.run_sync_subprocess(python='fake_python', root=self.root)
+        assert status['last_result'] == 'error'
+        assert status['message'] == 'upstream failed'
+        assert ws.read_sync_status(self.root)['last_result'] == 'error'
+
+        # Also recover if the child writes invalid UTF-8 to sync_status.json.
+        def _corrupt_child(*_a: object, **_kw: object) -> Any:  # noqa: ANN401
+            status_path.write_bytes(b'\xff\xfe{bad')
+            return subprocess.CompletedProcess(
+                args=[], returncode=0, stdout='', stderr=''
+            )
+
+        mock_run.side_effect = _corrupt_child
+        status2 = ws.run_sync_subprocess(python='fake_python', root=self.root)
+        assert status2['last_result'] == 'error'
+        assert ws.read_sync_status(self.root)['last_result'] == 'error'
 
     @mock.patch('subprocess.run')
     def test_run_sync_subprocess_timeout_returns_error_dict(
@@ -459,7 +506,7 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
     def test_find_sync_python_handles_timeout_and_oserror(self) -> None:
         """Verify probe exceptions skip failing candidates gracefully."""
         env_var = 'OPENHYDRONET_WEATHER_SYNC_PYTHON'
-        self.addCleanup(_restore_env, env_var, os.environ.get(env_var))
+        self.addCleanup(restore_env, env_var, os.environ.get(env_var))
         p1 = Path(self.root) / 'py_timeout'
         p2 = Path(self.root) / 'py_oserr'
         p3 = Path(self.root) / 'py_good'
@@ -490,14 +537,16 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
         ):
             assert ws.find_sync_python() == str(p3)
 
-    def test_append_log_rejects_symlinks(self) -> None:
-        """Verify ``_append_log`` refuses to append or rotate via symlinks."""
+    def test_append_log_rejects_symlinks_and_handles_rotation_race(
+        self,
+    ) -> None:
+        """Verify ``_append_log`` refuses symlinks/FIFOs and handles races."""
         victim = Path(self.root) / 'victim.txt'
         victim.write_text('untouched', encoding='utf-8')
         symlink_log = Path(self.root) / ws.SYNC_LOG_FILE
-        symlink_log.symlink_to(victim)
+        make_symlink(symlink_log, victim)
 
-        with pytest.raises(OSError, match='non-regular'):
+        with pytest.raises((OSError, ValueError), match=r'symlink|non-regular'):
             ws._append_log(self.root, 'injected')  # noqa: SLF001
         assert victim.read_text(encoding='utf-8') == 'untouched'
 
@@ -505,10 +554,30 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
         symlink_log.unlink()
         symlink_log.write_bytes(b'x' * (ws._LOG_ROTATE_BYTES + 1))  # noqa: SLF001
         rotated = Path(f'{symlink_log}.1')
-        rotated.symlink_to(victim)
-        with pytest.raises(OSError, match='symlink'):
+        make_symlink(rotated, victim)
+        with pytest.raises((OSError, ValueError), match='symlink'):
             ws._append_log(self.root, 'next')  # noqa: SLF001
         assert victim.read_text(encoding='utf-8') == 'untouched'
+        rotated.unlink()
+
+        # Concurrent rotation losing replace() with FileNotFoundError recovers.
+        symlink_log.write_bytes(b'x' * (ws._LOG_ROTATE_BYTES + 1))  # noqa: SLF001
+        with mock.patch.object(
+            Path, 'replace', side_effect=FileNotFoundError('already rotated')
+        ):
+            ws._append_log(self.root, 'after-race\n')  # noqa: SLF001
+        assert 'after-race' in symlink_log.read_text(encoding='utf-8')
+
+        # FIFO must fail immediately without blocking (O_NONBLOCK + S_ISREG).
+        if hasattr(os, 'mkfifo'):
+            symlink_log.unlink()
+            os.mkfifo(symlink_log)
+            try:
+                with pytest.raises((OSError, ValueError)):
+                    ws._append_log(self.root, 'fifo-write')  # noqa: SLF001
+            finally:
+                with contextlib.suppress(OSError):
+                    symlink_log.unlink()
 
     def test_start_background_sync_validates_interval_and_delay(self) -> None:
         """Verify invalid intervals or delays are rejected cleanly."""
@@ -522,7 +591,7 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
     def test_background_sync_lifecycle_and_exception_resilience(self) -> None:
         """Verify daemon thread survives errors and stops promptly."""
         sync_env = 'OPENHYDRONET_WEATHER_SYNC'
-        self.addCleanup(_restore_env, sync_env, os.environ.get(sync_env))
+        self.addCleanup(restore_env, sync_env, os.environ.get(sync_env))
         os.environ[sync_env] = '1'
 
         calls = 0
@@ -563,3 +632,74 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
             ws.stop_background_sync(timeout=5.0)
             assert not ws.is_background_sync_running()
             assert not thread.is_alive()
+
+    def test_stop_background_sync_keeps_thread_handle_on_timeout(self) -> None:
+        """Verify timed-out stop never allows an overlapping daemon thread."""
+        sync_env = 'OPENHYDRONET_WEATHER_SYNC'
+        self.addCleanup(restore_env, sync_env, os.environ.get(sync_env))
+        os.environ[sync_env] = '1'
+
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def _blocking_subprocess(**_kw: object) -> dict[str, Any]:
+            entered.set()
+            release.wait(timeout=5.0)
+            return {'last_result': 'up_to_date', 'message': 'ok'}
+
+        with (
+            mock.patch.object(ws, 'find_sync_python', return_value='fake_py'),
+            mock.patch.object(
+                ws, 'run_sync_subprocess', side_effect=_blocking_subprocess
+            ),
+        ):
+            thread = ws.start_background_sync(
+                interval_minutes=1.0, first_delay_s=0.0
+            )
+            assert thread is not None
+            assert entered.wait(timeout=5.0)
+
+            ws.stop_background_sync(timeout=0.01)
+            assert thread.is_alive()
+            assert ws._SYNC_THREAD is thread  # noqa: SLF001
+            # Re-starting must return the live thread, not spawn a second one.
+            assert (
+                ws.start_background_sync(
+                    interval_minutes=1.0, first_delay_s=0.0
+                )
+                is thread
+            )
+
+            release.set()
+            ws.stop_background_sync(timeout=5.0)
+            assert not thread.is_alive()
+            assert ws._SYNC_THREAD is None  # noqa: SLF001
+
+    def test_background_sync_probes_missing_python_once_per_iteration(
+        self,
+    ) -> None:
+        """Verify missing sync Python is probed once per loop, not twice."""
+        sync_env = 'OPENHYDRONET_WEATHER_SYNC'
+        data_env = 'OPENHYDRONET_WEATHER_DATA_DIR'
+        self.addCleanup(restore_env, sync_env, os.environ.get(sync_env))
+        self.addCleanup(restore_env, data_env, os.environ.get(data_env))
+        os.environ[sync_env] = '1'
+        os.environ[data_env] = self.root
+
+        done = threading.Event()
+        with mock.patch.object(
+            ws, 'find_sync_python', return_value=None
+        ) as mock_probe:
+            thread = ws.start_background_sync(
+                on_finished=done.set,
+                interval_minutes=60.0,
+                first_delay_s=0.0,
+            )
+            assert thread is not None
+            assert done.wait(timeout=5.0)
+            ws.stop_background_sync(timeout=5.0)
+            assert mock_probe.call_count == 1
+        persisted = ws.read_sync_status(self.root)
+        assert persisted['last_result'] == 'error'
+        assert 'OPENHYDRONET_WEATHER_SYNC_PYTHON' in persisted['message']

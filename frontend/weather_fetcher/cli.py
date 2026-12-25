@@ -49,7 +49,9 @@ def _parse_models_arg(raw_models: str | None) -> list[str] | None:
     """Parse an optional comma-separated ``--models`` argument."""
     if raw_models is None:
         return None
-    models = [m.strip() for m in raw_models.split(',') if m.strip()]
+    models = list(
+        dict.fromkeys(m.strip() for m in raw_models.split(',') if m.strip())
+    )
     if not models:
         raise ValueError(
             '--models must contain at least one model key from: '

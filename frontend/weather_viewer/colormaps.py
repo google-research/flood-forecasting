@@ -271,11 +271,16 @@ def colorize_indexed(
         edge = np.zeros(band.shape, dtype=bool)
         edge[:-1, :] |= band[:-1, :] != band[1:, :]
         edge[:, :-1] |= band[:, :-1] != band[:, 1:]
+        if band.shape[1] > 1:
+            edge[:, -1] |= band[:, -1] != band[:, 0]
         eroded_finite = smooth_finite.copy()
         eroded_finite[:-1, :] &= smooth_finite[1:, :]
         eroded_finite[1:, :] &= smooth_finite[:-1, :]
         eroded_finite[:, :-1] &= smooth_finite[:, 1:]
         eroded_finite[:, 1:] &= smooth_finite[:, :-1]
+        if band.shape[1] > 1:
+            eroded_finite[:, -1] &= smooth_finite[:, 0]
+            eroded_finite[:, 0] &= smooth_finite[:, -1]
         edge &= eroded_finite
         idx[edge] = n + 1
         levels = np.linspace(0.0, 1.0, n)

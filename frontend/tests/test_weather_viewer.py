@@ -16,24 +16,27 @@
 from __future__ import annotations
 
 import dataclasses
-import io
 import json
 import math
 import os
+import struct
 import tempfile
 import threading
+import types
 import unittest
+import zlib
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest import mock
 
 import numpy as np
 import pytest
-from PIL import Image
 
 from frontend import weather_engine as we
 from frontend import weather_sources as wsrc
 from frontend import weather_sync as ws
+from frontend.tests.conftest import make_symlink
+from frontend.weather_fetcher import fetcher as wf_fetcher
 from frontend.weather_fetcher.config import (
     N_LAT,
     N_LON,
@@ -43,26 +46,165 @@ from frontend.weather_fetcher.config import (
 from frontend.weather_fetcher.sync import swap_current_symlink
 from frontend.weather_viewer import colormaps, tiles
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
-def _restore_env(name: str, previous: str | None) -> None:
+
+def restore_env(name: str, previous: str | None) -> None:
+    """Restore an environment variable to its previous value (or unset it)."""
     if previous is None:
         os.environ.pop(name, None)
     else:
         os.environ[name] = previous
 
 
+def setup_isolated_weather_engine(
+    test_case: unittest.TestCase,
+    root: Path,
+    *,
+    warm_cache: str = '0',
+) -> None:
+    """Isolate ``weather_engine`` globals and env vars for a test case."""
+    saved_dirs = list(we.CANDIDATE_DATA_DIRS)
+    saved_warm = os.environ.get('OPENHYDRONET_WEATHER_WARM_CACHE')
+    saved_data_dir = os.environ.get('OPENHYDRONET_WEATHER_DATA_DIR')
+
+    def _restore_engine() -> None:
+        we._install_streams(None)  # noqa: SLF001
+        we.CANDIDATE_DATA_DIRS[:] = saved_dirs
+        restore_env('OPENHYDRONET_WEATHER_WARM_CACHE', saved_warm)
+        restore_env('OPENHYDRONET_WEATHER_DATA_DIR', saved_data_dir)
+        we._INITIALIZED = False  # noqa: SLF001
+
+    test_case.addCleanup(_restore_engine)
+    os.environ['OPENHYDRONET_WEATHER_WARM_CACHE'] = warm_cache
+    os.environ['OPENHYDRONET_WEATHER_DATA_DIR'] = str(root)
+    we.CANDIDATE_DATA_DIRS[:] = [root / 'current']
+    we._INITIALIZED = False  # noqa: SLF001
+    we._install_streams(None)  # noqa: SLF001
+    for thread in threading.enumerate():
+        if thread.name == 'weather-cache-warmup':
+            thread.join(timeout=60)
+    we._INITIALIZED = False  # noqa: SLF001
+
+
+def write_synthetic_weather_run(  # noqa: PLR0913
+    root: Path,
+    name: str,
+    init_time: str = '2026-09-29T00:00:00',
+    *,
+    rain_mmh: float = 5.0,
+    leads: Sequence[int] = (0, 6, 12),
+    include_mslp: bool = False,
+    include_wind: bool = False,
+    downloaded_utc: str = '2026-09-29T01:00:00Z',
+    localized_rain: bool = False,
+) -> Path:
+    """Write a synthetic ``ecmwf_aifs`` run under ``root/runs/<name>``."""
+    run = root / 'runs' / name
+    run.mkdir(parents=True)
+    lead_list = [int(h) for h in leads]
+    plane = (N_LAT, N_LON)
+    if localized_rain:
+        precip = np.zeros((len(lead_list), *plane), np.float16)
+        precip[1:, 300:400, 500:700] = rain_mmh
+    else:
+        precip = np.full((len(lead_list), *plane), rain_mmh, np.float16)
+    precip.tofile(run / 'ecmwf_aifs_precip.bin')
+    np.full((len(lead_list), *plane), 18.0, np.float16).tofile(
+        run / 'ecmwf_aifs_temp.bin'
+    )
+    streams = ['precip', 'temp']
+    if include_mslp:
+        np.full((len(lead_list), *plane), 13.0, np.float16).tofile(
+            run / 'ecmwf_aifs_mslp.bin'
+        )
+        streams.append('mslp')
+    if include_wind:
+        np.full((len(lead_list), *plane), 3.0, np.float16).tofile(
+            run / 'ecmwf_aifs_u10.bin'
+        )
+        np.full((len(lead_list), *plane), 4.0, np.float16).tofile(
+            run / 'ecmwf_aifs_v10.bin'
+        )
+        streams.extend(['u10', 'v10'])
+    meta = {
+        'datasets': {
+            'ecmwf_aifs_single_forecast': {
+                'model': 'ecmwf_aifs',
+                'init_time': init_time,
+                'lead_steps': len(lead_list),
+                'lead_hours': lead_list,
+                'streams': streams,
+                'downloaded_utc': downloaded_utc,
+            }
+        }
+    }
+    (run / we.RUN_METADATA_FILE).write_text(json.dumps(meta), encoding='utf-8')
+    swap_current_symlink(root, name)
+    return run
+
+
 def _decode_png_rgba(png_bytes: bytes) -> np.ndarray:
-    with Image.open(io.BytesIO(png_bytes)) as img:
-        return np.asarray(img.convert('RGBA'), dtype=np.uint8)
+    """Decode an 8-bit RGBA or indexed PNG using stdlib struct + zlib."""
+    assert png_bytes[:8] == b'\x89PNG\r\n\x1a\n'
+    pos = 8
+    width = height = bit_depth = color_type = 0
+    idat_parts: list[bytes] = []
+    plte = b''
+    trns = b''
+    while pos < len(png_bytes):
+        length = struct.unpack('!I', png_bytes[pos : pos + 4])[0]
+        tag = png_bytes[pos + 4 : pos + 8]
+        data = png_bytes[pos + 8 : pos + 8 + length]
+        crc = struct.unpack(
+            '!I', png_bytes[pos + 8 + length : pos + 12 + length]
+        )[0]
+        assert crc == (zlib.crc32(tag + data) & 0xFFFFFFFF)
+        pos += 12 + length
+        if tag == b'IHDR':
+            width, height, bit_depth, color_type = struct.unpack(
+                '!IIBB', data[:10]
+            )
+        elif tag == b'PLTE':
+            plte = data
+        elif tag == b'tRNS':
+            trns = data
+        elif tag == b'IDAT':
+            idat_parts.append(data)
+        elif tag == b'IEND':
+            break
+    assert bit_depth == 8
+    raw = zlib.decompress(b''.join(idat_parts))
+    if color_type == 6:
+        rows = np.frombuffer(raw, dtype=np.uint8).reshape(height, 1 + width * 4)
+        assert np.all(rows[:, 0] == 0)
+        return rows[:, 1:].reshape(height, width, 4).copy()
+    if color_type == 3:
+        rows = np.frombuffer(raw, dtype=np.uint8).reshape(height, 1 + width)
+        assert np.all(rows[:, 0] == 0)
+        n_colors = len(plte) // 3
+        palette = np.empty((n_colors, 4), dtype=np.uint8)
+        palette[:, :3] = np.frombuffer(plte, dtype=np.uint8).reshape(
+            n_colors, 3
+        )
+        palette[:, 3] = 255
+        if trns:
+            alpha = np.frombuffer(trns, dtype=np.uint8)
+            palette[: len(alpha), 3] = alpha
+        return palette[rows[:, 1:]]
+    msg = f'Unsupported PNG color_type={color_type}'
+    raise AssertionError(msg)
 
 
-def _synthetic_streams(
+def _synthetic_streams(  # noqa: PLR0913
     model_key: str = 'ecmwf_aifs',
     leads: list[int] | None = None,
     *,
     precip_val: float = 4.0,
     file_path: str = '/fake/precip.bin',
     mtime_ns: int = 1_000,
+    ino: int = 10,
 ) -> tuple[dict[str, np.ndarray], dict[str, dict[str, Any]]]:
     init_time = '2026-09-29T00:00:00Z'
     lead_hours = leads if leads is not None else [0, 6, 12]
@@ -82,6 +224,7 @@ def _synthetic_streams(
             'title': 'Synthetic',
             'offset': 0.0,
             'mtime_ns': mtime_ns,
+            'ino': ino,
         }
     }
     return {stream_id: arr}, info
@@ -224,8 +367,35 @@ class TilesTest(unittest.TestCase):
                 == tiles.empty_frame()
             )
 
+        # Bogus model_key or var_key must still raise even when step_idx=999
+        # and strict=False (matching render_weather_frame).
+        with pytest.raises(ValueError, match='Unknown weather model'):
+            tiles.render_raster_tile(
+                arrays,
+                info,
+                'bogus_model',
+                'precipitation',
+                999,
+                0,
+                0,
+                0,
+                strict=False,
+            )
+        with pytest.raises(ValueError, match='Unsupported weather variable'):
+            tiles.render_raster_tile(
+                arrays,
+                info,
+                'ecmwf_aifs',
+                'bogus_var',
+                999,
+                0,
+                0,
+                0,
+                strict=False,
+            )
+
     def test_compute_frame_index_empty_and_nonzero_first_lead(self) -> None:
-        """Verify empty lead_hours and lead_hours[0] > 0 never crash."""
+        """Verify empty lead_hours and lead_hours[0] > 0 match fetcher.py."""
         _, empty_info = _synthetic_streams(leads=[])
         idx_empty = tiles.compute_frame_index(
             empty_info, 'ecmwf_aifs', 'accumulated_precip', strict=False
@@ -237,14 +407,76 @@ class TilesTest(unittest.TestCase):
                 empty_info, 'ecmwf_aifs', 'accumulated_precip', strict=True
             )
 
+        # When leads[0] > 0, accumulated_precip has no valid baseline from 0 h,
+        # so _step_signature returns None (matching fetcher.py).
         _, shifted_info = _synthetic_streams(leads=[6, 12, 18])
         idx_accum = tiles.compute_frame_index(
             shifted_info, 'ecmwf_aifs', 'accumulated_precip', strict=True
         )
-        assert idx_accum['step_frames'][0] is None
-        assert idx_accum['step_frames'][1] is None
-        assert idx_accum['step_frames'][2] == 2
-        assert idx_accum['frame_steps'] == [2, 4, 6]
+        assert idx_accum['frame_steps'] == []
+        assert all(frame is None for frame in idx_accum['step_frames'])
+
+        # Rate precipitation still maps leads[0] > 0 normally.
+        idx_rate = tiles.compute_frame_index(
+            shifted_info, 'ecmwf_aifs', 'precipitation', strict=True
+        )
+        assert idx_rate['frame_steps'] == [2, 4, 6]
+
+    def test_frame_cache_no_poisoning_and_ino_leads_keying(self) -> None:
+        """Verify in-memory/None frames never poison cache; ino/leads key it."""
+        # 1. stream_file == '' (in-memory stream) bypasses _FRAME_CACHE.
+        mem_arrays, mem_info = _synthetic_streams(file_path='', precip_val=2.0)
+        png_mem_1 = tiles.render_weather_frame(
+            mem_arrays, mem_info, 'ecmwf_aifs', 'precipitation', 2
+        )
+        assert len(tiles._FRAME_CACHE) == 0  # noqa: SLF001
+        mem_arrays['ecmwf_aifs_precip'][:] = np.float16(25.0)
+        png_mem_2 = tiles.render_weather_frame(
+            mem_arrays, mem_info, 'ecmwf_aifs', 'precipitation', 2
+        )
+        assert png_mem_2 != png_mem_1
+        assert len(tiles._FRAME_CACHE) == 0  # noqa: SLF001
+
+        # 2. values is None (e.g. stream_info present but arrays missing in
+        # strict=False mode) must return empty_frame() without caching it.
+        real_arrays, real_info = _synthetic_streams(
+            file_path='/fake/missing_arr.bin', precip_val=6.0
+        )
+        empty = tiles.render_weather_frame(
+            {},
+            real_info,
+            'ecmwf_aifs',
+            'precipitation',
+            2,
+            strict=False,
+        )
+        assert empty == tiles.empty_frame()
+        assert len(tiles._FRAME_CACHE) == 0  # noqa: SLF001
+        real_png = tiles.render_weather_frame(
+            real_arrays,
+            real_info,
+            'ecmwf_aifs',
+            'precipitation',
+            2,
+            strict=False,
+        )
+        assert real_png != tiles.empty_frame()
+        assert len(tiles._FRAME_CACHE) == 1  # noqa: SLF001
+
+        # 3. Changing ino or lead_hours produces a distinct cache key.
+        real_arrays['ecmwf_aifs_precip'][:] = np.float16(25.0)
+        real_info['ecmwf_aifs_precip']['ino'] = 999
+        png_new_ino = tiles.render_weather_frame(
+            real_arrays, real_info, 'ecmwf_aifs', 'precipitation', 2
+        )
+        assert png_new_ino != real_png
+
+        real_arrays['ecmwf_aifs_precip'][:] = np.float16(0.2)
+        real_info['ecmwf_aifs_precip']['lead_hours'] = [0, 3, 6]
+        png_new_leads = tiles.render_weather_frame(
+            real_arrays, real_info, 'ecmwf_aifs', 'precipitation', 2
+        )
+        assert png_new_leads != png_new_ino
 
     def test_frame_cache_mtime_eviction_and_generation_isolation(self) -> None:
         """Verify mtime keying, per-file eviction, and generation guard."""
@@ -415,6 +647,27 @@ class ColormapsTest(unittest.TestCase):
         assert not np.any(idx == isobar_idx)
         assert np.all(idx[:2, :] == 0)
 
+    def test_pressure_isobar_antimeridian_wrap_continuity(self) -> None:
+        """Verify pressure isobars wrap cleanly across col -1 / col 0."""
+        isobar_idx = colormaps.PRESSURE_LEVELS + 1
+        # Sharp 4 hPa band jump located right across the +/-180 deg seam
+        # (cols 0..3 at 1007 hPa, cols 4..7 at 999 hPa; after 3x3 smooth,
+        # col -1 and col 0 straddle the 1004 hPa contour).
+        wrapped = np.empty((7, 8), dtype=np.float32)
+        wrapped[:, :4] = 1007.0
+        wrapped[:, 4:] = 999.0
+        idx, _ = colormaps.colorize_indexed('pressure', wrapped)
+        assert np.all(idx[1:-1, -1] == isobar_idx)
+
+        # If col 0 is NaN, eroded_finite wraps across the seam so col -1 does
+        # not emit a spurious boundary isobar against NaN.
+        seam_nan = np.full((7, 8), 1002.0, dtype=np.float32)
+        seam_nan[:, 0] = np.nan
+        seam_nan[:, 1] = np.nan
+        idx_nan, _ = colormaps.colorize_indexed('pressure', seam_nan)
+        assert not np.any(idx_nan[:, -1] == isobar_idx)
+        assert not np.any(idx_nan[:, 0] == isobar_idx)
+
 
 @pytest.mark.unit
 class WeatherSourcesTest(unittest.TestCase):
@@ -431,22 +684,33 @@ class WeatherSourcesTest(unittest.TestCase):
             'OPENHYDRONET_ERA5_ARCHIVE_URI',
             'OPENHYDRONET_HRES_ARCHIVE_URI',
         ):
-            self.addCleanup(_restore_env, env_var, os.environ.get(env_var))
+            self.addCleanup(restore_env, env_var, os.environ.get(env_var))
             os.environ.pop(env_var, None)
 
     def test_weather_source_frozen_and_metadata_clarified(self) -> None:
-        """Verify frozen dataclass, tuple vars, and consistent km labels."""
+        """Verify frozen dataclass, MappingProxyType registry, and labels."""
         era5 = wsrc.get_weather_source('era5')
         era5_land = wsrc.get_weather_source('era5-land')
         assert isinstance(era5.default_variables, tuple)
         assert era5.resolution == '0.25° (~28 km)'
         assert era5.uri_hint_key == 'ERA5_LAND'
         assert era5_land.uri_hint_key == 'ERA5_LAND'
+        assert isinstance(wsrc.WEATHER_SOURCES, types.MappingProxyType)
+        with pytest.raises(TypeError):
+            wsrc.WEATHER_SOURCES['new'] = era5  # type: ignore[index]
         with pytest.raises(dataclasses.FrozenInstanceError):
             era5.name = 'mutated'  # type: ignore[misc]
 
+        # resolved_zarr_path strips surrounding whitespace and ignores blanks.
+        padded = dataclasses.replace(
+            era5, zarr_path='  /data/archive/padded.zarr  '
+        )
+        assert padded.resolved_zarr_path() == '/data/archive/padded.zarr'
+        blank = dataclasses.replace(era5, zarr_path='   ')
+        assert blank.resolved_zarr_path() is None
+
     def test_parse_zarr_metadata_time_extent_and_overflow_guard(self) -> None:
-        """Verify valid parsing, malformed inputs, and huge shape[0] guard."""
+        """Verify valid parsing, malformed inputs, prefix check, and guard."""
         valid = json.dumps(
             {
                 'metadata': {
@@ -463,6 +727,34 @@ class WeatherSourcesTest(unittest.TestCase):
             'total_years': 1.0,
             'is_dynamic': True,
         }
+
+        # Case-insensitive leading prefix works; non-prefix and empty date
+        # return None cleanly without IndexError.
+        upper = json.dumps(
+            {
+                'metadata': {
+                    'time/.zarray': {'shape': [10]},
+                    'time/.zattrs': {'units': '  DAYS SINCE 2020-01-01 '},
+                }
+            }
+        )
+        assert wsrc.parse_zarr_metadata_time_extent(upper) is not None
+        for bad_units in (
+            'days since ',
+            'days since    ',
+            '10 days since 2020-01-01',
+            'hours since 2020-01-01',
+            123,
+        ):
+            payload = json.dumps(
+                {
+                    'metadata': {
+                        'time/.zarray': {'shape': [10]},
+                        'time/.zattrs': {'units': bad_units},
+                    }
+                }
+            )
+            assert wsrc.parse_zarr_metadata_time_extent(payload) is None
 
         huge = json.dumps(
             {
@@ -553,17 +845,97 @@ class WeatherSourcesTest(unittest.TestCase):
             # Symlinked .zmetadata and symlinked store directory are rejected.
             sym_meta_store = root / 'sym_meta.zarr'
             sym_meta_store.mkdir()
-            (sym_meta_store / '.zmetadata').symlink_to(
-                good_store / '.zmetadata'
+            make_symlink(
+                sym_meta_store / '.zmetadata', good_store / '.zmetadata'
             )
             assert wsrc.query_zarr_extent(sym_meta_store) is None
 
             sym_dir = root / 'sym_dir.zarr'
-            sym_dir.symlink_to(good_store)
+            make_symlink(sym_dir, good_store)
             assert wsrc.query_zarr_extent(sym_dir) is None
+
+            # Lexical '..' traversal and symlinked ancestors are rejected.
+            real_parent = root / 'real_parent'
+            real_parent.mkdir()
+            nested_store = real_parent / 'nested.zarr'
+            nested_store.mkdir()
+            (nested_store / '.zmetadata').write_text(
+                (good_store / '.zmetadata').read_text(encoding='utf-8'),
+                encoding='utf-8',
+            )
+            sym_parent = root / 'sym_parent'
+            make_symlink(sym_parent, real_parent)
+            assert wsrc.query_zarr_extent(sym_parent / 'nested.zarr') is None
+            assert (
+                wsrc.query_zarr_extent(
+                    f'{sym_parent}{os.sep}..{os.sep}good.zarr'
+                )
+                is None
+            )
 
             assert wsrc.query_zarr_extent(None) is None
             assert wsrc.query_zarr_extent('gs://bucket/archive.zarr') is None
+
+    def test_query_zarr_extent_cache_invalidation_on_update_delete_and_swap(
+        self,
+    ) -> None:
+        """Verify stat-stamped cache detects updates, deletion, and symlinks."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / 'live.zarr'
+            store.mkdir()
+            meta = store / '.zmetadata'
+            other = root / 'other_meta.json'
+            other.write_text(
+                json.dumps(
+                    {
+                        'metadata': {
+                            'time/.zarray': {'shape': [5]},
+                            'time/.zattrs': {'units': 'days since 2024-01-01'},
+                        }
+                    }
+                ),
+                encoding='utf-8',
+            )
+            meta.write_text(
+                json.dumps(
+                    {
+                        'metadata': {
+                            'time/.zarray': {'shape': [10]},
+                            'time/.zattrs': {'units': 'days since 2024-01-01'},
+                        }
+                    }
+                ),
+                encoding='utf-8',
+            )
+            first = wsrc.query_zarr_extent(store)
+            assert first is not None
+            assert first['n_timesteps'] == 10
+
+            # Updating .zmetadata invalidates the cached extent immediately.
+            meta.write_text(
+                json.dumps(
+                    {
+                        'metadata': {
+                            'time/.zarray': {'shape': [3650]},
+                            'time/.zattrs': {'units': 'days since 2015-01-01'},
+                        }
+                    }
+                ),
+                encoding='utf-8',
+            )
+            updated = wsrc.query_zarr_extent(store)
+            assert updated is not None
+            assert updated['n_timesteps'] == 3650
+            assert updated['start_date'] == '2015-01-01'
+
+            # Deleting .zmetadata returns None (never stale cache).
+            meta.unlink()
+            assert wsrc.query_zarr_extent(store) is None
+
+            # Replacing .zmetadata with a symlink returns None.
+            make_symlink(meta, other)
+            assert wsrc.query_zarr_extent(store) is None
 
     def test_live_env_resolution_configured_and_config_hint(self) -> None:
         """Verify live env resolution, configured flag, and config hints."""
@@ -595,28 +967,8 @@ class WeatherEngineTest(unittest.TestCase):
         self.root = Path(temp_dir.name)
         self.addCleanup(ws.stop_background_sync)
         self.addCleanup(tiles.clear_frame_cache)
-
-        saved_dirs = list(we.CANDIDATE_DATA_DIRS)
-        saved_warm = os.environ.get('OPENHYDRONET_WEATHER_WARM_CACHE')
-        saved_data_dir = os.environ.get('OPENHYDRONET_WEATHER_DATA_DIR')
-
-        def _restore_engine() -> None:
-            we._install_streams(None)  # noqa: SLF001
-            we.CANDIDATE_DATA_DIRS[:] = saved_dirs
-            _restore_env('OPENHYDRONET_WEATHER_WARM_CACHE', saved_warm)
-            _restore_env('OPENHYDRONET_WEATHER_DATA_DIR', saved_data_dir)
-            we._INITIALIZED = False  # noqa: SLF001
-
-        self.addCleanup(_restore_engine)
-        os.environ['OPENHYDRONET_WEATHER_WARM_CACHE'] = '0'
-        os.environ['OPENHYDRONET_WEATHER_DATA_DIR'] = str(self.root)
-        we.CANDIDATE_DATA_DIRS[:] = [self.root / 'current']
-        we._INITIALIZED = False  # noqa: SLF001
-        we._install_streams(None)  # noqa: SLF001
-        for thread in threading.enumerate():
-            if thread.name == 'weather-cache-warmup':
-                thread.join(timeout=60)
-        we._INITIALIZED = False  # noqa: SLF001
+        self.addCleanup(wf_fetcher.clear_accum_grid_cache)
+        setup_isolated_weather_engine(self, self.root)
 
     def _write_run(
         self,
@@ -624,42 +976,10 @@ class WeatherEngineTest(unittest.TestCase):
         init_time: str = '2026-09-29T00:00:00',
         *,
         include_wind: bool = False,
-    ) -> None:
-        run = self.root / 'runs' / name
-        run.mkdir(parents=True)
-        leads = [0, 6, 12]
-        plane = (N_LAT, N_LON)
-        np.full((len(leads), *plane), 5.0, np.float16).tofile(
-            run / 'ecmwf_aifs_precip.bin'
+    ) -> Path:
+        return write_synthetic_weather_run(
+            self.root, name, init_time=init_time, include_wind=include_wind
         )
-        np.full((len(leads), *plane), 18.0, np.float16).tofile(
-            run / 'ecmwf_aifs_temp.bin'
-        )
-        streams = ['precip', 'temp']
-        if include_wind:
-            np.full((len(leads), *plane), 3.0, np.float16).tofile(
-                run / 'ecmwf_aifs_u10.bin'
-            )
-            np.full((len(leads), *plane), 4.0, np.float16).tofile(
-                run / 'ecmwf_aifs_v10.bin'
-            )
-            streams.extend(['u10', 'v10'])
-        meta = {
-            'datasets': {
-                'ecmwf_aifs_single_forecast': {
-                    'model': 'ecmwf_aifs',
-                    'init_time': init_time,
-                    'lead_steps': len(leads),
-                    'lead_hours': leads,
-                    'streams': streams,
-                    'downloaded_utc': '2026-09-29T01:00:00Z',
-                }
-            }
-        }
-        (run / we.RUN_METADATA_FILE).write_text(
-            json.dumps(meta), encoding='utf-8'
-        )
-        swap_current_symlink(self.root, name)
 
     def test_generate_raster_tile_and_validation(self) -> None:
         """Verify tile rendering for synced, unsynced, and invalid inputs."""
@@ -686,18 +1006,31 @@ class WeatherEngineTest(unittest.TestCase):
             we.generate_raster_tile('ecmwf_aifs', 'precipitation', -1, 0, 0, 0)
 
     def test_probe_badges_and_exports(self) -> None:
-        """Verify probe metadata, corrected AIFS badge, and __all__ hygiene."""
+        """Verify probe metadata, immutable run views, and __all__ hygiene."""
         assert we.MODEL_BADGES['ecmwf_aifs'] == 'AI 10-Day'
         assert callable(we._rate_file_steps)  # noqa: SLF001
         assert '_rate_file_steps' not in we.__all__
-        assert not hasattr(we, 'NUM_HOURS')
-        assert not hasattr(we, 'VIEWER_STEP_HOURS')
+        for removed in (
+            'NUM_HOURS',
+            'VIEWER_STEP_HOURS',
+            'MMAP_HANDLES',
+            'STREAM_INFO',
+            '_ARRAYS',
+            '_point_value',
+        ):
+            assert not hasattr(we, removed)
+        assert isinstance(we._EMPTY_RUN.handles, types.MappingProxyType)  # noqa: SLF001
+        assert isinstance(we._EMPTY_RUN.stream_info, types.MappingProxyType)  # noqa: SLF001
+        assert isinstance(we._EMPTY_RUN.arrays, types.MappingProxyType)  # noqa: SLF001
 
         self._write_run('r1')
         probe = we.get_weather_probe(40.0, -87.0)
         assert probe['models']['ecmwf_aifs']['data_source'] == 'archived_run'
         assert probe['models']['ecmwf_aifs']['badge'] == 'AI 10-Day'
         assert probe['models']['noaa_gfs']['data_source'] == 'unavailable'
+        assert isinstance(we._RUN.handles, types.MappingProxyType)  # noqa: SLF001
+        assert isinstance(we._RUN.stream_info, types.MappingProxyType)  # noqa: SLF001
+        assert isinstance(we._RUN.arrays, types.MappingProxyType)  # noqa: SLF001
 
     def test_get_wind_vectors_validation_and_utc_valid_time(self) -> None:
         """Verify subsample/step validation even without wind streams."""
@@ -795,3 +1128,72 @@ class WeatherEngineTest(unittest.TestCase):
         assert we.reload_if_changed() is True
         assert we.reload_if_changed() is False
         assert we.get_sync_status()['data_dir'] is None
+
+        # Corrupt sync_status.json recovers cleanly in get_sync_status().
+        (self.root / 'sync_status.json').write_text(
+            '{corrupt json', encoding='utf-8'
+        )
+        corrupt_status = we.get_sync_status()
+        assert corrupt_status['sync_status_found'] is False
+        assert corrupt_status['last_result'] == 'never'
+
+    def test_reload_evicts_only_retired_accum_cache_entries(self) -> None:
+        """Verify _retire_run evicts retired files without clearing others."""
+        wf_fetcher.clear_accum_grid_cache()
+        r1 = self._write_run('r1', init_time='2026-09-29T00:00:00')
+        assert we.reload_if_changed() is True
+
+        # Populate accum cache for r1 via weather_engine's active run.
+        run1 = we._RUN  # noqa: SLF001
+        res = wf_fetcher.compute_accumulated_precip_grid(
+            run1.arrays, run1.stream_info, 'ecmwf_aifs', 6.0
+        )
+        assert res is not None
+
+        # Populate an unrelated file's accum cache entry (e.g. another fetcher).
+        other_arrays, other_info = _synthetic_streams(
+            model_key='noaa_gfs',
+            file_path='/fake/other_fetcher.bin',
+            mtime_ns=42,
+            ino=77,
+        )
+        other_res = wf_fetcher.compute_accumulated_precip_grid(
+            other_arrays, other_info, 'noaa_gfs', 6.0
+        )
+        assert other_res is not None
+        r1_file = str((r1 / 'ecmwf_aifs_precip.bin').resolve())
+        assert any(k[0] == r1_file for k in wf_fetcher._ACCUM_GRID_CACHE)  # noqa: SLF001
+        assert any(
+            k[0] == '/fake/other_fetcher.bin'
+            for k in wf_fetcher._ACCUM_GRID_CACHE  # noqa: SLF001
+        )
+
+        # Reloading to r2 retires r1's entry while retaining the unrelated one.
+        self._write_run('r2', init_time='2026-09-29T12:00:00')
+        assert we.reload_if_changed() is True
+        assert not any(k[0] == r1_file for k in wf_fetcher._ACCUM_GRID_CACHE)  # noqa: SLF001
+        assert any(
+            k[0] == '/fake/other_fetcher.bin'
+            for k in wf_fetcher._ACCUM_GRID_CACHE  # noqa: SLF001
+        )
+
+    def test_warmup_thread_and_page_cache_safety(self) -> None:
+        """Verify cache warmup prewarms frames and skips symlinked files."""
+        saved_prewarm = os.environ.get('OPENHYDRONET_WEATHER_PREWARM_FRAMES')
+        self.addCleanup(
+            restore_env, 'OPENHYDRONET_WEATHER_PREWARM_FRAMES', saved_prewarm
+        )
+        os.environ['OPENHYDRONET_WEATHER_WARM_CACHE'] = '1'
+        os.environ['OPENHYDRONET_WEATHER_PREWARM_FRAMES'] = '1'
+
+        r1 = self._write_run('r_warm', init_time='2026-09-29T00:00:00')
+        assert we.reload_if_changed() is True
+        for thread in threading.enumerate():
+            if thread.name == 'weather-cache-warmup':
+                thread.join(timeout=30)
+        assert len(tiles._FRAME_CACHE) >= 1  # noqa: SLF001
+
+        # _warm_page_cache skips symlinked targets cleanly without raising.
+        sym_bin = self.root / 'sym_stream.bin'
+        make_symlink(sym_bin, r1 / 'ecmwf_aifs_precip.bin')
+        we._warm_page_cache(we._RUN, [str(sym_bin)])  # noqa: SLF001

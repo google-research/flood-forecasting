@@ -16,9 +16,11 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import html
 import importlib
 import importlib.util
+import math
 import threading
 import time
 from pathlib import Path
@@ -31,24 +33,13 @@ import shapely.geometry
 import xarray as xr
 
 from frontend._zarr_common import (
-    DAILY_M_UNITS,
     DEPTH_M_UNITS,
     DEPTH_MM_UNITS,
-    HPA_PER_KPA,
-    HPA_UNITS,
-    J_PER_MJ,
-    JOULE_M2_UNITS,
-    KELVIN_OFFSET,
-    KELVIN_UNITS,
-    KPA_UNITS,
-    MJ_M2_UNITS,
-    MM_PER_M,
-    PA_PER_KPA,
-    PA_UNITS,
     RATE_M_S_UNITS,
     RATE_MM_S_UNITS,
     atomic_write_zarr_v2,
     clamp_nonnegative_finite,
+    convert_variable_units,
     decode_coord,
     dir_size_bytes,
     extract_grid_axes,
@@ -203,9 +194,30 @@ DYNAMICAL_DATASET_IDS: dict[str, str] = {
     'graphcast': DYNAMICAL_GRAPHCAST_DATASET_ID,
 }
 
+
+@dataclasses.dataclass
+class _DynamicalCacheEntry:
+    """Refcounted holder for cached dynamical.org datasets."""
+
+    ds_hres: xr.Dataset
+    ds_graphcast: xr.Dataset
+    created_at: float
+    active_readers: int = 0
+    retired: bool = False
+    closed: bool = False
+
+    def close_datasets(self) -> None:
+        """Close both cached datasets at most once."""
+        if self.closed:
+            return
+        self.closed = True
+        for ds in (self.ds_hres, self.ds_graphcast):
+            with contextlib.suppress(Exception):
+                ds.close()
+
+
 _DYNAMICAL_CACHE_LOCK = threading.Lock()
-_DYNAMICAL_CACHE: dict[str, xr.Dataset] = {}
-_LAST_CACHE_TIME: float = 0.0
+_DYNAMICAL_CACHE_ENTRY: _DynamicalCacheEntry | None = None
 _CACHE_TTL_SECONDS: float = 600.0
 
 ForecastSource = xr.Dataset | str | Path
@@ -213,23 +225,50 @@ ForecastSource = xr.Dataset | str | Path
 _RAW_PRESSURE_PA_VARS: frozenset[str] = frozenset(
     {'pressure_surface', 'surface_pressure', 'sp'}
 )
-_LEAD_UNIT_TO_HOURS: tuple[tuple[tuple[str, ...], float], ...] = (
-    (('sec', 's'), 1.0 / _SECONDS_PER_HOUR),
-    (('min',), 1.0 / _MINUTES_PER_HOUR),
-    (('hour', 'h', 'hr', 'hrs'), 1.0),
-    (('day', 'd'), _HOURS_PER_DAY),
+_INIT_TIME_CANDIDATES: tuple[str, ...] = (
+    'init_time',
+    'date',
+    'time',
+    'issue_time',
+)
+_LEAD_UNIT_TO_HOURS: tuple[
+    tuple[frozenset[str], tuple[str, ...], float], ...
+] = (
+    (
+        frozenset({'ns', 'nsec', 'nsecs'}),
+        ('nanosec',),
+        1.0 / (_SECONDS_PER_HOUR * 1e9),
+    ),
+    (
+        frozenset({'us', 'usec', 'usecs', 'µs', 'μs'}),
+        ('microsec',),
+        1.0 / (_SECONDS_PER_HOUR * 1e6),
+    ),
+    (
+        frozenset({'ms', 'msec', 'msecs'}),
+        ('millisec',),
+        1.0 / (_SECONDS_PER_HOUR * 1e3),
+    ),
+    (frozenset({'s'}), ('sec',), 1.0 / _SECONDS_PER_HOUR),
+    (frozenset(), ('min',), 1.0 / _MINUTES_PER_HOUR),
+    (frozenset({'h', 'hr', 'hrs'}), ('hour',), 1.0),
+    (frozenset({'d'}), ('day',), _HOURS_PER_DAY),
 )
 
 
 def reset_dynamical_cache() -> None:
-    """Close and clear all cached dynamical.org datasets (thread-safe)."""
-    global _LAST_CACHE_TIME  # noqa: PLW0603
+    """Retire cached dynamical.org datasets and close them when idle."""
+    global _DYNAMICAL_CACHE_ENTRY  # noqa: PLW0603
+    to_close: _DynamicalCacheEntry | None = None
     with _DYNAMICAL_CACHE_LOCK:
-        for ds in _DYNAMICAL_CACHE.values():
-            with contextlib.suppress(Exception):
-                ds.close()
-        _DYNAMICAL_CACHE.clear()
-        _LAST_CACHE_TIME = 0.0
+        entry = _DYNAMICAL_CACHE_ENTRY
+        _DYNAMICAL_CACHE_ENTRY = None
+        if entry is not None:
+            entry.retired = True
+            if entry.active_readers == 0:
+                to_close = entry
+    if to_close is not None:
+        to_close.close_datasets()
 
 
 def _describe_forecast_source(source: ForecastSource) -> str:
@@ -241,73 +280,106 @@ def _describe_forecast_source(source: ForecastSource) -> str:
     )
 
 
-def _get_dynamical_datasets() -> tuple[xr.Dataset, xr.Dataset]:
-    """Retrieve cached xarray datasets for the HRES and GraphCast stand-ins."""
-    global _LAST_CACHE_TIME  # noqa: PLW0603
+def _open_fresh_dynamical_datasets() -> tuple[xr.Dataset, xr.Dataset]:
+    """Open fresh HRES and GraphCast stand-in datasets from dynamical.org."""
+    if not HAS_DYNAMICAL_CATALOG:
+        raise ImportError(
+            'dynamical_catalog is not installed and no explicit forecast'
+            ' datasets were provided. Install optional dynamical extras'
+            ' via `pip install -e ".[dynamical]"` or pass'
+            ' hres_zarr_uri= and graphcast_zarr_uri= explicitly.'
+        )
 
+    dynamical_catalog = importlib.import_module('dynamical_catalog')
+    available_ids = set(dynamical_catalog.list())
+    missing_ids = [
+        dataset_id
+        for dataset_id in DYNAMICAL_DATASET_IDS.values()
+        if dataset_id not in available_ids
+    ]
+    if missing_ids:
+        raise RuntimeError(
+            f'dynamical.org catalog does not publish {missing_ids};'
+            f' available datasets: {sorted(available_ids)}.'
+        )
+
+    ds_hres = dynamical_catalog.open(DYNAMICAL_HRES_DATASET_ID, chunks=None)
+    try:
+        ds_graphcast = dynamical_catalog.open(
+            DYNAMICAL_GRAPHCAST_DATASET_ID, chunks=None
+        )
+    except BaseException:
+        with contextlib.suppress(Exception):
+            ds_hres.close()
+        raise
+    return ds_hres, ds_graphcast
+
+
+@contextlib.contextmanager
+def _checkout_dynamical_datasets() -> Iterator[tuple[xr.Dataset, xr.Dataset]]:
+    """Check out refcounted dynamical.org datasets without use-after-close."""
+    global _DYNAMICAL_CACHE_ENTRY  # noqa: PLW0603
+    retired_to_close: _DynamicalCacheEntry | None = None
     with _DYNAMICAL_CACHE_LOCK:
         now = time.monotonic()
+        entry = _DYNAMICAL_CACHE_ENTRY
         if (
-            'hres' in _DYNAMICAL_CACHE
-            and 'graphcast' in _DYNAMICAL_CACHE
-            and (now - _LAST_CACHE_TIME) < _CACHE_TTL_SECONDS
+            entry is not None
+            and not entry.retired
+            and (now - entry.created_at) < _CACHE_TTL_SECONDS
         ):
-            return _DYNAMICAL_CACHE['hres'], _DYNAMICAL_CACHE['graphcast']
-
-        if not HAS_DYNAMICAL_CATALOG:
-            raise ImportError(
-                'dynamical_catalog is not installed and no explicit forecast'
-                ' datasets were provided. Install optional dynamical extras'
-                ' via `pip install -e ".[dynamical]"` or pass'
-                ' hres_zarr_uri= and graphcast_zarr_uri= explicitly.'
+            entry.active_readers += 1
+        else:
+            ds_hres, ds_graphcast = _open_fresh_dynamical_datasets()
+            if entry is not None:
+                entry.retired = True
+                if entry.active_readers == 0:
+                    retired_to_close = entry
+            entry = _DynamicalCacheEntry(
+                ds_hres=ds_hres,
+                ds_graphcast=ds_graphcast,
+                created_at=time.monotonic(),
+                active_readers=1,
             )
+            _DYNAMICAL_CACHE_ENTRY = entry
 
-        dynamical_catalog = importlib.import_module('dynamical_catalog')
-        available_ids = set(dynamical_catalog.list())
-        missing_ids = [
-            dataset_id
-            for dataset_id in DYNAMICAL_DATASET_IDS.values()
-            if dataset_id not in available_ids
-        ]
-        if missing_ids:
-            raise RuntimeError(
-                f'dynamical.org catalog does not publish {missing_ids};'
-                f' available datasets: {sorted(available_ids)}.'
-            )
+    if retired_to_close is not None:
+        retired_to_close.close_datasets()
 
-        ds_hres = dynamical_catalog.open(DYNAMICAL_HRES_DATASET_ID, chunks=None)
-        try:
-            ds_graphcast = dynamical_catalog.open(
-                DYNAMICAL_GRAPHCAST_DATASET_ID, chunks=None
-            )
-        except Exception:
-            with contextlib.suppress(Exception):
-                ds_hres.close()
-            raise
-
-        for old_ds in _DYNAMICAL_CACHE.values():
-            with contextlib.suppress(Exception):
-                old_ds.close()
-        _DYNAMICAL_CACHE.clear()
-        _DYNAMICAL_CACHE['hres'] = ds_hres
-        _DYNAMICAL_CACHE['graphcast'] = ds_graphcast
-        _LAST_CACHE_TIME = time.monotonic()
-        return ds_hres, ds_graphcast
+    try:
+        yield entry.ds_hres, entry.ds_graphcast
+    finally:
+        should_close = False
+        with _DYNAMICAL_CACHE_LOCK:
+            entry.active_readers -= 1
+            if entry.retired and entry.active_readers == 0:
+                should_close = True
+        if should_close:
+            entry.close_datasets()
 
 
 def _extract_init_times(ds: xr.Dataset) -> tuple[str | None, pd.DatetimeIndex]:
     """Return ``(init_dim_or_none, naive_utc_times)`` from ``ds``."""
-    for init_dim in ('init_time', 'date', 'time', 'issue_time'):
+    for init_dim in _INIT_TIME_CANDIDATES:
         if init_dim in ds.dims:
             if ds.sizes[init_dim] == 0:
                 raise ValueError(
                     f'Forecast dataset has empty {init_dim!r} dimension.'
                 )
+            if init_dim not in ds.coords:
+                raise ValueError(
+                    f'Forecast dataset dimension {init_dim!r} is missing'
+                    ' coordinate values.'
+                )
             return init_dim, to_naive_utc_index(ds[init_dim].to_numpy())
-        if init_dim in ds.coords:
-            coord_vals = np.atleast_1d(ds.coords[init_dim].to_numpy())
-            if len(coord_vals) > 0:
-                return None, to_naive_utc_index(coord_vals)
+
+    for init_coord_name in _INIT_TIME_CANDIDATES:
+        if init_coord_name in ds.coords:
+            coord = ds.coords[init_coord_name]
+            if coord.ndim == 0 or coord.size == 1:
+                coord_vals = np.atleast_1d(coord.to_numpy()).reshape(-1)
+                if len(coord_vals) > 0:
+                    return None, to_naive_utc_index(coord_vals)
 
     raise ValueError(
         'Forecast dataset is missing an initialization time coordinate'
@@ -345,6 +417,17 @@ def _resolve_common_init_time(
     return common_init, hres_times.max(), gc_times.max()
 
 
+def _is_control_member_label(member: Any) -> bool:  # noqa: ANN401
+    """Return True if ``member`` represents ensemble control member ``0``."""
+    if isinstance(member, (bool, np.bool_)):
+        return False
+    if isinstance(member, (int, float, np.number)):
+        return bool(math.isfinite(float(member)) and member == 0)
+    if isinstance(member, (bytes, bytearray, np.bytes_, str)):
+        return decode_coord(member).strip() == '0'
+    return False
+
+
 def _select_control_member(ds: xr.Dataset) -> xr.Dataset:
     """Select ensemble control member ``0`` by label, failing if absent."""
     if 'ensemble_member' not in ds.dims:
@@ -355,18 +438,17 @@ def _select_control_member(ds: xr.Dataset) -> xr.Dataset:
             ' coordinate labels; cannot verify control member 0.'
         )
     member_vals = ds.coords['ensemble_member'].to_numpy()
-    has_control = any(
-        not isinstance(m, (bool, np.bool_))
-        and (m == 0 or str(m).strip() == '0')
-        for m in member_vals
-    )
-    if not has_control:
+    matched = [m for m in member_vals if _is_control_member_label(m)]
+    if not matched:
         raise KeyError(
             'Control member ensemble_member=0 not found in forecast dataset;'
             f' available members: {member_vals.tolist()}.'
         )
-    label_0: Any = 0 if np.issubdtype(member_vals.dtype, np.number) else '0'
-    selected = ds.sel(ensemble_member=label_0)
+    if len(matched) > 1:
+        raise ValueError(
+            'Forecast dataset contains duplicate ensemble_member=0 entries.'
+        )
+    selected = ds.sel(ensemble_member=matched[0])
     if 'ensemble_member' in selected.dims:
         raise ValueError(
             'Forecast dataset contains duplicate ensemble_member=0 entries.'
@@ -410,10 +492,8 @@ def _resolve_lead_hours(ds_latest: xr.Dataset) -> np.ndarray:
 
     units = normalize_unit_str(lead_coord.attrs.get('units', ''))
     numeric_vals = np.asarray(lead_vals, dtype=np.float64)
-    for prefixes, factor in _LEAD_UNIT_TO_HOURS:
-        if units in prefixes or any(
-            units.startswith(p) for p in prefixes if len(p) > 1
-        ):
+    for exact_units, prefixes, factor in _LEAD_UNIT_TO_HOURS:
+        if units in exact_units or any(units.startswith(p) for p in prefixes):
             return numeric_vals * factor
 
     # Without explicit units, only interpret strictly consecutive 1-indexed
@@ -481,8 +561,22 @@ def _select_variable_dataarray(
     if feature_name in rad_pairs:
         down_var, up_var, label = rad_pairs[feature_name]
         if down_var in ds_sub.data_vars and up_var in ds_sub.data_vars:
-            net_da = ds_sub[down_var] - ds_sub[up_var]
-            net_da.attrs['units'] = 'W/m^2'
+            down_da = ds_sub[down_var]
+            up_da = ds_sub[up_var]
+            down_units = normalize_unit_str(down_da.attrs.get('units', ''))
+            up_units = normalize_unit_str(up_da.attrs.get('units', ''))
+            if down_units and up_units and down_units != up_units:
+                raise ValueError(
+                    f'Cannot compute {feature_name!r} from mismatched flux'
+                    f' units: {down_var}={down_da.attrs.get("units")!r} vs'
+                    f' {up_var}={up_da.attrs.get("units")!r}.'
+                )
+            net_da = down_da - up_da
+            preserved_units = (
+                down_da.attrs.get('units') or up_da.attrs.get('units') or ''
+            )
+            if preserved_units:
+                net_da.attrs['units'] = preserved_units
             return net_da, label
 
     raise KeyError(
@@ -490,26 +584,6 @@ def _select_variable_dataarray(
         f' {candidates}) not found in dataset; available variables:'
         f' {sorted(ds_sub.data_vars)}.'
     )
-
-
-def _convert_precip_steps(
-    vals: np.ndarray, *, matched_var: str, unit: str, dt_sec: np.ndarray
-) -> tuple[np.ndarray, str]:
-    """Convert precipitation step array to canonical mm values and agg mode."""
-    clean = clamp_nonnegative_finite(vals)
-    if unit in RATE_MM_S_UNITS or (
-        unit == '' and matched_var == 'precipitation_surface'
-    ):
-        return clean * dt_sec[np.newaxis, :], 'precip_sum'
-    if unit in RATE_M_S_UNITS:
-        return clean * (MM_PER_M * dt_sec[np.newaxis, :]), 'precip_sum'
-    if unit in DEPTH_M_UNITS:
-        return clean * MM_PER_M, 'precip_sum'
-    if unit in DEPTH_MM_UNITS:
-        return clean, 'precip_sum'
-    if unit in DAILY_M_UNITS:
-        return clean * MM_PER_M, 'precip_daily_mean'
-    return clean, 'precip_daily_mean'
 
 
 def _convert_step_units(
@@ -521,29 +595,67 @@ def _convert_step_units(
     dt_sec: np.ndarray,
 ) -> tuple[np.ndarray, str]:
     """Convert step-level values to canonical units and return agg mode."""
-    vals = np.asarray(step_means, dtype=np.float64)
     unit = normalize_unit_str(raw_units)
+    period_sec = dt_sec[np.newaxis, :]
 
     if 'precipitation' in feat_name:
-        return _convert_precip_steps(
-            vals, matched_var=matched_var, unit=unit, dt_sec=dt_sec
+        effective_units = (
+            'kg m**-2 s**-1'
+            if unit == '' and matched_var == 'precipitation_surface'
+            else raw_units
         )
-    if 'pressure' in feat_name and unit not in KPA_UNITS:
-        if unit in HPA_UNITS:
-            vals = vals / HPA_PER_KPA
-        elif unit in PA_UNITS or (
-            unit == '' and matched_var in _RAW_PRESSURE_PA_VARS
-        ):
-            vals = vals / PA_PER_KPA
-    elif 'temperature' in feat_name and unit in KELVIN_UNITS:
-        vals = vals - KELVIN_OFFSET
-    elif 'radiation' in feat_name:
-        safe_dt = np.where(dt_sec > 0.0, dt_sec, np.nan)[np.newaxis, :]
-        if unit in JOULE_M2_UNITS:
-            vals = vals / safe_dt
-        elif unit in MJ_M2_UNITS:
-            vals = vals * J_PER_MJ / safe_dt
-    return vals, 'mean'
+        converted = convert_variable_units(
+            step_means,
+            'precipitation',
+            effective_units,
+            period_sec=period_sec,
+        )
+        norm_eff = normalize_unit_str(effective_units)
+        agg_mode = (
+            'precip_sum'
+            if (
+                norm_eff in RATE_MM_S_UNITS
+                or norm_eff in RATE_M_S_UNITS
+                or norm_eff in DEPTH_M_UNITS
+                or norm_eff in DEPTH_MM_UNITS
+            )
+            else 'precip_daily_mean'
+        )
+        return converted, agg_mode
+
+    if 'pressure' in feat_name:
+        effective_units = (
+            'Pa'
+            if unit == '' and matched_var in _RAW_PRESSURE_PA_VARS
+            else raw_units
+        )
+        return (
+            convert_variable_units(
+                step_means,
+                'pressure',
+                effective_units,
+                period_sec=period_sec,
+            ),
+            'mean',
+        )
+
+    if 'temperature' in feat_name:
+        return (
+            convert_variable_units(
+                step_means, 'temperature', raw_units, period_sec=period_sec
+            ),
+            'mean',
+        )
+
+    if 'radiation' in feat_name:
+        return (
+            convert_variable_units(
+                step_means, 'radiation', raw_units, period_sec=period_sec
+            ),
+            'mean',
+        )
+
+    return np.asarray(step_means, dtype=np.float64), 'mean'
 
 
 def _aggregate_steps_to_daily(
@@ -768,19 +880,27 @@ def _build_basin_forecast_dataset(  # noqa: PLR0913
 ) -> xr.Dataset:
     """Build a single-basin forecast ``xarray.Dataset`` from feature specs."""
     dims_3d = ['basin', 'date', 'lead_time']
-    data_vars: dict[str, Any] = {
-        feat_name: (
+    src_datasets = provenance['source_datasets']
+    is_dynamical = provenance['source'] == 'dynamical.org'
+    data_vars: dict[str, Any] = {}
+    for feat_name, spec in FORECAST_FEATURE_SPECS.items():
+        src_dataset = src_datasets[spec['model']]
+        source_note = (
+            f'sourced from dynamical.org stand-in {src_dataset}'
+            if is_dynamical
+            else f'sourced from {src_dataset}'
+        )
+        data_vars[feat_name] = (
             dims_3d,
             basin_values[feat_name].astype(np.float32)[None, None, :],
             {
                 'units': spec['units'],
                 'standard_name': spec['standard_name'],
                 'long_name': spec['long_name'],
-                'description': spec['description'],
+                'description': f'{spec["description"]} ({source_note})',
+                'source_dataset': src_dataset,
             },
         )
-        for feat_name, spec in FORECAST_FEATURE_SPECS.items()
-    }
     data_vars['area_km2'] = (
         ['basin'],
         np.array([area_km2], dtype=np.float32),
@@ -797,7 +917,6 @@ def _build_basin_forecast_dataset(  # noqa: PLR0913
         {'units': 'degrees_east', 'long_name': 'Catchment Outlet Longitude'},
     )
 
-    src_datasets = provenance['source_datasets']
     ds = xr.Dataset(
         data_vars=data_vars,
         coords={
@@ -843,8 +962,35 @@ def _parse_and_dedupe_batch(
     return list(by_id.values())
 
 
+def _validate_horizon_days(horizon_days: int) -> int:
+    """Validate that ``horizon_days`` is an integer in ``[1, 15]``."""
+    if (
+        isinstance(horizon_days, bool)
+        or not isinstance(horizon_days, int)
+        or horizon_days <= 0
+        or horizon_days > _MAX_HORIZON_DAYS
+    ):
+        raise ValueError(
+            f'horizon_days must be an integer between 1 and'
+            f' {_MAX_HORIZON_DAYS}, got {horizon_days!r}.'
+        )
+    return horizon_days
+
+
 class ForecastZarrExtractor:
-    """Extracts ECMWF HRES and GraphCast forecasts into Zarr v2 stores."""
+    """Extracts ECMWF HRES and GraphCast forecasts into Zarr v2 stores.
+
+    When explicit ``datasets`` / ``hres_zarr_uri`` / ``graphcast_zarr_uri``
+    stores are not supplied, this extractor defaults to dynamical.org
+    operational stand-ins: ECMWF IFS ENS control member 0
+    (``ecmwf-ifs-ens-forecast-15-day-0-25-degree``) for HRES inputs and
+    deterministic ECMWF AIFS (``ecmwf-aifs-single-forecast``) for GraphCast
+    inputs.
+
+    Attributes:
+        output_dir: Validated local directory where ``forecast_latest.zarr`` is
+            written.
+    """
 
     def __init__(
         self,
@@ -920,7 +1066,8 @@ class ForecastZarrExtractor:
         """Yield opened ``(ds_hres, ds_graphcast)``, closing explicit stores."""
         explicit = self._explicit_sources()
         if explicit is None:
-            yield _get_dynamical_datasets()
+            with _checkout_dynamical_datasets() as datasets:
+                yield datasets
             return
         hres_src, gc_src = explicit
         with contextlib.ExitStack() as stack:
@@ -964,11 +1111,16 @@ class ForecastZarrExtractor:
         basin_id: str | None = None,
         properties: Mapping[str, Any] | None = None,
         horizon_days: int = 10,
-        horizon_hours: int | None = None,
+        horizon_hours: float | None = None,
         step_interval_hours: int | None = None,
         model: str = 'all',
     ) -> dict[str, Any]:
-        """Fetch ECMWF HRES and GraphCast forecasts for a single catchment."""
+        """Fetch daily HRES and GraphCast forecasts for a single catchment.
+
+        Uses explicit forecast stores when configured, otherwise defaults to
+        dynamical.org stand-ins (IFS ENS control member 0 and AIFS). Supports
+        horizons from 1 to 15 days (up to 360 hours).
+        """
         if not isinstance(model, str) or model.strip().lower() != 'all':
             raise ValueError(
                 f'Unsupported model={model!r}; ForecastZarrExtractor requires'
@@ -986,25 +1138,21 @@ class ForecastZarrExtractor:
         geom, props, resolved_basin_id = parse_polygon_input(
             catchment_feature, basin_id=basin_id, properties=properties
         )
+        max_hours = _MAX_HORIZON_DAYS * _HOURS_PER_DAY
         if horizon_hours is not None:
             if (
                 isinstance(horizon_hours, bool)
                 or not isinstance(horizon_hours, (int, float))
+                or not math.isfinite(horizon_hours)
                 or horizon_hours <= 0
+                or horizon_hours > max_hours
             ):
                 raise ValueError(
-                    f'horizon_hours must be positive, got {horizon_hours!r}.'
+                    'horizon_hours must be a finite positive number <='
+                    f' {int(max_hours)}, got {horizon_hours!r}.'
                 )
             horizon_days = max(1, int(horizon_hours) // int(_HOURS_PER_DAY))
-        if (
-            isinstance(horizon_days, bool)
-            or not isinstance(horizon_days, int)
-            or horizon_days <= 0
-        ):
-            raise ValueError(
-                f'horizon_days must be a positive integer, got'
-                f' {horizon_days!r}.'
-            )
+        horizon_days = _validate_horizon_days(horizon_days)
 
         batch_res = self.fetch_and_archive_batch(
             features=[
@@ -1019,7 +1167,7 @@ class ForecastZarrExtractor:
                     },
                 }
             ],
-            horizon_days=min(horizon_days, _MAX_HORIZON_DAYS),
+            horizon_days=horizon_days,
         )
         if not batch_res.get('results'):
             raise RuntimeError('Failed to extract real-time forecast data.')
@@ -1042,22 +1190,17 @@ class ForecastZarrExtractor:
         server_url: str = DEFAULT_LOCAL_SERVER_URL,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
-        """Fetch ECMWF HRES and GraphCast forecasts for multiple catchments."""
+        """Fetch daily HRES and GraphCast forecasts for multiple catchments.
+
+        Uses explicit forecast stores when configured, otherwise defaults to
+        dynamical.org stand-ins (IFS ENS control member 0 and AIFS). Enforces
+        the 1-to-15-day horizon cap.
+        """
         if not features:
             raise ValueError(
                 'No catchment features provided for forecast batch.'
             )
-        if (
-            isinstance(horizon_days, bool)
-            or not isinstance(horizon_days, int)
-            or horizon_days <= 0
-        ):
-            raise ValueError(
-                f'horizon_days must be a positive integer, got'
-                f' {horizon_days!r}.'
-            )
-
-        horizon_days = min(horizon_days, _MAX_HORIZON_DAYS)
+        horizon_days = _validate_horizon_days(horizon_days)
         lead_time_days = np.arange(1, horizon_days + 1, dtype=np.int64)
         parsed_basins = _parse_and_dedupe_batch(features)
         basin_geoms = [(cid, g) for g, _, cid, _ in parsed_basins]
@@ -1130,6 +1273,8 @@ class ForecastZarrExtractor:
             individual_results.append(
                 {
                     'status': 'success',
+                    'source': provenance['source'],
+                    'source_datasets': dict(provenance['source_datasets']),
                     'catchment_id': cid,
                     'name': str(props.get('name') or cid),
                     'area_km2': area_km2,
@@ -1177,6 +1322,8 @@ class ForecastZarrExtractor:
 
         return {
             'status': 'success',
+            'source': provenance['source'],
+            'source_datasets': dict(provenance['source_datasets']),
             'batch': len(individual_results) > 1,
             'count': len(individual_results),
             'init_time': init_time_iso,
@@ -1218,6 +1365,13 @@ class ForecastZarrExtractor:
                     existing_ds.lead_time.to_numpy(),
                     incoming_batch.lead_time.to_numpy(),
                 )
+                ex_init = existing_ds.attrs.get('initialization_time')
+                in_init = incoming_batch.attrs.get('initialization_time')
+                same_cycle = (
+                    ex_init == in_init
+                    if (ex_init is not None and in_init is not None)
+                    else True
+                )
                 incoming_basins = {
                     decode_coord(b) for b in incoming_batch.basin.to_numpy()
                 }
@@ -1226,7 +1380,7 @@ class ForecastZarrExtractor:
                     for b in existing_ds.basin.to_numpy()
                     if decode_coord(b) not in incoming_basins
                 ]
-                if same_dates and same_leads and existing_basins:
+                if same_dates and same_leads and same_cycle and existing_basins:
                     combined = xr.concat(
                         [
                             existing_ds.sel(basin=existing_basins),
@@ -1238,6 +1392,15 @@ class ForecastZarrExtractor:
                     combined = incoming_batch
             else:
                 combined = incoming_batch
+
+            combined_attrs = dict(incoming_batch.attrs)
+            if combined.sizes.get('basin', 0) > 1:
+                combined_attrs['title'] = (
+                    'Real-Time Weather Forecast Inference Store (Multi-Basin)'
+                )
+                combined_attrs.pop('catchment_id', None)
+            combined = combined.copy(deep=False)
+            combined.attrs = combined_attrs
 
             chunk_spec: dict[str, int] = {'basin': 1}
             if 'date' in combined.dims:

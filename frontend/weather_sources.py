@@ -36,10 +36,18 @@ import json
 import os
 import stat
 import threading
+import types
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from frontend._safety import (
+    assert_no_symlink_components,
+    open_nofollow_regular_fd,
+)
 from frontend.config import format_gcs_uri_config_hint
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 _DAYS_PER_YEAR: float = 365.25
 _DATE_PREFIX_LEN: int = 10
@@ -54,8 +62,10 @@ _URI_ENV_VARS: dict[str, str] = {
     'HRES': 'OPENHYDRONET_HRES_ARCHIVE_URI',
 }
 
-# Bounded thread-safe cache of successful local .zmetadata lookups.
-_ZARR_EXTENT_CACHE: collections.OrderedDict[str, dict[str, Any]] = (
+# Bounded thread-safe cache of successful local .zmetadata lookups keyed on
+# (resolved_store, mtime_ns, size, inode).
+_ZarrExtentKey = tuple[str, int, int, int]
+_ZARR_EXTENT_CACHE: collections.OrderedDict[_ZarrExtentKey, dict[str, Any]] = (
     collections.OrderedDict()
 )
 _ZARR_EXTENT_LOCK = threading.Lock()
@@ -79,9 +89,7 @@ def _env_archive_uri(uri_hint_key: str | None) -> str | None:
 
 def _extract_daily_time_spec(parsed: Any) -> tuple[int, dt.date] | None:  # noqa: ANN401
     """Extract ``(n_timesteps, base_date)`` from parsed ``.zmetadata``."""
-    if not isinstance(parsed, dict):
-        return None
-    meta = parsed.get('metadata')
+    meta = parsed.get('metadata') if isinstance(parsed, dict) else None
     if not isinstance(meta, dict):
         return None
     time_arr = meta.get('time/.zarray')
@@ -90,15 +98,21 @@ def _extract_daily_time_spec(parsed: Any) -> tuple[int, dt.date] | None:  # noqa
         return None
     shape = time_arr.get('shape')
     raw_steps = shape[0] if isinstance(shape, list) and shape else None
-    units = str(time_attrs.get('units', ''))
+    raw_units = time_attrs.get('units')
     if (
         isinstance(raw_steps, bool)
         or not isinstance(raw_steps, int)
         or raw_steps <= 0
-        or 'days since ' not in units
+        or not isinstance(raw_units, str)
     ):
         return None
-    base_str = units.split('days since ', 1)[1].split(maxsplit=1)[0]
+    normalized = raw_units.strip().lower()
+    if not normalized.startswith('days since '):
+        return None
+    remainder = normalized.removeprefix('days since ').strip()
+    if not remainder:
+        return None
+    base_str = remainder.split(maxsplit=1)[0]
     return raw_steps, dt.date.fromisoformat(base_str[:_DATE_PREFIX_LEN])
 
 
@@ -145,18 +159,19 @@ def parse_zarr_metadata_time_extent(
     }
 
 
-def _read_regular_zmetadata(store_path: Path) -> str | None:
+def _read_regular_zmetadata(
+    store_path: Path,
+) -> tuple[str, os.stat_result] | None:
     """Read a bounded regular ``.zmetadata`` file without following symlinks."""
-    if store_path.is_symlink():
-        return None
-    meta_file = store_path / '.zmetadata'
-    if meta_file.is_symlink():
-        return None
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-    fd = os.open(meta_file, flags)
+    resolved_store = assert_no_symlink_components(
+        store_path, label='zarr store'
+    )
+    meta_file = resolved_store / '.zmetadata'
+    assert_no_symlink_components(meta_file, label='.zmetadata')
+    fd = open_nofollow_regular_fd(meta_file)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_ZMETADATA_BYTES:
+        if st.st_size > _MAX_ZMETADATA_BYTES:
             return None
         with os.fdopen(fd, 'rb') as handle:
             fd = -1
@@ -166,15 +181,17 @@ def _read_regular_zmetadata(store_path: Path) -> str | None:
             os.close(fd)
     if len(raw) > _MAX_ZMETADATA_BYTES:
         return None
-    return raw.decode('utf-8')
+    return raw.decode('utf-8'), st
 
 
 def query_zarr_extent(zarr_path: str | Path | None) -> dict[str, Any] | None:
     """Read the time extent of a local Zarr store from its ``.zmetadata``.
 
-    Successful lookups are stored in a bounded thread-safe LRU cache. Symlinks,
-    oversized metadata files, remote URIs, and corrupt metadata return ``None``
-    rather than raising.
+    Successful lookups are stored in a bounded thread-safe LRU cache keyed on
+    ``(resolved_store, mtime_ns, size, inode)``, validating path safety and
+    file stat on every call so updates, deletions, or symlink swaps are never
+    hidden by stale cache entries. Symlinks, oversized metadata files, remote
+    URIs, and corrupt metadata return ``None`` rather than raising.
 
     Args:
         zarr_path: Path or URI of the Zarr store.
@@ -183,30 +200,50 @@ def query_zarr_extent(zarr_path: str | Path | None) -> dict[str, Any] | None:
         The parsed extent (see :func:`parse_zarr_metadata_time_extent`) or
         ``None`` when it cannot be determined.
     """
-    if zarr_path is None:
-        return None
-    path_str = os.fspath(zarr_path).strip()
+    path_str = os.fspath(zarr_path).strip() if zarr_path is not None else ''
     if not path_str or '://' in path_str:
         return None
 
-    with _ZARR_EXTENT_LOCK:
-        cached = _ZARR_EXTENT_CACHE.get(path_str)
-        if cached is not None:
-            _ZARR_EXTENT_CACHE.move_to_end(path_str)
-            return dict(cached)
-
     try:
-        text = _read_regular_zmetadata(Path(path_str))
-        if text is None:
+        store_path = Path(path_str)
+        resolved_store = assert_no_symlink_components(
+            store_path, label='zarr store'
+        )
+        meta_file = resolved_store / '.zmetadata'
+        assert_no_symlink_components(meta_file, label='.zmetadata')
+        st = os.lstat(meta_file)
+        if not stat.S_ISREG(st.st_mode):
             return None
+        cache_key: _ZarrExtentKey = (
+            str(resolved_store),
+            st.st_mtime_ns,
+            st.st_size,
+            st.st_ino,
+        )
+        with _ZARR_EXTENT_LOCK:
+            cached = _ZARR_EXTENT_CACHE.get(cache_key)
+            if cached is not None:
+                _ZARR_EXTENT_CACHE.move_to_end(cache_key)
+                return dict(cached)
+
+        read_result = _read_regular_zmetadata(store_path)
+        if read_result is None:
+            return None
+        text, read_st = read_result
         extent = parse_zarr_metadata_time_extent(text)
     except (OSError, ValueError, TypeError, OverflowError):
         return None
 
     if extent is not None:
+        insert_key: _ZarrExtentKey = (
+            str(resolved_store),
+            read_st.st_mtime_ns,
+            read_st.st_size,
+            read_st.st_ino,
+        )
         with _ZARR_EXTENT_LOCK:
-            _ZARR_EXTENT_CACHE[path_str] = dict(extent)
-            _ZARR_EXTENT_CACHE.move_to_end(path_str)
+            _ZARR_EXTENT_CACHE[insert_key] = dict(extent)
+            _ZARR_EXTENT_CACHE.move_to_end(insert_key)
             while len(_ZARR_EXTENT_CACHE) > _ZARR_EXTENT_CACHE_SIZE:
                 _ZARR_EXTENT_CACHE.popitem(last=False)
     return extent
@@ -257,7 +294,9 @@ class WeatherSource:
     def resolved_zarr_path(self) -> str | None:
         """Return explicit ``zarr_path`` or the live env-configured URI."""
         if self.zarr_path:
-            return self.zarr_path
+            cleaned = self.zarr_path.strip()
+            if cleaned:
+                return cleaned
         return _env_archive_uri(self.uri_hint_key)
 
     def config_hint(self) -> str:
@@ -267,7 +306,7 @@ class WeatherSource:
         return format_gcs_uri_config_hint(self.uri_hint_key)
 
     def get_time_range(
-        self, zarr_extent: dict[str, Any] | None = None
+        self, zarr_extent: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
         """Return the available date range of this dataset.
 
@@ -312,7 +351,7 @@ class WeatherSource:
         }
 
     def to_dict(
-        self, zarr_extent: dict[str, Any] | None = None
+        self, zarr_extent: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
         """Serialise the source metadata together with its time range."""
         resolved_path = self.resolved_zarr_path()
@@ -337,7 +376,7 @@ class WeatherSource:
         }
 
 
-WEATHER_SOURCES: dict[str, WeatherSource] = {
+_WEATHER_SOURCES_DICT: dict[str, WeatherSource] = {
     'cpc': WeatherSource(
         id='cpc',
         name='NOAA CPC Global Precipitation',
@@ -473,6 +512,9 @@ WEATHER_SOURCES: dict[str, WeatherSource] = {
         citation='Schimanke et al. (2024), QJRMS',
     ),
 }
+WEATHER_SOURCES: Mapping[str, WeatherSource] = types.MappingProxyType(
+    _WEATHER_SOURCES_DICT
+)
 
 
 def get_weather_source(source_id: str = 'era5') -> WeatherSource:

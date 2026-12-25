@@ -34,13 +34,16 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import json
 import logging
 import os
-import stat
 import threading
+import types
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from frontend._safety import open_nofollow_regular_fd
 from frontend.config import OPENHYDRONET_WEATHER_PREWARM_FRAMES_ENV
 from frontend.weather_fetcher.config import (
     N_LAT,
@@ -54,14 +57,11 @@ from frontend.weather_fetcher.config import (
 from frontend.weather_fetcher.fetcher import (
     WIND_MAX_SUBSAMPLE,
     StreamHandle,
-    extract_point_value,
+    _evict_accum_grid_cache,
     fetch_catchment_summary,
     fetch_point_timeseries,
     fetch_wind_grid,
     get_model_data_info_from_streams,
-)
-from frontend.weather_fetcher.fetcher import (
-    clear_accum_grid_cache as _clear_accum_grid_cache,
 )
 from frontend.weather_fetcher.fetcher import (
     close_unreferenced_mmaps as _close_unreferenced_mmaps,
@@ -171,19 +171,21 @@ def _candidate_data_dirs() -> list[Path]:
 class _LoadedRun:
     """One loaded forecast run. Replaced as a whole on reload, never mutated."""
 
-    handles: dict[str, StreamHandle]
-    stream_info: dict[str, dict[str, Any]]
-    arrays: dict[str, np.ndarray]
+    handles: Mapping[str, StreamHandle]
+    stream_info: Mapping[str, Mapping[str, Any]]
+    arrays: Mapping[str, np.ndarray]
     signature: tuple[str, int] | None
     directory: Path | None
 
 
-_EMPTY_RUN = _LoadedRun({}, {}, {}, None, None)
+_EMPTY_RUN = _LoadedRun(
+    handles=types.MappingProxyType({}),
+    stream_info=types.MappingProxyType({}),
+    arrays=types.MappingProxyType({}),
+    signature=None,
+    directory=None,
+)
 _RUN: _LoadedRun = _EMPTY_RUN
-# Aliases of the loaded run's members; rebound together with `_RUN`.
-MMAP_HANDLES: dict[str, StreamHandle] = _RUN.handles
-STREAM_INFO: dict[str, dict[str, Any]] = _RUN.stream_info
-_ARRAYS: dict[str, np.ndarray] = _RUN.arrays
 _INITIALIZED = False
 _INIT_LOCK = threading.Lock()
 
@@ -225,14 +227,9 @@ def _dir_signature(target_dir: Path) -> tuple[str, int]:
 
 def _swap_run(new_run: _LoadedRun) -> _LoadedRun:
     """Install `new_run` and return the run it replaced."""
-    global _RUN, MMAP_HANDLES, STREAM_INFO, _ARRAYS  # noqa: PLW0603
+    global _RUN  # noqa: PLW0603
     old = _RUN
     _RUN = new_run
-    MMAP_HANDLES, STREAM_INFO, _ARRAYS = (
-        new_run.handles,
-        new_run.stream_info,
-        new_run.arrays,
-    )
     return old
 
 
@@ -251,7 +248,7 @@ def _retire_run(run: _LoadedRun) -> int:
     ]
     handles = run.handles
     del run
-    _clear_accum_grid_cache()
+    _evict_accum_grid_cache(retired_files)
     _evict_frame_cache_for_files(retired_files)
     return _close_unreferenced_mmaps(handles)
 
@@ -261,12 +258,15 @@ def _install_streams(target_dir: Path | None) -> None:
     if target_dir is None:
         new_run = _EMPTY_RUN
     else:
+        sig = _dir_signature(target_dir)
         handles, infos, arrays = _scan_streams(target_dir)
         new_run = _LoadedRun(
-            handles=handles,
-            stream_info=infos,
-            arrays=arrays,
-            signature=_dir_signature(target_dir),
+            handles=types.MappingProxyType(handles),
+            stream_info=types.MappingProxyType(
+                {k: types.MappingProxyType(v) for k, v in infos.items()}
+            ),
+            arrays=types.MappingProxyType(arrays),
+            signature=sig,
             directory=target_dir.resolve(),
         )
         del handles, infos, arrays
@@ -348,7 +348,14 @@ def get_sync_status() -> dict[str, Any]:
     fields are `None`.
     """
     run = _current_run()
-    status = _read_sync_status(_weather_data_root_path())
+    try:
+        raw_status = _read_sync_status(_weather_data_root_path())
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        logger.warning(
+            '[WeatherEngine] Ignoring corrupt sync status file: %s', exc
+        )
+        raw_status = {}
+    status = raw_status if isinstance(raw_status, Mapping) else {}
     found = bool(status)
     loaded = run.directory
     return {
@@ -384,17 +391,14 @@ def _warm_caches(run: _LoadedRun) -> None:
 
 def _warm_page_cache(run: _LoadedRun, paths: Sequence[str]) -> None:
     """Read each file once so later random access hits the OS page cache."""
-    open_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
     for path in paths:
         if _RUN is not run:
             return
         try:
-            fd = os.open(path, open_flags)
-        except OSError:
+            fd = open_nofollow_regular_fd(Path(path))
+        except (OSError, ValueError):
             continue
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                continue
             with os.fdopen(fd, 'rb') as f_handle:
                 fd = -1
                 while _RUN is run and f_handle.read(_WARM_READ_CHUNK_BYTES):
@@ -414,7 +418,7 @@ def _prewarm_frames(run: _LoadedRun) -> None:
     if os.environ.get(OPENHYDRONET_WEATHER_PREWARM_FRAMES_ENV, '1') != '1':
         return
     for model_key in SUPPORTED_MODELS:
-        if _RUN is not run or STREAM_INFO is not run.stream_info:
+        if _RUN is not run:
             return
         if f'{model_key}_precip' not in run.stream_info:
             continue
@@ -425,7 +429,7 @@ def _prewarm_frames(run: _LoadedRun) -> None:
             strict=False,
         )
         for step in index['frame_steps']:
-            if _RUN is not run or STREAM_INFO is not run.stream_info:
+            if _RUN is not run:
                 return
             render_weather_frame(
                 run.arrays,
@@ -637,20 +641,6 @@ def get_wind_vectors(
     )
 
 
-def _point_value(
-    model_key: str, var_key: str, lead_h: float, lat: float, lon: float
-) -> float | None:
-    """Return nearest-cell value of one variable at `(lat, lon)`.
-
-    Raises:
-        FileNotFoundError: If the model's stream for `var_key` is not synced.
-    """
-    run = _current_run()
-    return extract_point_value(
-        run.arrays, run.stream_info, model_key, var_key, lead_h, lat, lon
-    )
-
-
 def get_weather_probe(lat: float, lon: float) -> dict[str, Any]:
     """Return comparative multi-model meteograms at `(lat, lon)`.
 
@@ -679,7 +669,7 @@ def get_weather_probe(lat: float, lon: float) -> dict[str, Any]:
 
 
 def get_catchment_weather_summary(
-    geojson_feature: dict[str, Any],
+    geojson_feature: Mapping[str, Any],
     step_idx: int = 0,
     model_key: str = 'ecmwf_ifs',
 ) -> dict[str, Any]:

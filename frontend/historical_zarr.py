@@ -24,29 +24,14 @@ import pandas as pd
 import xarray as xr
 
 from frontend._zarr_common import (
-    DAILY_M_UNITS,
-    DEPTH_M_UNITS,
-    HPA_PER_KPA,
-    HPA_UNITS,
-    J_PER_MJ,
-    JOULE_M2_UNITS,
-    KELVIN_OFFSET,
-    KELVIN_UNITS,
-    MJ_M2_UNITS,
-    MM_PER_M,
-    PA_PER_KPA,
-    PA_UNITS,
-    RATE_M_S_UNITS,
-    RATE_MM_S_UNITS,
     SECONDS_PER_DAY,
     atomic_write_zarr_v2,
-    clamp_nonnegative_finite,
+    convert_variable_units,
     decode_coord,
     dir_size_mb,
     extract_grid_axes,
     extract_outlet_coords,
     normalize_basin_coords,
-    normalize_unit_str,
     parse_polygon_input,
     sanitize_preview_list,
     to_naive_utc_index,
@@ -60,7 +45,6 @@ from frontend.config import (
     GITHUB_REPO_URL,
     HISTORICAL_DIR,
     HISTORICAL_MASTER_ZARR_NAME,
-    format_gcs_uri_config_hint,
 )
 from frontend.jobs import check_current_job_cancelled
 from frontend.weather_sources import WeatherSource, get_weather_source
@@ -78,14 +62,7 @@ if TYPE_CHECKING:
 
 _FORECAST_ARRAY_NDIM: int = 2
 _PREVIEW_STEPS_LIMIT: int = 60
-
-_SOURCE_TO_CONFIG_HINT_KEY: dict[str, str] = {
-    'era5': 'ERA5_LAND',
-    'era5-land': 'ERA5_LAND',
-    'ifs': 'HRES',
-    'cpc': 'CPC',
-    'imerg': 'IMERG',
-}
+_SUPPORTED_DAILY_FREQS: frozenset[str] = frozenset({'1d', 'd', 'daily'})
 
 _CANONICAL_VARIABLE_SPECS: dict[str, dict[str, tuple[str, ...]]] = {
     'cpc': {'cpc_precipitation': ('precip', 'total_precipitation')},
@@ -148,40 +125,53 @@ def _expand_source_variable_aliases() -> dict[
 
 _SOURCE_VARIABLE_ALIASES = _expand_source_variable_aliases()
 
-_UNIT_SCALE_TABLE: dict[str, tuple[tuple[frozenset[str], float], ...]] = {
-    'kPa': (
-        (PA_UNITS, 1.0 / PA_PER_KPA),
-        (HPA_UNITS, 1.0 / HPA_PER_KPA),
-    ),
-    'mm/day': (
-        (DEPTH_M_UNITS | DAILY_M_UNITS, MM_PER_M),
-        (RATE_MM_S_UNITS, SECONDS_PER_DAY),
-        (RATE_M_S_UNITS, MM_PER_M * SECONDS_PER_DAY),
-    ),
-    'W/m^2': (
-        (JOULE_M2_UNITS, 1.0 / SECONDS_PER_DAY),
-        (MJ_M2_UNITS, J_PER_MJ / SECONDS_PER_DAY),
-    ),
+_KIND_TO_CANONICAL_UNITS: dict[str, str] = {
+    'precipitation': 'mm/day',
+    'evaporation': 'mm/day',
+    'temperature': 'degC',
+    'pressure': 'kPa',
+    'radiation': 'W/m^2',
+    'dimensionless': 'dimensionless',
 }
 
 
-def _canonical_units_for_variable(var_name: str) -> str:
-    """Return canonical units string for a weather variable name."""
+def _validate_daily_freq(freq: str) -> str:
+    """Validate that ``freq`` is a supported daily frequency."""
+    if (
+        not isinstance(freq, str)
+        or freq.strip().lower() not in _SUPPORTED_DAILY_FREQS
+    ):
+        raise ValueError(
+            f'Unsupported freq={freq!r}; HistoricalZarrExtractor only'
+            " supports daily frequency ('1D', 'D', or 'daily')."
+        )
+    return '1D'
+
+
+def _variable_kind_for_name(var_name: str) -> str:
+    """Classify a weather variable name into a physical unit category."""
     lower = var_name.lower()
-    if 'precip' in lower or 'evap' in lower or lower in {'tp', 'pev'}:
-        return 'mm/day'
+    if 'precip' in lower or lower == 'tp':
+        return 'precipitation'
+    if 'evap' in lower or lower == 'pev':
+        return 'evaporation'
     if 'temp' in lower or lower in {'t2m', 'd2m', '2t'}:
-        return 'degC'
+        return 'temperature'
     if 'pressure' in lower or lower == 'sp':
-        return 'kPa'
+        return 'pressure'
     if (
         'radiation' in lower
         or 'solar' in lower
         or 'thermal' in lower
         or lower in {'ssr', 'str'}
     ):
-        return 'W/m^2'
+        return 'radiation'
     return 'dimensionless'
+
+
+def _canonical_units_for_variable(var_name: str) -> str:
+    """Return canonical units string for a weather variable name."""
+    return _KIND_TO_CANONICAL_UNITS[_variable_kind_for_name(var_name)]
 
 
 def _convert_to_canonical_units(
@@ -189,23 +179,14 @@ def _convert_to_canonical_units(
     *,
     var_name: str,
     raw_units: Any,  # noqa: ANN401
-    target_units: str,
 ) -> np.ndarray:
     """Convert extracted historical array into canonical physical units."""
-    arr = np.asarray(values, dtype=np.float64)
-    unit = normalize_unit_str(raw_units)
-    if target_units == 'degC' and unit in KELVIN_UNITS:
-        arr = arr - KELVIN_OFFSET
-    else:
-        for unit_set, factor in _UNIT_SCALE_TABLE.get(target_units, ()):
-            if unit in unit_set:
-                arr = arr * factor
-                break
-
-    lower_var = var_name.lower()
-    if 'precip' in lower_var or lower_var == 'tp':
-        arr = clamp_nonnegative_finite(arr)
-    return arr.astype(np.float32)
+    return convert_variable_units(
+        values,
+        _variable_kind_for_name(var_name),
+        raw_units,
+        period_sec=SECONDS_PER_DAY,
+    ).astype(np.float32)
 
 
 def _format_lead_steps(lead_coord: xr.DataArray | None) -> list[int | str]:
@@ -270,9 +251,9 @@ def _align_lead_time_coords(
 def _merge_data_vars(
     ex_re: xr.Dataset,
     in_re: xr.Dataset,
-    incoming_mask: xr.DataArray,
+    axis_masks: Mapping[str, xr.DataArray],
 ) -> dict[str, xr.DataArray]:
-    """Merge data variables, preserving non-incoming vars and updating hits."""
+    """Merge data variables, updating only cells covered by ``incoming_ds``."""
     merged: dict[str, xr.DataArray] = {}
     for var_name in dict.fromkeys([*ex_re.data_vars, *in_re.data_vars]):
         in_ex = var_name in ex_re.data_vars
@@ -288,11 +269,20 @@ def _merge_data_vars(
                     f'Cannot merge variable {var_name!r} with mismatched'
                     f' dimensions {ex_da.dims} vs {in_da.dims}.'
                 )
-            combined_da = (
-                xr.where(incoming_mask, in_da, ex_da)
-                .transpose(*in_da.dims)
-                .astype(in_da.dtype)
-            )
+            matched_masks = [
+                axis_masks[dim] for dim in in_da.dims if dim in axis_masks
+            ]
+            if matched_masks:
+                var_mask = matched_masks[0]
+                for extra_mask in matched_masks[1:]:
+                    var_mask = var_mask & extra_mask
+                combined_da = (
+                    xr.where(var_mask, in_da, ex_da)
+                    .transpose(*in_da.dims)
+                    .astype(in_da.dtype)
+                )
+            else:
+                combined_da = in_da
             combined_da.attrs = dict(in_da.attrs or ex_da.attrs)
             merged[var_name] = combined_da
     return merged
@@ -316,18 +306,34 @@ def _merge_historical_datasets(
     ex_basins = [decode_coord(b) for b in existing_ds.basin.to_numpy()]
     in_basins = [decode_coord(b) for b in incoming_ds.basin.to_numpy()]
     in_basin_set = set(in_basins)
+    in_date_set = set(in_dates)
     all_basins = ex_basins + [b for b in in_basins if b not in set(ex_basins)]
 
     ex_re = existing_ds.reindex(basin=all_basins, date=all_dates)
     in_re = incoming_ds.reindex(basin=all_basins, date=all_dates)
     ex_re, in_re, lead_coord = _align_lead_time_coords(ex_re, in_re)
 
-    incoming_mask = xr.DataArray(
-        [b in in_basin_set for b in all_basins],
-        dims=['basin'],
-        coords={'basin': all_basins},
-    )
-    merged_vars = _merge_data_vars(ex_re, in_re, incoming_mask)
+    axis_masks: dict[str, xr.DataArray] = {
+        'basin': xr.DataArray(
+            [b in in_basin_set for b in all_basins],
+            dims=['basin'],
+            coords={'basin': all_basins},
+        ),
+        'date': xr.DataArray(
+            [d in in_date_set for d in all_dates],
+            dims=['date'],
+            coords={'date': all_dates},
+        ),
+    }
+    if lead_coord is not None and 'lead_time' in incoming_ds.coords:
+        all_leads = lead_coord.to_numpy()
+        in_leads = incoming_ds['lead_time'].to_numpy()
+        axis_masks['lead_time'] = xr.DataArray(
+            np.isin(all_leads, in_leads),
+            dims=['lead_time'],
+            coords={'lead_time': all_leads},
+        )
+    merged_vars = _merge_data_vars(ex_re, in_re, axis_masks)
 
     coords: dict[str, Any] = {
         'basin': all_basins,
@@ -453,6 +459,14 @@ class HistoricalZarrExtractor:
     exact cosine-latitude-weighted spatial reductions with the >= 80% valid
     spatial coverage rule, and merges the extracted basin datasets into a
     unified multi-basin Zarr v2 archive.
+
+    Attributes:
+        output_dir: Validated local directory where the master historical Zarr
+            archive is stored.
+        master_zarr_path: Full path to the unified multi-basin Zarr v2 archive
+            inside ``output_dir``.
+        archive_uris: Mapping from weather source identifier (e.g. ``'era5'``,
+            ``'cpc'``) to explicit local or remote Zarr archive URI overrides.
     """
 
     def __init__(
@@ -479,15 +493,14 @@ class HistoricalZarrExtractor:
         resolved = str(
             archive_uri
             or self.archive_uris.get(weather_source)
-            or source_obj.zarr_path
+            or source_obj.resolved_zarr_path()
             or ''
         ).strip()
         if resolved:
             return resolved
 
-        hint_key = _SOURCE_TO_CONFIG_HINT_KEY.get(weather_source)
-        if hint_key is not None:
-            config_hint = format_gcs_uri_config_hint(hint_key)
+        config_hint = source_obj.config_hint()
+        if config_hint:
             raise FileNotFoundError(
                 f'No Zarr archive URI configured for weather source'
                 f' {weather_source!r}. {config_hint} Or pass archive_uri='
@@ -644,7 +657,6 @@ class HistoricalZarrExtractor:
                 raw_out,
                 var_name=canonical_name,
                 raw_units=da.attrs.get('units', ''),
-                target_units=_canonical_units_for_variable(canonical_name),
             )
 
         return extracted, lead_coords
@@ -706,7 +718,7 @@ class HistoricalZarrExtractor:
         end_date: str | None,
         weather_source: str,
         freq: str,
-        variables: list[str] | None,
+        variables: Sequence[str] | None,
         archive_uri: str | Path | None,
     ) -> tuple[
         xr.Dataset,
@@ -793,10 +805,11 @@ class HistoricalZarrExtractor:
         end_date: str | None = None,
         weather_source: str = 'era5',
         freq: str = '1D',
-        variables: list[str] | None = None,
+        variables: Sequence[str] | None = None,
         archive_uri: str | Path | None = None,
     ) -> dict[str, Any]:
         """Extract historical weather data for a polygon and merge into Zarr."""
+        canonical_freq = _validate_daily_freq(freq)
         geom, props, resolved_basin_id = parse_polygon_input(
             polygon_input, basin_id=basin_id, properties=properties
         )
@@ -809,7 +822,7 @@ class HistoricalZarrExtractor:
                 start_date=start_date,
                 end_date=end_date,
                 weather_source=weather_source,
-                freq=freq,
+                freq=canonical_freq,
                 variables=variables,
                 archive_uri=archive_uri,
             )
@@ -849,15 +862,16 @@ class HistoricalZarrExtractor:
 
     def extract_and_archive_batch(  # noqa: PLR0913, PLR0917
         self,
-        features: list[dict[str, Any]],
+        features: Sequence[Mapping[str, Any] | BaseGeometry],
         start_date: str | None = None,
         end_date: str | None = None,
         weather_source: str = 'era5',
         freq: str = '1D',
-        variables: list[str] | None = None,
+        variables: Sequence[str] | None = None,
         archive_uri: str | Path | None = None,
     ) -> dict[str, Any]:
         """Extract historical weather for a batch of basins and merge once."""
+        canonical_freq = _validate_daily_freq(freq)
         if not features:
             raise ValueError(
                 'No catchment features provided for historical batch.'
@@ -883,7 +897,7 @@ class HistoricalZarrExtractor:
             start_date=start_date,
             end_date=end_date,
             weather_source=weather_source,
-            freq=freq,
+            freq=canonical_freq,
             variables=variables,
             archive_uri=archive_uri,
         )

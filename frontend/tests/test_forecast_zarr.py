@@ -36,6 +36,8 @@ from frontend.forecast_zarr import (
     DYNAMICAL_HRES_DATASET_ID,
     FORECAST_FEATURE_SPECS,
     ForecastZarrExtractor,
+    _checkout_dynamical_datasets,
+    _resolve_lead_hours,
     reset_dynamical_cache,
 )
 from frontend.profile_manager import ProfileManager
@@ -314,7 +316,9 @@ class ForecastZarrTest(unittest.TestCase):
     def setUp(self) -> None:
         """Set up temporary directory, Zarr v2 fixtures, and test polygons."""
         super().setUp()
+        self.addCleanup(reset_dynamical_cache)
         self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
         self.root_path = Path(self.temp_dir.name)
         self.profile_mgr = ProfileManager(profiles_dir=self.root_path)
 
@@ -367,12 +371,6 @@ class ForecastZarrTest(unittest.TestCase):
                 'outlet': {'latitude': 39.46, 'longitude': -87.41},
             },
         }
-
-    def tearDown(self) -> None:
-        """Clean up the temporary directory and cache."""
-        reset_dynamical_cache()
-        self.temp_dir.cleanup()
-        super().tearDown()
 
     def test_exact_variable_names_match_config(self) -> None:
         """Test that all 7 canonical variables and units are defined."""
@@ -1214,6 +1212,376 @@ class ForecastZarrTest(unittest.TestCase):
             np.testing.assert_allclose(
                 ds['hres_total_precipitation'].to_numpy(), 6.0, rtol=1e-4
             )
+
+    def test_subdaily_joule_per_day_and_computed_net_radiation_units(
+        self,
+    ) -> None:
+        """Verify 6h J/m^2/day is /86400 (not 4x) and net J m**-2 converts."""
+        init_times = pd.DatetimeIndex(['2026-10-14T00:00:00'])
+        lead_hours = np.array([6, 12, 18, 24], dtype=np.int64)
+        lats = np.linspace(41.5, 39.0, 11, dtype=np.float64)
+        lons = np.linspace(-88.0, -85.5, 11, dtype=np.float64)
+        shape_4d = (1, len(lead_hours), len(lats), len(lons))
+
+        # 8_640_000 J/m^2/day MUST convert to 100.0 W/m^2 on 6h steps (not 400).
+        # Down/up thermal in J m**-2 over 6h (21600 s): (6_480_000 - 2_160_000)
+        # / 21600 = 200.0 W/m^2.
+        ds_hres = xr.Dataset(
+            data_vars={
+                'hres_surface_net_solar_radiation': (
+                    ['init_time', 'lead_time', 'latitude', 'longitude'],
+                    np.full(shape_4d, 8_640_000.0, dtype=np.float32),
+                    {'units': 'J/m^2/day'},
+                ),
+                'downward_long_wave_radiation_flux_surface': (
+                    ['init_time', 'lead_time', 'latitude', 'longitude'],
+                    np.full(shape_4d, 6_480_000.0, dtype=np.float32),
+                    {'units': 'J m**-2'},
+                ),
+                'upward_long_wave_radiation_flux_surface': (
+                    ['init_time', 'lead_time', 'latitude', 'longitude'],
+                    np.full(shape_4d, 2_160_000.0, dtype=np.float32),
+                    {'units': 'J m**-2'},
+                ),
+                'pressure_surface': (
+                    ['init_time', 'lead_time', 'latitude', 'longitude'],
+                    np.full(shape_4d, 101325.0, dtype=np.float32),
+                    {'units': 'Pa'},
+                ),
+                'temperature_2m': (
+                    ['init_time', 'lead_time', 'latitude', 'longitude'],
+                    np.full(shape_4d, 15.0, dtype=np.float32),
+                    {'units': 'degC'},
+                ),
+                'total_precipitation': (
+                    ['init_time', 'lead_time', 'latitude', 'longitude'],
+                    np.full(shape_4d, 1.0, dtype=np.float32),
+                    {'units': 'mm'},
+                ),
+            },
+            coords={
+                'init_time': init_times,
+                'lead_time': ('lead_time', lead_hours, {'units': 'hours'}),
+                'latitude': lats,
+                'longitude': lons,
+            },
+        )
+        ds_gc = xr.Dataset(
+            data_vars={
+                'temperature_2m': (
+                    ['init_time', 'lead_time', 'latitude', 'longitude'],
+                    np.full(shape_4d, 14.0, dtype=np.float32),
+                    {'units': 'degC'},
+                ),
+                'total_precipitation': (
+                    ['init_time', 'lead_time', 'latitude', 'longitude'],
+                    np.full(shape_4d, 1.0, dtype=np.float32),
+                    {'units': 'mm'},
+                ),
+            },
+            coords={
+                'init_time': init_times,
+                'lead_time': ('lead_time', lead_hours, {'units': 'hours'}),
+                'latitude': lats,
+                'longitude': lons,
+            },
+        )
+        extractor = ForecastZarrExtractor(
+            output_dir=self.root_path / 'rad_units',
+            datasets={'hres': ds_hres, 'graphcast': ds_gc},
+        )
+        res = extractor.fetch_and_archive(
+            catchment_feature=self.feat1, horizon_days=1
+        )
+        with xr.open_zarr(
+            res['zarr_path'], consolidated=True, decode_timedelta=False
+        ) as ds:
+            np.testing.assert_allclose(
+                ds['hres_surface_net_solar_radiation'].to_numpy()[0, 0, 0],
+                100.0,
+                rtol=1e-4,
+            )
+            np.testing.assert_allclose(
+                ds['hres_surface_net_thermal_radiation'].to_numpy()[0, 0, 0],
+                200.0,
+                rtol=1e-4,
+            )
+
+    def test_subsecond_cf_lead_units_resolve_to_hours(self) -> None:
+        """Verify ms, us, and ns CF lead_time units convert to hours."""
+        for units, scale in (
+            ('milliseconds', 3_600_000),
+            ('ms', 3_600_000),
+            ('microseconds', 3_600_000_000),
+            ('us', 3_600_000_000),
+            ('nanoseconds', 3_600_000_000_000),
+            ('ns', 3_600_000_000_000),
+        ):
+            ds = xr.Dataset(
+                coords={
+                    'lead_time': (
+                        'lead_time',
+                        np.array([6 * scale, 12 * scale], dtype=np.int64),
+                        {'units': units},
+                    )
+                }
+            )
+            np.testing.assert_allclose(
+                _resolve_lead_hours(ds), [6.0, 12.0], rtol=1e-9
+            )
+
+    def test_non_dim_init_time_coord_does_not_shadow_date_dim(self) -> None:
+        """Verify 1-D non-dim init_time('date') coord does not shadow date."""
+        dates = pd.DatetimeIndex(['2026-10-13T00:00:00', '2026-10-14T00:00:00'])
+        leads = np.array([1, 2], dtype=np.int64)
+        lats = np.linspace(41.5, 39.0, 11, dtype=np.float64)
+        lons = np.linspace(-88.0, -85.5, 11, dtype=np.float64)
+        shape = (len(dates), len(leads), len(lats), len(lons))
+
+        temp = np.full(shape, 10.0, dtype=np.float32)
+        temp[1, ...] = 22.0
+        coords = {
+            'date': dates,
+            'init_time': ('date', dates),
+            'lead_time': ('lead_time', leads, {'units': 'days'}),
+            'latitude': lats,
+            'longitude': lons,
+        }
+        dims = ['date', 'lead_time', 'latitude', 'longitude']
+        ds_hres = xr.Dataset(
+            data_vars={
+                'hres_surface_net_solar_radiation': (
+                    dims,
+                    np.full(shape, 200.0, dtype=np.float32),
+                    {'units': 'W/m^2'},
+                ),
+                'hres_surface_net_thermal_radiation': (
+                    dims,
+                    np.full(shape, -50.0, dtype=np.float32),
+                    {'units': 'W/m^2'},
+                ),
+                'pressure_surface': (
+                    dims,
+                    np.full(shape, 101325.0, dtype=np.float32),
+                    {'units': 'Pa'},
+                ),
+                'hres_temperature_2m': (dims, temp, {'units': 'degC'}),
+                'hres_total_precipitation': (
+                    dims,
+                    np.full(shape, 5.0, dtype=np.float32),
+                    {'units': 'mm/day'},
+                ),
+            },
+            coords=coords,
+        )
+        ds_gc = xr.Dataset(
+            data_vars={
+                'graphcast_temperature_2m': (dims, temp, {'units': 'degC'}),
+                'graphcast_total_precipitation': (
+                    dims,
+                    np.full(shape, 4.0, dtype=np.float32),
+                    {'units': 'mm/day'},
+                ),
+            },
+            coords=coords,
+        )
+        extractor = ForecastZarrExtractor(
+            output_dir=self.root_path / 'shadow_coord',
+            datasets={'hres': ds_hres, 'graphcast': ds_gc},
+        )
+        res = extractor.fetch_and_archive(
+            catchment_feature=self.feat1, horizon_days=2
+        )
+        assert res['init_time'] == '2026-10-14T00:00:00'
+        with xr.open_zarr(
+            res['zarr_path'], consolidated=True, decode_timedelta=False
+        ) as ds:
+            np.testing.assert_allclose(
+                ds['hres_temperature_2m'].to_numpy()[0, 0, :], [22.0, 22.0]
+            )
+
+    def test_same_day_00z_and_12z_not_mixed_and_multibasin_attrs(self) -> None:
+        """Verify 00z/12z cycles do not mix and multi-basin attrs stay clean."""
+        out_dir = self.root_path / 'cycle_merge'
+        ds_h00, ds_g00 = _build_forecast_datasets(
+            n_lead_days=3, init_time='2026-05-10T00:00:00'
+        )
+        ext_00 = ForecastZarrExtractor(
+            output_dir=out_dir, datasets={'hres': ds_h00, 'graphcast': ds_g00}
+        )
+        ext_00.fetch_and_archive(catchment_feature=self.feat1, horizon_days=3)
+        ext_00.fetch_and_archive(catchment_feature=self.feat2, horizon_days=3)
+        with xr.open_zarr(
+            str(out_dir / 'forecast_latest.zarr'),
+            consolidated=True,
+            decode_timedelta=False,
+        ) as ds_multi:
+            assert list(ds_multi.basin.to_numpy()) == [
+                'WABASH_LOGANSPORT',
+                'WABASH_TERRE_HAUTE',
+            ]
+            assert 'catchment_id' not in ds_multi.attrs
+            assert 'Multi-Basin' in ds_multi.attrs['title']
+
+        # Same calendar date but 12z cycle MUST replace, not mix with 00z!
+        ds_h12, ds_g12 = _build_forecast_datasets(
+            n_lead_days=3, init_time='2026-05-10T12:00:00'
+        )
+        ext_12 = ForecastZarrExtractor(
+            output_dir=out_dir, datasets={'hres': ds_h12, 'graphcast': ds_g12}
+        )
+        ext_12.fetch_and_archive(catchment_feature=self.feat2, horizon_days=3)
+        with xr.open_zarr(
+            str(out_dir / 'forecast_latest.zarr'),
+            consolidated=True,
+            decode_timedelta=False,
+        ) as ds_after:
+            assert list(ds_after.basin.to_numpy()) == ['WABASH_TERRE_HAUTE']
+            assert (
+                ds_after.attrs['initialization_time'] == '2026-05-10T12:00:00'
+            )
+
+    def test_control_member_object_int_and_bytes_labels(self) -> None:
+        """Verify object-dtype int and Zarr v2 bytes control member labels."""
+        for idx, members in enumerate(
+            (
+                np.array([1, 0], dtype=object),
+                np.array([b'1', b'0'], dtype='|S1'),
+            )
+        ):
+            ds_hres, ds_aifs = _build_dynamical_like_datasets(
+                include_net_radiation=True,
+                control_temperature_c=12.0,
+                perturbed_temperature_c=35.0,
+                member_coords=members,
+                hres_init_times=['2026-10-14T00:00:00'],
+                gc_init_times=['2026-10-14T00:00:00'],
+            )
+            # Ensure control slice is set for b'0' as well as int 0.
+            temp = ds_hres['temperature_2m'].to_numpy().copy()
+            temp[:, :, 1, :, :] = 12.0
+            temp[:, :, 0, :, :] = 35.0
+            ds_hres['temperature_2m'] = (
+                ds_hres['temperature_2m'].dims,
+                temp,
+                ds_hres['temperature_2m'].attrs,
+            )
+            extractor = ForecastZarrExtractor(
+                output_dir=self.root_path / f'ctrl_variant_{idx}',
+                datasets={'hres': ds_hres, 'graphcast': ds_aifs},
+            )
+            res = extractor.fetch_and_archive(
+                catchment_feature=self.feat1, horizon_days=2
+            )
+            with xr.open_zarr(
+                res['zarr_path'], consolidated=True, decode_timedelta=False
+            ) as ds:
+                np.testing.assert_allclose(
+                    ds['hres_temperature_2m'].to_numpy()[0, 0, :], [12.0, 12.0]
+                )
+
+    def test_horizon_validation_rejects_nonfinite_and_over_cap(self) -> None:
+        """Verify non-finite/bool/over-cap horizon values raise ValueError."""
+        extractor = ForecastZarrExtractor(
+            output_dir=self.root_path / 'bad_horizon',
+            hres_zarr_uri=self.hres_zarr,
+            graphcast_zarr_uri=self.gc_zarr,
+        )
+        for bad_hours in (
+            float('inf'),
+            float('-inf'),
+            float('nan'),
+            True,
+            0,
+            -24,
+            361,
+        ):
+            with pytest.raises(ValueError, match='horizon_hours'):
+                extractor.fetch_and_archive(
+                    catchment_feature=self.feat1, horizon_hours=bad_hours
+                )
+        for bad_days in (0, -1, 16, True):
+            with pytest.raises(ValueError, match='horizon_days'):
+                extractor.fetch_and_archive(
+                    catchment_feature=self.feat1, horizon_days=bad_days
+                )
+            with pytest.raises(ValueError, match='horizon_days'):
+                extractor.fetch_and_archive_batch(
+                    features=[self.feat1], horizon_days=bad_days
+                )
+
+    def test_variable_level_provenance_and_summary_source_metadata(
+        self,
+    ) -> None:
+        """Verify per-var source_dataset attrs and summary source fields."""
+        ds_hres, ds_aifs = _build_dynamical_like_datasets(
+            include_net_radiation=True,
+            hres_init_times=['2026-10-14T00:00:00'],
+            gc_init_times=['2026-10-14T00:00:00'],
+        )
+        by_id = {
+            DYNAMICAL_HRES_DATASET_ID: ds_hres,
+            DYNAMICAL_GRAPHCAST_DATASET_ID: ds_aifs,
+        }
+        catalog = _MockDynamicalCatalog(
+            datasets=_DYNAMICAL_CATALOG_SNAPSHOT,
+            opener=lambda dataset_id: by_id[dataset_id],
+        )
+        self._patch_dynamical_catalog(catalog)
+
+        extractor = ForecastZarrExtractor(output_dir=self.root_path / 'prov')
+        res = extractor.fetch_and_archive(
+            catchment_feature=self.feat1, horizon_days=2
+        )
+        assert res['source'] == 'dynamical.org'
+        assert res['source_datasets'] == DYNAMICAL_DATASET_IDS
+
+        with xr.open_zarr(
+            res['zarr_path'], consolidated=True, decode_timedelta=False
+        ) as ds:
+            assert (
+                ds['hres_temperature_2m'].attrs['source_dataset']
+                == DYNAMICAL_HRES_DATASET_ID
+            )
+            assert (
+                DYNAMICAL_HRES_DATASET_ID
+                in ds['hres_temperature_2m'].attrs['description']
+            )
+            assert (
+                ds['graphcast_temperature_2m'].attrs['source_dataset']
+                == DYNAMICAL_GRAPHCAST_DATASET_ID
+            )
+            assert (
+                DYNAMICAL_GRAPHCAST_DATASET_ID
+                in ds['graphcast_temperature_2m'].attrs['description']
+            )
+
+    def test_dynamical_cache_defers_close_while_reader_active(self) -> None:
+        """Verify retired cached datasets close only after readers finish."""
+        ds_hres, ds_aifs = _build_dynamical_like_datasets(
+            include_net_radiation=True
+        )
+        closed_ids: list[str] = []
+        ds_hres.set_close(lambda: closed_ids.append('hres'))
+        ds_aifs.set_close(lambda: closed_ids.append('graphcast'))
+        by_id = {
+            DYNAMICAL_HRES_DATASET_ID: ds_hres,
+            DYNAMICAL_GRAPHCAST_DATASET_ID: ds_aifs,
+        }
+        catalog = _MockDynamicalCatalog(
+            datasets=_DYNAMICAL_CATALOG_SNAPSHOT,
+            opener=lambda dataset_id: by_id[dataset_id],
+        )
+        self._patch_dynamical_catalog(catalog)
+
+        with _checkout_dynamical_datasets() as (h_out, g_out):
+            assert h_out is ds_hres
+            assert g_out is ds_aifs
+            reset_dynamical_cache()
+            # Must NOT close while checked out by an active reader!
+            assert closed_ids == []
+        # Now that the reader exited, both datasets must be closed cleanly.
+        assert sorted(closed_ids) == ['graphcast', 'hres']
 
 
 if __name__ == '__main__':

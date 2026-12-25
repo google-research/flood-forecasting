@@ -16,6 +16,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,13 +32,16 @@ import xarray as xr
 
 from frontend._zarr_common import (
     MAX_POLYGON_VERTICES,
+    _remote_storage_options,
     atomic_write_zarr_v2,
     parse_polygon_input,
+    validate_http_server_url,
     validate_output_dir,
     validate_positive_area_km2,
     validate_remote_zarr_url,
 )
 from frontend.historical_zarr import HistoricalZarrExtractor
+from frontend.tests.conftest import make_symlink
 from frontend.weather_sources import get_weather_source, list_weather_sources
 
 _EXPECTED_JAN_DAYS = 31
@@ -132,6 +137,7 @@ class HistoricalZarrExtractorTest(unittest.TestCase):
         """Set up temporary directory and synthetic gridded Zarr v2 stores."""
         super().setUp()
         self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
         self.output_dir = Path(self.temp_dir.name) / 'output'
         self.archives_dir = Path(self.temp_dir.name) / 'archives'
         self.archives_dir.mkdir(parents=True, exist_ok=True)
@@ -190,11 +196,6 @@ class HistoricalZarrExtractorTest(unittest.TestCase):
                 'area_km2': 450.0,
             },
         }
-
-    def tearDown(self) -> None:
-        """Clean up the temporary directory."""
-        self.temp_dir.cleanup()
-        super().tearDown()
 
     def test_weather_sources_registry(self) -> None:
         """Verify registered weather datasets use canonical variable names."""
@@ -672,22 +673,30 @@ class HistoricalZarrExtractorTest(unittest.TestCase):
         bare_extractor = HistoricalZarrExtractor(
             output_dir=Path(self.temp_dir.name) / 'bare_out'
         )
-        with pytest.raises(
-            FileNotFoundError, match='OPENHYDRONET_ERA5_ARCHIVE_URI'
-        ):
-            bare_extractor.extract_and_archive(
-                polygon_input=self.sample_feature,
-                weather_source='era5',
-                start_date='2020-01-01',
-                end_date='2020-01-05',
+        cleaned_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not (
+                k.startswith('OPENHYDRONET_') and k.endswith('_ARCHIVE_URI')
             )
-        with pytest.raises(FileNotFoundError, match='archive_uri='):
-            bare_extractor.extract_and_archive(
-                polygon_input=self.sample_feature,
-                weather_source='graphcast',
-                start_date='2020-01-01',
-                end_date='2020-01-05',
-            )
+        }
+        with mock.patch.dict(os.environ, cleaned_env, clear=True):
+            with pytest.raises(
+                FileNotFoundError, match='OPENHYDRONET_ERA5_ARCHIVE_URI'
+            ):
+                bare_extractor.extract_and_archive(
+                    polygon_input=self.sample_feature,
+                    weather_source='era5',
+                    start_date='2020-01-01',
+                    end_date='2020-01-05',
+                )
+            with pytest.raises(FileNotFoundError, match='archive_uri='):
+                bare_extractor.extract_and_archive(
+                    polygon_input=self.sample_feature,
+                    weather_source='graphcast',
+                    start_date='2020-01-01',
+                    end_date='2020-01-05',
+                )
 
     def test_atomic_write_rollback_preserves_existing_master_store(
         self,
@@ -817,7 +826,7 @@ class HistoricalZarrExtractorTest(unittest.TestCase):
 
         # Symlink output directory and dangerous root rejected.
         link_dir = Path(self.temp_dir.name) / 'symlink_out'
-        link_dir.symlink_to(self.output_dir)
+        make_symlink(link_dir, self.output_dir)
         with pytest.raises(ValueError, match='symlink'):
             validate_output_dir(link_dir)
         with pytest.raises(ValueError, match='dangerous root'):
@@ -893,6 +902,332 @@ class HistoricalZarrExtractorTest(unittest.TestCase):
                 .to_numpy()
             )
             assert np.all(np.isnan(vals))
+
+    def test_incremental_date_and_lead_extension_preserves_prior_data(
+        self,
+    ) -> None:
+        """Verify date/lead extension preserves prior data and updates hits."""
+        # Extract Jan 1-5 for test_basin_01 (value = 12.5).
+        self.extractor.extract_and_archive(
+            polygon_input=self.sample_feature,
+            basin_id='test_basin_01',
+            weather_source='cpc',
+            start_date='2020-01-01',
+            end_date='2020-01-05',
+        )
+        # Extend SAME basin & variable to Jan 6-10 (value = 25.0).
+        cpc_ext = _write_gridded_zarr(
+            self.archives_dir / 'cpc_ext.zarr',
+            {'cpc_precipitation': 25.0},
+            start_date='2020-01-06',
+            end_date='2020-01-10',
+        )
+        self.extractor.extract_and_archive(
+            polygon_input=self.sample_feature,
+            basin_id='test_basin_01',
+            weather_source='cpc',
+            archive_uri=cpc_ext,
+            start_date='2020-01-06',
+            end_date='2020-01-10',
+        )
+        with xr.open_zarr(
+            str(self.extractor.master_zarr_path),
+            consolidated=True,
+            decode_timedelta=False,
+        ) as ds:
+            vals = ds['cpc_precipitation'].sel(basin='test_basin_01').to_numpy()
+            assert len(vals) == 10
+            np.testing.assert_allclose(vals[:5], 12.5, rtol=1e-5)
+            np.testing.assert_allclose(vals[5:], 25.0, rtol=1e-5)
+
+        # Re-extracting an overlapping slice with legitimate NaN updates only
+        # that slice while leaving prior and later dates intact.
+        cpc_nan = _write_gridded_zarr(
+            self.archives_dir / 'cpc_nan.zarr',
+            {'cpc_precipitation': np.nan},
+            start_date='2020-01-03',
+            end_date='2020-01-04',
+        )
+        self.extractor.extract_and_archive(
+            polygon_input=self.sample_feature,
+            basin_id='test_basin_01',
+            weather_source='cpc',
+            archive_uri=cpc_nan,
+            start_date='2020-01-03',
+            end_date='2020-01-04',
+        )
+        with xr.open_zarr(
+            str(self.extractor.master_zarr_path),
+            consolidated=True,
+            decode_timedelta=False,
+        ) as ds:
+            vals = ds['cpc_precipitation'].sel(basin='test_basin_01').to_numpy()
+            np.testing.assert_allclose(vals[:2], 12.5, rtol=1e-5)
+            assert np.all(np.isnan(vals[2:4]))
+            np.testing.assert_allclose(vals[4], 12.5, rtol=1e-5)
+            np.testing.assert_allclose(vals[5:], 25.0, rtol=1e-5)
+
+        # Verify 3D lead_time incremental extension preserves prior leads.
+        lead_ext = HistoricalZarrExtractor(
+            output_dir=Path(self.temp_dir.name) / 'lead_ext'
+        )
+        ifs_a = _write_gridded_zarr(
+            self.archives_dir / 'ifs_a.zarr',
+            {'hres_total_precipitation': 4.0},
+            start_date='2020-01-01',
+            end_date='2020-01-01',
+            lead_time=(np.array([6, 12], dtype=np.int64), {'units': 'hours'}),
+        )
+        ifs_b = _write_gridded_zarr(
+            self.archives_dir / 'ifs_b.zarr',
+            {'hres_total_precipitation': 9.0},
+            start_date='2020-01-01',
+            end_date='2020-01-01',
+            lead_time=(np.array([18, 24], dtype=np.int64), {'units': 'hours'}),
+        )
+        lead_ext.extract_and_archive(
+            polygon_input=self.sample_feature,
+            weather_source='ifs',
+            variables=['hres_total_precipitation'],
+            archive_uri=ifs_a,
+            start_date='2020-01-01',
+            end_date='2020-01-01',
+        )
+        lead_ext.extract_and_archive(
+            polygon_input=self.sample_feature,
+            weather_source='ifs',
+            variables=['hres_total_precipitation'],
+            archive_uri=ifs_b,
+            start_date='2020-01-01',
+            end_date='2020-01-01',
+        )
+        with xr.open_zarr(
+            str(lead_ext.master_zarr_path),
+            consolidated=True,
+            decode_timedelta=False,
+        ) as ds:
+            vals_3d = ds['hres_total_precipitation'].to_numpy()[0, 0, :]
+            np.testing.assert_allclose(vals_3d, [4.0, 4.0, 9.0, 9.0], rtol=1e-5)
+
+    def test_batch_single_write_and_duplicate_basin_dedup(self) -> None:
+        """Verify batch writes master once and deduplicates repeat basin IDs."""
+        feat2 = {
+            'type': 'Feature',
+            'geometry': self.sample_feature['geometry'],
+            'properties': {'catchment_id': 'test_basin_02', 'area_km2': 720.0},
+        }
+        feat1_updated = {
+            **self.sample_feature,
+            'properties': {
+                **self.sample_feature['properties'],
+                'area_km2': 999.0,
+            },
+        }
+        with mock.patch(
+            'frontend.historical_zarr.atomic_write_zarr_v2',
+            wraps=atomic_write_zarr_v2,
+        ) as mock_write:
+            res = self.extractor.extract_and_archive_batch(
+                features=[self.sample_feature, feat2, feat1_updated],
+                weather_source='cpc',
+                start_date='2020-01-01',
+                end_date='2020-01-05',
+            )
+        mock_write.assert_called_once()
+        assert res['basins_extracted_count'] == _EXPECTED_BATCH_BASINS
+        with xr.open_zarr(
+            str(self.extractor.master_zarr_path),
+            consolidated=True,
+            decode_timedelta=False,
+        ) as ds:
+            assert list(ds.basin.to_numpy()) == [
+                'test_basin_01',
+                'test_basin_02',
+            ]
+            np.testing.assert_allclose(
+                ds['area_km2'].sel(basin='test_basin_01').to_numpy(), 999.0
+            )
+
+    def test_invalid_freq_rejected_and_daily_aliases_accepted(self) -> None:
+        """Verify unsupported freq fails loudly while daily aliases succeed."""
+        for bad_freq in ('1H', '6H', 'weekly', ''):
+            with pytest.raises(ValueError, match='Unsupported freq'):
+                self.extractor.extract_and_archive(
+                    polygon_input=self.sample_feature,
+                    weather_source='cpc',
+                    start_date='2020-01-01',
+                    end_date='2020-01-03',
+                    freq=bad_freq,
+                )
+            with pytest.raises(ValueError, match='Unsupported freq'):
+                self.extractor.extract_and_archive_batch(
+                    features=[self.sample_feature],
+                    weather_source='cpc',
+                    start_date='2020-01-01',
+                    end_date='2020-01-03',
+                    freq=bad_freq,
+                )
+
+        res = self.extractor.extract_and_archive(
+            polygon_input=self.sample_feature,
+            weather_source='cpc',
+            start_date='2020-01-01',
+            end_date='2020-01-03',
+            freq='daily',
+        )
+        assert res['status'] == 'success'
+        with xr.open_zarr(
+            str(self.extractor.master_zarr_path),
+            consolidated=True,
+            decode_timedelta=False,
+        ) as ds:
+            assert ds.attrs.get('temporal_resolution') == '1D'
+
+    def test_remote_url_hardening_and_https_storage_options(self) -> None:
+        """Verify :: chaining, embedded creds, redirects, and aiohttp gate."""
+        for bad_url in (
+            'gs://b/s.zarr::http://169.254.169.254/latest',
+            'simplecache::https://example.com/s.zarr',
+            'https://u:p@example.com/s.zarr',
+            'gs://u:p@bucket/s.zarr',
+            'gs:///path/store.zarr',
+            'https://:443/store.zarr',
+        ):
+            with pytest.raises(ValueError, match=r'.'):
+                validate_remote_zarr_url(bad_url)
+
+        https_opts = _remote_storage_options('https')
+        assert https_opts['allow_redirects'] is False
+        assert 'timeout' in https_opts['client_kwargs']
+
+        with (
+            mock.patch.dict(sys.modules, {'aiohttp': None}),
+            pytest.raises(ImportError, match='aiohttp'),
+        ):
+            _remote_storage_options('https')
+
+        assert validate_http_server_url('http://:8080') is None
+        assert validate_http_server_url('http://@') is None
+        assert (
+            validate_http_server_url('http://user:pass@localhost:8080') is None
+        )
+        assert (
+            validate_http_server_url('http://localhost:8080')
+            == 'http://localhost:8080'
+        )
+
+    def test_lexical_symlink_ancestor_bypass_and_protected_dirs(self) -> None:
+        """Verify <dir>/sym/../target and protected OS dirs are rejected."""
+        base = Path(self.temp_dir.name)
+        real_parent = base / 'real_parent'
+        real_parent.mkdir(parents=True, exist_ok=True)
+        sym = base / 'sym'
+        make_symlink(sym, real_parent)
+
+        with pytest.raises(ValueError, match=r'\.\.|traversal'):
+            validate_output_dir(sym / '..' / 'target')
+        with pytest.raises(
+            ValueError, match=r'dangerous root|protected directory'
+        ):
+            validate_output_dir(Path(tempfile.gettempdir()))
+        if sys.platform != 'win32':
+            with pytest.raises(
+                ValueError, match=r'dangerous root|protected directory'
+            ):
+                validate_output_dir(Path('/tmp'))  # noqa: S108
+            with pytest.raises(ValueError, match='system directory'):
+                validate_output_dir(Path('/etc/openhydronet_test'))
+
+    def test_atomic_write_regular_file_and_cache_invalidation_order(
+        self,
+    ) -> None:
+        """Verify regular file target is rejected and cache clears on swap."""
+        dummy_ds = xr.Dataset(
+            data_vars={
+                'cpc_precipitation': (
+                    ['basin', 'date'],
+                    np.ones((1, 2), dtype=np.float32),
+                )
+            },
+            coords={
+                'basin': ['b1'],
+                'date': pd.date_range('2020-01-01', periods=2, freq='1D'),
+            },
+        )
+        regular_file = self.output_dir / 'regular.zarr'
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        regular_file.write_text('not a zarr dir', encoding='utf-8')
+        with pytest.raises(ValueError, match='not a directory'):
+            atomic_write_zarr_v2(
+                dummy_ds, regular_file, chunk_spec={'basin': 1, 'date': 2}
+            )
+        assert regular_file.read_text(encoding='utf-8') == 'not a zarr dir'
+
+        # Verify cache invalidates immediately after swap even if bak cleanup
+        # fails.
+        store_path = self.output_dir / 'existing_store.zarr'
+        atomic_write_zarr_v2(
+            dummy_ds, store_path, chunk_spec={'basin': 1, 'date': 2}
+        )
+        with (
+            mock.patch(
+                'frontend._zarr_common.invalidate_zarr_inspect_cache'
+            ) as mock_inv,
+            mock.patch(
+                'frontend._zarr_common._safe_rmtree_sibling',
+                side_effect=OSError('simulated bak cleanup failure'),
+            ),
+            pytest.raises(OSError, match='simulated bak cleanup failure'),
+        ):
+            atomic_write_zarr_v2(
+                dummy_ds, store_path, chunk_spec={'basin': 1, 'date': 2}
+            )
+        mock_inv.assert_called_once_with(store_path.resolve())
+
+    def test_pre_parse_vertex_cap_and_epsg4326_bounds(self) -> None:
+        """Verify pre-parse vertex cap, EPSG:4326 bounds, and RFC 7946 split."""
+        angles = np.linspace(0, 2 * np.pi, MAX_POLYGON_VERTICES + 5)
+        huge_ring = [
+            [-87.2 + 0.1 * float(np.cos(a)), 40.2 + 0.1 * float(np.sin(a))]
+            for a in angles
+        ]
+        huge_geojson = {
+            'type': 'Feature',
+            'geometry': {'type': 'Polygon', 'coordinates': [huge_ring]},
+            'properties': {'basin_id': 'huge_poly', 'area_km2': 100.0},
+        }
+        with (
+            mock.patch('frontend._zarr_common.shapely.geometry.shape') as m_shp,
+            pytest.raises(ValueError, match='vertex count'),
+        ):
+            parse_polygon_input(huge_geojson)
+        m_shp.assert_not_called()
+
+        # Projected / out-of-bounds EPSG:4326 coordinates rejected.
+        with pytest.raises(ValueError, match='EPSG:4326'):
+            parse_polygon_input(
+                shapely.geometry.box(
+                    500_000.0, 4_400_000.0, 501_000.0, 4_401_000.0
+                )
+            )
+        with pytest.raises(ValueError, match='EPSG:4326'):
+            parse_polygon_input(shapely.geometry.box(-10.0, 89.0, 10.0, 95.0))
+
+        # Unsplit polygon spanning > 180 deg longitude rejected.
+        with pytest.raises(ValueError, match='180 degrees'):
+            parse_polygon_input(shapely.geometry.box(-179.0, 10.0, 179.0, 11.0))
+
+        # RFC 7946 split antimeridian MultiPolygon is accepted.
+        split_antimeridian = shapely.geometry.MultiPolygon(
+            [
+                shapely.geometry.box(179.0, 10.0, 180.0, 11.0),
+                shapely.geometry.box(-180.0, 10.0, -179.0, 11.0),
+            ]
+        )
+        geom, _, _ = parse_polygon_input(
+            split_antimeridian, basin_id='fiji_split'
+        )
+        assert isinstance(geom, shapely.geometry.MultiPolygon)
 
 
 if __name__ == '__main__':

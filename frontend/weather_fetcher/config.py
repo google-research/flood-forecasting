@@ -49,8 +49,8 @@ _KELVIN_OFFSET_C: float = 273.15
 _PA_PER_HPA: float = 100.0
 _FLOAT16_MAX: float = float(np.finfo(np.float16).max)  # 65504.0
 
-# Oldest acceptable last-valid day of a cached NOAA PSL CPC annual NetCDF file
-# before it must be downloaded again, and the maximum age of the cached file.
+# Lag threshold (days) beyond which a stale NOAA PSL CPC publication logs a
+# warning, and maximum age (hours) before refreshing a cached annual NetCDF.
 CPC_MAX_PUBLICATION_LAG_DAYS: int = 7
 CPC_CACHE_REFRESH_HOURS: float = 6.0
 
@@ -237,16 +237,24 @@ RUN_DATASET_TO_MODEL: dict[str, str] = {
     for model_key, cfg in DYNAMICAL_MODELS.items()
 }
 
+
+def _build_stream_files() -> tuple[tuple[str, str, bool], ...]:
+    """Build ``(stream_id, file_name, is_precip)`` entries for all models."""
+    entries: list[tuple[str, str, bool]] = []
+    for model_key, cfg in DYNAMICAL_MODELS.items():
+        entries.extend(
+            (
+                f'{model_key}_{stream}',
+                f'{model_key}_{stream}.bin',
+                stream == 'precip',
+            )
+            for stream in cfg['streams']
+        )
+    return tuple(entries)
+
+
 # (stream id, file name, is precipitation)
-STREAM_FILES: tuple[tuple[str, str, bool], ...] = tuple(
-    (
-        f'{model_key}_{stream}',
-        f'{model_key}_{stream}.bin',
-        stream == 'precip',
-    )
-    for model_key, cfg in DYNAMICAL_MODELS.items()
-    for stream in cfg['streams']
-)
+STREAM_FILES: tuple[tuple[str, str, bool], ...] = _build_stream_files()
 
 MODEL_NATIVE_LEAD_HOURS: dict[str, tuple[int, ...]] = {
     'ecmwf_hres': tuple(list(range(0, 145, 3)) + list(range(150, 241, 6))),
@@ -354,7 +362,7 @@ def _convert_precip_to_stored(
     valid = np.isfinite(arr) & (arr < max_pre_scale)
     clamped = np.where(
         valid, np.maximum(arr, np.float32(0.0)), np.float32(np.nan)
-    ).astype(np.float32)
+    )
     return clamped * np.float32(scale)
 
 

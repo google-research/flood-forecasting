@@ -40,22 +40,18 @@ import dataclasses
 import datetime
 import errno
 import functools
-import ipaddress
 import json
 import logging
 import os
 import secrets
 import shutil
-import socket
-import stat
 import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 import numpy as np
 import pandas as pd
@@ -64,6 +60,13 @@ import pyproj
 import xarray as xr
 from scipy import sparse
 
+from frontend._safety import (
+    assert_no_symlink_components,
+    is_link_or_junction,
+    open_nofollow_regular_fd,
+    validate_public_https_url,
+    validate_safe_directory,
+)
 from frontend.weather_fetcher.config import (
     CPC_CACHE_REFRESH_HOURS,
     CPC_MAX_PUBLICATION_LAG_DAYS,
@@ -102,19 +105,17 @@ from openhydronet.multimet.utils.cpc import (
 from openhydronet.multimet.utils.http import check_http_url_exists
 from openhydronet.utils.file_paths import (
     atomic_write_path,
-    is_dangerous_root,
     validate_safe_path_segment,
 )
 from openhydronet.utils.http import (
     build_http_session,
     read_bounded_bytes,
-    validate_https_url,
     validate_timeout,
 )
 from openhydronet.utils.locks import NETCDF_LOCK
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
 try:
     import fcntl as _fcntl
@@ -129,8 +130,6 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 # ECMWF Open Data (gs://ecmwf-open-data) IFS HRES 0.25 deg surface GRIB2.
-_HRES_BUCKET: str = ECMWF_OPEN_DATA_BUCKET
-_HRES_LEAD_HOURS: tuple[int, ...] = MODEL_NATIVE_LEAD_HOURS['ecmwf_hres']
 _HRES_STREAM_TO_PARAM: dict[str, str] = {
     'precip': 'tp',
     'temp': '2t',
@@ -138,9 +137,8 @@ _HRES_STREAM_TO_PARAM: dict[str, str] = {
     'u10': '10u',
     'v10': '10v',
 }
-# Raw GRIB2 units of each parameter ("tp" is metres accumulated since init).
+# Raw GRIB2 units for non-precip parameters (``tp`` is de-accumulated from m).
 _HRES_PARAM_UNITS: dict[str, str] = {
-    'tp': 'm',
     '2t': 'K',
     'msl': 'Pa',
     '10u': 'm s-1',
@@ -180,6 +178,7 @@ _ANALYSIS_BAND_ROWS: int = 50
 _STALE_LOCK_MAX_AGE_S: float = 24.0 * 3600.0
 _SYNC_LOCK_FILENAME: str = '.sync.lock'
 _CURRENT_POINTER_FILE: str = 'CURRENT'
+_MAX_LOCK_FILE_BYTES: int = 64
 _MAX_POINTER_BYTES: int = 256
 _MAX_JSON_FILE_BYTES: int = 10 * 1024 * 1024
 DEFAULT_STAC_TIMEOUT_S: float = 30.0
@@ -189,7 +188,6 @@ _GCS_TOTAL_TIMEOUT_S: int = 60
 _STAC_MAX_REDIRECTS: int = 5
 _STAC_MAX_RESPONSE_BYTES: int = 10 * 1024 * 1024
 _REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
-_HTTPS_DEFAULT_PORT: int = 443
 _MIN_RECTILINEAR_DIM: int = 2
 _MIN_REGRID_DIM: int = 3
 _MIN_COORD_SIZE: int = 2
@@ -206,7 +204,6 @@ _BASE_UPSTREAM_ERRORS: tuple[type[BaseException], ...] = (
     OSError,
     RuntimeError,
     ValueError,
-    KeyError,
     LookupError,
     ImportError,
 )
@@ -254,22 +251,21 @@ def _iso_seconds(value: object) -> str:
     return str(np.datetime_as_string(np.datetime64(value), unit='s'))
 
 
+def _resolve_log(
+    log: Callable[[str], None] | None,
+) -> Callable[[str], None]:
+    """Return ``log`` when supplied, otherwise late-bound ``logger.info``."""
+    return logger.info if log is None else log
+
+
 def require_data_dir(data_dir: str | Path | None) -> Path:
     """Validate that an explicit, safe ``data_dir`` path was supplied."""
-    if data_dir is None or str(data_dir).strip() == '':
+    if data_dir is None:
         raise ValueError(
             'An explicit data_dir path is required for'
             ' frontend.weather_fetcher.'
         )
-    candidate = Path(data_dir).expanduser()
-    if candidate.is_symlink():
-        raise ValueError(f'data_dir must not be a symlink: {data_dir!r}.')
-    resolved = candidate.resolve()
-    if is_dangerous_root(resolved):
-        raise ValueError(
-            f'Refusing dangerous root directory for data_dir: {resolved}.'
-        )
-    return resolved
+    return validate_safe_directory(data_dir, label='data_dir')
 
 
 def _atomic_temp_suffix() -> str:
@@ -283,49 +279,53 @@ def _atomic_temp_suffix() -> str:
 def write_json_atomic(path: str | Path, data: Mapping[str, Any]) -> None:
     """Atomically write a JSON dictionary to disk."""
     target = Path(path)
-    if target.is_symlink():
+    if is_link_or_junction(target):
         raise ValueError(f'Refusing to overwrite symlink: {target}')
     with atomic_write_path(target, suffix='.tmp') as tmp:
         tmp.write_text(json.dumps(data, indent=2), encoding='utf-8')
 
 
-def _open_nofollow_regular_fd(target: Path) -> int | None:
-    """Open ``target`` read-only without following symlinks, or None."""
-    if target.is_symlink():
-        raise ValueError(f'Refusing to read symlink JSON file: {target}')
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+def _write_stream_bin(
+    out_dir: Path, model_key: str, stream: str, stored: np.ndarray
+) -> None:
+    """Write float16 stream planes to ``<out_dir>/<model>_<stream>.bin``."""
+    out_path = out_dir / f'{model_key}_{stream}.bin'
+    if is_link_or_junction(out_path):
+        raise ValueError(f'Refusing to overwrite symlink stream: {out_path}')
+    fd = open_nofollow_regular_fd(
+        out_path,
+        flags=os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+        mode=0o644,
+    )
     try:
-        return os.open(target, flags)
+        with os.fdopen(fd, 'wb') as handle:
+            fd = -1
+            stored.tofile(handle)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _read_bounded_nofollow_bytes(
+    target: Path, *, max_bytes: int
+) -> bytes | None:
+    """Read a regular non-symlink file up to ``max_bytes``, or return None."""
+    try:
+        fd = open_nofollow_regular_fd(target)
     except FileNotFoundError:
         return None
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise ValueError(
-                f'Refusing to read symlink JSON file: {target}'
-            ) from exc
+            raise ValueError(f'Refusing to open symlink: {target}') from exc
         if exc.errno == errno.EISDIR:
             return None
         raise
-
-
-def read_json_if_exists(
-    path: str | Path,
-    *,
-    max_bytes: int = _MAX_JSON_FILE_BYTES,
-) -> dict[str, Any] | None:
-    """Read a regular non-symlink JSON file if it exists and is bounded."""
-    target = Path(path)
-    fd = _open_nofollow_regular_fd(target)
-    if fd is None:
-        return None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
-            return None
         if st.st_size > max_bytes:
             raise ValueError(
-                f'JSON file {target} ({st.st_size} bytes) exceeds maximum'
-                f' allowed size ({max_bytes} bytes).'
+                f'File {target} ({st.st_size} bytes) exceeds maximum allowed'
+                f' size ({max_bytes} bytes).'
             )
         with os.fdopen(fd, 'rb') as handle:
             fd = -1
@@ -335,49 +335,63 @@ def read_json_if_exists(
             os.close(fd)
     if len(raw) > max_bytes:
         raise ValueError(
-            f'JSON file {target} exceeds maximum allowed size'
-            f' ({max_bytes} bytes).'
+            f'File {target} exceeds maximum allowed size ({max_bytes} bytes).'
         )
-    return json.loads(raw.decode('utf-8')) if raw else None
+    return raw
 
 
-def _abspath_no_resolve(path: Path) -> Path:
-    """Return an absolute ``Path`` without dereferencing symlinks."""
-    return Path(os.path.abspath(path))  # noqa: PTH100
+def _parse_json_object(raw: bytes, target: Path) -> dict[str, Any]:
+    """Decode UTF-8 JSON bytes and require a top-level JSON object."""
+    parsed = json.loads(raw.decode('utf-8'))
+    if not isinstance(parsed, dict):
+        raise ValueError(  # noqa: TRY004
+            f'Expected JSON object in {target}, got {type(parsed).__name__}.'
+        )
+    return parsed
 
 
-def _verify_no_symlink_ancestors(target: Path, root: Path) -> None:
-    """Ensure every path component from ``target`` up to ``root`` is real."""
-    stop_roots = {root.resolve(), _abspath_no_resolve(root)}
-    cur = _abspath_no_resolve(target)
-    while cur not in stop_roots:
-        if cur.is_symlink():
-            raise ValueError(f'Refusing to traverse symlink ancestor: {cur}')
-        parent = cur.parent
-        if parent == cur:
-            raise ValueError(f'Target {target} escapes root {root}')
-        cur = parent
+def read_json_if_exists(
+    path: str | Path,
+    *,
+    max_bytes: int = _MAX_JSON_FILE_BYTES,
+) -> dict[str, Any] | None:
+    """Read a regular non-symlink JSON object file if present and bounded."""
+    target = Path(path)
+    raw = _read_bounded_nofollow_bytes(target, max_bytes=max_bytes)
+    if not raw:
+        return None
+    return _parse_json_object(raw, target)
+
+
+def _read_json_object_tolerant(
+    target: Path,
+    *,
+    max_bytes: int = _MAX_JSON_FILE_BYTES,
+) -> dict[str, Any] | None:
+    """Read a regular non-symlink JSON object, returning None if corrupt."""
+    raw = _read_bounded_nofollow_bytes(target, max_bytes=max_bytes)
+    if not raw:
+        return None
+    try:
+        return _parse_json_object(raw, target)
+    except ValueError as exc:
+        logger.warning('Ignoring corrupt JSON file %s: %s', target, exc)
+        return None
 
 
 def _safe_rmtree(target: Path, *, root: Path) -> None:
     """Recursively delete ``target`` strictly under ``root`` without links."""
-    if target.is_symlink() or '..' in target.parts:
-        raise ValueError(f'Refusing to delete unsafe target: {target}')
-    if root.is_symlink():
-        raise ValueError(f'Refusing to delete under symlink root: {root}')
-    resolved_root = root.resolve()
-    if is_dangerous_root(resolved_root):
-        raise ValueError(f'Refusing to delete under dangerous root: {root}')
-    _verify_no_symlink_ancestors(target, root)
-    resolved_target = target.resolve()
+    resolved_root = assert_no_symlink_components(root, label='root')
+    resolved_target = assert_no_symlink_components(target, label='target')
+    validate_safe_directory(resolved_root, label='root')
     if (
         not resolved_target.is_relative_to(resolved_root)
         or resolved_target == resolved_root
-        or is_dangerous_root(resolved_target)
     ):
         raise ValueError(f'Target {target} must be strictly inside {root}')
-    if target.exists():
-        shutil.rmtree(target)
+    validate_safe_directory(resolved_target, label='target')
+    if resolved_target.exists():
+        shutil.rmtree(resolved_target)
 
 
 def _global_grid_axes() -> tuple[np.ndarray, np.ndarray]:
@@ -699,6 +713,7 @@ class _GridReprojector:
         lon2d: object,
         min_valid_fraction: float = MIN_VALID_RESAMPLE_FRACTION,
     ):
+        """Build the sparse area-binning operator from 2-D lat/lon grids."""
         lat = np.asarray(lat2d, dtype=np.float64)
         lon = np.asarray(lon2d, dtype=np.float64)
         if lat.ndim != _MIN_RECTILINEAR_DIM or lat.shape != lon.shape:
@@ -757,13 +772,6 @@ class _GridReprojector:
                 sums, counts, self._totals, self._min_valid_fraction
             )
         return out.reshape((*arr.shape[:-2], N_LAT, N_LON))
-
-
-def _build_2d_to_global_reprojector(
-    lat2d: object, lon2d: object
-) -> _GridReprojector:
-    """Build the area-binning reprojector for a 2-D lat/lon source grid."""
-    return _GridReprojector(lat2d, lon2d)
 
 
 def _parse_crs_from_attrs(attrs: Mapping[str, Any]) -> pyproj.CRS | None:
@@ -917,16 +925,15 @@ def _resolve_contained_run_dir(
     """Return resolved run dir under ``runs_root`` if valid, else None/raise."""
     validate_safe_path_segment(run_name, label='run_name')
     candidate = runs_dir / run_name
-    if candidate.is_symlink():
-        raise ValueError(f'Run directory {run_name!r} must not be a symlink.')
+    if is_link_or_junction(candidate):
+        raise ValueError(
+            f'Run directory {run_name!r} resolves outside {runs_root}:'
+            f' symlink target refused ({candidate})'
+        )
     if not candidate.is_dir():
         return None
     resolved = candidate.resolve()
-    if (
-        not resolved.is_relative_to(runs_root)
-        or resolved == runs_root
-        or resolved.parent != runs_root
-    ):
+    if resolved.parent != runs_root:
         raise ValueError(
             f'Run directory {run_name!r} resolves outside {runs_root}:'
             f' {resolved}'
@@ -938,17 +945,16 @@ def current_run_dir(data_dir: str | Path) -> Path | None:
     """Return the resolved active run dir inside '<data_dir>/runs', or None."""
     root = require_data_dir(data_dir)
     runs_dir = root / 'runs'
-    if runs_dir.is_symlink() or not runs_dir.is_dir():
+    if is_link_or_junction(runs_dir) or not runs_dir.is_dir():
         return None
     runs_root = runs_dir.resolve()
 
     pointer = root / _CURRENT_POINTER_FILE
-    if pointer.is_symlink():
-        raise ValueError(f'Refusing symlink pointer file: {pointer}')
-    if pointer.is_file():
-        if pointer.stat().st_size > _MAX_POINTER_BYTES:
-            raise ValueError(f'Pointer file {pointer} exceeds size limit.')
-        run_name = pointer.read_text(encoding='utf-8').strip()
+    raw_pointer = _read_bounded_nofollow_bytes(
+        pointer, max_bytes=_MAX_POINTER_BYTES
+    )
+    if raw_pointer is not None:
+        run_name = raw_pointer.decode('utf-8').strip()
         if not run_name:
             return None
         return _resolve_contained_run_dir(runs_dir, runs_root, run_name)
@@ -956,15 +962,11 @@ def current_run_dir(data_dir: str | Path) -> Path | None:
     link = root / 'current'
     if link.is_dir():
         resolved = link.resolve()
-        if (
-            not resolved.is_relative_to(runs_root)
-            or resolved == runs_root
-            or resolved.parent != runs_root
-        ):
+        if resolved.parent != runs_root:
             raise ValueError(
                 f"'current' resolves outside {runs_root}: {resolved}"
             )
-        if (runs_dir / resolved.name).is_symlink():
+        if is_link_or_junction(runs_dir / resolved.name):
             raise ValueError(
                 f'Run directory {resolved.name!r} must not be a symlink.'
             )
@@ -972,39 +974,76 @@ def current_run_dir(data_dir: str | Path) -> Path | None:
     return None
 
 
+def _parse_lead_hours(raw_lead_hours: object) -> list[int] | None:
+    """Return validated list of integer lead hours, or None if malformed."""
+    if not isinstance(raw_lead_hours, list) or not raw_lead_hours:
+        return None
+    parsed: list[int] = []
+    for hour in raw_lead_hours:
+        if isinstance(hour, bool):
+            return None
+        try:
+            parsed.append(int(hour))
+        except (TypeError, ValueError):
+            return None
+    return parsed
+
+
 def load_run_metadata(
     target_dir: str | Path,
 ) -> dict[str, dict[str, Any]]:
     """Read archived-run metadata (init time, lead steps) keyed by model."""
     folder = require_data_dir(target_dir)
-    meta = read_json_if_exists(folder / RUN_METADATA_FILE)
+    meta = _read_json_object_tolerant(folder / RUN_METADATA_FILE)
     if not meta:
         return {}
+    datasets = meta.get('datasets')
+    if not isinstance(datasets, dict):
+        return {}
     runs: dict[str, dict[str, Any]] = {}
-    for dataset_key, dataset in (meta.get('datasets') or {}).items():
-        if not isinstance(dataset, Mapping):
+    for dataset_key, dataset in datasets.items():
+        if not isinstance(dataset, dict):
             continue
         model_key = dataset.get('model') or RUN_DATASET_TO_MODEL.get(
             dataset_key
         )
-        if model_key not in SUPPORTED_MODELS or not dataset.get('init_time'):
+        if (
+            not isinstance(model_key, str)
+            or model_key not in SUPPORTED_MODELS
+            or not dataset.get('init_time')
+        ):
             continue
         init_time = str(dataset['init_time'])
         if not init_time.endswith('Z'):
             init_time += 'Z'
-        lead_hours = dataset.get('lead_hours')
+        raw_steps = dataset.get('lead_steps')
+        try:
+            lead_steps = (
+                int(raw_steps)
+                if raw_steps is not None and not isinstance(raw_steps, bool)
+                else 0
+            )
+        except (TypeError, ValueError):
+            lead_steps = 0
+        raw_offset = dataset.get('mslp_offset_hpa', MSLP_OFFSET_HPA)
+        try:
+            mslp_offset = (
+                float(raw_offset)
+                if not isinstance(raw_offset, bool)
+                else MSLP_OFFSET_HPA
+            )
+        except (TypeError, ValueError):
+            mslp_offset = MSLP_OFFSET_HPA
         runs[model_key] = {
             'init_time': init_time,
-            'lead_steps': int(dataset.get('lead_steps') or 0),
-            'lead_hours': [int(h) for h in lead_hours] if lead_hours else None,
+            'lead_steps': lead_steps,
+            'lead_hours': _parse_lead_hours(dataset.get('lead_hours')),
             'downloaded_utc': (
                 dataset.get('downloaded_utc') or meta.get('last_updated_utc')
             ),
             'title': dataset.get('title'),
             'source': dataset.get('source'),
-            'mslp_offset_hpa': float(
-                dataset.get('mslp_offset_hpa', MSLP_OFFSET_HPA)
-            ),
+            'mslp_offset_hpa': mslp_offset,
         }
     return runs
 
@@ -1013,24 +1052,20 @@ def list_available_runs(data_dir: str | Path) -> list[dict[str, Any]]:
     """List completed non-symlink forecast runs under '<data_dir>/runs'."""
     root = require_data_dir(data_dir)
     runs_dir = root / 'runs'
-    if runs_dir.is_symlink() or not runs_dir.is_dir():
+    if is_link_or_junction(runs_dir) or not runs_dir.is_dir():
         return []
     runs_root = runs_dir.resolve()
     active = current_run_dir(root)
     results: list[dict[str, Any]] = []
     for item in sorted(runs_dir.iterdir()):
         if (
-            item.is_symlink()
+            is_link_or_junction(item)
             or not item.is_dir()
             or item.name.endswith('.partial')
         ):
             continue
         resolved = item.resolve()
-        if (
-            not resolved.is_relative_to(runs_root)
-            or resolved == runs_root
-            or resolved.parent != runs_root
-        ):
+        if resolved.parent != runs_root:
             continue
         results.append(
             {
@@ -1044,9 +1079,9 @@ def list_available_runs(data_dir: str | Path) -> list[dict[str, Any]]:
 
 
 def read_sync_status(data_dir: str | Path) -> dict[str, Any]:
-    """Read ``sync_status.json`` from ``data_dir`` if present."""
+    """Read ``sync_status.json`` from ``data_dir`` if present and valid."""
     root = require_data_dir(data_dir)
-    return read_json_if_exists(root / SYNC_STATUS_FILE) or {}
+    return _read_json_object_tolerant(root / SYNC_STATUS_FILE) or {}
 
 
 def _has_allowed_streams(model_key: str, raw_streams: object) -> bool:
@@ -1063,13 +1098,17 @@ def current_models_metadata(
     """Return ``(active_run_dir, model_key -> dataset entry)`` of active run."""
     root = require_data_dir(data_dir)
     run_dir = current_run_dir(root)
-    meta = read_json_if_exists(run_dir / RUN_METADATA_FILE) if run_dir else None
+    meta = (
+        _read_json_object_tolerant(run_dir / RUN_METADATA_FILE)
+        if run_dir
+        else None
+    )
     models: dict[str, dict[str, Any]] = {}
     datasets = (meta or {}).get('datasets')
-    if not isinstance(datasets, Mapping):
+    if not isinstance(datasets, dict):
         return run_dir, models
     for entry in datasets.values():
-        if not isinstance(entry, Mapping):
+        if not isinstance(entry, dict):
             continue
         model_key = entry.get('model')
         if (
@@ -1077,6 +1116,14 @@ def current_models_metadata(
             or model_key not in SUPPORTED_MODELS
             or model_key not in DYNAMICAL_MODELS
         ):
+            continue
+        entry_id = entry.get('id')
+        if not isinstance(entry_id, str) or not entry_id.strip():
+            logger.warning(
+                'Ignoring %s metadata entry with invalid id: %r',
+                model_key,
+                entry_id,
+            )
             continue
         raw_streams = entry.get('streams')
         if raw_streams is not None and not _has_allowed_streams(
@@ -1095,7 +1142,7 @@ def current_models_metadata(
 def _write_current_pointer(root: Path, run_name: str) -> Path:
     """Atomically write the ``CURRENT`` fallback pointer file."""
     pointer = root / _CURRENT_POINTER_FILE
-    if pointer.is_symlink():
+    if is_link_or_junction(pointer):
         raise ValueError(f'Refusing to overwrite symlink pointer: {pointer}')
     with atomic_write_path(pointer, suffix='.tmp') as tmp:
         tmp.write_text(f'{run_name}\n', encoding='utf-8')
@@ -1104,29 +1151,14 @@ def _write_current_pointer(root: Path, run_name: str) -> Path:
 
 def _validate_swap_target(root: Path, run_name: str) -> None:
     """Validate that ``runs/<run_name>`` is a real contained directory."""
-    validate_safe_path_segment(run_name, label='run_name')
     runs_dir = root / 'runs'
-    if runs_dir.is_symlink():
+    if is_link_or_junction(runs_dir):
         raise ValueError(f'Runs directory must not be a symlink: {runs_dir}')
     runs_root = runs_dir.resolve()
-    target = runs_dir / run_name
-    if target.is_symlink():
-        raise ValueError(
-            f'Run directory {run_name!r} resolves outside {runs_root}:'
-            f' symlink target refused ({target})'
+    if _resolve_contained_run_dir(runs_dir, runs_root, run_name) is None:
+        raise FileNotFoundError(
+            f'Run directory does not exist: {runs_dir / run_name}'
         )
-    resolved_target = target.resolve()
-    if (
-        not resolved_target.is_relative_to(runs_root)
-        or resolved_target == runs_root
-        or resolved_target.parent != runs_root
-    ):
-        raise ValueError(
-            f'Run directory {run_name!r} resolves outside {runs_root}:'
-            f' {resolved_target}'
-        )
-    if not target.is_dir():
-        raise FileNotFoundError(f'Run directory does not exist: {target}')
 
 
 def _replace_current_link(
@@ -1193,7 +1225,7 @@ def swap_current_symlink(data_dir: str | Path, run_name: str) -> Path:
         return pointer_path
 
     _replace_current_link(root, tmp, current_link, run_name)
-    if pointer.exists() and not pointer.is_symlink():
+    if pointer.exists() and not is_link_or_junction(pointer):
         with contextlib.suppress(OSError):
             pointer.unlink()
     return current_link
@@ -1201,13 +1233,17 @@ def swap_current_symlink(data_dir: str | Path, run_name: str) -> Path:
 
 def _is_verified_run_dir(path: Path, runs_root: Path) -> bool:
     """Return True if ``path`` is a real completed weather-run directory."""
-    if path.is_symlink() or not path.is_dir() or path.name.endswith('.partial'):
+    if (
+        is_link_or_junction(path)
+        or not path.is_dir()
+        or path.name.endswith('.partial')
+    ):
         return False
     resolved = path.resolve()
     if resolved.parent != runs_root:
         return False
     meta_file = path / RUN_METADATA_FILE
-    return not meta_file.is_symlink() and meta_file.is_file()
+    return not is_link_or_junction(meta_file) and meta_file.is_file()
 
 
 def prune_old_runs(
@@ -1223,7 +1259,7 @@ def prune_old_runs(
     """
     root = require_data_dir(data_dir)
     runs_dir = root / 'runs'
-    if runs_dir.is_symlink() or not runs_dir.is_dir():
+    if is_link_or_junction(runs_dir) or not runs_dir.is_dir():
         return
     runs_root = runs_dir.resolve()
     current = current_run_dir(root)
@@ -1250,48 +1286,46 @@ def _pid_is_alive(pid: int) -> bool:
 
 def _read_lock_pid(lock_path: Path) -> int | None:
     """Read the integer PID recorded in a non-symlink lockfile, or None."""
-    if lock_path.is_symlink():
+    try:
+        raw = _read_bounded_nofollow_bytes(
+            lock_path, max_bytes=_MAX_LOCK_FILE_BYTES
+        )
+    except (OSError, ValueError):
+        return None
+    if not raw:
         return None
     try:
-        text = lock_path.read_text(encoding='utf-8').strip()
-    except OSError:
+        text = raw.decode('utf-8').strip()
+    except UnicodeDecodeError:
         return None
-    return int(text) if text.isdigit() else None
+    return int(text) if text.isascii() and text.isdigit() else None
 
 
 def _is_atomic_lock_stale(lock_path: Path, now_epoch: float) -> bool:
     """Return True when an O_EXCL lockfile belongs to a dead or expired PID."""
-    if lock_path.is_symlink():
+    if is_link_or_junction(lock_path):
         raise OSError(errno.ELOOP, 'Refusing symlink lockfile', str(lock_path))
     try:
         age_s = now_epoch - lock_path.stat().st_mtime
     except OSError:
         return False
     pid = _read_lock_pid(lock_path)
-    if pid is not None and not _pid_is_alive(pid):
-        return True
+    if pid is not None:
+        if not _pid_is_alive(pid):
+            return True
+        return age_s >= _STALE_LOCK_MAX_AGE_S
     return age_s < 0.0 or age_s >= _STALE_LOCK_MAX_AGE_S
 
 
 def _open_regular_lock_fd(lock_path: Path) -> int:
     """Open ``lock_path`` without following symlinks and verify regular file."""
-    if lock_path.is_symlink():
-        raise OSError(errno.ELOOP, 'Refusing symlink lockfile', str(lock_path))
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
-    fd = os.open(lock_path, flags, 0o600)
     try:
-        mode = os.fstat(fd).st_mode
-    except OSError:
-        os.close(fd)
-        raise
-    if not stat.S_ISREG(mode):
-        os.close(fd)
-        raise OSError(
-            errno.EINVAL,
-            'Sync lockfile is not a regular file',
-            str(lock_path),
+        return open_nofollow_regular_fd(
+            lock_path, flags=os.O_CREAT | os.O_RDWR, mode=0o600
         )
-    return fd
+    except ValueError as exc:
+        err_no = errno.ELOOP if is_link_or_junction(lock_path) else errno.EINVAL
+        raise OSError(err_no, str(exc), str(lock_path)) from exc
 
 
 @contextlib.contextmanager
@@ -1336,6 +1370,7 @@ def _acquire_msvcrt_lock(
         yield False
         return
     try:
+        os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
         os.write(fd, f'{os.getpid()}\n'.encode('ascii'))
         yield True
@@ -1352,17 +1387,18 @@ def _acquire_atomic_lockfile(
 ) -> Iterator[bool]:
     """Fallback ``O_CREAT | O_EXCL`` lockfile with symlink and stale checks."""
     acquired_fd: int | None = None
-    open_flags = (
-        os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0)
-    )
+    open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
     for _ in range(_LOCK_RETRY_ATTEMPTS):
-        if lock_path.is_symlink():
-            raise OSError(
-                errno.ELOOP, 'Refusing symlink lockfile', str(lock_path)
-            )
         try:
-            acquired_fd = os.open(lock_path, open_flags, 0o600)
+            acquired_fd = open_nofollow_regular_fd(
+                lock_path, flags=open_flags, mode=0o600
+            )
             break
+        except ValueError as exc:
+            err_no = (
+                errno.ELOOP if is_link_or_junction(lock_path) else errno.EINVAL
+            )
+            raise OSError(err_no, str(exc), str(lock_path)) from exc
         except FileExistsError:
             if _is_atomic_lock_stale(lock_path, now_epoch):
                 with contextlib.suppress(OSError):
@@ -1374,12 +1410,6 @@ def _acquire_atomic_lockfile(
         yield False
         return
     try:
-        if not stat.S_ISREG(os.fstat(acquired_fd).st_mode):
-            raise OSError(
-                errno.EINVAL,
-                'Sync lockfile is not a regular file',
-                str(lock_path),
-            )
         os.write(acquired_fd, f'{os.getpid()}\n'.encode('ascii'))
         os.close(acquired_fd)
         acquired_fd = None
@@ -1388,7 +1418,7 @@ def _acquire_atomic_lockfile(
         if acquired_fd is not None:
             with contextlib.suppress(OSError):
                 os.close(acquired_fd)
-        if not lock_path.is_symlink():
+        if not is_link_or_junction(lock_path):
             with contextlib.suppress(OSError):
                 lock_path.unlink()
 
@@ -1419,63 +1449,45 @@ def _sync_lock(root: Path, now_epoch: float) -> Iterator[bool]:
 # ---------------------------------------------------------------------------
 
 
-def _is_non_public_ip(
-    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
-) -> bool:
-    """Return True if ``ip_obj`` is private, loopback, link-local, or local."""
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
-        return _is_non_public_ip(ip_obj.ipv4_mapped)
-    return bool(
-        not ip_obj.is_global
-        or ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
-    )
-
-
-def _validate_public_https_url(url: str) -> str:
-    """Validate that ``url`` is HTTPS and resolves exclusively to public IPs."""
-    cleaned = validate_https_url(url, require_https=True, label='https:// URL')
-    parsed = urllib.parse.urlparse(cleaned)
-    host = (parsed.hostname or '').strip().lower().rstrip('.')
-    if not host or host == 'localhost' or host.endswith('.localhost'):
-        raise ValueError(
-            f'Refusing non-public host {host!r} in URL {cleaned!r}.'
+def _read_bounded_bytes_with_deadline(
+    resp: Any,  # noqa: ANN401
+    *,
+    max_bytes: int,
+    deadline: float,
+    req_timeout: float,
+    href: str,
+) -> bytes:
+    """Read bounded response bytes while enforcing a monotonic deadline."""
+    if time.monotonic() > deadline:
+        raise TimeoutError(
+            f'STAC request timed out after {req_timeout:g}s while reading'
+            f' {href!r}.'
         )
-    try:
-        ip_literal = ipaddress.ip_address(host)
-    except ValueError:
-        ip_literal = None
-    if ip_literal is not None:
-        if _is_non_public_ip(ip_literal):
-            raise ValueError(
-                f'Refusing non-public IP address {host!r} in URL {cleaned!r}.'
-            )
-        return cleaned
+    if not callable(getattr(resp, 'iter_content', None)):
+        return read_bounded_bytes(resp, max_bytes=max_bytes)
 
-    port = parsed.port or _HTTPS_DEFAULT_PORT
-    try:
-        addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise ValueError(
-            f'Failed to resolve host {host!r} for URL {cleaned!r}: {exc}'
-        ) from exc
-    if not addr_infos:
-        raise ValueError(
-            f'Host {host!r} resolved to no addresses for URL {cleaned!r}.'
-        )
-    for info in addr_infos:
-        raw_ip = str(info[4][0]).split('%', 1)[0]
-        resolved_ip = ipaddress.ip_address(raw_ip)
-        if _is_non_public_ip(resolved_ip):
-            raise ValueError(
-                f'Host {host!r} resolved to non-public IP {raw_ip!r} for URL'
-                f' {cleaned!r}.'
-            )
-    return cleaned
+    class _DeadlineResponse:
+        """Response proxy enforcing ``deadline`` on each streamed chunk."""
+
+        headers = getattr(resp, 'headers', {})
+
+        @property
+        def content(self) -> Any:  # noqa: ANN401
+            """Lazily forward ``resp.content`` when streaming is unused."""
+            return getattr(resp, 'content', None)
+
+        @staticmethod
+        def iter_content(chunk_size: int = 65536) -> Iterator[bytes]:
+            """Yield response chunks while checking ``deadline``."""
+            for chunk in resp.iter_content(chunk_size=chunk_size):
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f'STAC request timed out after {req_timeout:g}s while'
+                        f' streaming {href!r}.'
+                    )
+                yield chunk
+
+    return read_bounded_bytes(_DeadlineResponse(), max_bytes=max_bytes)  # type: ignore[arg-type]
 
 
 def open_dynamical_catalog(
@@ -1485,7 +1497,7 @@ def open_dynamical_catalog(
 ) -> Any:  # noqa: ANN401
     """Open the dynamical.org STAC catalog over public HTTPS with timeouts."""
     req_timeout = validate_timeout(timeout, label='timeout')
-    validated_catalog = _validate_public_https_url(catalog_url)
+    validated_catalog = validate_public_https_url(catalog_url)
 
     try:
         import pystac  # noqa: PLC0415
@@ -1500,27 +1512,36 @@ def open_dynamical_catalog(
     class _TimeoutHttpsStacIO(pystac.StacIO):
         """Read-only StacIO enforcing public HTTPS, redirects, & size caps."""
 
+        @override
         def read_text(
             self,
-            source: Any,  # noqa: ANN401
+            source: Any,
             *args: object,
             **kwargs: object,
         ) -> str:
+            """Fetch STAC JSON text over public HTTPS within a wall deadline."""
             del args, kwargs
             href = str(os.fspath(source))
-            current_url = _validate_public_https_url(href)
+            current_url = validate_public_https_url(href)
             req_headers = {
                 'User-Agent': f'OpenHydroNet/2.0 pystac/{pystac_version}',
                 **getattr(self, 'headers', {}),
             }
+            deadline = time.monotonic() + req_timeout
             with build_http_session(
                 mount_http=False, disable_redirects=True
             ) as session:
                 for _ in range(_STAC_MAX_REDIRECTS + 1):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise TimeoutError(
+                            f'STAC request timed out after {req_timeout:g}s'
+                            f' while fetching {href!r}.'
+                        )
                     with session.get(
                         current_url,
                         headers=req_headers,
-                        timeout=req_timeout,
+                        timeout=remaining,
                         stream=True,
                         allow_redirects=False,
                     ) as resp:
@@ -1534,12 +1555,17 @@ def open_dynamical_catalog(
                             next_url = urllib.parse.urljoin(
                                 current_url, str(location)
                             )
-                            current_url = _validate_public_https_url(next_url)
+                            current_url = validate_public_https_url(next_url)
                             continue
                         resp.raise_for_status()
-                        _validate_public_https_url(resp.url or current_url)
-                        raw = read_bounded_bytes(
-                            resp, max_bytes=_STAC_MAX_RESPONSE_BYTES
+                        if resp.url and resp.url != current_url:
+                            validate_public_https_url(resp.url)
+                        raw = _read_bounded_bytes_with_deadline(
+                            resp,
+                            max_bytes=_STAC_MAX_RESPONSE_BYTES,
+                            deadline=deadline,
+                            req_timeout=req_timeout,
+                            href=href,
                         )
                         return raw.decode(resp.encoding or 'utf-8')
             raise ValueError(
@@ -1547,13 +1573,15 @@ def open_dynamical_catalog(
                 f' {href!r}.'
             )
 
+        @override
         def write_text(
             self,
-            dest: Any,  # noqa: ANN401
+            dest: Any,
             txt: str,
             *args: object,
             **kwargs: object,
         ) -> None:
+            """Refuse writes because the dynamical.org client is read-only."""
             del dest, txt, args, kwargs
             raise NotImplementedError('dynamical.org STAC client is read-only.')
 
@@ -1566,7 +1594,12 @@ def open_dynamical_dataset(
     catalog: Any,  # noqa: ANN401
     dataset_id: str,
 ) -> xr.Dataset:
-    """Open an Icechunk Zarr store for a dynamical.org dataset."""
+    """Open an Icechunk Zarr store for a dynamical.org dataset.
+
+    Callers must close the returned ``xarray.Dataset`` when finished (for
+    example via ``with open_dynamical_dataset(...) as ds:`` or calling
+    ``ds.close()`` in a ``finally`` block).
+    """
     try:
         import icechunk  # noqa: PLC0415
     except ImportError as exc:
@@ -1578,14 +1611,23 @@ def open_dynamical_dataset(
     collection = catalog.get_child(dataset_id)
     if collection is None:
         raise ValueError(f'{dataset_id} is not in {STAC_CATALOG_URL}')
-    href = _validate_public_https_url(collection.assets['icechunk-https'].href)
+    href = validate_public_https_url(collection.assets['icechunk-https'].href)
     opts = {
         'timeout': f'{int(DEFAULT_STAC_TIMEOUT_S)}s',
         'connect_timeout': f'{_DEFAULT_CONNECT_TIMEOUT_S}s',
     }
     try:
         storage = icechunk.http_storage(href, opts=opts)
-    except TypeError:
+    except TypeError as exc:
+        msg = str(exc).lower()
+        if 'opts' not in msg and 'keyword' not in msg:
+            raise
+        logger.warning(
+            'icechunk.http_storage does not support timeout opts (%s);'
+            ' opening %s without explicit HTTP timeouts.',
+            exc,
+            dataset_id,
+        )
         storage = icechunk.http_storage(href)
     repo = icechunk.Repository.open(storage)
     return xr.open_zarr(repo.readonly_session('main').store, chunks=None)
@@ -1707,11 +1749,12 @@ def _extract_dynamical_analysis_streams(  # noqa: PLR0913, PLR0917
     model_key: str,
     cfg: Mapping[str, Any],
     out_dir: Path,
-    log: Callable[[str], None] = logger.info,
+    log: Callable[[str], None] | None = None,
     band_rows: int = _ANALYSIS_BAND_ROWS,
     moment: datetime.datetime | None = None,
 ) -> tuple[dict[str, Any] | None, IncompleteRunError | None]:
     """Extract trailing 10-day 3-hourly precipitation from an analysis store."""
+    log_fn = _resolve_log(log)
     dataset_id = cfg['dataset']
     if tuple(cfg['streams']) != ('precip',):
         raise ValueError(
@@ -1742,7 +1785,7 @@ def _extract_dynamical_analysis_streams(  # noqa: PLR0913, PLR0917
             f' starting {init_str}.'
         )
     for k in np.flatnonzero(~bins_complete):
-        log(
+        log_fn(
             f'   [!] {dataset_id}: bin ending lead {window.lead_hours[k + 1]} h'
             ' has missing frames; stored as NaN'
         )
@@ -1792,8 +1835,8 @@ def _extract_dynamical_analysis_streams(  # noqa: PLR0913, PLR0917
     stored = to_stored_units(
         'precip', planes, source_units=da.attrs.get('units')
     )
-    stored.tofile(str(out_dir / f'{model_key}_precip.bin'))
-    log(
+    _write_stream_bin(out_dir, model_key, 'precip', stored)
+    log_fn(
         f'   -> {model_key}_precip.bin: {len(leads)} leads in'
         f' {time.monotonic() - t0:.1f}s'
     )
@@ -1818,7 +1861,7 @@ def _extract_dynamical_analysis_streams(  # noqa: PLR0913, PLR0917
 def _build_regridder(ds: xr.Dataset) -> Callable[[np.ndarray], np.ndarray]:
     """Build the spatial regridder matching ``ds``'s latitude/longitude dims."""
     if ds['latitude'].ndim == _MIN_RECTILINEAR_DIM:
-        reprojector = _build_2d_to_global_reprojector(
+        reprojector = _GridReprojector(
             ds['latitude'].values, ds['longitude'].values
         )
         return reprojector.apply
@@ -2012,7 +2055,7 @@ def _extract_single_dynamical_stream(
     )
     del grid
     stored = to_stored_units(stream, planes, source_units=units)
-    stored.tofile(str(out_dir / f'{spec.model_key}_{stream}.bin'))
+    _write_stream_bin(out_dir, spec.model_key, stream, stored)
     log(
         f'   -> {spec.model_key}_{stream}.bin: {len(spec.out_leads)} leads in'
         f' {time.monotonic() - t0:.1f}s'
@@ -2050,7 +2093,7 @@ def _extract_rotated_wind_streams(
     ):
         grid = spec.regrid(earth_arr)
         stored = to_stored_units(stream, grid, source_units=units)
-        stored.tofile(str(out_dir / f'{spec.model_key}_{stream}.bin'))
+        _write_stream_bin(out_dir, spec.model_key, stream, stored)
         log(
             f'   -> {spec.model_key}_{stream}.bin: {len(spec.out_leads)} leads'
             f' (Earth-rotated) in {time.monotonic() - t0:.1f}s'
@@ -2103,16 +2146,17 @@ def _extract_model_streams(  # noqa: PLR0913, PLR0917
     model_key: str,
     cfg: Mapping[str, Any],
     out_dir: Path,
-    log: Callable[[str], None] = logger.info,
+    log: Callable[[str], None] | None = None,
     max_workers: int = 2,
     *,
     moment: datetime.datetime | None = None,
     stop_at_init: str | None = None,
 ) -> tuple[dict[str, Any] | None, IncompleteRunError | None]:
     """Extract binary streams for the newest complete run of a forecast."""
+    log_fn = _resolve_log(log)
     if cfg.get('source') == 'dynamical_analysis' or 'init_time' not in ds.dims:
         return _extract_dynamical_analysis_streams(
-            ds, model_key, cfg, out_dir, log=log, moment=moment
+            ds, model_key, cfg, out_dir, log=log_fn, moment=moment
         )
     streams = tuple(cfg['streams'])
     regrid = _build_regridder(ds)
@@ -2137,12 +2181,12 @@ def _extract_model_streams(  # noqa: PLR0913, PLR0917
             streams,
             wind_crs,
             out_dir,
-            log=log,
+            log=log_fn,
             max_workers=max_workers,
         )
         if err is None:
             if probe_pos > 0:
-                log(
+                log_fn(
                     f'   [!] {spec.dataset_id}: newest cycle incomplete; using'
                     f' complete cycle {spec.init_str}'
                 )
@@ -2177,7 +2221,7 @@ def download_model_run(  # noqa: PLR0913, PLR0917
     model_key: str,
     cfg: Mapping[str, Any],
     out_dir: str | Path,
-    log: Callable[[str], None] = logger.info,
+    log: Callable[[str], None] | None = None,
     max_workers: int = 2,
 ) -> dict[str, Any]:
     """Write ``<model>_<stream>.bin`` files for the newest run; return meta.
@@ -2235,7 +2279,7 @@ def _hres_prefix(date_str: str, cycle: str, lead_h: int) -> str:
     """Return object prefix (without extension) of one HRES surface step."""
     hh = cycle[:2]
     return (
-        f'{_HRES_BUCKET}/{date_str}/{cycle}/ifs/0p25/oper/'
+        f'{ECMWF_OPEN_DATA_BUCKET}/{date_str}/{cycle}/ifs/0p25/oper/'
         f'{date_str}{hh}0000-{lead_h}h-oper-fc'
     )
 
@@ -2248,8 +2292,8 @@ def _fetch_byte_range(
 ) -> bytes:
     """Fetch a validated, size-bounded byte range from a GCS object."""
     if (
-        isinstance(start_b, bool)
-        or isinstance(end_b, bool)
+        isinstance(start_b, (bool, np.bool_))
+        or isinstance(end_b, (bool, np.bool_))
         or start_b < 0
         or end_b <= start_b
         or (end_b - start_b) > _MAX_GRIB2_MESSAGE_BYTES
@@ -2322,9 +2366,14 @@ def _fetch_single_hres_step(
     prefix = _hres_prefix(date_str, cycle, lead_h)
     idx_text = _read_bounded_index_text(gcs, f'{prefix}.index')
     wanted = set(_HRES_STREAM_TO_PARAM.values())
-    byte_ranges = parse_ecmwf_index(
-        idx_text, wanted, max_message_bytes=_MAX_GRIB2_MESSAGE_BYTES
-    )
+    try:
+        byte_ranges = parse_ecmwf_index(
+            idx_text, wanted, max_message_bytes=_MAX_GRIB2_MESSAGE_BYTES
+        )
+    except (TypeError, AttributeError) as exc:
+        raise ValueError(
+            f'Malformed ECMWF index file {prefix}.index: {exc}'
+        ) from exc
     missing = sorted(wanted - set(byte_ranges))
     if missing:
         raise KeyError(f'{prefix}.index lacks surface parameters {missing}.')
@@ -2366,7 +2415,7 @@ def _extract_hres_streams(  # noqa: PLR0913, PLR0917
     model_key: str,
     cfg: Mapping[str, Any],
     out_dir: Path,
-    log: Callable[[str], None] = logger.info,
+    log: Callable[[str], None] | None = None,
     fs: Any = None,  # noqa: ANN401
     leads: Sequence[int] | None = None,
     max_workers: int = 16,
@@ -2374,6 +2423,7 @@ def _extract_hres_streams(  # noqa: PLR0913, PLR0917
     run_info: tuple[str, str, str] | None = None,
 ) -> tuple[dict[str, Any] | None, IncompleteRunError | None]:
     """Download ECMWF IFS HRES 0.25 deg GRIB2 streams from GCS Open Data."""
+    log_fn = _resolve_log(log)
     gcs = fs if fs is not None else _anonymous_gcs()
     info = run_info if run_info is not None else _latest_hres_run_info(gcs, now)
     if info is None:
@@ -2382,12 +2432,14 @@ def _extract_hres_streams(  # noqa: PLR0913, PLR0917
             f' (00z/12z) found in the last {_HRES_LOOKBACK_DAYS} days.'
         )
     date_str, cycle, init_str = info
-    native = leads if leads is not None else _HRES_LEAD_HOURS
+    native = (
+        leads if leads is not None else MODEL_NATIVE_LEAD_HOURS['ecmwf_hres']
+    )
     lead_list = [int(h) for h in native]
     out_leads = output_lead_hours(lead_list)
     out_pos = [lead_list.index(h) for h in out_leads]
     t0 = time.monotonic()
-    log(
+    log_fn(
         f'   -> Fetching {len(lead_list)} HRES GRIB2 steps for {date_str}'
         f' {cycle}...'
     )
@@ -2422,9 +2474,9 @@ def _extract_hres_streams(  # noqa: PLR0913, PLR0917
             units = _HRES_PARAM_UNITS[param]
         del raw
         stored = to_stored_units(stream, planes, source_units=units)
-        stored.tofile(str(out_dir / f'{model_key}_{stream}.bin'))
+        _write_stream_bin(out_dir, model_key, stream, stored)
 
-    log(
+    log_fn(
         f'   -> {model_key}: wrote {len(streams)} streams ({len(out_leads)}'
         f' leads) in {time.monotonic() - t0:.1f}s'
     )
@@ -2455,14 +2507,12 @@ class _CpcWindow:
     mm_per_day: np.ndarray
     lats: np.ndarray
     lons: np.ndarray
-    files: tuple[str, ...]
 
 
 @dataclasses.dataclass(frozen=True)
 class _CpcYearRead:
     """Result of a single locked open of one NOAA PSL annual NetCDF file."""
 
-    path: str
     last_valid: datetime.date | None
     planes: dict[datetime.date, np.ndarray]
     dec31_valid: bool
@@ -2573,7 +2623,6 @@ def _cpc_open_year_once(
         }
 
     return _CpcYearRead(
-        path=str(nc_path),
         last_valid=last_valid,
         planes=planes,
         dec31_valid=dec31_valid,
@@ -2636,9 +2685,14 @@ def _cpc_fetch_and_read_year(  # noqa: PLR0913
     wanted_days: Sequence[datetime.date] | None = None,
 ) -> _CpcYearRead | None:
     """Ensure ``precip.<year>.nc`` is valid, opening it once with lock."""
+    if is_link_or_junction(cache_dir):
+        raise ValueError(
+            f'CPC cache directory must not be a symlink: {cache_dir}'
+        )
+    cache_dir = assert_no_symlink_components(cache_dir, label='cpc_cache_dir')
     cache_dir.mkdir(parents=True, exist_ok=True)
     local = cache_dir / f'precip.{year}.nc'
-    if local.is_symlink():
+    if is_link_or_junction(local):
         raise ValueError(f'Refusing symlink CPC cache file: {local}')
 
     url = NOAA_PSL_URL_TEMPLATE.format(year=year)
@@ -2727,16 +2781,17 @@ def _find_cpc_last_valid_year_reads(
 def _load_cpc_window(
     cache_dir: Path,
     now: datetime.datetime,
-    log: Callable[[str], None] = logger.info,
+    log: Callable[[str], None] | None = None,
 ) -> _CpcWindow:
     """Load the newest ``_CPC_WINDOW_DAYS`` CPC days, opening each year once."""
+    log_fn = _resolve_log(log)
     today = now.date()
     last_valid, year_reads = _find_cpc_last_valid_year_reads(
-        cache_dir, now, log
+        cache_dir, now, log_fn
     )
     lag_days = (today - last_valid).days
     if lag_days > CPC_MAX_PUBLICATION_LAG_DAYS:
-        log(
+        log_fn(
             f'   [!] noaa_cpc: newest published day {last_valid.isoformat()}'
             f' lags {lag_days} days behind {today.isoformat()}'
             f' (> {CPC_MAX_PUBLICATION_LAG_DAYS})'
@@ -2749,7 +2804,7 @@ def _load_cpc_window(
         if year in year_reads:
             continue
         year_read = _cpc_fetch_and_read_year(
-            year, cache_dir, now, log, required=True, wanted_days=days
+            year, cache_dir, now, log_fn, required=True, wanted_days=days
         )
         if year_read is None:
             raise RuntimeError(
@@ -2769,7 +2824,7 @@ def _load_cpc_window(
                 planes[slot] = plane
     for k, day in enumerate(days):
         if not np.isfinite(planes[k]).any():
-            log(
+            log_fn(
                 f'   [!] noaa_cpc: {day.isoformat()} has no data; stored as NaN'
             )
     init_dt = datetime.datetime.combine(
@@ -2784,7 +2839,6 @@ def _load_cpc_window(
         mm_per_day=planes,
         lats=EXPECTED_PSL_LATS.astype(np.float64),
         lons=EXPECTED_PSL_LONS.astype(np.float64),
-        files=tuple(year_reads[y].path for y in sorted(year_reads)),
     )
 
 
@@ -2793,10 +2847,11 @@ def _extract_cpc_streams(  # noqa: PLR0913, PLR0917
     cfg: Mapping[str, Any],
     out_dir: Path,
     window: _CpcWindow,
-    log: Callable[[str], None] = logger.info,
+    log: Callable[[str], None] | None = None,
     moment: datetime.datetime | None = None,
 ) -> tuple[dict[str, Any] | None, IncompleteRunError | None]:
     """Write the NOAA CPC daily gauge analysis as a 0.25 deg precip stream."""
+    log_fn = _resolve_log(log)
     t0 = time.monotonic()
     mm_day = _resample_1d_rectilinear_to_global(
         window.mm_per_day, window.lats, window.lons
@@ -2809,8 +2864,8 @@ def _extract_cpc_streams(  # noqa: PLR0913, PLR0917
     planes = aggregate_rates(rates, leads, leads)
     del rates
     stored = to_stored_units('precip', planes, source_units='mm/day')
-    stored.tofile(str(out_dir / f'{model_key}_precip.bin'))
-    log(
+    _write_stream_bin(out_dir, model_key, 'precip', stored)
+    log_fn(
         f'   -> {model_key}_precip.bin: {len(leads)} daily leads in'
         f' {time.monotonic() - t0:.1f}s'
     )
@@ -2840,6 +2895,8 @@ def _extract_cpc_streams(  # noqa: PLR0913, PLR0917
 
 def _link_or_copy_file(src: Path, dst: Path, *, same_device: bool) -> None:
     """Hardlink ``src`` to ``dst`` when on same device, falling back to copy."""
+    if is_link_or_junction(dst):
+        raise ValueError(f'Refusing to overwrite symlink stream: {dst}')
     if same_device:
         try:
             os.link(src, dst)
@@ -2866,20 +2923,26 @@ def _carry_forward_entries(
         if model_key in fresh:
             continue
         if (
-            model_key not in SUPPORTED_MODELS
+            not isinstance(model_key, str)
+            or model_key not in SUPPORTED_MODELS
             or model_key not in DYNAMICAL_MODELS
         ):
             log(f'[{model_key}] unsupported model in metadata; dropped')
+            continue
+        entry_id = prev_entry.get('id')
+        if not isinstance(entry_id, str) or not entry_id.strip():
+            log(f'[{model_key}] invalid dataset id in metadata; dropped')
             continue
         raw_streams = prev_entry.get('streams', [])
         if not _has_allowed_streams(model_key, raw_streams):
             log(f'[{model_key}] disallowed stream names in metadata; dropped')
             continue
+        unique_streams = list(dict.fromkeys(raw_streams))
         sources = [
-            run_dir / f'{model_key}_{stream}.bin' for stream in raw_streams
+            run_dir / f'{model_key}_{stream}.bin' for stream in unique_streams
         ]
         safe_sources = all(
-            not src.is_symlink()
+            not is_link_or_junction(src)
             and src.is_file()
             and src.resolve().parent == resolved_run_dir
             for src in sources
@@ -2893,6 +2956,7 @@ def _carry_forward_entries(
         for src in sources:
             _link_or_copy_file(src, new_dir / src.name, same_device=same_device)
         entry_copy = dict(prev_entry)
+        entry_copy['streams'] = unique_streams
         if not entry_copy.get('source'):
             entry_copy['source'] = SOURCE_LABELS[
                 DYNAMICAL_MODELS[model_key]['source']
@@ -2951,10 +3015,10 @@ def _is_model_up_to_date(
         return False
     resolved_run_dir = run_dir.resolve()
     files_ok = all(
-        not (p := run_dir / f'{model_key}_{s}.bin').is_symlink()
+        not is_link_or_junction(p := run_dir / f'{model_key}_{s}.bin')
         and p.is_file()
         and p.resolve().parent == resolved_run_dir
-        for s in raw_streams
+        for s in dict.fromkeys(raw_streams)
     )
     return files_ok and have.get('init_time') == latest
 
@@ -3074,7 +3138,7 @@ def _unlink_partial_model_streams(
     """Remove partially written ``<model>_<stream>.bin`` files from staging."""
     for stream in streams:
         partial = new_dir / f'{model_key}_{stream}.bin'
-        if partial.exists() and not partial.is_symlink():
+        if partial.exists() and not is_link_or_junction(partial):
             partial.unlink()
 
 
@@ -3225,7 +3289,11 @@ def _stage_and_commit_run(  # noqa: PLR0913
             swap_current_symlink(root, run_name)
             prune_old_runs(root)
     finally:
-        if not promoted and new_dir.exists() and not new_dir.is_symlink():
+        if (
+            not promoted
+            and new_dir.exists()
+            and not is_link_or_junction(new_dir)
+        ):
             with contextlib.suppress(OSError):
                 _safe_rmtree(new_dir, root=runs_root)
     return updated
@@ -3238,7 +3306,7 @@ def _cleanup_abandoned_partials(
     for item in runs_root.iterdir():
         if not item.name.endswith('.partial'):
             continue
-        if item.is_symlink() or not item.is_dir():
+        if is_link_or_junction(item) or not item.is_dir():
             log(f'Skipping non-directory/symlink partial entry {item.name}')
             continue
         log(f'Removing abandoned staging directory {item.name}')
@@ -3289,8 +3357,9 @@ def _finalize_sync_status(
 
 
 def _validate_selected_models(models: Sequence[str] | None) -> list[str]:
-    """Resolve and validate the requested model list."""
-    selected = list(models) if models is not None else list(DEFAULT_SYNC_MODELS)
+    """Resolve, deduplicate (preserving order), and validate models."""
+    raw = list(models) if models is not None else list(DEFAULT_SYNC_MODELS)
+    selected = list(dict.fromkeys(raw))
     for m in selected:
         if m not in DYNAMICAL_MODELS:
             raise ValueError(
@@ -3305,13 +3374,14 @@ def sync_all_models(  # noqa: PLR0913
     models: Sequence[str] | None = None,
     *,
     force: bool = False,
-    log: Callable[[str], None] = logger.info,
+    log: Callable[[str], None] | None = None,
     catalog: Any = None,  # noqa: ANN401
     open_dataset: Callable[[Any, str], xr.Dataset] | None = None,
     cpc_cache_dir: str | Path | None = None,
     hres_fs: Any = None,  # noqa: ANN401
     now: datetime.datetime | None = None,
     max_workers: int = 2,
+    extra_status: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Check upstream sources and download models whose newest run changed.
 
@@ -3321,21 +3391,44 @@ def sync_all_models(  # noqa: PLR0913
     healthy models still update, closes opened datasets in ``try/finally``,
     and never writes ``sync_status.json`` when the lock is not held.
 
+    Args:
+      data_dir: Explicit local root directory for downloaded runs.
+      models: Optional sequence of model keys to synchronize.
+      force: Re-download even when the newest run is already on disk.
+      log: Optional line logger callback (defaults to late-bound
+        ``logger.info``).
+      catalog: Optional pre-opened STAC catalog (or test stub).
+      open_dataset: Optional ``(catalog, dataset_id) -> xr.Dataset`` opener.
+      cpc_cache_dir: Optional NOAA PSL CPC NetCDF cache directory.
+      hres_fs: Optional GCS filesystem stand-in for ECMWF HRES.
+      now: Optional timezone-aware UTC timestamp.
+      max_workers: Maximum concurrent stream extraction workers.
+      extra_status: Optional extra key/value fields persisted into
+        ``sync_status.json`` under ``.sync.lock`` (cannot override core sync
+        status keys).
+
     Raises:
-      ValueError: If ``data_dir`` is unsafe or an unsupported model is given.
+      ValueError: If ``data_dir`` or ``cpc_cache_dir`` is unsafe or an
+        unsupported model is given.
     """
+    log_fn = _resolve_log(log)
     root = require_data_dir(data_dir)
     runs_root = root / 'runs'
-    if runs_root.is_symlink():
+    if is_link_or_junction(runs_root):
         raise ValueError(f'Runs directory must not be a symlink: {runs_root}')
     runs_root.mkdir(parents=True, exist_ok=True)
     moment = _resolve_now(now)
     selected_models = _validate_selected_models(models)
-    cpc_dir = (
+    raw_cpc_dir = (
         require_data_dir(cpc_cache_dir)
         if cpc_cache_dir is not None
         else root / 'cpc_cache'
     )
+    if is_link_or_junction(raw_cpc_dir):
+        raise ValueError(
+            f'CPC cache directory must not be a symlink: {raw_cpc_dir}'
+        )
+    cpc_dir = assert_no_symlink_components(raw_cpc_dir, label='cpc_cache_dir')
     sources = {
         m: SOURCE_LABELS[DYNAMICAL_MODELS[m]['source']] for m in selected_models
     }
@@ -3344,19 +3437,25 @@ def sync_all_models(  # noqa: PLR0913
 
     with _sync_lock(root, moment.timestamp()) as lock_acquired:
         if not lock_acquired:
-            busy_status: dict[str, Any] = {
-                'last_check_utc': utc_now_str(moment),
-                'source': source_summary,
-                'sources': sources,
-                'last_result': 'busy',
-                'message': (
-                    'Another synchronisation is in progress (sync lock held).'
-                ),
-            }
-            log(busy_status['message'])
+            busy_status: dict[str, Any] = dict(extra_status or {})
+            busy_status.update(
+                {
+                    'last_check_utc': utc_now_str(moment),
+                    'source': source_summary,
+                    'sources': sources,
+                    'last_result': 'busy',
+                    'message': (
+                        'Another synchronisation is in progress (sync lock'
+                        ' held).'
+                    ),
+                }
+            )
+            log_fn(busy_status['message'])
             return busy_status
 
         status = read_sync_status(root)
+        if extra_status:
+            status.update(extra_status)
         status.update(
             {
                 'last_check_utc': utc_now_str(moment),
@@ -3365,7 +3464,7 @@ def sync_all_models(  # noqa: PLR0913
             }
         )
 
-        _cleanup_abandoned_partials(runs_root, log)
+        _cleanup_abandoned_partials(runs_root, log_fn)
 
         run_dir, current = current_models_metadata(root)
         sync_plan = _SyncPlan()
@@ -3377,7 +3476,7 @@ def sync_all_models(  # noqa: PLR0913
                 current,
                 sync_plan,
                 force=force,
-                log=log,
+                log=log_fn,
                 catalog=catalog,
                 open_dataset=open_dataset,
                 cpc_dir=cpc_dir,
@@ -3393,7 +3492,7 @@ def sync_all_models(  # noqa: PLR0913
                     current=current,
                     force=force,
                     moment=moment,
-                    log=log,
+                    log=log_fn,
                     hres_fs=hres_fs,
                     max_workers=max_workers,
                 )
@@ -3405,7 +3504,7 @@ def sync_all_models(  # noqa: PLR0913
             sync_plan.close_datasets()
 
         _finalize_sync_status(root, status, updated, sync_plan)
-        return _write_status(status_path, status, log)
+        return _write_status(status_path, status, log_fn)
 
 
 def sync_model(  # noqa: PLR0913
@@ -3413,12 +3512,13 @@ def sync_model(  # noqa: PLR0913
     model_key: str,
     *,
     force: bool = False,
-    log: Callable[[str], None] = logger.info,
+    log: Callable[[str], None] | None = None,
     catalog: Any = None,  # noqa: ANN401
     open_dataset: Callable[[Any, str], xr.Dataset] | None = None,
     cpc_cache_dir: str | Path | None = None,
     hres_fs: Any = None,  # noqa: ANN401
     now: datetime.datetime | None = None,
+    extra_status: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Synchronize a single model into ``data_dir``."""
     return sync_all_models(
@@ -3431,6 +3531,7 @@ def sync_model(  # noqa: PLR0913
         cpc_cache_dir=cpc_cache_dir,
         hres_fs=hres_fs,
         now=now,
+        extra_status=extra_status,
     )
 
 
@@ -3446,12 +3547,21 @@ class WeatherSynchronizer:
         """Initialize the synchronizer with explicit paths and model subset."""
         self.data_dir = require_data_dir(data_dir)
         self.models = (
-            list(models) if models is not None else list(DEFAULT_SYNC_MODELS)
+            list(dict.fromkeys(models))
+            if models is not None
+            else list(DEFAULT_SYNC_MODELS)
         )
-        self.cpc_cache_dir = (
+        raw_cpc = (
             require_data_dir(cpc_cache_dir)
             if cpc_cache_dir is not None
             else self.data_dir / 'cpc_cache'
+        )
+        if is_link_or_junction(raw_cpc):
+            raise ValueError(
+                f'CPC cache directory must not be a symlink: {raw_cpc}'
+            )
+        self.cpc_cache_dir = assert_no_symlink_components(
+            raw_cpc, label='cpc_cache_dir'
         )
 
     def current_run_dir(self) -> Path | None:
@@ -3470,11 +3580,12 @@ class WeatherSynchronizer:
         self,
         *,
         force: bool = False,
-        log: Callable[[str], None] = logger.info,
+        log: Callable[[str], None] | None = None,
         catalog: Any = None,  # noqa: ANN401
         open_dataset: Callable[[Any, str], xr.Dataset] | None = None,
         hres_fs: Any = None,  # noqa: ANN401
         now: datetime.datetime | None = None,
+        extra_status: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Synchronize all configured models."""
         return sync_all_models(
@@ -3487,6 +3598,7 @@ class WeatherSynchronizer:
             cpc_cache_dir=self.cpc_cache_dir,
             hres_fs=hres_fs,
             now=now,
+            extra_status=extra_status,
         )
 
     def sync_model(  # noqa: PLR0913
@@ -3494,11 +3606,12 @@ class WeatherSynchronizer:
         model_key: str,
         *,
         force: bool = False,
-        log: Callable[[str], None] = logger.info,
+        log: Callable[[str], None] | None = None,
         catalog: Any = None,  # noqa: ANN401
         open_dataset: Callable[[Any, str], xr.Dataset] | None = None,
         hres_fs: Any = None,  # noqa: ANN401
         now: datetime.datetime | None = None,
+        extra_status: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Synchronize a single model."""
         return sync_model(
@@ -3511,4 +3624,5 @@ class WeatherSynchronizer:
             cpc_cache_dir=self.cpc_cache_dir,
             hres_fs=hres_fs,
             now=now,
+            extra_status=extra_status,
         )

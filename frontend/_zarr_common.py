@@ -17,17 +17,15 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import ipaddress
 import math
 import os
 import re
 import shutil
-import socket
-import tempfile
 import threading
 import unicodedata
 import urllib.parse
 import uuid
+import weakref
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -40,6 +38,12 @@ import shapely.geometry
 import xarray as xr
 from shapely.geometry.base import BaseGeometry
 
+from frontend._safety import (
+    assert_no_symlink_components,
+    is_link_or_junction,
+    validate_public_https_url,
+    validate_safe_directory,
+)
 from frontend.profile_manager import invalidate_zarr_inspect_cache
 from openhydronet.multimet.utils.spatial import find_lat_lon_dims
 from openhydronet.utils.file_paths import (
@@ -49,6 +53,7 @@ from openhydronet.utils.file_paths import (
 
 ALLOWED_REMOTE_SCHEMES: frozenset[str] = frozenset({'https', 'gs', 'gcs', 's3'})
 MAX_POLYGON_VERTICES: int = 50_000
+MAX_REPAIR_POLYGON_VERTICES: int = 5_000
 ZARR_FORMAT_V2: int = 2
 
 SECONDS_PER_DAY: float = 86400.0
@@ -113,19 +118,36 @@ DAILY_M_UNITS: frozenset[str] = frozenset(
     {'m/day', 'm/d', 'm d-1', 'm day-1', 'm d**-1', 'm day**-1'}
 )
 JOULE_M2_UNITS: frozenset[str] = frozenset(
+    {'j m**-2', 'j m-2', 'j/m^2', 'j/m2', 'j m^-2'}
+)
+JOULE_M2_DAY_UNITS: frozenset[str] = frozenset(
     {
-        'j m**-2',
-        'j m-2',
-        'j/m^2',
-        'j/m2',
-        'j m^-2',
         'j m**-2 d**-1',
+        'j m-2 d-1',
+        'j m^-2 d^-1',
+        'j m**-2 day**-1',
+        'j m-2 day-1',
         'j/m^2/day',
         'j/m2/day',
+        'j/m^2/d',
+        'j/m2/d',
     }
 )
 MJ_M2_UNITS: frozenset[str] = frozenset(
     {'mj m**-2', 'mj m-2', 'mj/m^2', 'mj/m2', 'mj m^-2'}
+)
+MJ_M2_DAY_UNITS: frozenset[str] = frozenset(
+    {
+        'mj m**-2 d**-1',
+        'mj m-2 d-1',
+        'mj m^-2 d^-1',
+        'mj m**-2 day**-1',
+        'mj m-2 day-1',
+        'mj/m^2/day',
+        'mj/m2/day',
+        'mj/m^2/d',
+        'mj/m2/d',
+    }
 )
 
 _REMOTE_CONNECT_TIMEOUT_S: float = 15.0
@@ -133,6 +155,8 @@ _REMOTE_READ_TIMEOUT_S: float = 60.0
 _REMOTE_TOTAL_TIMEOUT_S: float = 120.0
 _ASCII_MIN: int = 32
 _ASCII_DEL: int = 127
+_MAX_LON_DEG: float = 180.0
+_MAX_LAT_DEG: float = 90.0
 _AREA_PROPERTY_KEYS: tuple[str, ...] = (
     'area_km2',
     'area',
@@ -148,12 +172,11 @@ _BASIN_ID_PROPERTY_KEYS: tuple[str, ...] = (
     'hybas_id',
     'id',
 )
-_LOCALHOST_NAMES: frozenset[str] = frozenset(
-    {'localhost', 'localhost.localdomain'}
-)
 
 _PATH_LOCKS_GUARD = threading.Lock()
-_PATH_LOCKS: dict[Path, threading.RLock] = {}
+_PATH_LOCKS: weakref.WeakValueDictionary[Path, threading.RLock] = (
+    weakref.WeakValueDictionary()
+)
 
 
 def _has_control_or_whitespace(value: str) -> bool:
@@ -167,39 +190,14 @@ def _has_control_or_whitespace(value: str) -> bool:
     )
 
 
-def _system_boundary_roots() -> set[Path]:
-    """Return filesystem/temp/home roots where symlink traversal stops."""
-    roots: set[Path] = {Path('/')}
-    for base in (Path.home(), Path(tempfile.gettempdir())):
-        roots.add(base)
-        with contextlib.suppress(OSError):
-            roots.add(base.resolve())
-    return roots
-
-
-def _assert_no_user_symlinks(path: Path, *, label: str) -> None:
-    """Reject ``path`` if it or any user-controlled ancestor is a symlink."""
-    if path.is_symlink():
-        raise ValueError(f'Refusing symlink {label}: {path}')
-    stop_roots = _system_boundary_roots()
-    cur = Path(os.path.abspath(path))  # noqa: PTH100
-    while cur != cur.parent:
-        if cur in stop_roots:
-            break
-        if cur.is_symlink():
-            raise ValueError(f'Refusing symlink ancestor for {label}: {cur}')
-        cur = cur.parent
-
-
 def validate_output_dir(output_dir: Path | str) -> Path:
     """Validate an output directory path, rejecting roots and symlinks."""
-    path = Path(output_dir)
-    _assert_no_user_symlinks(path, label='output directory')
-    if is_dangerous_root(path) or is_dangerous_root(path.resolve()):
-        raise ValueError(f'Refusing dangerous root output directory: {path}')
-    if path.exists() and not path.is_dir():
-        raise ValueError(f'Output path exists and is not a directory: {path}')
-    return path
+    resolved = validate_safe_directory(output_dir, label='output directory')
+    if resolved.exists() and not resolved.is_dir():
+        raise ValueError(
+            f'Output path exists and is not a directory: {resolved}'
+        )
+    return resolved
 
 
 def validate_positive_area_km2(
@@ -245,6 +243,37 @@ def validate_positive_area_km2(
     return area_val
 
 
+def _check_raw_geojson_polygon(raw_geom: Mapping[str, Any]) -> None:
+    """Validate raw GeoJSON polygon type, ring structure, and vertex cap."""
+    geom_type = raw_geom.get('type')
+    if geom_type not in {'Polygon', 'MultiPolygon'}:
+        raise TypeError(
+            f'Geometry must be Polygon or MultiPolygon, got {geom_type}.'
+        )
+    coords = raw_geom.get('coordinates')
+    if not isinstance(coords, (list, tuple)):
+        raise TypeError('GeoJSON polygon coordinates must be a sequence.')
+    polygons = [coords] if geom_type == 'Polygon' else coords
+    total_vertices = 0
+    total_rings = 0
+    for poly in polygons:
+        if not isinstance(poly, (list, tuple)):
+            raise TypeError('Invalid GeoJSON polygon ring list.')
+        for ring in poly:
+            if not isinstance(ring, (list, tuple)):
+                raise TypeError('Invalid GeoJSON linear ring.')
+            total_rings += 1
+            total_vertices += len(ring)
+            if (
+                total_vertices > MAX_POLYGON_VERTICES
+                or total_rings > MAX_POLYGON_VERTICES
+            ):
+                raise ValueError(
+                    f'Polygon vertex count ({total_vertices}) exceeds maximum'
+                    f' allowed ({MAX_POLYGON_VERTICES}).'
+                )
+
+
 def _extract_feature_parts(
     polygon_input: Mapping[str, Any],
 ) -> tuple[BaseGeometry, dict[str, Any], Any]:
@@ -277,6 +306,7 @@ def _extract_feature_parts(
                 'GeoJSON properties must be a mapping or null, got'
                 f' {type(raw_props).__name__}.'
             )
+        _check_raw_geojson_polygon(raw_geom)
         return (
             shapely.geometry.shape(raw_geom),
             feat_props,
@@ -286,9 +316,49 @@ def _extract_feature_parts(
     if 'type' in polygon_input and (
         'coordinates' in polygon_input or gtype in {'Polygon', 'MultiPolygon'}
     ):
+        _check_raw_geojson_polygon(polygon_input)
         return shapely.geometry.shape(polygon_input), {}, None
 
     raise ValueError('Invalid GeoJSON dictionary structure.')
+
+
+def _validate_epsg4326_bounds(geom: BaseGeometry) -> None:
+    """Enforce EPSG:4326 bounds and per-polygon longitude span <= 180 deg."""
+    coords = shapely.get_coordinates(geom)
+    if coords.size == 0 or not np.all(np.isfinite(coords)):
+        raise ValueError('Polygon geometry contains non-finite coordinates.')
+
+    min_lon = float(np.min(coords[:, 0]))
+    max_lon = float(np.max(coords[:, 0]))
+    min_lat = float(np.min(coords[:, 1]))
+    max_lat = float(np.max(coords[:, 1]))
+    if (
+        min_lon < -_MAX_LON_DEG
+        or max_lon > _MAX_LON_DEG
+        or min_lat < -_MAX_LAT_DEG
+        or max_lat > _MAX_LAT_DEG
+    ):
+        raise ValueError(
+            'Polygon coordinates must lie within EPSG:4326 bounds'
+            f' (lon in [-180, 180], lat in [-90, 90]); got'
+            f' lon=[{min_lon:.4f}, {max_lon:.4f}],'
+            f' lat=[{min_lat:.4f}, {max_lat:.4f}].'
+        )
+
+    parts = (
+        list(geom.geoms)
+        if isinstance(geom, shapely.geometry.MultiPolygon)
+        else [geom]
+    )
+    for part in parts:
+        p_minx, _, p_maxx, _ = part.bounds
+        span_lon = p_maxx - p_minx
+        if span_lon > _MAX_LON_DEG:
+            raise ValueError(
+                f'Polygon longitude span ({span_lon:.4f} deg) exceeds 180'
+                ' degrees; split antimeridian-crossing geometries into an'
+                ' RFC 7946 MultiPolygon.'
+            )
 
 
 def _validate_polygon_geometry(geom: BaseGeometry) -> BaseGeometry:
@@ -308,12 +378,15 @@ def _validate_polygon_geometry(geom: BaseGeometry) -> BaseGeometry:
             f' ({MAX_POLYGON_VERTICES}).'
         )
 
-    coords = shapely.get_coordinates(geom)
-    if coords.size == 0 or not np.all(np.isfinite(coords)):
-        raise ValueError('Polygon geometry contains non-finite coordinates.')
+    _validate_epsg4326_bounds(geom)
 
     if not geom.is_valid:
         reason = shapely.is_valid_reason(geom)
+        if n_vertices > MAX_REPAIR_POLYGON_VERTICES:
+            raise ValueError(
+                f'Invalid polygon geometry with {n_vertices} vertices exceeds'
+                f' repair limit ({MAX_REPAIR_POLYGON_VERTICES}): {reason}.'
+            )
         repaired = shapely.make_valid(geom)
         if isinstance(repaired, shapely.geometry.GeometryCollection):
             polys = [
@@ -328,6 +401,13 @@ def _validate_polygon_geometry(geom: BaseGeometry) -> BaseGeometry:
             or repaired.area <= 0.0
         ):
             raise ValueError(f'Invalid polygon geometry: {reason}.')
+        repaired_vertices = int(shapely.get_num_coordinates(repaired))
+        if repaired_vertices > MAX_POLYGON_VERTICES:
+            raise ValueError(
+                f'Repaired polygon vertex count ({repaired_vertices}) exceeds'
+                f' maximum allowed ({MAX_POLYGON_VERTICES}).'
+            )
+        _validate_epsg4326_bounds(repaired)
         geom = repaired
 
     if geom.area <= 0.0:
@@ -402,66 +482,19 @@ def normalize_basin_coords(ds: xr.Dataset) -> xr.Dataset:
     return ds.assign_coords(updates) if updates else ds
 
 
-def _assert_public_ip(
-    ip: ipaddress.IPv4Address | ipaddress.IPv6Address, host_label: str
-) -> None:
-    """Raise ``ValueError`` if ``ip`` is non-public (SSRF guard)."""
-    effective = getattr(ip, 'ipv4_mapped', None) or ip
-    if (
-        not effective.is_global
-        or effective.is_private
-        or effective.is_loopback
-        or effective.is_link_local
-        or effective.is_multicast
-        or effective.is_reserved
-        or effective.is_unspecified
-    ):
-        raise ValueError(
-            f'Refusing remote Zarr URL targeting non-public IP ({effective})'
-            f' for host {host_label!r}.'
-        )
-
-
-def _validate_https_host(parsed: urllib.parse.SplitResult, uri: str) -> None:
-    """Validate an ``https://`` host against localhost and SSRF IP ranges."""
-    hostname = parsed.hostname
-    if not hostname:
-        raise ValueError(f'Invalid https:// Zarr URL host: {uri!r}.')
-    port = parsed.port  # Validates port range if specified.
-    lower_host = hostname.lower().rstrip('.')
-    if lower_host in _LOCALHOST_NAMES or lower_host.endswith('.localhost'):
-        raise ValueError(
-            f'Refusing remote Zarr URL targeting localhost: {uri!r}.'
-        )
-    try:
-        literal_ip = ipaddress.ip_address(hostname)
-    except ValueError:
-        literal_ip = None
-    if literal_ip is not None:
-        _assert_public_ip(literal_ip, hostname)
-        return
-
-    try:
-        addrinfo = socket.getaddrinfo(
-            hostname, port or 443, type=socket.SOCK_STREAM
-        )
-    except socket.gaierror as exc:
-        raise ValueError(
-            f'Could not resolve remote Zarr host {hostname!r}.'
-        ) from exc
-    if not addrinfo:
-        raise ValueError(
-            f'No IP addresses resolved for remote host {hostname!r}.'
-        )
-    for _, _, _, _, sockaddr in addrinfo:
-        _assert_public_ip(ipaddress.ip_address(sockaddr[0]), hostname)
-
-
 def validate_remote_zarr_url(uri: str) -> str:
     """Validate a remote Zarr URI against scheme allowlist and SSRF rules."""
     if not uri or _has_control_or_whitespace(uri):
         raise ValueError(f'Invalid remote Zarr URI: {uri!r}.')
-    parsed = urllib.parse.urlsplit(uri)
+    if '::' in uri:
+        raise ValueError(
+            'Remote Zarr URI must not contain fsspec protocol chaining ("::").'
+        )
+    try:
+        parsed = urllib.parse.urlsplit(uri)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f'Invalid remote Zarr URI: {uri!r}.') from exc
     scheme = parsed.scheme.lower()
     if scheme == 'http':
         raise ValueError(
@@ -473,25 +506,33 @@ def validate_remote_zarr_url(uri: str) -> str:
             f'Unsupported remote Zarr URI scheme {scheme!r}; allowed:'
             f' {sorted(ALLOWED_REMOTE_SCHEMES)}.'
         )
-    if not parsed.netloc:
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            'Remote Zarr URI must not contain embedded credentials.'
+        )
+    if not parsed.hostname:
         raise ValueError(f'Remote Zarr URI is missing host/bucket: {uri!r}.')
     if '..' in parsed.path.split('/'):
         raise ValueError(
             f'Remote Zarr URI must not contain traversal segments: {uri!r}.'
         )
     if scheme == 'https':
-        _validate_https_host(parsed, uri)
+        return validate_public_https_url(uri, label='Remote Zarr URL')
     return uri
 
 
 def _remote_storage_options(scheme: str) -> dict[str, Any]:
-    """Return timeout-enforcing fsspec ``storage_options`` for ``scheme``."""
+    """Return timeout- and redirect-safe fsspec ``storage_options``."""
     if scheme == 'https':
         try:
             import aiohttp  # noqa: PLC0415
-        except ImportError:
-            return {}
+        except ImportError as exc:
+            raise ImportError(
+                'Opening https:// remote Zarr stores requires aiohttp so'
+                ' request timeouts and redirect protections can be enforced.'
+            ) from exc
         return {
+            'allow_redirects': False,
             'client_kwargs': {
                 'timeout': aiohttp.ClientTimeout(
                     total=_REMOTE_TOTAL_TIMEOUT_S,
@@ -499,7 +540,7 @@ def _remote_storage_options(scheme: str) -> dict[str, Any]:
                     sock_connect=_REMOTE_CONNECT_TIMEOUT_S,
                     sock_read=_REMOTE_READ_TIMEOUT_S,
                 ),
-            }
+            },
         }
     if scheme in {'gs', 'gcs'}:
         return {
@@ -543,8 +584,7 @@ def validate_and_open_zarr(source: str | Path) -> Iterator[xr.Dataset]:
             storage_options=storage_options or None,
         )
     else:
-        local_path = Path(source)
-        _assert_no_user_symlinks(local_path, label='Zarr store')
+        local_path = assert_no_symlink_components(source, label='Zarr store')
         if not local_path.exists():
             raise FileNotFoundError(f'Local Zarr archive not found at {uri!r}.')
         if (local_path / 'zarr.json').is_file():
@@ -586,10 +626,10 @@ def zarr_path_lock(target_path: Path) -> Iterator[None]:
 
 
 def _safe_rmtree_sibling(path: Path, *, parent: Path) -> None:
-    """Delete a temporary sibling directory strictly inside ``parent``."""
-    if not path.exists() and not path.is_symlink():
+    """Delete a temporary sibling file or directory inside ``parent``."""
+    if not path.exists() and not is_link_or_junction(path):
         return
-    if path.is_symlink():
+    if is_link_or_junction(path):
         raise ValueError(f'Refusing to remove symlink staging dir: {path}')
     resolved_parent = parent.resolve()
     resolved_path = path.resolve()
@@ -601,7 +641,10 @@ def _safe_rmtree_sibling(path: Path, *, parent: Path) -> None:
         raise ValueError(
             f'Refusing to delete {path} outside expected parent {parent}.'
         )
-    shutil.rmtree(path)
+    if resolved_path.is_dir():
+        shutil.rmtree(resolved_path)
+    else:
+        resolved_path.unlink()
 
 
 def _build_chunk_encoding(
@@ -642,17 +685,25 @@ def atomic_write_zarr_v2(
     """Atomically write ``ds`` as consolidated Zarr v2 with 3-way rollback."""
     parent_dir = validate_output_dir(target_path.parent)
     parent_dir.mkdir(parents=True, exist_ok=True)
-    _assert_no_user_symlinks(target_path, label='Zarr target')
-    if is_dangerous_root(target_path) or is_dangerous_root(
-        target_path.resolve()
-    ):
+    resolved_target = assert_no_symlink_components(
+        target_path, label='Zarr target'
+    )
+    if is_dangerous_root(target_path) or is_dangerous_root(resolved_target):
         raise ValueError(f'Refusing dangerous root Zarr target: {target_path}')
 
-    with zarr_path_lock(target_path):
+    with zarr_path_lock(resolved_target):
+        if resolved_target.exists() and not resolved_target.is_dir():
+            raise ValueError(
+                f'Zarr target exists and is not a directory: {resolved_target}'
+            )
         ds_chunked, encoding = _build_chunk_encoding(ds, chunk_spec)
         token = uuid.uuid4().hex[:12]
-        tmp_dir = target_path.with_name(f'.{target_path.name}.{token}.tmp')
-        bak_dir = target_path.with_name(f'.{target_path.name}.{token}.bak')
+        tmp_dir = resolved_target.with_name(
+            f'.{resolved_target.name}.{token}.tmp'
+        )
+        bak_dir = resolved_target.with_name(
+            f'.{resolved_target.name}.{token}.bak'
+        )
         try:
             ds_chunked.to_zarr(
                 store=str(tmp_dir),
@@ -661,25 +712,25 @@ def atomic_write_zarr_v2(
                 consolidated=True,
                 encoding=encoding or None,
             )
-            had_existing = target_path.exists()
+            had_existing = resolved_target.exists()
             if had_existing:
-                target_path.replace(bak_dir)
+                resolved_target.replace(bak_dir)
             try:
-                tmp_dir.replace(target_path)
+                tmp_dir.replace(resolved_target)
             except BaseException:
                 if (
                     had_existing
-                    and not target_path.exists()
+                    and not resolved_target.exists()
                     and bak_dir.exists()
                 ):
-                    bak_dir.replace(target_path)
+                    bak_dir.replace(resolved_target)
                 raise
+            invalidate_zarr_inspect_cache(resolved_target)
             if had_existing and bak_dir.exists():
                 _safe_rmtree_sibling(bak_dir, parent=parent_dir)
         finally:
-            if tmp_dir.exists():
+            if tmp_dir.exists() or is_link_or_junction(tmp_dir):
                 _safe_rmtree_sibling(tmp_dir, parent=parent_dir)
-        invalidate_zarr_inspect_cache(target_path)
 
 
 def sanitize_preview_list(
@@ -721,16 +772,16 @@ def to_naive_utc_index(values: Any) -> pd.DatetimeIndex:  # noqa: ANN401
 
 def dir_size_bytes(path: Path) -> int:
     """Return total byte size of non-symlink files under ``path``."""
-    if path.is_symlink() or not path.exists():
+    if is_link_or_junction(path) or not path.exists():
         return 0
     total = 0
     for root, dirs, files in os.walk(path, followlinks=False):
         root_path = Path(root)
-        dirs[:] = [d for d in dirs if not (root_path / d).is_symlink()]
+        dirs[:] = [d for d in dirs if not is_link_or_junction(root_path / d)]
         for fname in files:
             fpath = root_path / fname
             with contextlib.suppress(OSError):
-                if not fpath.is_symlink() and fpath.is_file():
+                if not is_link_or_junction(fpath) and fpath.is_file():
                     total += fpath.stat().st_size
     return total
 
@@ -793,8 +844,93 @@ def clamp_nonnegative_finite(arr: np.ndarray) -> np.ndarray:
     return np.where(np.isfinite(arr), np.maximum(arr, 0.0), arr)
 
 
+def _convert_radiation_units(
+    out: np.ndarray, unit: str, period_sec: float | np.ndarray
+) -> np.ndarray:
+    """Convert radiative energy/flux units to ``W/m^2``."""
+    if unit in JOULE_M2_DAY_UNITS:
+        return out / SECONDS_PER_DAY
+    if unit in MJ_M2_DAY_UNITS:
+        return out * (J_PER_MJ / SECONDS_PER_DAY)
+    if unit in JOULE_M2_UNITS or unit in MJ_M2_UNITS:
+        period_arr = np.asarray(period_sec, dtype=np.float64)
+        safe_period = np.where(period_arr > 0.0, period_arr, np.nan)
+        return (
+            out / safe_period
+            if unit in JOULE_M2_UNITS
+            else out * J_PER_MJ / safe_period
+        )
+    return out
+
+
+def _convert_moisture_units(
+    out: np.ndarray,
+    unit: str,
+    period_sec: float | np.ndarray,
+    *,
+    clamp_nonnegative: bool,
+) -> np.ndarray:
+    """Convert precipitation/evaporation units over ``period_sec``."""
+    if unit in DEPTH_M_UNITS or unit in DAILY_M_UNITS:
+        out = out * MM_PER_M
+    elif unit in RATE_MM_S_UNITS:
+        out = out * period_sec
+    elif unit in RATE_M_S_UNITS:
+        out = out * (MM_PER_M * period_sec)
+    return clamp_nonnegative_finite(out) if clamp_nonnegative else out
+
+
+def _convert_pressure_units(out: np.ndarray, unit: str) -> np.ndarray:
+    """Convert atmospheric pressure units to ``kPa``."""
+    if unit in KPA_UNITS:
+        return out
+    if unit in PA_UNITS:
+        return out / PA_PER_KPA
+    return out / HPA_PER_KPA if unit in HPA_UNITS else out
+
+
+def convert_variable_units(
+    arr: np.ndarray,
+    var_kind: str,
+    raw_units: Any,  # noqa: ANN401
+    *,
+    period_sec: float | np.ndarray = SECONDS_PER_DAY,
+) -> np.ndarray:
+    """Convert a weather array into canonical physical units (``float64``).
+
+    Args:
+        arr: Numeric input array.
+        var_kind: Physical category (``'temperature'``, ``'pressure'``,
+            ``'radiation'``, ``'precipitation'``, ``'evaporation'``, or
+            ``'dimensionless'``).
+        raw_units: Raw CF/UDUNITS attribute string.
+        period_sec: Step/integration period in seconds (scalar or array
+            broadcastable to ``arr``). Defaults to ``SECONDS_PER_DAY``.
+
+    Returns:
+        Converted ``np.float64`` array.
+    """
+    out = np.asarray(arr, dtype=np.float64)
+    unit = normalize_unit_str(raw_units)
+
+    if var_kind == 'temperature':
+        return out - KELVIN_OFFSET if unit in KELVIN_UNITS else out
+    if var_kind == 'pressure':
+        return _convert_pressure_units(out, unit)
+    if var_kind == 'radiation':
+        return _convert_radiation_units(out, unit, period_sec)
+    if var_kind in {'precipitation', 'evaporation'}:
+        return _convert_moisture_units(
+            out,
+            unit,
+            period_sec,
+            clamp_nonnegative=(var_kind == 'precipitation'),
+        )
+    return out
+
+
 def validate_http_server_url(server_url: object) -> str | None:
-    """Return a validated ``http``/``https`` URL without controls or spaces."""
+    """Return a validated ``http``/``https`` URL without controls or creds."""
     if not isinstance(server_url, str):
         return None
     candidate = server_url.strip()
@@ -805,7 +941,12 @@ def validate_http_server_url(server_url: object) -> str | None:
         _ = parsed.port
     except ValueError:
         return None
-    if parsed.scheme.lower() not in {'http', 'https'} or not parsed.netloc:
+    if (
+        parsed.scheme.lower() not in {'http', 'https'}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         return None
     return candidate
 
@@ -817,12 +958,15 @@ __all__ = [
     'DEPTH_M_UNITS',
     'HPA_PER_KPA',
     'HPA_UNITS',
+    'JOULE_M2_DAY_UNITS',
     'JOULE_M2_UNITS',
     'J_PER_MJ',
     'KELVIN_OFFSET',
     'KELVIN_UNITS',
     'KPA_UNITS',
     'MAX_POLYGON_VERTICES',
+    'MAX_REPAIR_POLYGON_VERTICES',
+    'MJ_M2_DAY_UNITS',
     'MJ_M2_UNITS',
     'MM_PER_M',
     'PA_PER_KPA',
@@ -833,6 +977,7 @@ __all__ = [
     'ZARR_FORMAT_V2',
     'atomic_write_zarr_v2',
     'clamp_nonnegative_finite',
+    'convert_variable_units',
     'decode_coord',
     'dir_size_bytes',
     'dir_size_mb',

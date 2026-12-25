@@ -43,6 +43,7 @@ import pytest
 import xarray as xr
 
 import frontend.weather_fetcher as wf
+from frontend.tests.conftest import make_symlink
 from frontend.weather_fetcher.config import (
     DYNAMICAL_MODELS,
     MSLP_OFFSET_HPA,
@@ -52,6 +53,7 @@ from frontend.weather_fetcher.config import (
     STAC_CATALOG_URL,
     SUPPORTED_MODELS,
     SUPPORTED_VARIABLES,
+    SYNC_STATUS_FILE,
     from_stored_units,
     to_stored_units,
 )
@@ -74,6 +76,7 @@ from frontend.weather_fetcher.fetcher import (
     grid_indices,
     mean_rate_grid,
     rate_file_steps,
+    sample_stream_grid,
     scan_streams,
 )
 from frontend.weather_fetcher.sync import swap_current_symlink
@@ -527,6 +530,8 @@ def test_file_step_for_lead_exact_for_state_variables() -> None:
     assert file_step_for_lead(info, 13, is_rate=False) is None
     assert file_step_for_lead(info, -3, is_rate=False) is None
     assert file_step_for_lead(info, float('nan'), is_rate=False) is None
+    assert file_step_for_lead(info, np.True_, is_rate=False) is None
+    assert file_step_for_lead(info, np.False_, is_rate=False) is None
     assert file_step_for_lead(info, 0, is_rate=True) == 1
     assert file_step_for_lead(info, 3, is_rate=True) == 1
     assert file_step_for_lead(info, 6, is_rate=True) == 1
@@ -725,7 +730,9 @@ def test_fetcher_requires_explicit_data_dir_and_rejects_unsynced_models(
     """Verifies the explicit data_dir requirement and no synthetic fallbacks."""
     with pytest.raises(ValueError, match='explicit data_dir'):
         WeatherDataFetcher(None)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match='explicit data_dir'):
+    with pytest.raises(
+        ValueError, match=r'data_dir.*non-empty|explicit data_dir'
+    ):
         WeatherDataFetcher('')
 
     with WeatherDataFetcher(tmp_path) as empty_fetcher:
@@ -758,6 +765,8 @@ def test_fetcher_requires_explicit_data_dir_and_rejects_unsynced_models(
             empty_fetcher.to_xarray('ecmwf_aifs')
         status = empty_fetcher.get_sync_status()
         assert status['sync_status_found'] is False
+        assert status['auto_update'] is False
+        assert status['message'] == 'No synchronization has run yet.'
         assert status['check_interval_minutes'] is None
         with pytest.raises(ValueError, match='Unknown weather model'):
             empty_fetcher.get_model_info('graphcast')
@@ -784,7 +793,8 @@ def test_scan_streams_rejects_corrupt_files_and_inconsistent_metadata(
     )
     _write_meta(run_dir, {'noaa_gfs_forecast': entry}, '2026-09-29T03:00:00Z')
     handles, infos, arrays = scan_streams(run_dir)
-    assert infos['noaa_gfs_precip']['lead_hours'] == [0, 3]
+    assert isinstance(infos['noaa_gfs_precip']['lead_hours'], tuple)
+    assert infos['noaa_gfs_precip']['lead_hours'] == (0, 3)
     assert infos['noaa_gfs_precip']['size_bytes'] == 2 * plane_bytes
     assert infos['noaa_gfs_precip']['ino'] > 0
     assert arrays['noaa_gfs_precip'].shape == (2, N_LAT, N_LON)
@@ -794,6 +804,9 @@ def test_scan_streams_rejects_corrupt_files_and_inconsistent_metadata(
     bad_entries = [
         ({**entry, 'lead_hours': [0, 3, 6], 'lead_steps': 3}, 'lists 3 lead'),
         ({**entry, 'lead_hours': [3, 0]}, 'strictly increasing'),
+        ({**entry, 'lead_hours': [0, 2000]}, 'strictly increasing'),
+        ({**entry, 'mslp_offset_hpa': float('nan')}, 'mslp_offset_hpa'),
+        ({**entry, 'mslp_offset_hpa': float('inf')}, 'mslp_offset_hpa'),
         ({**entry, 'model': 'noaa_gefs'}, 'not described'),
     ]
     for bad_entry, pattern in bad_entries:
@@ -813,10 +826,10 @@ def test_scan_streams_rejects_corrupt_files_and_inconsistent_metadata(
 
 
 @pytest.mark.unit
-def test_scan_streams_rejects_symlinks_oversized_and_cleans_mmaps(
+def test_scan_streams_rejects_oversized_and_cleans_mmaps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Symlinked or sparse oversized .bin files fail; mid-loop cleans mmaps."""
+    """Sparse oversized .bin files fail before mmap; mid-loop cleans mmaps."""
     plane_bytes = N_LAT * N_LON * 2
     run_dir = tmp_path / 'run'
     run_dir.mkdir()
@@ -832,16 +845,28 @@ def test_scan_streams_rejects_symlinks_oversized_and_cleans_mmaps(
     with pytest.raises(ValueError, match='exceeding maximum'):
         scan_streams(run_dir)
 
-    # Symlink .bin file rejected.
-    zero = np.zeros((N_LAT, N_LON), dtype=np.float16)
-    target = tmp_path / 'outside.bin'
-    _write_stream(tmp_path, 'outside', [zero, zero])
-    bin_path.unlink()
-    bin_path.symlink_to(target)
-    with pytest.raises(ValueError, match='symlink'):
-        scan_streams(run_dir)
+    # Tightened per-model step cap: noaa_cpc allows at most 11 planes.
+    cpc_dir = tmp_path / 'cpc_oversized'
+    cpc_dir.mkdir()
+    cpc_entry = _dataset_entry(
+        'noaa_cpc',
+        INIT_TIME,
+        list(range(0, 12 * 24, 24)),
+        ('precip',),
+        '2026-09-29T03:00:00Z',
+    )
+    _write_meta(
+        cpc_dir,
+        {'noaa_cpc_unified_gauge_precip': cpc_entry},
+        '2026-09-29T03:00:00Z',
+    )
+    with (cpc_dir / 'noaa_cpc_precip.bin').open('wb') as f_bin:
+        f_bin.truncate(12 * plane_bytes)
+    with pytest.raises(ValueError, match='exceeding maximum'):
+        scan_streams(cpc_dir)
 
     # Mid-loop failure closes already-opened mmaps.
+    zero = np.zeros((N_LAT, N_LON), dtype=np.float16)
     bin_path.unlink()
     _write_stream(run_dir, 'noaa_gfs_precip', [zero, zero])
     (run_dir / 'noaa_gfs_temp.bin').write_bytes(b'short')
@@ -860,6 +885,24 @@ def test_scan_streams_rejects_symlinks_oversized_and_cleans_mmaps(
         scan_streams(run_dir)
     assert len(opened) == 1
     assert opened[0].closed
+
+
+@pytest.mark.unit
+def test_scan_streams_rejects_symlinks(tmp_path: Path) -> None:
+    """Symlinked .bin stream files are rejected without opening targets."""
+    run_dir = tmp_path / 'run'
+    run_dir.mkdir()
+    entry = _dataset_entry(
+        'noaa_gfs', INIT_TIME, [0, 3], ('precip',), '2026-09-29T03:00:00Z'
+    )
+    _write_meta(run_dir, {'noaa_gfs_forecast': entry}, '2026-09-29T03:00:00Z')
+    zero = np.zeros((N_LAT, N_LON), dtype=np.float16)
+    target = tmp_path / 'outside.bin'
+    _write_stream(tmp_path, 'outside', [zero, zero])
+    bin_path = run_dir / 'noaa_gfs_precip.bin'
+    make_symlink(bin_path, target)
+    with pytest.raises(ValueError, match='symlink'):
+        scan_streams(run_dir)
 
 
 @pytest.mark.unit
@@ -1002,12 +1045,22 @@ def test_native_grid_fetch_matches_stored_planes(
 @pytest.mark.unit
 @pytest.mark.parametrize(
     'bad_lead',
-    [float('nan'), float('inf'), float('-inf'), True, False, -1.0, 1e9],
+    [
+        float('nan'),
+        float('inf'),
+        float('-inf'),
+        True,
+        False,
+        np.True_,
+        np.False_,
+        -1.0,
+        1e9,
+    ],
 )
 def test_invalid_lead_hours_and_step_idx_rejected(
     main_fetcher: WeatherDataFetcher, bad_lead: float
 ) -> None:
-    """NaN, inf, bool, negative, and huge lead_hours / step_idx raise."""
+    """NaN, inf, bool, np.bool_, negative, and huge lead_hours raise."""
     arrays, info = main_fetcher.snapshot()
     with pytest.raises(ValueError, match='lead_hours'):
         main_fetcher.fetch_forecast_grid(
@@ -1015,6 +1068,26 @@ def test_invalid_lead_hours_and_step_idx_rejected(
         )
     with pytest.raises(ValueError, match='lead_hours'):
         main_fetcher.fetch_wind_grid('ecmwf_ifs', lead_hours=bad_lead)
+    with pytest.raises(ValueError, match='lead_hours'):
+        extract_point_value(
+            arrays,
+            info,
+            'ecmwf_ifs',
+            'temperature',
+            bad_lead,
+            PROBE_LAT,
+            PROBE_LON,
+        )
+    with pytest.raises(ValueError, match='lead_hours'):
+        extract_point_value(
+            arrays,
+            info,
+            'ecmwf_ifs',
+            'accumulated_precip',
+            bad_lead,
+            PROBE_LAT,
+            PROBE_LON,
+        )
     with pytest.raises(ValueError, match='lead_hours'):
         extract_accumulation_series(
             arrays, info, 'ecmwf_ifs', PROBE_LAT, PROBE_LON, [bad_lead]
@@ -1027,8 +1100,8 @@ def test_invalid_lead_hours_and_step_idx_rejected(
 def test_huge_step_idx_rejected_and_nonzero_first_lead_safe(
     main_fetcher: WeatherDataFetcher,
 ) -> None:
-    """Overflowing step_idx raises ValueError; leads[0] > 0 yields NaN."""
-    for bad_step in (10**12, True, -1):
+    """Overflowing or bool step_idx raises ValueError; leads[0] > 0 is NaN."""
+    for bad_step in (10**12, True, np.True_, -1):
         with pytest.raises(ValueError, match='step_idx'):
             main_fetcher.fetch_wind_grid('ecmwf_ifs', step_idx=bad_step)
 
@@ -1427,7 +1500,8 @@ def test_catchment_summary_holes_multipolygons_antimeridian_and_id_zero(
     assert summary['basin_mean_precip_mmh'] == RAIN_MMH
     assert 15.0 < summary['area_km2'] < 30.0
 
-    # RFC 7946 antimeridian-split MultiPolygon is accepted.
+    # RFC 7946 antimeridian-split MultiPolygon is accepted and reports a
+    # centroid near +/-180 deg (not 0.0 deg).
     split_antimeridian = {
         'type': 'MultiPolygon',
         'coordinates': [
@@ -1449,6 +1523,57 @@ def test_catchment_summary_holes_multipolygons_antimeridian_and_id_zero(
     assert split_summary['catchment_id'] == 0
     assert split_summary['grid_cells'] > 0
     assert split_summary['area_km2_source'] == 'geometry'
+    assert split_summary['centroid'] == {'latitude': 0.5, 'longitude': 180.0}
+
+    # Asymmetric Fiji-like splits on either side of +/-180 deg.
+    fiji_west = {
+        'type': 'MultiPolygon',
+        'coordinates': [
+            _box(177.0, -18.0, 180.0, -16.0),
+            _box(-180.0, -18.0, -179.0, -16.0),
+        ],
+    }
+    fiji_west_summary = main_fetcher.fetch_catchment_summary(
+        _feature(fiji_west, feature_id='fiji_west'),
+        step_idx=2,
+        model_key='noaa_gefs',
+    )
+    assert fiji_west_summary['centroid'] == {
+        'latitude': -17.0,
+        'longitude': 179.0,
+    }
+
+    fiji_east = {
+        'type': 'MultiPolygon',
+        'coordinates': [
+            _box(179.0, -18.0, 180.0, -16.0),
+            _box(-180.0, -18.0, -177.0, -16.0),
+        ],
+    }
+    fiji_east_summary = main_fetcher.fetch_catchment_summary(
+        _feature(fiji_east, feature_id='fiji_east'),
+        step_idx=2,
+        model_key='noaa_gefs',
+    )
+    assert fiji_east_summary['centroid'] == {
+        'latitude': -17.0,
+        'longitude': -179.0,
+    }
+
+    # Prime-meridian MultiPolygon stays centred at 0.0 deg (not shifted).
+    prime = {
+        'type': 'MultiPolygon',
+        'coordinates': [
+            _box(-2.0, 0.0, -1.0, 1.0),
+            _box(1.0, 0.0, 2.0, 1.0),
+        ],
+    }
+    prime_summary = main_fetcher.fetch_catchment_summary(
+        _feature(prime, feature_id='prime'),
+        step_idx=2,
+        model_key='noaa_gefs',
+    )
+    assert prime_summary['centroid'] == {'latitude': 0.5, 'longitude': 0.0}
 
     # Explicit properties.catchment_id=0 and area_km2=None handled cleanly.
     zero_id = {
@@ -1782,6 +1907,10 @@ def test_hot_reload_keeps_in_flight_views_valid_and_prevents_resurrection(
         assert isinstance(fetcher.handles, types.MappingProxyType)
         assert isinstance(fetcher.arrays, types.MappingProxyType)
         assert isinstance(fetcher.stream_info, types.MappingProxyType)
+        assert isinstance(
+            fetcher.stream_info['ecmwf_aifs_precip']['lead_hours'], tuple
+        )
+        assert fetcher.stream_info['ecmwf_aifs_precip']['lead_hours'] == (0, 3)
         assert fetcher.reload_if_changed() is False
         old_arrays, old_info = fetcher.snapshot()
         assert isinstance(old_arrays, types.MappingProxyType)
@@ -1946,6 +2075,12 @@ def test_to_xarray_physical_units_cf_attrs_no_lead0_dup_and_netcdf_roundtrip(
         assert var_name in ds
     assert ds['precipitation'].attrs['units'] == 'mm/h'
     assert ds['temperature'].attrs['units'] == 'degC'
+    assert ds['pressure'].dtype == np.float32
+    np.testing.assert_allclose(
+        ds['pressure'].isel(lead_time=1).to_numpy(),
+        _mslp_plane(1).astype(np.float32) + MSLP_OFFSET_HPA,
+        atol=1e-4,
+    )
 
     # Lead 0 precipitation must read plane 0 directly (zeros), not plane 1.
     p0 = ds['precipitation'].isel(lead_time=0).to_numpy()
@@ -2059,3 +2194,158 @@ def test_to_xarray_precip_only_and_partial_models(
 
         with pytest.raises(FileNotFoundError):
             fetcher.to_xarray('nasa_imerg', variables=['temperature'])
+
+
+@pytest.mark.unit
+def test_extract_point_value_accumulated_precip_returns_cumulative_mm() -> None:
+    """accumulated_precip point probe returns cumulative mm, not mm/h rate."""
+    rate_mmh = 2.0
+    planes = np.stack(
+        [
+            np.zeros((N_LAT, N_LON), dtype=np.float16),
+            np.full((N_LAT, N_LON), rate_mmh, dtype=np.float16),
+            np.full((N_LAT, N_LON), rate_mmh, dtype=np.float16),
+            np.full((N_LAT, N_LON), rate_mmh, dtype=np.float16),
+        ],
+        axis=0,
+    )
+    planes[:, 0, 0] = np.nan
+    arrays = {'ecmwf_ifs_precip': planes}
+    stream_info = {
+        'ecmwf_ifs_precip': {
+            'lead_hours': (0, 3, 6, 9),
+            'archived_run': True,
+            'offset': 0.0,
+        }
+    }
+    assert (
+        extract_point_value(
+            arrays, stream_info, 'ecmwf_ifs', 'precipitation', 9.0, 0.0, 0.0
+        )
+        == rate_mmh
+    )
+    assert (
+        extract_point_value(
+            arrays,
+            stream_info,
+            'ecmwf_ifs',
+            'accumulated_precip',
+            9.0,
+            0.0,
+            0.0,
+        )
+        == 18.0
+    )
+    assert (
+        extract_point_value(
+            arrays,
+            stream_info,
+            'ecmwf_ifs',
+            'accumulated_precip',
+            0.0,
+            0.0,
+            0.0,
+        )
+        == 0.0
+    )
+    assert (
+        extract_point_value(
+            arrays,
+            stream_info,
+            'ecmwf_ifs',
+            'accumulated_precip',
+            12.0,
+            0.0,
+            0.0,
+        )
+        is None
+    )
+    assert (
+        extract_point_value(
+            arrays,
+            stream_info,
+            'ecmwf_ifs',
+            'accumulated_precip',
+            9.0,
+            90.0,
+            -180.0,
+        )
+        is None
+    )
+
+
+@pytest.mark.unit
+def test_get_sync_status_passthrough_auto_update_false_and_corrupt_file(
+    tmp_path: Path,
+) -> None:
+    """get_sync_status passes through full fields, keeps auto_update False."""
+    run_dir = _write_small_run(tmp_path, 'r1', INIT_TIME, rain_mmh=2.0)
+    status_path = tmp_path / SYNC_STATUS_FILE
+
+    with WeatherDataFetcher(tmp_path) as fetcher:
+        missing = fetcher.get_sync_status()
+        assert missing['sync_status_found'] is False
+        assert missing['auto_update'] is False
+        assert missing['last_result'] == 'never'
+        assert missing['message'] == 'No synchronization has run yet.'
+        assert missing['models'] == {}
+        assert missing['errors'] == {}
+        assert missing['sources'] == {}
+        assert missing['data_dir'] == str(run_dir.resolve())
+
+        payload = {
+            'last_check_utc': '2026-09-29T04:00:00Z',
+            'last_success_utc': '2026-09-29T04:00:00Z',
+            'last_result': 'partial',
+            'message': 'Downloaded ecmwf_aifs; failed noaa_gfs',
+            'source': 'dynamical.org',
+            'sources': {
+                'ecmwf_aifs': 'dynamical.org',
+                'noaa_gfs': 'dynamical.org',
+            },
+            'models': {'ecmwf_aifs': {'init_time': f'{INIT_TIME}Z'}},
+            'errors': {'noaa_gfs': 'timeout'},
+            'updated_models': ['ecmwf_aifs'],
+            'auto_update': True,  # must never override standalone False
+        }
+        status_path.write_text(json.dumps(payload), encoding='utf-8')
+        loaded = fetcher.get_sync_status()
+        assert loaded['sync_status_found'] is True
+        assert loaded['auto_update'] is False
+        assert loaded['last_result'] == 'partial'
+        assert loaded['message'] == payload['message']
+        assert loaded['source'] == 'dynamical.org'
+        assert loaded['sources'] == payload['sources']
+        assert loaded['models'] == payload['models']
+        assert loaded['errors'] == payload['errors']
+        assert loaded['updated_models'] == ['ecmwf_aifs']
+        assert loaded['data_dir'] == str(run_dir.resolve())
+
+        # Corrupt/truncated JSON never crashes get_sync_status().
+        status_path.write_text('{"last_result": "up', encoding='utf-8')
+        corrupt = fetcher.get_sync_status()
+        assert corrupt['sync_status_found'] is False
+        assert corrupt['auto_update'] is False
+        assert corrupt['last_result'] == 'never'
+        assert corrupt['message'] == 'No synchronization has run yet.'
+
+
+@pytest.mark.unit
+def test_custom_grid_oom_guard_rejects_oversized_axes(
+    main_fetcher: WeatherDataFetcher,
+) -> None:
+    """Custom lats/lons exceeding the grid cell cap raise ValueError."""
+    huge_lats = np.linspace(90.0, -90.0, 2500)
+    huge_lons = np.linspace(-180.0, 179.0, 2500)
+    arrays, stream_info = main_fetcher.snapshot()
+
+    with pytest.raises(ValueError, match='exceeds maximum'):
+        main_fetcher.fetch_forecast_grid(
+            'ecmwf_ifs', 'temperature', 0, lats=huge_lats, lons=huge_lons
+        )
+    with pytest.raises(ValueError, match='exceeds maximum'):
+        sample_stream_grid(
+            arrays, stream_info, 'ecmwf_ifs_temp', 0, huge_lats, huge_lons
+        )
+    with pytest.raises(ValueError, match='exceeds maximum'):
+        bilinear_sample_grid(arrays['ecmwf_ifs_temp'][0], huge_lats, huge_lons)

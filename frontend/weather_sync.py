@@ -24,45 +24,48 @@ on top of it:
   large download arrays stay out of the HTTP server process;
 * a stoppable background daemon thread for periodic forecast checks.
 
-Run ``python -m frontend.weather_sync --data-root <dir>`` for one manual sync.
+External CLI users should prefer ``python -m frontend.weather_fetcher.cli``
+for standalone command-line syncs; ``python -m frontend.weather_sync`` is
+retained as the internal subprocess target for the frontend server.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import json
 import logging
 import math
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from frontend._safety import (
+    is_link_or_junction,
+    open_nofollow_regular_fd,
+)
 from frontend.config import (
     OPENHYDRONET_WEATHER_CACHE_DIR,
     OPENHYDRONET_WEATHER_DATA_DIR_ENV,
 )
 from frontend.weather_fetcher.config import (
     DYNAMICAL_MODELS,
-    MSLP_OFFSET_HPA,
-    RUN_METADATA_FILE,
     SYNC_STATUS_FILE,
-    output_lead_hours,
-    to_stored_units,
-)
-from frontend.weather_fetcher.sync import (
-    IncompleteRunError,
-    aggregate_rates,
-    sync_all_models,
 )
 from frontend.weather_fetcher.sync import (
     current_run_dir as _current_run_dir_core,
 )
 from frontend.weather_fetcher.sync import (
     read_sync_status as _read_sync_status_core,
+)
+from frontend.weather_fetcher.sync import (
+    require_data_dir,
+    sync_all_models,
 )
 from frontend.weather_fetcher.sync import (
     utc_now_str as _utc_now_str,
@@ -80,20 +83,14 @@ SYNC_LOG_FILE = 'sync.log'
 
 __all__ = [
     'CHECK_INTERVAL_MINUTES',
-    'MSLP_OFFSET_HPA',
-    'RUN_METADATA_FILE',
-    'IncompleteRunError',
-    'aggregate_rates',
     'current_run_dir',
     'find_sync_python',
     'is_background_sync_running',
-    'output_lead_hours',
     'read_sync_status',
     'run_sync_subprocess',
     'start_background_sync',
     'stop_background_sync',
     'sync_latest',
-    'to_stored_units',
     'weather_data_root',
 ]
 
@@ -105,10 +102,61 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 _SYNC_PYTHON_PROBE = 'import icechunk, numpy, pystac, scipy, xarray'
 _SYNC_PYTHON_PROBE_TIMEOUT_S: int = 120
 _SECONDS_PER_MINUTE: float = 60.0
+_MISSING_PYTHON_MESSAGE: str = (
+    'No Python interpreter able to import icechunk, pystac, scipy'
+    ' and xarray was found. Install optional sync dependencies with'
+    ' `pip install -e ".[frontend,dynamical]"` or set'
+    ' OPENHYDRONET_WEATHER_SYNC_PYTHON.'
+)
 
 _SYNC_THREAD_LOCK = threading.Lock()
 _SYNC_THREAD: threading.Thread | None = None
 _SYNC_STOP_EVENT: threading.Event | None = None
+
+
+def _resolve_root(root: str | Path | None) -> Path:
+    """Validate and resolve the sync data root directory."""
+    return require_data_dir(root or weather_data_root())
+
+
+def _validate_models(models: Sequence[str] | None) -> list[str] | None:
+    """Validate an optional sequence of model keys against DYNAMICAL_MODELS."""
+    if models is None:
+        return None
+    if isinstance(models, (str, bytes)):
+        raise TypeError(
+            'models must be a sequence of model keys, not a string or bytes.'
+        )
+    selected = list(models)
+    if not selected:
+        raise ValueError(
+            'models must contain at least one model key from: '
+            + ', '.join(DYNAMICAL_MODELS)
+        )
+    for model_key in selected:
+        if not isinstance(model_key, str) or model_key not in DYNAMICAL_MODELS:
+            raise ValueError(
+                f'Unsupported weather model {model_key!r}. Supported:'
+                f' {list(DYNAMICAL_MODELS)}'
+            )
+    return selected
+
+
+def _read_sync_status_or_empty(root: Path) -> dict[str, Any]:
+    """Read ``sync_status.json``, falling back to ``{}`` if corrupt."""
+    status_path = root / SYNC_STATUS_FILE
+    if is_link_or_junction(status_path):
+        raise ValueError(f'Refusing to read symlink status file: {status_path}')
+    try:
+        status = _read_sync_status_core(root)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        logger.warning(
+            'Ignoring corrupt %s (%s); recovering cleanly.',
+            status_path,
+            exc,
+        )
+        return {}
+    return dict(status) if isinstance(status, Mapping) else {}
 
 
 def weather_data_root() -> str:
@@ -166,10 +214,10 @@ def sync_latest(  # noqa: PLR0913
         ``updated``, ``partial``, ``error``, ``up_to_date``, or ``busy``.
 
     Raises:
-        ValueError: If ``models`` contains an unsupported key.
+        ValueError: If ``root`` is unsafe or ``models`` is invalid.
     """
-    resolved_root = str(root or weather_data_root())
-    status = sync_all_models(
+    resolved_root = _resolve_root(root)
+    return sync_all_models(
         data_dir=resolved_root,
         models=models,
         force=force,
@@ -177,11 +225,8 @@ def sync_latest(  # noqa: PLR0913
         catalog=catalog,
         open_dataset=open_dataset,
         cpc_cache_dir=cpc_cache_dir,
+        extra_status={'check_interval_minutes': CHECK_INTERVAL_MINUTES},
     )
-    status['check_interval_minutes'] = CHECK_INTERVAL_MINUTES
-    if status.get('last_result') != 'busy':
-        _write_json_atomic(Path(resolved_root) / SYNC_STATUS_FILE, status)
-    return status
 
 
 def find_sync_python() -> str | None:
@@ -257,39 +302,27 @@ def _file_stamp(path: Path) -> tuple[int, int, int] | None:
     return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
-def _append_log(root: str, text: str) -> None:
+def _append_log(root: Path | str, text: str) -> None:
     """Append to ``<root>/<SYNC_LOG_FILE>`` (rotated once past 2 MiB).
 
-    Rejects symlinks and non-regular files before rotating or opening.
+    Uses ``open_nofollow_regular_fd`` (``O_NOFOLLOW | O_NONBLOCK`` plus
+    ``S_ISREG``) to avoid symlinks, FIFO blocking, and ``lstat`` TOCTOU races.
     """
     path = Path(root) / SYNC_LOG_FILE
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    fd = open_nofollow_regular_fd(path, flags=open_flags, mode=0o600)
     try:
-        existing = os.lstat(path)
-    except FileNotFoundError:
-        existing = None
-    if existing is not None:
-        if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode):
-            raise OSError(
-                f'Refusing to write sync log to non-regular file: {path}'
-            )
-        if existing.st_size > _LOG_ROTATE_BYTES:
+        if os.fstat(fd).st_size > _LOG_ROTATE_BYTES:
+            os.close(fd)
+            fd = -1
             rotated = Path(f'{path}.1')
-            if rotated.is_symlink():
-                raise OSError(
+            if is_link_or_junction(rotated):
+                raise ValueError(
                     f'Refusing to rotate sync log onto symlink: {rotated}'
                 )
-            path.replace(rotated)
-
-    flags = (
-        os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0)
-    )
-    fd = os.open(path, flags, 0o600)
-    try:
-        opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode):
-            raise OSError(
-                f'Refusing to write sync log to non-regular file: {path}'
-            )
+            with contextlib.suppress(FileNotFoundError):
+                path.replace(rotated)
+            fd = open_nofollow_regular_fd(path, flags=open_flags, mode=0o600)
         with os.fdopen(fd, 'a', encoding='utf-8') as f_log:
             fd = -1
             f_log.write(text)
@@ -299,12 +332,12 @@ def _append_log(root: str, text: str) -> None:
 
 
 def _record_subprocess_error(
-    resolved_root: str,
+    resolved_root: Path,
     status_path: Path,
     message: str,
 ) -> dict[str, Any]:
     """Persist and return an error status payload for a subprocess failure."""
-    status = read_sync_status(resolved_root)
+    status = _read_sync_status_or_empty(resolved_root)
     status.update(
         {
             'last_check_utc': _utc_now_str(),
@@ -317,6 +350,16 @@ def _record_subprocess_error(
     return status
 
 
+def _record_missing_python(resolved_root: Path) -> dict[str, Any]:
+    """Ensure ``resolved_root`` exists and record a missing-python error."""
+    resolved_root.mkdir(parents=True, exist_ok=True)
+    return _record_subprocess_error(
+        resolved_root,
+        resolved_root / SYNC_STATUS_FILE,
+        _MISSING_PYTHON_MESSAGE,
+    )
+
+
 def run_sync_subprocess(
     root: str | Path | None = None,
     python: str | None = None,
@@ -325,24 +368,19 @@ def run_sync_subprocess(
     force: bool = False,
 ) -> dict[str, Any]:
     """Run one sync in a separate process and return the resulting status."""
-    resolved_root = str(Path(root or weather_data_root()).resolve())
-    Path(resolved_root).mkdir(parents=True, exist_ok=True)
-    status_path = Path(resolved_root) / SYNC_STATUS_FILE
+    resolved_root_path = _resolve_root(root)
+    validated_models = _validate_models(models)
+    resolved_root = str(resolved_root_path)
+    resolved_root_path.mkdir(parents=True, exist_ok=True)
+    status_path = resolved_root_path / SYNC_STATUS_FILE
 
     python = python or find_sync_python()
     if not python:
-        return _record_subprocess_error(
-            resolved_root,
-            status_path,
-            'No Python interpreter able to import icechunk, pystac, scipy'
-            ' and xarray was found. Install optional sync dependencies with'
-            ' `pip install -e ".[frontend,dynamical]"` or set'
-            ' OPENHYDRONET_WEATHER_SYNC_PYTHON.',
-        )
+        return _record_missing_python(resolved_root_path)
 
     cmd = [python, '-m', 'frontend.weather_sync', '--data-root', resolved_root]
-    if models is not None:
-        cmd.extend(['--models', ','.join(models)])
+    if validated_models is not None:
+        cmd.append(f'--models={",".join(validated_models)}')
     if force:
         cmd.append('--force')
     started = _utc_now_str()
@@ -360,7 +398,7 @@ def run_sync_subprocess(
     except subprocess.TimeoutExpired as exc:
         combined = _coerce_text(exc.stdout) + _coerce_text(exc.stderr)
         _append_log(
-            resolved_root,
+            resolved_root_path,
             f'\n=== {started} {" ".join(cmd)}'
             f' (timed out after {SUBPROCESS_TIMEOUT_S}s)\n'
             f'{_truncate_output(combined)}',
@@ -370,7 +408,7 @@ def run_sync_subprocess(
             SUBPROCESS_TIMEOUT_S,
         )
         return _record_subprocess_error(
-            resolved_root,
+            resolved_root_path,
             status_path,
             f'Weather sync subprocess timed out after'
             f' {SUBPROCESS_TIMEOUT_S} seconds.',
@@ -378,7 +416,7 @@ def run_sync_subprocess(
     except (OSError, subprocess.SubprocessError) as exc:
         logger.exception('Weather sync subprocess failed to start')
         return _record_subprocess_error(
-            resolved_root,
+            resolved_root_path,
             status_path,
             f'Weather sync subprocess failed: {type(exc).__name__}: {exc}',
         )
@@ -386,18 +424,18 @@ def run_sync_subprocess(
     stdout = proc.stdout or ''
     stderr = proc.stderr or ''
     _append_log(
-        resolved_root,
+        resolved_root_path,
         f'\n=== {started} {" ".join(cmd)} (exit {proc.returncode})\n'
         f'{_truncate_output(stdout + stderr)}',
     )
 
     after_stamp = _file_stamp(status_path)
-    status = read_sync_status(resolved_root)
+    status = _read_sync_status_or_empty(resolved_root_path)
     child_updated = (
         after_stamp is not None and after_stamp != before_stamp and bool(status)
     )
     if not child_updated:
-        if proc.returncode == 0:
+        if proc.returncode == 0 and after_stamp == before_stamp:
             status.update(
                 {
                     'last_check_utc': _utc_now_str(),
@@ -411,9 +449,15 @@ def run_sync_subprocess(
             detail = (
                 stderr_lines[-1]
                 if stderr_lines
-                else f'Sync subprocess exited with code {proc.returncode}'
+                else (
+                    'Sync subprocess wrote unreadable status file'
+                    if proc.returncode == 0
+                    else f'Sync subprocess exited with code {proc.returncode}'
+                )
             )
-            return _record_subprocess_error(resolved_root, status_path, detail)
+            return _record_subprocess_error(
+                resolved_root_path, status_path, detail
+            )
     return status
 
 
@@ -462,7 +506,10 @@ def _background_sync_loop(
         try:
             if python is None:
                 python = find_sync_python()
-            status = run_sync_subprocess(python=python)
+            if python is None:
+                status = _record_missing_python(_resolve_root(None))
+            else:
+                status = run_sync_subprocess(python=python)
             logger.info(
                 '[WeatherSync] %s: %s',
                 status.get('last_result'),
@@ -488,12 +535,14 @@ def stop_background_sync(timeout: float = 5.0) -> None:
     with _SYNC_THREAD_LOCK:
         stop_event = _SYNC_STOP_EVENT
         thread = _SYNC_THREAD
-        _SYNC_STOP_EVENT = None
-        _SYNC_THREAD = None
     if stop_event is not None:
         stop_event.set()
     if thread is not None and thread is not threading.current_thread():
         thread.join(timeout=timeout)
+    with _SYNC_THREAD_LOCK:
+        if _SYNC_THREAD is thread and (thread is None or not thread.is_alive()):
+            _SYNC_THREAD = None
+            _SYNC_STOP_EVENT = None
 
 
 def start_background_sync(
@@ -562,7 +611,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--models',
         type=str,
-        default='',
+        default=None,
         help='Comma-separated subset of: ' + ', '.join(DYNAMICAL_MODELS),
     )
     parser.add_argument(
@@ -573,16 +622,30 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse_models_arg(raw_models: str | None) -> list[str] | None:
+    """Parse an optional comma-separated ``--models`` CLI argument."""
+    if raw_models is None:
+        return None
+    models = [m.strip() for m in raw_models.split(',') if m.strip()]
+    return _validate_models(models)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run one synchronisation; exit code 0 unless a model failed."""
+    """Run one sync; exit 0 on success, 1 on failure, 2 on bad args."""
     args = _build_parser().parse_args(argv)
-    result = sync_latest(
-        root=args.data_root,
-        models=[m.strip() for m in args.models.split(',') if m.strip()] or None,
-        force=args.force,
-        log=lambda msg: sys.stdout.write(f'{msg}\n'),
-        cpc_cache_dir=args.cpc_cache_dir,
-    )
+    try:
+        models = _parse_models_arg(args.models)
+        result = sync_latest(
+            root=args.data_root,
+            models=models,
+            force=args.force,
+            log=lambda msg: sys.stdout.write(f'{msg}\n'),
+            cpc_cache_dir=args.cpc_cache_dir,
+        )
+    except ValueError as exc:
+        sys.stderr.write(f'error: {exc}\n')
+        sys.stderr.flush()
+        return 2
     ok_results = ('updated', 'up_to_date', 'busy')
     return 0 if result.get('last_result') in ok_results else 1
 

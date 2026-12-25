@@ -20,6 +20,7 @@ import base64
 import datetime
 import importlib.util
 import json
+import logging
 import os
 import shutil
 import socket
@@ -27,6 +28,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import types
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,6 +40,7 @@ import pytest
 import requests
 import xarray as xr
 
+from frontend.tests.conftest import make_symlink
 from frontend.weather_fetcher import cli, sync
 from frontend.weather_fetcher.config import (
     MAX_LEAD_HOURS,
@@ -55,11 +58,13 @@ from frontend.weather_fetcher.sync import (
     DYNAMICAL_MODELS,
     IncompleteRunError,
     WeatherSynchronizer,
-    _build_2d_to_global_reprojector,
     _carry_forward_entries,
+    _cpc_fetch_and_read_year,
     _extract_hres_streams,
     _extract_model_streams,
     _fetch_byte_range,
+    _GridReprojector,
+    _is_atomic_lock_stale,
     _latest_hres_run_info,
     _meridian_convergence_cos_sin,
     _pid_is_alive,
@@ -75,10 +80,12 @@ from frontend.weather_fetcher.sync import (
     is_plane_complete,
     latest_init_time_str,
     list_available_runs,
+    load_run_metadata,
     open_dynamical_catalog,
     open_dynamical_dataset,
     prune_old_runs,
     read_json_if_exists,
+    read_sync_status,
     require_data_dir,
     swap_current_symlink,
     sync_all_models,
@@ -637,7 +644,7 @@ def test_hrrr_reprojector_on_native_lambert_grid() -> None:
     assert lon2d.min() == pytest.approx(-134.10, abs=0.05)
     assert lon2d.max() == pytest.approx(-60.92, abs=0.05)
 
-    reprojector = _build_2d_to_global_reprojector(lat2d, lon2d)
+    reprojector = _GridReprojector(lat2d, lon2d)
     plane = (2.0 * lat2d + lon2d).astype(np.float32)
     out = reprojector.apply(plane[None])
     assert out.shape == (1, N_LAT, N_LON)
@@ -659,9 +666,7 @@ def test_hrrr_reprojector_on_native_lambert_grid() -> None:
     assert np.isnan(out_hole).sum() > np.isnan(out[0]).sum()
 
     with pytest.raises(ValueError, match='No source cell'):
-        _build_2d_to_global_reprojector(
-            np.full((4, 4), np.nan), np.full((4, 4), np.nan)
-        )
+        _GridReprojector(np.full((4, 4), np.nan), np.full((4, 4), np.nan))
     with pytest.raises(ValueError, match='does not end with'):
         reprojector.apply(np.zeros((10, 10), np.float32))
 
@@ -1158,19 +1163,11 @@ def test_cpc_falls_back_to_previous_year_until_new_file_is_published(
 
 
 @pytest.mark.unit
-@pytest.mark.skipif(
-    importlib.util.find_spec('eccodes') is not None,
-    reason='synthetic GRIB2 messages only decode through the raw parser',
-)
 def test_hres_open_data_extraction_with_synthetic_grib2(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Tp de-accumulation (m -> mm/h), K -> degC, Pa -> hPa on 721 x 1440."""
-    for mod_name, mod in list(sys.modules.items()):
-        if (
-            mod_name == 'rasterio' or mod_name.startswith('rasterio.')
-        ) and getattr(mod, '__spec__', None) is None:
-            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setattr(hres_mod, '_has_module', lambda _name: False)
     now = datetime.datetime(2026, 9, 29, 15, tzinfo=_UTC)
     gcs = _FakeOpenDataGcs('20260929', '00z', MAX_LEAD_HOURS)
     assert _latest_hres_run_info(gcs, now=now) == (
@@ -1240,12 +1237,16 @@ _MSL_SURFACE_CODE = 101
 
 
 @pytest.mark.unit
-@pytest.mark.skipif(
-    importlib.util.find_spec('eccodes') is not None,
-    reason='tests rasterio and raw GRIB2 decode paths without eccodes',
-)
-def test_decode_grib2_message_distinguishes_msl_sp_and_wind() -> None:
+def test_decode_grib2_message_distinguishes_msl_sp_and_wind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify (3, 0) + surface 101 -> msl vs surface 1 -> sp on raw/GDAL."""
+    real_has_module = hres_mod._has_module  # noqa: SLF001
+    monkeypatch.setattr(
+        hres_mod,
+        '_has_module',
+        lambda name: name != 'eccodes' and real_has_module(name),
+    )
     shape = (N_LAT, N_LON)
     expected_msl = np.full(shape, 101325.0, dtype=np.float32)
     expected_sp = np.full(shape, 98500.0, dtype=np.float32)
@@ -1363,7 +1364,7 @@ def test_swap_current_symlink_rejects_path_traversal(tmp_path: Path) -> None:
             swap_current_symlink(tmp_path, bad_name)
 
     escaping = runs / 'escape_run'
-    escaping.symlink_to(outside, target_is_directory=True)
+    make_symlink(escaping, outside)
     with pytest.raises(ValueError, match='resolves outside'):
         swap_current_symlink(tmp_path, 'escape_run')
     assert not os.path.lexists(tmp_path / 'current')
@@ -1390,6 +1391,15 @@ def _make_stub_pystac() -> types.ModuleType:
             *args: object,
             **kwargs: object,
         ) -> str:
+            raise NotImplementedError
+
+        def write_text(
+            self,
+            dest: object,
+            txt: str,
+            *args: object,
+            **kwargs: object,
+        ) -> None:
             raise NotImplementedError
 
     class _Catalog:
@@ -1475,22 +1485,8 @@ def _stub_public_dns(
     monkeypatch.setattr(socket, 'getaddrinfo', fake_getaddrinfo)
 
 
-@pytest.mark.unit
-def test_open_dynamical_catalog_enforces_https_ssrf_redirects_and_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Enforce public HTTPS, SSRF checks, manual redirects, and timeouts."""
-    _stub_public_dns(
-        monkeypatch,
-        overrides={
-            'internal.example.test': '10.0.0.5',
-            'meta.example.test': '169.254.169.254',
-            'loopback6.example.test': '::1',
-        },
-    )
-    stub_pystac = _make_stub_pystac()
-    monkeypatch.setitem(sys.modules, 'pystac', stub_pystac)
-
+def _assert_stac_catalog_url_and_timeout_guards() -> None:
+    """Assert invalid schemes, SSRF targets, and bad timeouts are rejected."""
     for bad_url in (
         'http://stac.dynamical.org/catalog.json',
         'file:///etc/passwd',
@@ -1514,12 +1510,32 @@ def test_open_dynamical_catalog_enforces_https_ssrf_redirects_and_timeout(
         'https://meta.example.test/catalog.json',
         'https://loopback6.example.test/catalog.json',
     ):
-        with pytest.raises(ValueError, match='non-public'):
+        with pytest.raises(
+            ValueError, match=r'non-public|public IP|localhost|::'
+        ):
             open_dynamical_catalog(ssrf_url)
 
     for bad_timeout in (0.0, -5.0, float('nan'), float('inf'), True):
         with pytest.raises(ValueError, match='timeout'):
             open_dynamical_catalog(timeout=bad_timeout)
+
+
+@pytest.mark.unit
+def test_open_dynamical_catalog_enforces_https_ssrf_redirects_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enforce public HTTPS, SSRF checks, manual redirects, and timeouts."""
+    _stub_public_dns(
+        monkeypatch,
+        overrides={
+            'internal.example.test': '10.0.0.5',
+            'meta.example.test': '169.254.169.254',
+            'loopback6.example.test': '::1',
+        },
+    )
+    stub_pystac = _make_stub_pystac()
+    monkeypatch.setitem(sys.modules, 'pystac', stub_pystac)
+    _assert_stac_catalog_url_and_timeout_guards()
 
     seen_calls: list[tuple[str, float, bool]] = []
     catalog_body = json.dumps(
@@ -1596,33 +1612,34 @@ def test_open_dynamical_catalog_enforces_https_ssrf_redirects_and_timeout(
         'https://stac.dynamical.org/redirect.json', timeout=12.5
     )
     assert cat.id == 'dynamical-org'
-    assert seen_calls == [
-        ('https://stac.dynamical.org/redirect.json', 12.5, False),
-        ('https://stac.dynamical.org/catalog.json', 12.5, False),
+    assert [(u, r) for u, _, r in seen_calls] == [
+        ('https://stac.dynamical.org/redirect.json', False),
+        ('https://stac.dynamical.org/catalog.json', False),
     ]
+    assert 0.0 < seen_calls[1][1] <= seen_calls[0][1] <= 12.5
 
     # Child links using HTTP or private IPs are blocked before any request.
-    with pytest.raises(stub_pystac.errors.STACError) as child_exc:
-        cat.get_child('insecure-child')
-    assert isinstance(child_exc.value.__cause__, ValueError)
-    assert 'https://' in str(child_exc.value.__cause__)
+    for child_id, expected in (
+        ('insecure-child', 'https://'),
+        ('ssrf-child', 'public IP'),
+    ):
+        with pytest.raises(stub_pystac.errors.STACError) as child_exc:
+            cat.get_child(child_id)
+        assert isinstance(child_exc.value.__cause__, ValueError)
+        assert expected in str(child_exc.value.__cause__)
 
-    with pytest.raises(stub_pystac.errors.STACError) as ssrf_exc:
-        cat.get_child('ssrf-child')
-    assert isinstance(ssrf_exc.value.__cause__, ValueError)
-    assert 'non-public' in str(ssrf_exc.value.__cause__)
-
-    # HTTPS -> HTTP redirect downgrade rejected BEFORE a second request.
-    seen_calls.clear()
-    with pytest.raises(ValueError, match='https://'):
-        open_dynamical_catalog('https://stac.dynamical.org/downgrade.json')
-    assert len(seen_calls) == 1
-
-    # HTTPS -> private IP redirect rejected BEFORE a second request.
-    seen_calls.clear()
-    with pytest.raises(ValueError, match='non-public'):
-        open_dynamical_catalog('https://stac.dynamical.org/ssrf-redir.json')
-    assert len(seen_calls) == 1
+    # HTTPS -> HTTP / private IP redirects rejected BEFORE a second request.
+    for bad_redir, pattern in (
+        ('https://stac.dynamical.org/downgrade.json', 'https://'),
+        (
+            'https://stac.dynamical.org/ssrf-redir.json',
+            r'non-public|public IP|localhost',
+        ),
+    ):
+        seen_calls.clear()
+        with pytest.raises(ValueError, match=pattern):
+            open_dynamical_catalog(bad_redir)
+        assert len(seen_calls) == 1
 
     # Redirect loop capped at 5 hops.
     with pytest.raises(ValueError, match='Too many redirects'):
@@ -1954,6 +1971,7 @@ def test_swap_current_symlink_windows_compatibility(
 
     monkeypatch.setattr(os, 'symlink', tracked_symlink)
     monkeypatch.setattr(os, 'replace', strict_windows_replace)
+    monkeypatch.setattr('frontend._safety.Path', type(tmp_path))
     monkeypatch.setattr('frontend.weather_fetcher.sync.Path', type(tmp_path))
     monkeypatch.setattr('openhydronet.utils.file_paths.Path', type(tmp_path))
     monkeypatch.setattr(os, 'name', 'nt')
@@ -2106,7 +2124,7 @@ def test_sync_lock_rejects_symlink_and_supports_windows_msvcrt(
     sentinel.write_text('untouched', encoding='utf-8')
     data_dir = tmp_path / 'data'
     data_dir.mkdir()
-    (data_dir / '.sync.lock').symlink_to(sentinel)
+    make_symlink(data_dir / '.sync.lock', sentinel)
 
     ds = _build_native_forecast_dataset(
         [np.datetime64('2026-09-29T00:00')], [0, 6]
@@ -2152,7 +2170,7 @@ def test_sync_lock_rejects_symlink_and_supports_windows_msvcrt(
     monkeypatch.setattr(sync, '_msvcrt', None)
     fallback_dir = tmp_path / 'fb_data'
     fallback_dir.mkdir()
-    (fallback_dir / '.sync.lock').symlink_to(sentinel)
+    make_symlink(fallback_dir / '.sync.lock', sentinel)
     with (
         pytest.raises(OSError, match='symlink'),
         _sync_lock(fallback_dir, 1000.0),
@@ -2232,7 +2250,7 @@ def test_meta_traversal_symlink_carry_forward_and_copy_fallback(
         json.dumps(bad_meta), encoding='utf-8'
     )
     # Symlinked .bin for nasa_imerg must be dropped; real file for noaa_cpc ok.
-    (run1 / 'nasa_imerg_precip.bin').symlink_to(outside_secret)
+    make_symlink(run1 / 'nasa_imerg_precip.bin', outside_secret)
     (run1 / 'noaa_cpc_precip.bin').write_bytes(b'real-cpc-data')
     swap_current_symlink(tmp_path, '20260101T000000Z')
 
@@ -2263,7 +2281,7 @@ def test_dangerous_roots_safe_rmtree_and_read_containment(
     symlink_root = tmp_path / 'link_dir'
     real_dir = tmp_path / 'real_dir'
     real_dir.mkdir()
-    symlink_root.symlink_to(real_dir, target_is_directory=True)
+    make_symlink(symlink_root, real_dir)
 
     for bad_root in (
         '',
@@ -2283,12 +2301,12 @@ def test_dangerous_roots_safe_rmtree_and_read_containment(
     root = tmp_path / 'safe_root'
     root.mkdir()
     link_target = root / 'link_target'
-    link_target.symlink_to(outside, target_is_directory=True)
-    with pytest.raises(ValueError, match='unsafe target'):
+    make_symlink(link_target, outside)
+    with pytest.raises(ValueError, match='symlink'):
         _safe_rmtree(link_target, root=root)
-    with pytest.raises(ValueError, match='symlink ancestor'):
+    with pytest.raises(ValueError, match='symlink'):
         _safe_rmtree(link_target / 'child', root=root)
-    with pytest.raises(ValueError, match='escapes root'):
+    with pytest.raises(ValueError, match='strictly inside'):
         _safe_rmtree(outside, root=root)
     with pytest.raises(ValueError, match='strictly inside'):
         _safe_rmtree(root, root=root)
@@ -2297,7 +2315,7 @@ def test_dangerous_roots_safe_rmtree_and_read_containment(
     secret_json = outside / 'secret.json'
     secret_json.write_text('{"a": 1}', encoding='utf-8')
     link_json = root / 'link.json'
-    link_json.symlink_to(secret_json)
+    make_symlink(link_json, secret_json)
     with pytest.raises(ValueError, match='symlink'):
         read_json_if_exists(link_json)
     big_json = root / 'big.json'
@@ -2309,13 +2327,13 @@ def test_dangerous_roots_safe_rmtree_and_read_containment(
     # skips symlinks in runs/.
     runs = root / 'runs'
     runs.mkdir()
-    (runs / 'escape').symlink_to(outside, target_is_directory=True)
+    make_symlink(runs / 'escape', outside)
     valid_run = runs / '20260101T000000Z'
     valid_run.mkdir()
     assert [r['run_name'] for r in list_available_runs(root)] == [
         '20260101T000000Z'
     ]
-    (root / 'current').symlink_to(outside, target_is_directory=True)
+    make_symlink(root / 'current', outside)
     with pytest.raises(ValueError, match='resolves outside'):
         current_run_dir(root)
 
@@ -2449,7 +2467,7 @@ def test_half_cell_grid_floor_rounding_has_no_nan_stripes() -> None:
     assert np.isfinite(out[0, 1:, :]).all()
 
     lat2d, lon2d = np.meshgrid(half_lats[:40], half_lons[:40], indexing='ij')
-    reproj = _build_2d_to_global_reprojector(lat2d, lon2d)
+    reproj = _GridReprojector(lat2d, lon2d)
     out2 = reproj.apply(np.ones((1, 40, 40), dtype=np.float32))
     assert np.isfinite(out2[0, 1:41, 1:41]).all()
 
@@ -2625,3 +2643,379 @@ def test_plan_models_closes_datasets_on_unhandled_error(
             log=lambda _: None,
         )
     assert closed == ['aifs']
+
+
+@pytest.mark.unit
+def test_lexical_parent_symlink_bypass_system_dir_and_cpc_dir_symlink(
+    tmp_path: Path,
+) -> None:
+    """Reject ``..`` symlink bypass, system dirs, cpc symlinks, & .bin links."""
+    real_dir = tmp_path / 'real'
+    real_dir.mkdir()
+    target = tmp_path / 'target'
+    target.mkdir()
+    sym = tmp_path / 'sym'
+    make_symlink(sym, real_dir)
+
+    bypass_path = sym / '..' / 'target'
+    with pytest.raises(ValueError, match=r'parent traversal|\.\.'):
+        require_data_dir(bypass_path)
+
+    safe_root = tmp_path / 'safe_root'
+    safe_root.mkdir()
+    inner_target = safe_root / 'child'
+    inner_target.mkdir()
+    inner_sym = safe_root / 'sym'
+    make_symlink(inner_sym, real_dir)
+    with pytest.raises(ValueError, match=r'parent traversal|\.\.'):
+        _safe_rmtree(inner_sym / '..' / 'child', root=safe_root)
+    with pytest.raises(ValueError, match=r'parent traversal|\.\.'):
+        _safe_rmtree(inner_target, root=safe_root / 'sub' / '..')
+    assert inner_target.exists()
+
+    if sys.platform != 'win32':
+        with pytest.raises(ValueError, match='system directory'):
+            require_data_dir(Path('/etc/openhydronet_test_dir'))
+        with pytest.raises(ValueError, match='system directory'):
+            _safe_rmtree(Path('/etc/openhydronet_test_dir'), root=Path('/etc'))
+
+    # Symlink cpc_cache under data_dir is rejected in sync_all_models & helper.
+    data_dir = tmp_path / 'data'
+    data_dir.mkdir()
+    outside_cpc = tmp_path / 'outside_cpc'
+    outside_cpc.mkdir()
+    make_symlink(data_dir / 'cpc_cache', outside_cpc)
+    with pytest.raises(ValueError, match='symlink'):
+        sync_all_models(
+            data_dir=data_dir,
+            models=['noaa_cpc'],
+            log=lambda _: None,
+        )
+    with pytest.raises(ValueError, match='symlink'):
+        _cpc_fetch_and_read_year(
+            2026,
+            data_dir / 'cpc_cache',
+            datetime.datetime(2026, 1, 10, tzinfo=_UTC),
+            lambda _: None,
+            required=False,
+        )
+
+    # Symlink .bin target is refused by download_model_run stream writer.
+    out_dir = tmp_path / 'stream_out'
+    out_dir.mkdir()
+    victim = tmp_path / 'victim.bin'
+    victim.write_bytes(b'untouched')
+    make_symlink(out_dir / 'ecmwf_aifs_precip.bin', victim)
+    ds = _build_native_forecast_dataset(
+        [np.datetime64('2026-09-29T00:00')], [0, 6]
+    )
+    with pytest.raises(ValueError, match='symlink'):
+        download_model_run(
+            ds,
+            'ecmwf_aifs',
+            DYNAMICAL_MODELS['ecmwf_aifs'],
+            out_dir,
+            log=lambda _: None,
+            max_workers=1,
+        )
+    assert victim.read_bytes() == b'untouched'
+
+
+@pytest.mark.unit
+def test_duplicate_models_open_and_close_once(tmp_path: Path) -> None:
+    """Duplicate model keys deduplicate preserving order without leaking ds."""
+    assert cli._parse_models_arg('ecmwf_aifs, noaa_gfs, ecmwf_aifs') == [  # noqa: SLF001
+        'ecmwf_aifs',
+        'noaa_gfs',
+    ]
+
+    t0 = np.datetime64('2026-09-29T00:00')
+    opened: list[str] = []
+    closed: list[str] = []
+
+    def open_once(_cat: object, ds_id: str) -> xr.Dataset:
+        opened.append(ds_id)
+        ds = _build_native_forecast_dataset([t0], [0, 6])
+        ds.set_close(lambda: closed.append(ds_id))
+        return ds
+
+    status = sync_all_models(
+        data_dir=tmp_path,
+        models=['ecmwf_aifs', 'ecmwf_aifs'],
+        open_dataset=open_once,
+        log=lambda _: None,
+    )
+    assert status['last_result'] == 'updated'
+    assert status['updated_models'] == ['ecmwf_aifs']
+    assert opened == ['ecmwf-aifs-single-forecast']
+    assert closed == ['ecmwf-aifs-single-forecast']
+
+
+@pytest.mark.unit
+def test_corrupt_sync_status_and_malformed_run_metadata_recovery(
+    tmp_path: Path,
+) -> None:
+    """Recover cleanly from corrupt sync_status.json and bad run metadata."""
+    status_path = tmp_path / SYNC_STATUS_FILE
+    for raw_payload in (b'{truncated', b'\xff\xfe', b'[1, 2, 3]'):
+        status_path.write_bytes(raw_payload)
+        with pytest.raises(ValueError):  # noqa: PT011
+            read_json_if_exists(status_path)
+        assert read_sync_status(tmp_path) == {}
+
+    ds = _build_native_forecast_dataset(
+        [np.datetime64('2026-09-29T00:00')], [0, 6]
+    )
+    status_path.write_text('{truncated', encoding='utf-8')
+    status = sync_all_models(
+        data_dir=tmp_path,
+        models=['ecmwf_aifs'],
+        open_dataset=lambda _c, _i: ds,
+        log=lambda _: None,
+    )
+    assert status['last_result'] == 'updated'
+    assert read_sync_status(tmp_path)['last_result'] == 'updated'
+
+    # Non-dict latest_dynamical_meta.json and malformed fields handled cleanly.
+    bad_run = tmp_path / 'runs' / '20260101T000000Z'
+    bad_run.mkdir(parents=True)
+    meta_path = bad_run / RUN_METADATA_FILE
+    meta_path.write_text('["not", "a", "dict"]', encoding='utf-8')
+    assert load_run_metadata(bad_run) == {}
+
+    meta_path.write_text(json.dumps({'datasets': ['bad']}), encoding='utf-8')
+    assert load_run_metadata(bad_run) == {}
+
+    malformed_meta = {
+        'status': 'HEALTHY',
+        'datasets': {
+            'bad_model_key': {
+                'id': 'bad-id',
+                'model': ['noaa_gfs'],
+                'init_time': '2026-01-01T00:00:00',
+                'lead_hours': [0, 3],
+                'streams': ['precip'],
+            },
+            'missing_id_entry': {
+                'id': 12345,
+                'model': 'ecmwf_aifs',
+                'init_time': '2026-01-01T00:00:00',
+                'lead_hours': '036',
+                'streams': ['precip'],
+            },
+            'dup_streams_cpc': {
+                'id': 'noaa-cpc-unified-gauge-precip',
+                'model': 'noaa_cpc',
+                'init_time': '2026-01-01T12:00:00',
+                'lead_hours': '024',
+                'streams': ['precip', 'precip'],
+            },
+        },
+    }
+    meta_path.write_text(json.dumps(malformed_meta), encoding='utf-8')
+    (bad_run / 'noaa_cpc_precip.bin').write_bytes(b'cpc-data')
+    swap_current_symlink(tmp_path, '20260101T000000Z')
+
+    loaded = load_run_metadata(bad_run)
+    assert 'noaa_gfs' not in loaded
+    assert loaded['noaa_cpc']['lead_hours'] is None
+    assert loaded['ecmwf_aifs']['lead_hours'] is None
+
+    _, current_meta = current_models_metadata(tmp_path)
+    assert 'ecmwf_aifs' not in current_meta
+    assert list(current_meta) == ['noaa_cpc']
+
+    stage = tmp_path / 'runs' / '20260102T000000Z.stage'
+    stage.mkdir()
+    carried = _carry_forward_entries(tmp_path, stage, {}, log=lambda _: None)
+    assert list(carried) == ['noaa_cpc']
+    assert carried['noaa_cpc']['streams'] == ['precip']
+    assert (stage / 'noaa_cpc_precip.bin').read_bytes() == b'cpc-data'
+
+
+@pytest.mark.unit
+def test_sync_all_models_extra_status_persisted_under_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """extra_status persists once inside .sync.lock without clobbering core."""
+    t0 = np.datetime64('2026-09-29T00:00')
+    ds = _build_native_forecast_dataset([t0], [0, 6])
+    writes_under_lock: list[bool] = []
+    real_write = sync.write_json_atomic
+
+    def spy_write(path: str | Path, data: dict[str, Any]) -> None:
+        if Path(path).name == SYNC_STATUS_FILE:
+            # Verify exclusive lock is still held while sync_status.json writes.
+            with _sync_lock(tmp_path, 1000.0) as reacquired:
+                writes_under_lock.append(not reacquired)
+        real_write(path, data)
+
+    monkeypatch.setattr(sync, 'write_json_atomic', spy_write)
+    status = sync_all_models(
+        data_dir=tmp_path,
+        models=['ecmwf_aifs'],
+        open_dataset=lambda _c, _i: ds,
+        log=lambda _: None,
+        extra_status={
+            'check_interval_minutes': 30,
+            'last_result': 'forged',
+        },
+    )
+    assert status['last_result'] == 'updated'
+    assert status['check_interval_minutes'] == 30
+    assert writes_under_lock == [True]
+    persisted = read_sync_status(tmp_path)
+    assert persisted['check_interval_minutes'] == 30
+    assert persisted['last_result'] == 'updated'
+
+    # Busy caller includes extra_status in return dict without writing disk.
+    with _sync_lock(tmp_path, 1000.0) as held:
+        assert held is True
+        busy = sync_all_models(
+            data_dir=tmp_path,
+            models=['ecmwf_aifs'],
+            open_dataset=lambda _c, _i: ds,
+            log=lambda _: None,
+            extra_status={'check_interval_minutes': 45},
+        )
+    assert busy['last_result'] == 'busy'
+    assert busy['check_interval_minutes'] == 45
+    assert read_sync_status(tmp_path)['check_interval_minutes'] == 30
+
+
+@pytest.mark.unit
+def test_stac_deadline_dns_dedup_and_icechunk_opts_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Enforce STAC monotonic deadline, skip redundant DNS, warn on opts."""
+    dns_calls: list[str] = []
+
+    def counting_getaddrinfo(
+        host: str,
+        port: int,
+        *_args: object,
+        **_kwargs: object,
+    ) -> list[tuple[Any, ...]]:
+        dns_calls.append(host)
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', port))
+        ]
+
+    monkeypatch.setattr(socket, 'getaddrinfo', counting_getaddrinfo)
+    stub_pystac = _make_stub_pystac()
+    monkeypatch.setitem(sys.modules, 'pystac', stub_pystac)
+
+    body = json.dumps({'type': 'Catalog', 'id': 'ok', 'links': []})
+
+    def fast_get(
+        _self: requests.Session,
+        url: str,
+        **_kwargs: object,
+    ) -> _FakeHttpResponse:
+        return _FakeHttpResponse(url, body)
+
+    monkeypatch.setattr(requests.Session, 'get', fast_get)
+    cat = open_dynamical_catalog('https://stac.dynamical.org/catalog.json')
+    assert cat.id == 'ok'
+    # Pre-check in open_dynamical_catalog + pre-check in read_text (NO 3rd call
+    # when resp.url == current_url).
+    assert len(dns_calls) == 2
+
+    # Monotonic deadline enforced across streaming chunks.
+    clock = iter([100.0, 100.1, 100.2, 102.0])
+    monkeypatch.setattr(time, 'monotonic', lambda: next(clock, 200.0))
+
+    class _TwoChunkResp(_FakeHttpResponse):
+        def iter_content(self, chunk_size: int = 65536) -> list[bytes]:
+            del chunk_size
+            return [b'{"type":"Catalog",', b'"id":"slow"}']
+
+    monkeypatch.setattr(
+        requests.Session,
+        'get',
+        lambda _s, url, **_kw: _TwoChunkResp(url, body),
+    )
+    with pytest.raises(TimeoutError, match='timed out'):
+        open_dynamical_catalog(
+            'https://stac.dynamical.org/catalog.json', timeout=1.0
+        )
+
+    # open_dynamical_dataset logs a warning on opts TypeError & re-raises other.
+    fake_collection = types.SimpleNamespace(
+        assets={
+            'icechunk-https': types.SimpleNamespace(
+                href='https://data.dynamical.org/store.icechunk'
+            )
+        }
+    )
+    fake_catalog = types.SimpleNamespace(get_child=lambda _cid: fake_collection)
+    fake_ds = xr.Dataset()
+
+    def old_http_storage(href: str) -> str:
+        return f'storage:{href}'
+
+    fake_icechunk = types.SimpleNamespace(
+        http_storage=old_http_storage,
+        Repository=types.SimpleNamespace(
+            open=lambda _st: types.SimpleNamespace(
+                readonly_session=lambda _br: types.SimpleNamespace(store='s')
+            )
+        ),
+    )
+    monkeypatch.setitem(sys.modules, 'icechunk', fake_icechunk)
+    monkeypatch.setattr(xr, 'open_zarr', lambda *_a, **_kw: fake_ds)
+
+    with caplog.at_level(
+        logging.WARNING, logger='frontend.weather_fetcher.sync'
+    ):
+        ds_out = open_dynamical_dataset(fake_catalog, 'noaa-gfs-forecast')
+    assert ds_out is fake_ds
+    assert any('timeout opts' in rec.message for rec in caplog.records)
+
+    def broken_http_storage(_href: str, *, opts: dict[str, str]) -> str:
+        del opts
+        raise TypeError('internal storage bug')
+
+    fake_icechunk.http_storage = broken_http_storage
+    with pytest.raises(TypeError, match='internal storage bug'):
+        open_dynamical_dataset(fake_catalog, 'noaa-gfs-forecast')
+
+
+@pytest.mark.unit
+def test_atomic_lock_negative_skew_hres_bad_index_and_np_bool_byte_range(
+    tmp_path: Path,
+) -> None:
+    """Live PID survives negative skew; bad HRES index isolates; np.bool_."""
+    lock_path = tmp_path / '.sync.lock'
+    lock_path.write_text(f'{os.getpid()}\n', encoding='ascii')
+    future_mtime = time.time() + 3600.0
+    os.utime(lock_path, (future_mtime, future_mtime))
+    assert _is_atomic_lock_stale(lock_path, time.time()) is False
+
+    gcs = _FakeOpenDataGcs('20260929', '00z', MAX_LEAD_HOURS)
+    np_true: Any = np.bool_(1)
+    with pytest.raises(ValueError, match='Invalid GRIB2 byte range'):
+        _fetch_byte_range(gcs, 'x.grib2', np_true, 10)
+    with pytest.raises(ValueError, match='Invalid GRIB2 byte range'):
+        _fetch_byte_range(gcs, 'x.grib2', 0, np_true)
+
+    class _BadIndexGcs(_FakeOpenDataGcs):
+        def cat(self, _path: str) -> bytes:
+            return b'123\n'
+
+    bad_gcs = _BadIndexGcs('20260929', '00z', MAX_LEAD_HOURS)
+    aifs_ds = _build_native_forecast_dataset(
+        [np.datetime64('2026-09-29T00:00')], [0, 6]
+    )
+    status = sync_all_models(
+        data_dir=tmp_path / 'iso',
+        models=['ecmwf_hres', 'ecmwf_aifs'],
+        open_dataset=lambda _c, _i: aifs_ds,
+        hres_fs=bad_gcs,
+        now=datetime.datetime(2026, 9, 29, 15, tzinfo=_UTC),
+        log=lambda _: None,
+    )
+    assert status['last_result'] == 'partial'
+    assert status['updated_models'] == ['ecmwf_aifs']
+    assert 'Malformed ECMWF index file' in status['errors']['ecmwf_hres']

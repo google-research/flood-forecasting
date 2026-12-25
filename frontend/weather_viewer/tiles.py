@@ -28,6 +28,7 @@ from frontend.weather_fetcher.config import (
     STEP_HOURS,
     STREAM_SUFFIX,
     SUPPORTED_MODELS,
+    SUPPORTED_VARIABLES,
 )
 from frontend.weather_fetcher.fetcher import (
     fetch_forecast_grid,
@@ -36,6 +37,7 @@ from frontend.weather_fetcher.fetcher import (
     rate_file_steps,
 )
 from frontend.weather_viewer.colormaps import (
+    _is_strict_int,
     colorize_indexed,
     colorize_rgba,
     encode_indexed_png,
@@ -66,11 +68,6 @@ _FRAME_CACHE_LIMIT_BYTES: int = 384 << 20
 _FRAME_CACHE_BYTES: int = 0
 _FRAME_CACHE_GENERATION: int = 0
 _FRAME_LOCK = threading.Lock()
-
-
-def _is_strict_int(value: object) -> bool:
-    """Return True iff ``value`` is an ``int`` and not a ``bool``."""
-    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _validate_tile_coords(
@@ -196,7 +193,7 @@ def _step_signature(
         return None
     result: tuple[tuple[Any, ...], float] | None = None
     if var_key == 'accumulated_precip':
-        if leads[0] <= lead_h <= leads[-1]:
+        if leads[0] == 0 and 0 <= lead_h <= leads[-1]:
             k = max(i for i, lead in enumerate(leads) if lead <= lead_h)
             result = (('accumulated', k), float(leads[k]))
     elif suffix == 'precip':
@@ -346,6 +343,9 @@ def evaluate_tile_field(  # noqa: PLR0913, PLR0917
     """Evaluate physical field values on `(lats, lons)` from synced streams."""
     if model_key not in SUPPORTED_MODELS:
         raise ValueError(f"Unknown weather model '{model_key}'")
+    if var_key not in SUPPORTED_VARIABLES:
+        msg = f"Unsupported weather variable '{var_key}'."
+        raise ValueError(msg)
     suffix = STREAM_SUFFIX.get(var_key)
     if suffix is None:
         if strict:
@@ -381,6 +381,14 @@ def render_raster_tile(  # noqa: PLR0913, PLR0917
     strict: bool = True,
 ) -> bytes:
     """Render a 256x256 Web Mercator PNG tile from synced model streams."""
+    if model_key not in SUPPORTED_MODELS:
+        raise ValueError(f"Unknown weather model '{model_key}'")
+    if var_key not in SUPPORTED_VARIABLES:
+        msg = f"Unsupported weather variable '{var_key}'."
+        raise ValueError(msg)
+    if strict and var_key not in STREAM_SUFFIX:
+        msg = f"Unsupported scalar forecast grid variable '{var_key}'."
+        raise ValueError(msg)
     lats, lons = tile_coordinates(z, x, y)
     step = _validate_step_idx(step_idx, strict=strict)
     if step is None:
@@ -403,17 +411,26 @@ def render_raster_tile(  # noqa: PLR0913, PLR0917
     return encode_rgba_png(rgba)
 
 
-def _stream_mtime_ns(info: Mapping[str, Any], stream_file: str) -> int:
-    """Return mtime_ns recorded in stream metadata or stat on disk."""
-    recorded = info.get('mtime_ns')
-    if recorded is not None:
-        return int(recorded)
+def _stream_file_stamp(
+    info: Mapping[str, Any], stream_file: str
+) -> tuple[int, int]:
+    """Return ``(mtime_ns, ino)`` from stream metadata or stat on disk."""
+    recorded_mtime = info.get('mtime_ns')
+    recorded_ino = info.get('ino')
+    if recorded_mtime is not None and recorded_ino is not None:
+        return int(recorded_mtime), int(recorded_ino)
+    disk_mtime = 0
+    disk_ino = 0
     if stream_file:
         try:
-            return Path(stream_file).stat().st_mtime_ns
+            st = Path(stream_file).stat()
+            disk_mtime = st.st_mtime_ns
+            disk_ino = st.st_ino
         except OSError:
-            return 0
-    return 0
+            pass
+    mtime_ns = int(recorded_mtime) if recorded_mtime is not None else disk_mtime
+    ino = int(recorded_ino) if recorded_ino is not None else disk_ino
+    return mtime_ns, ino
 
 
 def render_weather_frame(  # noqa: PLR0913
@@ -439,27 +456,32 @@ def render_weather_frame(  # noqa: PLR0913
     stream_id = f'{model_key}_{suffix}'
     info = stream_info.get(stream_id) or {}
     stream_file = str(info.get('file') or '')
-    mtime_ns = _stream_mtime_ns(info, stream_file)
-    arr = arrays.get(stream_id)
-    n_steps = int(
-        info.get('n_steps') or (arr.shape[0] if arr is not None else 0)
-    )
-    key = (
-        stream_file,
-        mtime_ns,
-        n_steps,
-        model_key,
-        var_key,
-        rep,
-        index['init_time'],
-    )
-
-    with _FRAME_LOCK:
-        generation = _FRAME_CACHE_GENERATION
-        cached = _FRAME_CACHE.get(key)
-        if cached is not None:
-            _FRAME_CACHE.move_to_end(key)
-            return cached
+    key: tuple[Any, ...] | None = None
+    generation = -1
+    if stream_file:
+        mtime_ns, ino = _stream_file_stamp(info, stream_file)
+        leads = tuple(info.get('lead_hours') or ())
+        arr = arrays.get(stream_id)
+        n_steps = int(
+            info.get('n_steps') or (arr.shape[0] if arr is not None else 0)
+        )
+        key = (
+            stream_file,
+            mtime_ns,
+            ino,
+            n_steps,
+            leads,
+            model_key,
+            var_key,
+            rep,
+            index['init_time'],
+        )
+        with _FRAME_LOCK:
+            generation = _FRAME_CACHE_GENERATION
+            cached = _FRAME_CACHE.get(key)
+            if cached is not None:
+                _FRAME_CACHE.move_to_end(key)
+                return cached
 
     lats, lons = frame_coordinates()
     values = evaluate_tile_field(
@@ -473,19 +495,22 @@ def render_weather_frame(  # noqa: PLR0913
         bilinear=False,
         strict=strict,
     )
-    png = (
-        empty_frame()
-        if values is None
-        else encode_indexed_png(*colorize_indexed(var_key, values))
-    )
-    with _FRAME_LOCK:
-        if generation == _FRAME_CACHE_GENERATION and key not in _FRAME_CACHE:
-            _FRAME_CACHE[key] = png
-            _FRAME_CACHE_BYTES += len(png)
-            while (
-                _FRAME_CACHE_BYTES > _FRAME_CACHE_LIMIT_BYTES
-                and len(_FRAME_CACHE) > 1
+    if values is None:
+        return empty_frame()
+
+    png = encode_indexed_png(*colorize_indexed(var_key, values))
+    if key is not None:
+        with _FRAME_LOCK:
+            if (
+                generation == _FRAME_CACHE_GENERATION
+                and key not in _FRAME_CACHE
             ):
-                _, old = _FRAME_CACHE.popitem(last=False)
-                _FRAME_CACHE_BYTES -= len(old)
+                _FRAME_CACHE[key] = png
+                _FRAME_CACHE_BYTES += len(png)
+                while (
+                    _FRAME_CACHE_BYTES > _FRAME_CACHE_LIMIT_BYTES
+                    and len(_FRAME_CACHE) > 1
+                ):
+                    _, old = _FRAME_CACHE.popitem(last=False)
+                    _FRAME_CACHE_BYTES -= len(old)
     return png
