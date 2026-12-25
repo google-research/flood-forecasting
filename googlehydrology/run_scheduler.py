@@ -75,9 +75,9 @@ def schedule_runs(
     elif mode == 'evaluate':
         processes = list(directory.glob('*'))
     else:
-        raise ValueError("'mode' must be either 'train' or 'evaluate'")
+        raise ValueError("'mode' must be 'train', 'evaluate' or 'finetune'")
 
-    # if used as command line tool, we need full path's to the fils/directories
+    # if used as command line tool, we need full paths to the files/directories
     processes = [str(p.absolute()) for p in processes]
 
     # for approximately equal memory usage during hyperparam tuning, randomly shuffle list of processes

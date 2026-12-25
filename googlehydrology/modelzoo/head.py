@@ -149,7 +149,7 @@ class Regression(BaseHead):
 class CMAL(BaseHead):
     """Countable Mixture of Asymmetric Laplacians.
 
-    An mixture density network with Laplace distributions as components.
+    A mixture density network with Laplace distributions as components.
 
     The CMAL-head uses an additional hidden layer to give it more expressiveness (same as a GMM-head).
     CMAL is better suited for many hydrological settings as it handles asymmetries with more ease. However, it is also
@@ -214,7 +214,7 @@ class CMAL(BaseHead):
         b = (
             self._softplus(b_latent) + self._eps
         )  # scale > 0 (softplus was working good in tests)
-        t = (1 - self._eps) * torch.sigmoid(t_latent) + self._eps  # 0 > tau > 1
+        t = (1 - self._eps) * torch.sigmoid(t_latent) + self._eps  # 0 < tau < 1
         p = (1 - self._eps) * torch.softmax(
             p_latent, dim=-1
         ) + self._eps  # sum(pi) = 1 & pi > 0
