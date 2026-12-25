@@ -75,7 +75,7 @@ If all commands print help messages, your installation is ready.
 
 ### 1.3 Credentials and API Keys (Optional)
 
-Pre-extracted Caravan-MultiMet training forcings are publicly readable at `gs://caravan-multimet/v1.1`, and hosted gridded archive snapshots (`CPC`, `IMERG`, `ERA5_LAND`) plus HydroATLAS static-attribute tables live at `gs://open-multimet-public/` (pass URIs explicitly via CLI flags; runtime tools never use implicit bucket defaults). You only need credentials for three optional upstream services:
+Pre-extracted Caravan-MultiMet training forcings are publicly readable at `gs://caravan-multimet/v1.1`, and hosted gridded archive snapshots (`CPC`, `IMERG`, `ERA5_LAND`, `HRES`) plus HydroATLAS static-attribute tables live at `gs://open-multimet-public/` (pass URIs explicitly via CLI flags; runtime tools never use implicit bucket defaults). You only need credentials for three optional upstream services:
 
 | Data Source | When You Need It | How to Set It Up |
 | :--- | :--- | :--- |
@@ -109,10 +109,11 @@ Pre-extracted MultiMet Zarr time series for global Caravan basins are available 
 - `gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr` (NOAA CPC gauge precipitation, `0.5°`)
 - `gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr` (NASA IMERG V07 satellite precipitation, `0.1°`)
 - `gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr` (ECMWF ERA5-Land reanalysis, `0.1°`)
+- `gs://open-multimet-public/gridded-data-archives/HRES/daily_surface.zarr` (ECMWF IFS HRES 10-day forecast, `0.1°`)
 - `gs://open-multimet-public/ancillary-data/hydroatlas` (HydroATLAS v1.0 `BasinATLAS_v10.gdb`, Parquet, and `era5_climate/` tables)
 - `gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet` (490-basin Caravan benchmark cohort)
 
-For `HRES` archives (or if you prefer building your own `CPC`/`IMERG` archives), supply your own `--archive-store HRES=<path-or-uri>`, use ECMWF Open Data (`gs://ecmwf-open-data`), or run `build-cpc-archive` / `build-imerg-archive`. Note that `gs://open-multimet-public/` is a static snapshot (not continuously updated); use `--source public` or `multimet-realtime` for the newest live days. Each dataset in `gs://open-multimet-public/` retains its upstream license — see `gs://open-multimet-public/LICENSE` and `gs://open-multimet-public/NOTICE` for attribution and share-alike obligations.
+If you prefer building your own writable archives, run `build-cpc-archive` / `build-imerg-archive` or point `--archive-store` to your own Zarr store. Note that `gs://open-multimet-public/` is a static snapshot (not continuously updated); use `--source public` or `multimet-realtime` for the newest live days. Each dataset in `gs://open-multimet-public/` retains its upstream license — see `gs://open-multimet-public/LICENSE` and `gs://open-multimet-public/NOTICE` for attribution and share-alike obligations.
 
 #### Pre-Trained Model Weights
 
@@ -406,7 +407,7 @@ extract-multimet \
   --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
   --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
   --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
-  --archive-store HRES=/path/to/hres_daily_surface.zarr \
+  --archive-store HRES=gs://open-multimet-public/gridded-data-archives/HRES/daily_surface.zarr \
   --id-column gauge_id
 ```
 
@@ -423,7 +424,7 @@ extract-multimet-dask \
   --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
   --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
   --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
-  --archive-store HRES=/path/to/hres_daily_surface.zarr \
+  --archive-store HRES=gs://open-multimet-public/gridded-data-archives/HRES/daily_surface.zarr \
   --num-workers 8 \
   --memory-limit 8GB \
   --id-column gauge_id
