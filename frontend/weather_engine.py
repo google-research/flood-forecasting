@@ -36,6 +36,7 @@ import dataclasses
 import datetime
 import logging
 import os
+import stat
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -44,15 +45,19 @@ from frontend.config import OPENHYDRONET_WEATHER_PREWARM_FRAMES_ENV
 from frontend.weather_fetcher.config import (
     N_LAT,
     N_LON,
+    NUM_STEPS,
     RUN_METADATA_FILE,
+    STEP_HOURS,
     SUPPORTED_MODELS,
     SUPPORTED_VARIABLES,
 )
 from frontend.weather_fetcher.fetcher import (
+    WIND_MAX_SUBSAMPLE,
     StreamHandle,
     extract_point_value,
     fetch_catchment_summary,
     fetch_point_timeseries,
+    fetch_wind_grid,
     get_model_data_info_from_streams,
 )
 from frontend.weather_fetcher.fetcher import (
@@ -65,14 +70,18 @@ from frontend.weather_fetcher.fetcher import (
     file_step_for_lead as _file_step_for_lead,
 )
 from frontend.weather_fetcher.fetcher import (
-    rate_file_steps as _rate_file_steps,
+    rate_file_steps as _rate_file_steps,  # noqa: F401
 )
 from frontend.weather_fetcher.fetcher import (
     scan_streams as _scan_streams,
 )
+from frontend.weather_fetcher.sync import (
+    current_run_dir as _current_run_dir,
+)
 from frontend.weather_fetcher.sync import read_sync_status as _read_sync_status
 from frontend.weather_sync import (
     CHECK_INTERVAL_MINUTES,
+    is_background_sync_running,
 )
 from frontend.weather_sync import (
     weather_data_root as _weather_data_root,
@@ -86,22 +95,18 @@ from frontend.weather_viewer.tiles import (
     render_weather_frame,
 )
 from frontend.weather_viewer.tiles import (
-    clear_frame_cache as _clear_frame_cache,
+    evict_frame_cache_for_files as _evict_frame_cache_for_files,
 )
-from frontend.weather_viewer.wind import extract_wind_vectors
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     import numpy as np
 
-VIEWER_STEP_HOURS = 3
-NUM_HOURS = 81
-
 MODEL_BADGES: dict[str, str] = {
     'ecmwf_hres': 'HRES',
     'ecmwf_ifs': 'ENS Control',
-    'ecmwf_aifs': 'AI 15-Day',
+    'ecmwf_aifs': 'AI 10-Day',
     'noaa_gfs': 'GFS Physics',
     'noaa_gefs': 'GEFS Control',
     'noaa_hrrr': '3km Physics 48-Hour',
@@ -112,12 +117,12 @@ MODEL_BADGES: dict[str, str] = {
 __all__ = [
     'CANDIDATE_DATA_DIRS',
     'FRAME_SIZE',
+    'MODEL_BADGES',
     'N_LAT',
     'N_LON',
     'RUN_METADATA_FILE',
     'SUPPORTED_MODELS',
     'SUPPORTED_VARIABLES',
-    '_rate_file_steps',
     'generate_raster_tile',
     'generate_weather_frame',
     'get_catchment_weather_summary',
@@ -136,14 +141,30 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent
 # Streams copied next to the frontend (used when no run has been synced).
 DATA_DIR = BASE_DIR / 'data' / 'forecasts'
+_WARM_READ_CHUNK_BYTES: int = 8 << 20
 
-# Local-disk root written by frontend.weather_sync
-# (`$OPENHYDRONET_WEATHER_DATA_DIR` or `~/.cache/openhydronet/weather`).
-WEATHER_DATA_ROOT: Path = Path(_weather_data_root())
-LOCAL_CURRENT_DIR = WEATHER_DATA_ROOT / 'current'
+
+def _weather_data_root_path() -> Path:
+    """Return the active weather data root dynamically from the environment."""
+    return Path(_weather_data_root())
+
+
+_DEFAULT_CANDIDATE_DATA_DIRS: tuple[Path, ...] = (
+    _weather_data_root_path() / 'current',
+    DATA_DIR,
+)
 
 # Searched in order; the first directory holding `.bin` streams is loaded.
-CANDIDATE_DATA_DIRS: list[Path] = [LOCAL_CURRENT_DIR, DATA_DIR]
+# Tests may mutate this list in-place; when left at its initial value, the
+# first entry tracks `$OPENHYDRONET_WEATHER_DATA_DIR` dynamically.
+CANDIDATE_DATA_DIRS: list[Path] = list(_DEFAULT_CANDIDATE_DATA_DIRS)
+
+
+def _candidate_data_dirs() -> list[Path]:
+    """Return candidate directories, tracking live env changes unless custom."""
+    if tuple(CANDIDATE_DATA_DIRS) != _DEFAULT_CANDIDATE_DATA_DIRS:
+        return list(CANDIDATE_DATA_DIRS)
+    return [_weather_data_root_path() / 'current', DATA_DIR]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -168,10 +189,26 @@ _INIT_LOCK = threading.Lock()
 
 
 def _find_data_dir() -> Path | None:
-    """Return the first candidate directory that holds `.bin` streams."""
-    for c_dir in CANDIDATE_DATA_DIRS:
-        if c_dir.is_dir() and any(c_dir.glob('*.bin')):
-            return c_dir
+    """Return the first concrete directory that holds `.bin` streams."""
+    for c_dir in _candidate_data_dirs():
+        resolved: Path | None
+        if c_dir.name == 'current' and (
+            c_dir.is_symlink() or (c_dir.parent / 'runs').is_dir()
+        ):
+            parent = c_dir.parent
+            if not parent.is_dir() or parent.is_symlink():
+                continue
+            resolved = _current_run_dir(parent)
+        elif c_dir.is_symlink() or not c_dir.is_dir():
+            continue
+        else:
+            resolved = c_dir.resolve()
+        if (
+            resolved is not None
+            and resolved.is_dir()
+            and any(resolved.glob('*.bin'))
+        ):
+            return resolved
     return None
 
 
@@ -179,7 +216,11 @@ def _dir_signature(target_dir: Path) -> tuple[str, int]:
     """Return the identity of a run directory: resolved path and mtime."""
     resolved = target_dir.resolve()
     meta = resolved / RUN_METADATA_FILE
-    return (str(resolved), meta.stat().st_mtime_ns if meta.is_file() else 0)
+    try:
+        mtime_ns = meta.stat().st_mtime_ns if meta.is_file() else 0
+    except OSError:
+        mtime_ns = 0
+    return (str(resolved), mtime_ns)
 
 
 def _swap_run(new_run: _LoadedRun) -> _LoadedRun:
@@ -205,10 +246,13 @@ def _retire_run(run: _LoadedRun) -> int:
     Returns:
         Number of memory maps closed now.
     """
+    retired_files = [
+        info['file'] for info in run.stream_info.values() if info.get('file')
+    ]
     handles = run.handles
     del run
     _clear_accum_grid_cache()
-    _clear_frame_cache()
+    _evict_frame_cache_for_files(retired_files)
     return _close_unreferenced_mmaps(handles)
 
 
@@ -251,7 +295,7 @@ def init_weather_streams() -> None:
         if target_dir is None:
             logger.info(
                 '[WeatherEngine] No synced forecast streams in %s',
-                [str(d) for d in CANDIDATE_DATA_DIRS],
+                [str(d) for d in _candidate_data_dirs()],
             )
         _install_streams(target_dir)
         _INITIALIZED = True
@@ -265,13 +309,27 @@ def _current_run() -> _LoadedRun:
 
 def reload_if_changed() -> bool:
     """Switch to a newer downloaded run if there is one; `True` if it did."""
-    if not _INITIALIZED:
-        init_weather_streams()
-        return True
-    target_dir = _find_data_dir()
-    if target_dir is None or _dir_signature(target_dir) == _RUN.signature:
-        return False
+    global _INITIALIZED  # noqa: PLW0603
     with _INIT_LOCK:
+        target_dir = _find_data_dir()
+        if not _INITIALIZED:
+            if target_dir is None:
+                logger.info(
+                    '[WeatherEngine] No synced forecast streams in %s',
+                    [str(d) for d in _candidate_data_dirs()],
+                )
+            _install_streams(target_dir)
+            _INITIALIZED = True
+            return target_dir is not None
+        if target_dir is None:
+            if _RUN.signature is None:
+                return False
+            logger.info(
+                '[WeatherEngine] Synced forecast streams removed;'
+                ' unloading active run.'
+            )
+            _install_streams(None)
+            return True
         if _dir_signature(target_dir) == _RUN.signature:
             return False
         logger.info(
@@ -279,7 +337,7 @@ def reload_if_changed() -> bool:
             target_dir.resolve(),
         )
         _install_streams(target_dir)
-    return True
+        return True
 
 
 def get_sync_status() -> dict[str, Any]:
@@ -289,9 +347,10 @@ def get_sync_status() -> dict[str, Any]:
     `sync_status.json` yet; `last_result` is then `'never'` and the other status
     fields are `None`.
     """
-    status = _read_sync_status(WEATHER_DATA_ROOT)
+    run = _current_run()
+    status = _read_sync_status(_weather_data_root_path())
     found = bool(status)
-    loaded = _RUN.directory
+    loaded = run.directory
     return {
         'last_check_utc': status.get('last_check_utc'),
         'last_success_utc': status.get('last_success_utc'),
@@ -304,26 +363,47 @@ def get_sync_status() -> dict[str, Any]:
         'check_interval_minutes': (
             status.get('check_interval_minutes') or CHECK_INTERVAL_MINUTES
         ),
+        'errors': dict(status.get('errors') or {}),
+        'models': dict(status.get('models') or {}),
+        'updated_models': list(status.get('updated_models') or []),
         'sync_status_found': found,
-        'auto_update': False,
+        'auto_update': is_background_sync_running(),
         'data_dir': str(loaded) if loaded else None,
     }
 
 
 def _warm_caches(run: _LoadedRun) -> None:
-    _warm_page_cache([info['file'] for info in run.stream_info.values()])
-    _prewarm_frames(run)
+    try:
+        _warm_page_cache(
+            run, [info['file'] for info in run.stream_info.values()]
+        )
+        _prewarm_frames(run)
+    except Exception:
+        logger.exception('[WeatherEngine] Cache warmup failed')
 
 
-def _warm_page_cache(paths: Sequence[str]) -> None:
+def _warm_page_cache(run: _LoadedRun, paths: Sequence[str]) -> None:
     """Read each file once so later random access hits the OS page cache."""
+    open_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
     for path in paths:
-        file_path = Path(path)
-        if not file_path.is_file():
+        if _RUN is not run:
+            return
+        try:
+            fd = os.open(path, open_flags)
+        except OSError:
             continue
-        with file_path.open('rb') as f_handle:
-            while f_handle.read(8 << 20):
-                pass
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                continue
+            with os.fdopen(fd, 'rb') as f_handle:
+                fd = -1
+                while _RUN is run and f_handle.read(_WARM_READ_CHUNK_BYTES):
+                    pass
+        except OSError:
+            continue
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
 
 def _prewarm_frames(run: _LoadedRun) -> None:
@@ -334,6 +414,8 @@ def _prewarm_frames(run: _LoadedRun) -> None:
     if os.environ.get(OPENHYDRONET_WEATHER_PREWARM_FRAMES_ENV, '1') != '1':
         return
     for model_key in SUPPORTED_MODELS:
+        if _RUN is not run or STREAM_INFO is not run.stream_info:
+            return
         if f'{model_key}_precip' not in run.stream_info:
             continue
         index = compute_frame_index(
@@ -356,21 +438,48 @@ def _prewarm_frames(run: _LoadedRun) -> None:
 
 
 def _lead_hours_for_step(step_idx: int) -> int:
-    """Return lead hours of a 3-hourly viewer step."""
-    if isinstance(step_idx, bool) or int(step_idx) != step_idx or step_idx < 0:
-        msg = f'step must be a non-negative integer, got {step_idx!r}.'
+    """Return lead hours of a bounded 3-hourly viewer step."""
+    if (
+        isinstance(step_idx, bool)
+        or not isinstance(step_idx, int)
+        or step_idx < 0
+        or step_idx >= NUM_STEPS
+    ):
+        msg = (
+            f'step must be an integer in [0, {NUM_STEPS - 1}],'
+            f' got {step_idx!r}.'
+        )
         raise ValueError(msg)
-    return int(step_idx) * VIEWER_STEP_HOURS
+    return step_idx * STEP_HOURS
+
+
+def _validate_subsample(subsample: int) -> int:
+    """Validate wind vector subsample factor consistently."""
+    if (
+        isinstance(subsample, bool)
+        or not isinstance(subsample, int)
+        or not (1 <= subsample <= WIND_MAX_SUBSAMPLE)
+    ):
+        msg = (
+            f'subsample must be an integer in [1, {WIND_MAX_SUBSAMPLE}],'
+            f' got {subsample!r}.'
+        )
+        raise ValueError(msg)
+    return subsample
 
 
 def _valid_time_iso(run: _LoadedRun, model_key: str, lead_h: int) -> str | None:
-    """Return valid time of `lead_h` for the model's loaded run."""
+    """Return UTC valid time of `lead_h` for the model's loaded run."""
     init_time = get_model_data_info_from_streams(run.stream_info, model_key)[
         'init_time'
     ]
     if not init_time:
         return None
     base = datetime.datetime.fromisoformat(init_time)
+    if base.tzinfo is None:
+        base = base.replace(tzinfo=datetime.UTC)
+    else:
+        base = base.astimezone(datetime.UTC)
     valid = base + datetime.timedelta(hours=lead_h)
     return valid.strftime('%Y-%m-%dT%H:%M:%SZ')
 
@@ -492,11 +601,12 @@ def get_wind_vectors(
     Raises:
         ValueError: If `model_key`, `step_idx`, or `subsample` is invalid.
     """
-    run = _current_run()
     if model_key not in SUPPORTED_MODELS:
         msg = f"Unknown weather model '{model_key}'"
         raise ValueError(msg)
     lead_h = _lead_hours_for_step(step_idx)
+    valid_subsample = _validate_subsample(subsample)
+    run = _current_run()
     u_stream = f'{model_key}_u10'
     v_stream = f'{model_key}_v10'
     if u_stream not in run.arrays or v_stream not in run.arrays:
@@ -518,12 +628,12 @@ def get_wind_vectors(
                 f' (stored leads: {run.stream_info[u_stream]["lead_hours"]}).'
             ),
         )
-    return extract_wind_vectors(
+    return fetch_wind_grid(
         run.arrays,
         run.stream_info,
         model_key=model_key,
         step_idx=step_idx,
-        subsample=subsample,
+        subsample=valid_subsample,
     )
 
 

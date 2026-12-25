@@ -20,8 +20,8 @@ of ``frontend.weather_fetcher``, which only deals with real-time forecast feeds.
 
 Temporal coverage is resolved in two ways:
 
-* Stores with a local ``zarr_path`` are probed once per process via reading the
-  store metadata and the consolidated metadata is parsed with
+* Stores with a local ``zarr_path`` are probed via reading their consolidated
+  ``.zmetadata`` (cached with a bounded thread-safe LRU) and parsed with
   :func:`parse_zarr_metadata_time_extent` (setting ``is_dynamic=True``).
 * Otherwise the statically declared ``available_start`` / ``fixed_end`` /
   ``latency_days`` values are used with ``is_dynamic=False``.
@@ -29,26 +29,77 @@ Temporal coverage is resolved in two ways:
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import datetime as dt
 import json
-import logging
+import os
+import stat
+import threading
 from pathlib import Path
 from typing import Any
 
-from frontend.config import (
-    DEFAULT_GCS_CPC_ARCHIVE_URI,
-    DEFAULT_GCS_HRES_ARCHIVE_URI,
-    DEFAULT_GCS_IMERG_ARCHIVE_URI,
-)
-from frontend.config import (
-    DEFAULT_GCS_GRIDDED_ERA5_URI as DEFAULT_GCS_ERA5_ARCHIVE_URI,
-)
+from frontend.config import format_gcs_uri_config_hint
 
-logger = logging.getLogger(__name__)
+_DAYS_PER_YEAR: float = 365.25
+_DATE_PREFIX_LEN: int = 10
+_MAX_ZMETADATA_BYTES: int = 4 << 20
+_ZARR_EXTENT_CACHE_SIZE: int = 64
 
-# Successful .zmetadata lookups, keyed by store path (process lifetime).
-_ZARR_EXTENT_CACHE: dict[str, dict[str, Any]] = {}
+# Environment variables checked live when resolving configured archive URIs.
+_URI_ENV_VARS: dict[str, str] = {
+    'CPC': 'OPENHYDRONET_CPC_ARCHIVE_URI',
+    'IMERG': 'OPENHYDRONET_IMERG_ARCHIVE_URI',
+    'ERA5_LAND': 'OPENHYDRONET_ERA5_ARCHIVE_URI',
+    'HRES': 'OPENHYDRONET_HRES_ARCHIVE_URI',
+}
+
+# Bounded thread-safe cache of successful local .zmetadata lookups.
+_ZARR_EXTENT_CACHE: collections.OrderedDict[str, dict[str, Any]] = (
+    collections.OrderedDict()
+)
+_ZARR_EXTENT_LOCK = threading.Lock()
+
+
+def clear_zarr_extent_cache() -> None:
+    """Clear the cached local Zarr time-extent lookups."""
+    with _ZARR_EXTENT_LOCK:
+        _ZARR_EXTENT_CACHE.clear()
+
+
+def _env_archive_uri(uri_hint_key: str | None) -> str | None:
+    """Resolve the live environment archive URI for ``uri_hint_key``."""
+    if not uri_hint_key:
+        return None
+    env_var = _URI_ENV_VARS.get(uri_hint_key)
+    if not env_var:
+        return None
+    return os.environ.get(env_var, '').strip() or None
+
+
+def _extract_daily_time_spec(parsed: Any) -> tuple[int, dt.date] | None:  # noqa: ANN401
+    """Extract ``(n_timesteps, base_date)`` from parsed ``.zmetadata``."""
+    if not isinstance(parsed, dict):
+        return None
+    meta = parsed.get('metadata')
+    if not isinstance(meta, dict):
+        return None
+    time_arr = meta.get('time/.zarray')
+    time_attrs = meta.get('time/.zattrs')
+    if not isinstance(time_arr, dict) or not isinstance(time_attrs, dict):
+        return None
+    shape = time_arr.get('shape')
+    raw_steps = shape[0] if isinstance(shape, list) and shape else None
+    units = str(time_attrs.get('units', ''))
+    if (
+        isinstance(raw_steps, bool)
+        or not isinstance(raw_steps, int)
+        or raw_steps <= 0
+        or 'days since ' not in units
+    ):
+        return None
+    base_str = units.split('days since ', 1)[1].split(maxsplit=1)[0]
+    return raw_steps, dt.date.fromisoformat(base_str[:_DATE_PREFIX_LEN])
 
 
 def parse_zarr_metadata_time_extent(
@@ -67,9 +118,9 @@ def parse_zarr_metadata_time_extent(
 
     Returns:
         ``{"start_date", "end_date", "n_timesteps", "total_years",
-        "is_dynamic"}`` or ``None`` when the store has no daily CF time axis
-        (empty document, missing ``time`` array, or units that are not
-        ``days since``).
+        "is_dynamic"}`` or ``None`` when the store has no valid daily CF time
+        axis (empty document, missing ``time`` array, out-of-range timestep
+        count, or units that are not ``days since``).
 
     Raises:
         json.JSONDecodeError: If ``zmetadata_json`` is not valid JSON.
@@ -77,36 +128,53 @@ def parse_zarr_metadata_time_extent(
     """
     if not zmetadata_json:
         return None
-    parsed = json.loads(zmetadata_json)
-    meta = parsed.get('metadata', {})
-    time_arr = meta.get('time/.zarray', {})
-    time_attrs = meta.get('time/.zattrs', {})
-    shape = time_arr.get('shape', [])
-    if not shape or int(shape[0]) <= 0:
+    spec = _extract_daily_time_spec(json.loads(zmetadata_json))
+    if spec is None:
         return None
-    n_steps = int(shape[0])
-    units = str(time_attrs.get('units', ''))
-    if 'days since ' not in units:
+    raw_steps, base_date = spec
+    max_steps = (dt.date.max - base_date).days + 1
+    if raw_steps > max_steps:
         return None
-    base_str = units.split('days since ', 1)[1].split(maxsplit=1)[0]
-    base_dt = dt.datetime.strptime(base_str[:10], '%Y-%m-%d').replace(
-        tzinfo=dt.UTC
-    )
-    start_date = base_dt.strftime('%Y-%m-%d')
-    end_date = (base_dt + dt.timedelta(days=n_steps - 1)).strftime('%Y-%m-%d')
+    end_date = base_date + dt.timedelta(days=raw_steps - 1)
     return {
-        'start_date': start_date,
-        'end_date': end_date,
-        'n_timesteps': n_steps,
-        'total_years': round(n_steps / 365.25, 1),
+        'start_date': base_date.isoformat(),
+        'end_date': end_date.isoformat(),
+        'n_timesteps': raw_steps,
+        'total_years': round(raw_steps / _DAYS_PER_YEAR, 1),
         'is_dynamic': True,
     }
 
 
-def query_zarr_extent(zarr_path: str) -> dict[str, Any] | None:
-    """Read the time extent of a Zarr store from its ``.zmetadata``.
+def _read_regular_zmetadata(store_path: Path) -> str | None:
+    """Read a bounded regular ``.zmetadata`` file without following symlinks."""
+    if store_path.is_symlink():
+        return None
+    meta_file = store_path / '.zmetadata'
+    if meta_file.is_symlink():
+        return None
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(meta_file, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_ZMETADATA_BYTES:
+            return None
+        with os.fdopen(fd, 'rb') as handle:
+            fd = -1
+            raw = handle.read(_MAX_ZMETADATA_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > _MAX_ZMETADATA_BYTES:
+        return None
+    return raw.decode('utf-8')
 
-    Successful lookups are cached for the lifetime of the process.
+
+def query_zarr_extent(zarr_path: str | Path | None) -> dict[str, Any] | None:
+    """Read the time extent of a local Zarr store from its ``.zmetadata``.
+
+    Successful lookups are stored in a bounded thread-safe LRU cache. Symlinks,
+    oversized metadata files, remote URIs, and corrupt metadata return ``None``
+    rather than raising.
 
     Args:
         zarr_path: Path or URI of the Zarr store.
@@ -115,25 +183,36 @@ def query_zarr_extent(zarr_path: str) -> dict[str, Any] | None:
         The parsed extent (see :func:`parse_zarr_metadata_time_extent`) or
         ``None`` when it cannot be determined.
     """
-    if not zarr_path:
+    if zarr_path is None:
         return None
-    cached = _ZARR_EXTENT_CACHE.get(zarr_path)
-    if cached is not None:
-        return cached
+    path_str = os.fspath(zarr_path).strip()
+    if not path_str or '://' in path_str:
+        return None
 
-    if not zarr_path.startswith('gs://'):
-        meta_file = Path(zarr_path) / '.zmetadata'
-        if meta_file.is_file():
-            extent = parse_zarr_metadata_time_extent(
-                meta_file.read_text(encoding='utf-8')
-            )
-            if extent is not None:
-                _ZARR_EXTENT_CACHE[zarr_path] = extent
-            return extent
-    return None
+    with _ZARR_EXTENT_LOCK:
+        cached = _ZARR_EXTENT_CACHE.get(path_str)
+        if cached is not None:
+            _ZARR_EXTENT_CACHE.move_to_end(path_str)
+            return dict(cached)
+
+    try:
+        text = _read_regular_zmetadata(Path(path_str))
+        if text is None:
+            return None
+        extent = parse_zarr_metadata_time_extent(text)
+    except (OSError, ValueError, TypeError, OverflowError):
+        return None
+
+    if extent is not None:
+        with _ZARR_EXTENT_LOCK:
+            _ZARR_EXTENT_CACHE[path_str] = dict(extent)
+            _ZARR_EXTENT_CACHE.move_to_end(path_str)
+            while len(_ZARR_EXTENT_CACHE) > _ZARR_EXTENT_CACHE_SIZE:
+                _ZARR_EXTENT_CACHE.popitem(last=False)
+    return extent
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True)
 class WeatherSource:
     """Metadata and temporal coverage of one archival weather dataset.
 
@@ -149,10 +228,16 @@ class WeatherSource:
         latency_days: Publication delay used to estimate the last available
           date when no live extent is known.
         fixed_end: Last date of a closed archive (``YYYY-MM-DD``), if any.
-        zarr_path: Zarr store probed for the live time extent, if any.
+        zarr_path: Explicit Zarr store path/URI override, if any. When omitted,
+          :meth:`resolved_zarr_path` checks the live environment variable for
+          ``uri_hint_key``.
         default_variables: Variables extracted when the caller does not pick
           any.
         citation: Reference to cite for the dataset.
+        uri_hint_key: Dataset key passed to
+          :func:`frontend.config.format_gcs_uri_config_hint` and used for live
+          environment URI resolution (e.g. ``'CPC'``, ``'IMERG'``,
+          ``'ERA5_LAND'``, ``'HRES'``).
     """
 
     id: str
@@ -165,8 +250,21 @@ class WeatherSource:
     latency_days: int = 5
     fixed_end: str | None = None
     zarr_path: str | None = None
-    default_variables: list[str] = dataclasses.field(default_factory=list)
+    default_variables: tuple[str, ...] = ()
     citation: str = ''
+    uri_hint_key: str | None = None
+
+    def resolved_zarr_path(self) -> str | None:
+        """Return explicit ``zarr_path`` or the live env-configured URI."""
+        if self.zarr_path:
+            return self.zarr_path
+        return _env_archive_uri(self.uri_hint_key)
+
+    def config_hint(self) -> str:
+        """Return setup guidance when no archive URI is configured."""
+        if self.resolved_zarr_path() or not self.uri_hint_key:
+            return ''
+        return format_gcs_uri_config_hint(self.uri_hint_key)
 
     def get_time_range(
         self, zarr_extent: dict[str, Any] | None = None
@@ -175,17 +273,18 @@ class WeatherSource:
 
         Args:
             zarr_extent: Pre-fetched extent (as returned by
-              :func:`query_zarr_extent`). When omitted and ``zarr_path`` is set,
-              the store is queried; if that returns ``None`` the declared static
-              coverage is returned with ``is_dynamic=False``.
+              :func:`query_zarr_extent`). When omitted and a Zarr path is
+              configured, the store is queried; if that returns ``None`` the
+              declared static coverage is returned with ``is_dynamic=False``.
 
         Returns:
             ``{"start_date", "end_date", "latency_days", "total_years",
             "is_dynamic"}``. ``is_dynamic`` is ``True`` only when verified
             directly from store ``.zmetadata``.
         """
-        if zarr_extent is None and self.zarr_path:
-            zarr_extent = query_zarr_extent(self.zarr_path)
+        resolved_path = self.resolved_zarr_path()
+        if zarr_extent is None and resolved_path:
+            zarr_extent = query_zarr_extent(resolved_path)
         if zarr_extent is not None:
             return {
                 'start_date': zarr_extent['start_date'],
@@ -198,21 +297,17 @@ class WeatherSource:
         if self.fixed_end:
             end_date = self.fixed_end
         else:
-            latest = dt.datetime.now(dt.UTC) - dt.timedelta(
+            latest = dt.datetime.now(dt.UTC).date() - dt.timedelta(
                 days=self.latency_days
             )
-            end_date = latest.strftime('%Y-%m-%d')
-        start_dt = dt.datetime.strptime(
-            self.available_start, '%Y-%m-%d'
-        ).replace(tzinfo=dt.UTC)
-        end_dt = dt.datetime.strptime(end_date, '%Y-%m-%d').replace(
-            tzinfo=dt.UTC
-        )
+            end_date = latest.isoformat()
+        start_d = dt.date.fromisoformat(self.available_start)
+        end_d = dt.date.fromisoformat(end_date)
         return {
             'start_date': self.available_start,
             'end_date': end_date,
             'latency_days': self.latency_days,
-            'total_years': round((end_dt - start_dt).days / 365.25, 1),
+            'total_years': round((end_d - start_d).days / _DAYS_PER_YEAR, 1),
             'is_dynamic': False,
         }
 
@@ -220,6 +315,7 @@ class WeatherSource:
         self, zarr_extent: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         """Serialise the source metadata together with its time range."""
+        resolved_path = self.resolved_zarr_path()
         time_range = self.get_time_range(zarr_extent=zarr_extent)
         return {
             'id': self.id,
@@ -233,7 +329,9 @@ class WeatherSource:
             'latency_days': time_range['latency_days'],
             'total_years': time_range['total_years'],
             'is_dynamic': time_range['is_dynamic'],
-            'zarr_path': self.zarr_path or '',
+            'zarr_path': resolved_path or '',
+            'configured': bool(resolved_path),
+            'config_hint': self.config_hint(),
             'default_variables': list(self.default_variables),
             'citation': self.citation,
         }
@@ -251,9 +349,9 @@ WEATHER_SOURCES: dict[str, WeatherSource] = {
         resolution='0.50° (~55 km)',
         temporal_resolution='Daily (1D)',
         available_start='1979-01-01',
-        zarr_path=DEFAULT_GCS_CPC_ARCHIVE_URI,
-        default_variables=['cpc_precipitation'],
+        default_variables=('cpc_precipitation',),
         citation='Xie et al. (2007), J. Hydrometeorology',
+        uri_hint_key='CPC',
     ),
     'imerg': WeatherSource(
         id='imerg',
@@ -266,9 +364,9 @@ WEATHER_SOURCES: dict[str, WeatherSource] = {
         resolution='0.10° (~10 km)',
         temporal_resolution='Daily (1D) / Half-Hourly',
         available_start='2000-06-01',
-        zarr_path=DEFAULT_GCS_IMERG_ARCHIVE_URI,
-        default_variables=['imerg_precipitation'],
+        default_variables=('imerg_precipitation',),
         citation='Huffman et al. (2020), NASA GSFC',
+        uri_hint_key='IMERG',
     ),
     'era5': WeatherSource(
         id='era5',
@@ -276,21 +374,22 @@ WEATHER_SOURCES: dict[str, WeatherSource] = {
         provider='ECMWF / Copernicus Climate Change Service (C3S)',
         description=(
             'Fifth generation ECMWF global atmospheric reanalysis spanning 1950'
-            ' to present.'
+            ' to present; default era5land_* extractions read from the'
+            ' configured OPENHYDRONET_ERA5_ARCHIVE_URI store.'
         ),
-        resolution='0.25° (~31 km)',
+        resolution='0.25° (~28 km)',
         temporal_resolution='Daily (1D) / Hourly',
         available_start='1950-01-01',
-        zarr_path=DEFAULT_GCS_ERA5_ARCHIVE_URI,
-        default_variables=[
+        default_variables=(
             'era5land_total_precipitation',
             'era5land_temperature_2m',
             'era5land_surface_pressure',
             'era5land_surface_net_solar_radiation',
             'era5land_surface_net_thermal_radiation',
             'era5land_dewpoint_temperature_2m',
-        ],
+        ),
         citation='Hersbach et al. (2020), QJRMS',
+        uri_hint_key='ERA5_LAND',
     ),
     'ifs': WeatherSource(
         id='ifs',
@@ -304,15 +403,15 @@ WEATHER_SOURCES: dict[str, WeatherSource] = {
         temporal_resolution='Daily (1D) / 6-Hourly',
         available_start='2016-01-01',
         latency_days=2,
-        zarr_path=DEFAULT_GCS_HRES_ARCHIVE_URI,
-        default_variables=[
+        default_variables=(
             'hres_total_precipitation',
             'hres_temperature_2m',
             'hres_surface_pressure',
             'hres_surface_net_solar_radiation',
             'hres_surface_net_thermal_radiation',
-        ],
+        ),
         citation='ECMWF IFS Documentation (2024)',
+        uri_hint_key='HRES',
     ),
     'graphcast': WeatherSource(
         id='graphcast',
@@ -326,10 +425,10 @@ WEATHER_SOURCES: dict[str, WeatherSource] = {
         temporal_resolution='Daily (1D) / 6-Hourly',
         available_start='2019-01-01',
         latency_days=2,
-        default_variables=[
+        default_variables=(
             'graphcast_total_precipitation',
             'graphcast_temperature_2m',
-        ],
+        ),
         citation='Lam et al. (2023), Science',
     ),
     'era5-land': WeatherSource(
@@ -337,21 +436,22 @@ WEATHER_SOURCES: dict[str, WeatherSource] = {
         name='ECMWF ERA5-Land',
         provider='ECMWF / Copernicus Climate Change Service (C3S)',
         description=(
-            'Enhanced land-surface reanalysis dataset at 0.1° (~9 km)'
-            ' resolution spanning 1950 to present.'
+            'Enhanced land-surface replay of ECMWF ERA5 at 0.10° (~9 km)'
+            ' resolution spanning 1950 to present (configured via'
+            ' OPENHYDRONET_ERA5_ARCHIVE_URI).'
         ),
         resolution='0.10° (~9 km)',
         temporal_resolution='Daily (1D) / Hourly',
         available_start='1950-01-01',
         latency_days=5,
-        zarr_path=DEFAULT_GCS_ERA5_ARCHIVE_URI,
-        default_variables=[
+        default_variables=(
             'era5land_total_precipitation',
             'era5land_temperature_2m',
             'era5land_surface_net_solar_radiation',
             'era5land_dewpoint_temperature_2m',
-        ],
+        ),
         citation='Muñoz-Sabater et al. (2021), Earth System Science Data',
+        uri_hint_key='ERA5_LAND',
     ),
     'cerra': WeatherSource(
         id='cerra',
@@ -366,23 +466,24 @@ WEATHER_SOURCES: dict[str, WeatherSource] = {
         available_start='1984-01-01',
         fixed_end='2021-06-30',
         latency_days=0,
-        default_variables=[
+        default_variables=(
             'cerra_total_precipitation',
             'cerra_temperature_2m',
-        ],
+        ),
         citation='Schimanke et al. (2024), QJRMS',
     ),
 }
 
 
 def get_weather_source(source_id: str = 'era5') -> WeatherSource:
-    """Return the registered source for ``source_id``.
+    """Return the registered source for ``source_id`` with live URI resolution.
 
     Args:
         source_id: Registry key (see :data:`WEATHER_SOURCES`).
 
     Returns:
-        The registered :class:`WeatherSource` metadata object.
+        The registered :class:`WeatherSource` metadata object with
+        ``zarr_path`` populated from the current environment if configured.
 
     Raises:
         KeyError: If ``source_id`` is not registered. Unknown identifiers are
@@ -394,7 +495,11 @@ def get_weather_source(source_id: str = 'era5') -> WeatherSource:
             f' {sorted(WEATHER_SOURCES)}'
         )
         raise KeyError(msg)
-    return WEATHER_SOURCES[source_id]
+    source = WEATHER_SOURCES[source_id]
+    resolved = source.resolved_zarr_path()
+    if resolved != source.zarr_path:
+        return dataclasses.replace(source, zarr_path=resolved)
+    return source
 
 
 def list_weather_sources() -> list[dict[str, Any]]:

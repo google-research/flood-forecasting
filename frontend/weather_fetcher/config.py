@@ -16,14 +16,14 @@
 
 from __future__ import annotations
 
-import json
-from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-DYNAMICAL_STAC_CATALOG_URL: str = 'https://stac.dynamical.org/catalog.json'
-ECMWF_OPEN_DATA_BUCKET: str = 'ecmwf-open-data'
+from openhydronet.multimet.timeseries_extractors.hres import (
+    ECMWF_OPEN_DATA_BUCKET,
+)
+from openhydronet.multimet.utils.zonal import MIN_VALID_COVERAGE_FRACTION
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -37,34 +37,22 @@ STEP_HOURS: int = 3
 MAX_LEAD_HOURS: int = (NUM_STEPS - 1) * STEP_HOURS
 
 # Metadata and synchronization constants
-STAC_CATALOG_URL: str = DYNAMICAL_STAC_CATALOG_URL
+STAC_CATALOG_URL: str = 'https://stac.dynamical.org/catalog.json'
 RUN_METADATA_FILE: str = 'latest_dynamical_meta.json'
 SYNC_STATUS_FILE: str = 'sync_status.json'
 KEEP_PREVIOUS_RUNS: int = 1
-MIN_VALID_RESAMPLE_FRACTION: float = 0.8
+MIN_VALID_RESAMPLE_FRACTION: float = MIN_VALID_COVERAGE_FRACTION
 MSLP_OFFSET_HPA: float = 1000.0
-DEFAULT_MSLP_OFFSET_HPA: float = MSLP_OFFSET_HPA
 
 _KELVIN_AUTODETECT_THRESHOLD: float = 150.0
 _KELVIN_OFFSET_C: float = 273.15
 _PA_PER_HPA: float = 100.0
-_DAYS_PER_YEAR: float = 365.25
+_FLOAT16_MAX: float = float(np.finfo(np.float16).max)  # 65504.0
 
 # Oldest acceptable last-valid day of a cached NOAA PSL CPC annual NetCDF file
 # before it must be downloaded again, and the maximum age of the cached file.
 CPC_MAX_PUBLICATION_LAG_DAYS: int = 7
 CPC_CACHE_REFRESH_HOURS: float = 6.0
-
-RUN_DATASET_TO_MODEL: dict[str, str] = {
-    'ecmwf_aifs_single_forecast': 'ecmwf_aifs',
-    'noaa_gfs_forecast': 'noaa_gfs',
-    'ecmwf_ifs_ens_forecast_15_day_0_25_degree': 'ecmwf_ifs',
-    'ecmwf_ifs_hres_0_25_degree': 'ecmwf_hres',
-    'noaa_gefs_forecast_35_day': 'noaa_gefs',
-    'noaa_hrrr_forecast_48_hour': 'noaa_hrrr',
-    'nasa_imerg_analysis_early': 'nasa_imerg',
-    'noaa_cpc_unified_gauge_precip': 'noaa_cpc',
-}
 
 SUPPORTED_MODELS: dict[str, dict[str, str]] = {
     'ecmwf_hres': {
@@ -180,75 +168,6 @@ STREAM_SUFFIX: dict[str, str] = {
     'pressure': 'mslp',
 }
 
-# (stream id, file name, is precipitation)
-STREAM_FILES: tuple[tuple[str, str, bool], ...] = (
-    ('ecmwf_hres_precip', 'ecmwf_hres_precip.bin', True),
-    ('ecmwf_hres_temp', 'ecmwf_hres_temp.bin', False),
-    ('ecmwf_hres_mslp', 'ecmwf_hres_mslp.bin', False),
-    ('ecmwf_hres_u10', 'ecmwf_hres_u10.bin', False),
-    ('ecmwf_hres_v10', 'ecmwf_hres_v10.bin', False),
-    ('ecmwf_ifs_precip', 'ecmwf_ifs_precip.bin', True),
-    ('ecmwf_ifs_temp', 'ecmwf_ifs_temp.bin', False),
-    ('ecmwf_ifs_mslp', 'ecmwf_ifs_mslp.bin', False),
-    ('ecmwf_ifs_u10', 'ecmwf_ifs_u10.bin', False),
-    ('ecmwf_ifs_v10', 'ecmwf_ifs_v10.bin', False),
-    ('ecmwf_aifs_precip', 'ecmwf_aifs_precip.bin', True),
-    ('ecmwf_aifs_temp', 'ecmwf_aifs_temp.bin', False),
-    ('ecmwf_aifs_mslp', 'ecmwf_aifs_mslp.bin', False),
-    ('ecmwf_aifs_u10', 'ecmwf_aifs_u10.bin', False),
-    ('ecmwf_aifs_v10', 'ecmwf_aifs_v10.bin', False),
-    ('noaa_gfs_precip', 'noaa_gfs_precip.bin', True),
-    ('noaa_gfs_temp', 'noaa_gfs_temp.bin', False),
-    ('noaa_gfs_mslp', 'noaa_gfs_mslp.bin', False),
-    ('noaa_gfs_u10', 'noaa_gfs_u10.bin', False),
-    ('noaa_gfs_v10', 'noaa_gfs_v10.bin', False),
-    ('noaa_gefs_precip', 'noaa_gefs_precip.bin', True),
-    ('noaa_gefs_temp', 'noaa_gefs_temp.bin', False),
-    ('noaa_gefs_mslp', 'noaa_gefs_mslp.bin', False),
-    ('noaa_gefs_u10', 'noaa_gefs_u10.bin', False),
-    ('noaa_gefs_v10', 'noaa_gefs_v10.bin', False),
-    ('noaa_hrrr_precip', 'noaa_hrrr_precip.bin', True),
-    ('noaa_hrrr_temp', 'noaa_hrrr_temp.bin', False),
-    ('noaa_hrrr_mslp', 'noaa_hrrr_mslp.bin', False),
-    ('noaa_hrrr_u10', 'noaa_hrrr_u10.bin', False),
-    ('noaa_hrrr_v10', 'noaa_hrrr_v10.bin', False),
-    ('nasa_imerg_precip', 'nasa_imerg_precip.bin', True),
-    ('noaa_cpc_precip', 'noaa_cpc_precip.bin', True),
-)
-
-GLOBAL_VARS: list[str] = [
-    'ecmwf_hres_precip',
-    'ecmwf_hres_temp',
-    'ecmwf_hres_u10',
-    'ecmwf_hres_v10',
-    'ecmwf_ifs_precip',
-    'ecmwf_ifs_temp',
-    'ecmwf_ifs_u10',
-    'ecmwf_ifs_v10',
-    'ecmwf_aifs_precip',
-    'ecmwf_aifs_temp',
-    'noaa_gfs_precip',
-    'noaa_gfs_temp',
-    'noaa_gefs_precip',
-    'noaa_gefs_temp',
-    'noaa_hrrr_precip',
-    'noaa_hrrr_temp',
-    'nasa_imerg_precip',
-    'noaa_cpc_precip',
-]
-
-# Default operational models synchronized by sync_all_models
-DEFAULT_SYNC_MODELS: tuple[str, ...] = (
-    'ecmwf_hres',
-    'ecmwf_ifs',
-    'ecmwf_aifs',
-    'noaa_gfs',
-    'noaa_gefs',
-    'noaa_hrrr',
-    'nasa_imerg',
-    'noaa_cpc',
-)
-
 # Human-readable upstream source per ``DYNAMICAL_MODELS[...]["source"]``.
 SOURCE_LABELS: dict[str, str] = {
     'dynamical': 'dynamical.org',
@@ -309,6 +228,25 @@ DYNAMICAL_MODELS: dict[str, dict[str, Any]] = {
         'streams': ('precip',),
     },
 }
+
+# Derived tables anchored on DYNAMICAL_MODELS (single source of truth).
+DEFAULT_SYNC_MODELS: tuple[str, ...] = tuple(DYNAMICAL_MODELS)
+
+RUN_DATASET_TO_MODEL: dict[str, str] = {
+    cfg['dataset'].replace('-', '_'): model_key
+    for model_key, cfg in DYNAMICAL_MODELS.items()
+}
+
+# (stream id, file name, is precipitation)
+STREAM_FILES: tuple[tuple[str, str, bool], ...] = tuple(
+    (
+        f'{model_key}_{stream}',
+        f'{model_key}_{stream}.bin',
+        stream == 'precip',
+    )
+    for model_key, cfg in DYNAMICAL_MODELS.items()
+    for stream in cfg['streams']
+)
 
 MODEL_NATIVE_LEAD_HOURS: dict[str, tuple[int, ...]] = {
     'ecmwf_hres': tuple(list(range(0, 145, 3)) + list(range(150, 241, 6))),
@@ -378,47 +316,60 @@ _PRECIP_UNIT_TO_MM_PER_H: dict[str, float] = {
     'mm/d': 1.0 / 24.0,
     'mm day-1': 1.0 / 24.0,
 }
-_KELVIN_UNITS: tuple[str, ...] = ('K', 'kelvin', 'degK', 'deg_K')
-_CELSIUS_UNITS: tuple[str, ...] = (
-    'degC',
-    'deg_C',
-    'C',
-    'celsius',
-    'degree_Celsius',
-    'degrees_Celsius',
+_KELVIN_UNITS: frozenset[str] = frozenset({'k', 'kelvin', 'degk', 'deg_k'})
+_CELSIUS_UNITS: frozenset[str] = frozenset(
+    {
+        '°c',
+        'degc',
+        'deg_c',
+        'c',
+        'celsius',
+        'degree_celsius',
+        'degrees_celsius',
+    }
 )
-_PASCAL_UNITS: tuple[str, ...] = ('Pa', 'pa', 'pascal')
-_HECTOPASCAL_UNITS: tuple[str, ...] = ('hPa', 'hpa', 'mbar', 'millibar')
-_WIND_UNITS: tuple[str, ...] = ('m/s', 'm s-1', 'm s**-1', 'm/sec')
+_PASCAL_UNITS: frozenset[str] = frozenset({'pa', 'pascal'})
+_HECTOPASCAL_UNITS: frozenset[str] = frozenset({'hpa', 'mbar', 'millibar'})
+_WIND_UNITS: frozenset[str] = frozenset({'m/s', 'm s-1', 'm s**-1', 'm/sec'})
+
+
+def _normalize_unit(units: str) -> str:
+    """Normalize a physical unit string for case-insensitive lookup."""
+    return units.strip().lower()
 
 
 def _convert_precip_to_stored(
     arr: np.ndarray, source_units: str | None
 ) -> np.ndarray:
     """Convert precipitation rate array to mm/h float32."""
-    units = source_units if source_units is not None else 'kg m-2 s-1'
-    if units not in _PRECIP_UNIT_TO_MM_PER_H:
+    raw_units = source_units if source_units is not None else 'kg m-2 s-1'
+    units_key = _normalize_unit(raw_units)
+    if units_key not in _PRECIP_UNIT_TO_MM_PER_H:
         raise ValueError(
-            f'Unsupported precipitation units {units!r}; expected one of'
+            f'Unsupported precipitation units {raw_units!r}; expected one of'
             f' {sorted(_PRECIP_UNIT_TO_MM_PER_H)}'
         )
-    clamped = np.where(np.isnan(arr), np.nan, np.maximum(arr, 0.0)).astype(
-        np.float32
-    )
-    return clamped * np.float32(_PRECIP_UNIT_TO_MM_PER_H[units])
+    scale = _PRECIP_UNIT_TO_MM_PER_H[units_key]
+    max_pre_scale = np.float32(_FLOAT16_MAX / scale)
+    valid = np.isfinite(arr) & (arr < max_pre_scale)
+    clamped = np.where(
+        valid, np.maximum(arr, np.float32(0.0)), np.float32(np.nan)
+    ).astype(np.float32)
+    return clamped * np.float32(scale)
 
 
 def _convert_mslp_to_stored(
     arr: np.ndarray, source_units: str | None
 ) -> np.ndarray:
     """Convert mean sea level pressure array to hPa minus offset."""
-    units = source_units if source_units is not None else 'Pa'
-    if units in _PASCAL_UNITS:
-        return arr / _PA_PER_HPA - MSLP_OFFSET_HPA
-    if units in _HECTOPASCAL_UNITS:
-        return arr - MSLP_OFFSET_HPA
+    raw_units = source_units if source_units is not None else 'Pa'
+    units_key = _normalize_unit(raw_units)
+    if units_key in _PASCAL_UNITS:
+        return arr / np.float32(_PA_PER_HPA) - np.float32(MSLP_OFFSET_HPA)
+    if units_key in _HECTOPASCAL_UNITS:
+        return arr - np.float32(MSLP_OFFSET_HPA)
     raise ValueError(
-        f'Unsupported pressure units {units!r}; expected Pa or hPa.'
+        f'Unsupported pressure units {raw_units!r}; expected Pa or hPa.'
     )
 
 
@@ -432,16 +383,18 @@ def _convert_temp_to_stored(
             finite.size > 0
             and float(np.mean(finite)) > _KELVIN_AUTODETECT_THRESHOLD
         )
-    elif source_units in _KELVIN_UNITS:
-        is_kelvin = True
-    elif source_units in _CELSIUS_UNITS:
-        is_kelvin = False
     else:
-        raise ValueError(
-            f'Unsupported temperature units {source_units!r}; expected K or'
-            ' degC.'
-        )
-    return arr - _KELVIN_OFFSET_C if is_kelvin else arr
+        units_key = _normalize_unit(source_units)
+        if units_key in _KELVIN_UNITS:
+            is_kelvin = True
+        elif units_key in _CELSIUS_UNITS:
+            is_kelvin = False
+        else:
+            raise ValueError(
+                f'Unsupported temperature units {source_units!r}; expected K or'
+                ' degC.'
+            )
+    return arr - np.float32(_KELVIN_OFFSET_C) if is_kelvin else arr
 
 
 def to_stored_units(
@@ -451,18 +404,20 @@ def to_stored_units(
 ) -> np.ndarray:
     """Convert upstream physical units to stored float16 planes.
 
-    Missing values (``NaN``) are preserved for every stream; negative
-    precipitation rates (GRIB packing noise) are clamped to ``0.0``.
+    Missing or non-finite values (``NaN``, ``±inf``) and values that would
+    overflow ``float16`` (``|x| >= 65504.0``) are stored as ``NaN``; finite
+    negative precipitation rates (GRIB packing noise) are clamped to ``0.0``.
 
     Args:
       stream: Stream suffix ('precip', 'temp', 'mslp', 'u10', 'v10').
       values: Input array-like in ``source_units``.
-      source_units: Units of ``values``. Precipitation accepts ``kg m-2 s-1`` /
-        ``mm/s`` (default when omitted), ``mm/h`` and ``mm/day``; temperature
-        accepts ``K`` and ``degC``; pressure accepts ``Pa`` (default) and
-        ``hPa``; wind accepts ``m/s``. When omitted for temperature, Kelvin is
-        assumed if the finite mean exceeds 150 (no physical 2 m temperature in
-        degC can reach that value).
+      source_units: Units of ``values`` (matched case-insensitively).
+        Precipitation accepts ``kg m-2 s-1`` / ``mm/s`` (default when omitted),
+        ``mm/h`` and ``mm/day``; temperature accepts ``K``, ``degC``, and
+        ``°C``; pressure accepts ``Pa`` (default) and ``hPa``; wind accepts
+        ``m/s``. When omitted for temperature, Kelvin is assumed if the finite
+        mean exceeds 150 (no physical 2 m temperature in degC can reach that
+        value).
 
     Returns:
       Float16 NumPy array in stored units (precip in mm/h, temp in degC,
@@ -479,7 +434,10 @@ def to_stored_units(
     elif stream == 'temp':
         arr = _convert_temp_to_stored(arr, source_units)
     elif stream in ('u10', 'v10'):
-        if source_units is not None and source_units not in _WIND_UNITS:
+        if (
+            source_units is not None
+            and _normalize_unit(source_units) not in _WIND_UNITS
+        ):
             raise ValueError(
                 f'Unsupported wind units {source_units!r}; expected m/s.'
             )
@@ -488,49 +446,21 @@ def to_stored_units(
             f'Unknown stream {stream!r}; expected one of'
             f' {list(STREAM_VARIABLES)}'
         )
-    return arr.astype(np.float16)
+    safe = np.where(
+        np.isfinite(arr) & (np.abs(arr) < np.float32(_FLOAT16_MAX)),
+        arr,
+        np.float32(np.nan),
+    )
+    return safe.astype(np.float16)
 
 
 def from_stored_units(
     stream: str,
     values: object,
-    mslp_offset_hpa: float = DEFAULT_MSLP_OFFSET_HPA,
+    mslp_offset_hpa: float = MSLP_OFFSET_HPA,
 ) -> np.ndarray:
     """Restore physical units from stored float16 planes."""
     arr = np.asarray(values, dtype=np.float32)
     if stream == 'mslp':
         return arr + float(mslp_offset_hpa)
     return arr
-
-
-def parse_zarr_metadata_time_extent(
-    zmetadata_json: str,
-) -> dict[str, Any] | None:
-    """Parse CF-compliant time extent from Zarr .zmetadata JSON content."""
-    if not zmetadata_json:
-        return None
-    parsed = json.loads(zmetadata_json)
-    meta = parsed.get('metadata', {})
-    time_arr = meta.get('time/.zarray', {})
-    time_attrs = meta.get('time/.zattrs', {})
-    shape = time_arr.get('shape', [])
-    if not shape:
-        return None
-    n_steps = int(shape[0])
-    units = str(time_attrs.get('units', ''))
-    if 'days since ' not in units:
-        return None
-    base_str = units.split('days since ', maxsplit=1)[1].split(maxsplit=1)[0]
-    base_dt = datetime.strptime(f'{base_str}+0000', '%Y-%m-%d%z').astimezone(
-        UTC
-    )
-    start_date = base_dt.strftime('%Y-%m-%d')
-    end_date = (base_dt + timedelta(days=n_steps - 1)).strftime('%Y-%m-%d')
-    total_years = round(n_steps / _DAYS_PER_YEAR, 1)
-    return {
-        'start_date': start_date,
-        'end_date': end_date,
-        'n_timesteps': n_steps,
-        'total_years': total_years,
-        'is_dynamic': True,
-    }

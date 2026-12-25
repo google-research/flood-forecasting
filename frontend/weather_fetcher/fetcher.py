@@ -15,11 +15,9 @@
 """Weather data fetching engine for gridded NWP forecasts, points, and basins.
 
 All functions read the float16 binary planes written by
-``frontend.weather_fetcher.sync``. Missing data stays missing:
-grid cells that are ``NaN`` on disk (for example outside the NOAA HRRR CONUS
-domain or over the ocean for NOAA CPC) are returned as ``NaN`` (JSON ``null``),
-never as ``0.0``. Forecast leads that a model did not store are reported as
-``None``, never as the nearest stored lead.
+``frontend.weather_fetcher.sync``. Missing data stays missing: grid cells that
+are ``NaN`` on disk stay ``NaN`` (JSON ``null``), never ``0.0``, and forecast
+leads that a model did not store are reported as ``None``.
 """
 
 from __future__ import annotations
@@ -27,10 +25,15 @@ from __future__ import annotations
 import collections
 import dataclasses
 import datetime
+import errno
+import functools
 import math
 import mmap
-import sys
+import os
+import stat
 import threading
+import types
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -43,6 +46,7 @@ from frontend.weather_fetcher.config import (
     DYNAMICAL_MODELS,
     GRID_DEG,
     MAX_LEAD_HOURS,
+    MODEL_NATIVE_LEAD_HOURS,
     N_LAT,
     N_LON,
     NUM_STEPS,
@@ -68,31 +72,53 @@ from openhydronet.multimet.utils.zonal import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Collection, Iterable
     from pathlib import Path
     from typing import Self
 
 StreamHandle = tuple[mmap.mmap, int, int, int, bool]
 
-# Grid cell centres of the stored 0.25 deg global planes.
+# Read-only grid cell centres of the stored 0.25 deg global planes.
 GRID_LATS: np.ndarray = np.linspace(90.0, -90.0, N_LAT, dtype=np.float64)
+GRID_LATS.setflags(write=False)
 GRID_LONS: np.ndarray = np.linspace(
     -180.0, 180.0, N_LON, endpoint=False, dtype=np.float64
 )
+GRID_LONS.setflags(write=False)
 
-# Wind vectors are returned on a 1 deg grid at subsample=1 (4x the native grid).
 WIND_BASE_STEP_DEG: float = 1.0
 WIND_MAX_SUBSAMPLE: int = 4
 
 _LAT_MIN_DEG: float = -90.0
 _LAT_MAX_DEG: float = 90.0
+_LAT_SPAN_DEG: float = 180.0
 _LON_MIN_DEG: float = -180.0
 _LON_MAX_DEG: float = 360.0
 _LON_SPAN_MAX_DEG: float = 360.0
+_POLYGON_MAX_LON_DEG: float = 180.0
 _POLYGON_MAX_LON_SPAN_DEG: float = 180.0
-_POLYGON_MIN_COORD_DIMS: int = 2
 _LEAD_TOLERANCE_H: float = 1e-6
+_MAX_VALID_LEAD_HOURS: float = 1_000_000.0
+_MAX_VALID_STEP_IDX: int = int(_MAX_VALID_LEAD_HOURS // STEP_HOURS)
+_BBOX_LEN: int = 4
+_BYTES_PER_FLOAT16: int = 2
+_MAX_GEOJSON_VERTICES: int = 50_000
+_MAX_GEOJSON_RINGS: int = 1_000
 
+_ALL_STREAM_SUFFIXES: tuple[str, ...] = (
+    'precip',
+    'temp',
+    'mslp',
+    'u10',
+    'v10',
+)
+_ALL_VARIABLES: tuple[str, ...] = (
+    'precipitation',
+    'accumulated_precip',
+    'temperature',
+    'pressure',
+    'wind',
+)
 _PROBE_STREAM_SUFFIX: dict[str, str] = {
     **STREAM_SUFFIX,
     'wind_u': 'u10',
@@ -110,21 +136,36 @@ _XARRAY_VAR_META: dict[str, dict[str, str]] = {
     'wind_u': {'units': 'm/s', 'long_name': '10m U wind component'},
     'wind_v': {'units': 'm/s', 'long_name': '10m V wind component'},
 }
+_XARRAY_COORD_ATTRS: dict[str, dict[str, str]] = {
+    'latitude': {
+        'units': 'degrees_north',
+        'standard_name': 'latitude',
+        'long_name': 'Latitude',
+    },
+    'longitude': {
+        'units': 'degrees_east',
+        'standard_name': 'longitude',
+        'long_name': 'Longitude',
+    },
+    'lead_time': {
+        'standard_name': 'forecast_period',
+        'long_name': 'Forecast lead time',
+    },
+    'valid_time': {
+        'standard_name': 'time',
+        'long_name': 'Valid time (UTC)',
+    },
+}
 
-# Accumulated-precipitation grid cache. Keys identify the exact binary file
-# (path, run init time, file mtime, plane count) plus the last plane index
-# included in the total, so a re-synced file can never serve a stale total.
-_AccumKey = tuple[str, str | None, int, int, int]
+# File-backed accumulation cache keyed by (file, stream_id, init_time,
+# mtime_ns, st_ino, n_steps, leads, k). In-memory streams bypass caching.
+_AccumBaseKey = tuple[str, str, str | None, int, int, int, tuple[int, ...]]
+_AccumKey = tuple[str, str, str | None, int, int, int, tuple[int, ...], int]
 _ACCUM_GRID_CACHE: collections.OrderedDict[_AccumKey, np.ndarray] = (
     collections.OrderedDict()
 )
 _ACCUM_GRID_CACHE_SIZE: int = 32
 _ACCUM_GRID_LOCK = threading.Lock()
-
-# `sys.getrefcount(mm)` inside `_mmap_has_external_references` counts: the
-# caller's local variable, the function parameter, and getrefcount's own
-# argument. Any NumPy array created from the mapping adds one more reference.
-_MMAP_BASELINE_REFCOUNT: int = 3
 
 
 def clear_accum_grid_cache() -> None:
@@ -135,12 +176,56 @@ def clear_accum_grid_cache() -> None:
 
 def _evict_accum_grid_cache(files: Iterable[str]) -> None:
     """Drop cached accumulation grids computed from the given binary files."""
-    retired = set(files)
+    retired = {f for f in files if f}
     if not retired:
         return
     with _ACCUM_GRID_LOCK:
         for key in [k for k in _ACCUM_GRID_CACHE if k[0] in retired]:
             del _ACCUM_GRID_CACHE[key]
+
+
+def _try_float(value: object) -> float:
+    """Convert a non-bool value to float, returning NaN on failure."""
+    if isinstance(value, bool):
+        return float('nan')
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return float('nan')
+
+
+def _require_model(model_key: str) -> None:
+    """Raise ValueError if ``model_key`` is not a supported model."""
+    if model_key not in SUPPORTED_MODELS:
+        raise ValueError(f"Unknown weather model '{model_key}'")
+
+
+def _require_stream(
+    arrays: Mapping[str, np.ndarray],
+    stream_info: Mapping[str, Mapping[str, Any]],
+    stream_id: str,
+) -> tuple[np.ndarray, Mapping[str, Any]]:
+    """Return ``(array, info)`` for ``stream_id`` or raise FileNotFoundError."""
+    info, arr = stream_info.get(stream_id), arrays.get(stream_id)
+    if not info or arr is None:
+        raise FileNotFoundError(
+            f"Weather stream '{stream_id}' not found in synced data directory."
+        )
+    return arr, info
+
+
+def _variables_from_streams(stream_suffixes: Collection[str]) -> list[str]:
+    """Map available stream suffixes to physical variable keys."""
+    variables: list[str] = []
+    if 'precip' in stream_suffixes:
+        variables.extend(('precipitation', 'accumulated_precip'))
+    if 'temp' in stream_suffixes:
+        variables.append('temperature')
+    if 'mslp' in stream_suffixes:
+        variables.append('pressure')
+    if 'u10' in stream_suffixes and 'v10' in stream_suffixes:
+        variables.append('wind')
+    return variables
 
 
 def _validate_lat_lon(lat_arr: np.ndarray, lon_arr: np.ndarray) -> None:
@@ -164,12 +249,28 @@ def _validate_lat_lon(lat_arr: np.ndarray, lon_arr: np.ndarray) -> None:
 
 
 def _validate_step_idx(step_idx: int) -> int:
-    """Return ``step_idx`` as a non-negative integer or raise ValueError."""
-    if isinstance(step_idx, bool) or int(step_idx) != step_idx or step_idx < 0:
+    """Return ``step_idx`` as a bounded non-negative int or raise ValueError."""
+    if (
+        isinstance(step_idx, bool)
+        or not isinstance(step_idx, (int, np.integer))
+        or not 0 <= int(step_idx) <= _MAX_VALID_STEP_IDX
+    ):
         raise ValueError(
-            f'step_idx must be a non-negative integer, got {step_idx!r}.'
+            'step_idx must be a non-negative integer <='
+            f' {_MAX_VALID_STEP_IDX}, got {step_idx!r}.'
         )
     return int(step_idx)
+
+
+def _validate_lead_hours(lead_hours: float) -> float:
+    """Return ``lead_hours`` as a bounded non-negative float or raise."""
+    value = _try_float(lead_hours)
+    if not math.isfinite(value) or not 0.0 <= value <= _MAX_VALID_LEAD_HOURS:
+        raise ValueError(
+            'lead_hours must be a finite number in'
+            f' [0, {_MAX_VALID_LEAD_HOURS:g}], got {lead_hours!r}.'
+        )
+    return value
 
 
 def _resolve_lead_hours(
@@ -177,7 +278,7 @@ def _resolve_lead_hours(
 ) -> float:
     """Resolve ``lead_hours`` from either ``lead_hours`` or ``step_idx``."""
     if lead_hours is not None:
-        return float(lead_hours)
+        return _validate_lead_hours(lead_hours)
     if step_idx is not None:
         return float(_validate_step_idx(step_idx) * STEP_HOURS)
     raise ValueError('Must provide either lead_hours or step_idx.')
@@ -191,12 +292,42 @@ def _parse_init_time(init_time: object) -> datetime.datetime:
     return parsed.astimezone(datetime.UTC)
 
 
+def _open_stream_fd(fpath: Path, real_dir: Path) -> tuple[int, os.stat_result]:
+    """Open a regular stream file inside ``real_dir`` without symlinks."""
+    if fpath.is_symlink():
+        raise ValueError(f'Refusing to open symlinked stream file: {fpath}')
+    resolved = fpath.resolve()
+    if not resolved.is_relative_to(real_dir):
+        raise ValueError(
+            f'Stream file {fpath} resolves outside {real_dir}: {resolved}'
+        )
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(fpath, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(
+                f'Refusing to open symlinked stream file: {fpath}'
+            ) from exc
+        raise
+    try:
+        file_stat = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise
+    if not stat.S_ISREG(file_stat.st_mode):
+        os.close(fd)
+        raise ValueError(f'{fpath} is not a regular file.')
+    return fd, file_stat
+
+
 def _validate_stream_spec(
     stream_id: str,
     fpath: Path,
+    file_stat: os.stat_result,
     runs: Mapping[str, Mapping[str, Any]],
     plane_bytes: int,
-) -> tuple[int, list[int], Mapping[str, Any], int]:
+) -> tuple[int, list[int], Mapping[str, Any]]:
     """Validate one stream file against run metadata and return its layout."""
     model_key, _ = stream_id.rsplit('_', 1)
     run = runs.get(model_key)
@@ -205,8 +336,7 @@ def _validate_stream_spec(
             f'{fpath.name} is not described by {RUN_METADATA_FILE} (no entry'
             f' for model {model_key!r}).'
         )
-    stat = fpath.stat()
-    file_size = int(stat.st_size)
+    file_size = int(file_stat.st_size)
     if file_size < plane_bytes or file_size % plane_bytes != 0:
         raise ValueError(
             f'{fpath} is truncated or corrupt: {file_size} bytes is not a'
@@ -214,6 +344,14 @@ def _validate_stream_spec(
             ' float16 plane size.'
         )
     n_steps = file_size // plane_bytes
+    max_steps = max(
+        NUM_STEPS, len(MODEL_NATIVE_LEAD_HOURS.get(model_key, ())) + 1
+    )
+    if n_steps > max_steps:
+        raise ValueError(
+            f'{fpath.name} holds {n_steps} planes, exceeding maximum allowed'
+            f' {max_steps} for {model_key!r}.'
+        )
     run_leads = run.get('lead_hours')
     if run_leads:
         lead_hours = [int(h) for h in run_leads]
@@ -235,7 +373,7 @@ def _validate_stream_spec(
             f'Lead hours for {model_key!r} must be strictly increasing and'
             f' non-negative, got {lead_hours}.'
         )
-    return n_steps, lead_hours, run, stat.st_mtime_ns
+    return n_steps, lead_hours, run
 
 
 def scan_streams(
@@ -247,146 +385,97 @@ def scan_streams(
 ]:
     """Memory-map every forecast binary stream in ``target_dir``.
 
-    Every ``<model>_<stream>.bin`` file must be described by an entry for
-    ``<model>`` in ``latest_dynamical_meta.json`` and must hold exactly
-    ``len(lead_hours)`` complete ``721 x 1440`` float16 planes.
-
-    Args:
-      target_dir: Directory containing ``<model>_<stream>.bin`` files and
-        ``latest_dynamical_meta.json``.
-
-    Returns:
-      Tuple of ``(handles, stream_info, arrays)``. All three are empty when
-      the directory does not exist or holds no stream files.
+    Every ``<model>_<stream>.bin`` file must be a regular non-symlink file
+    inside ``target_dir``, described by ``latest_dynamical_meta.json``, and
+    holding ``len(lead_hours)`` complete ``721 x 1440`` float16 planes.
 
     Raises:
       FileNotFoundError: If stream files exist without readable run metadata.
-      ValueError: If a stream file is truncated, corrupt, or does not match the
-        lead hours recorded in the run metadata.
+      ValueError: If a stream file is a symlink, non-regular, truncated,
+        oversized, corrupt, or inconsistent with recorded lead hours.
     """
     resolved_dir = require_data_dir(target_dir)
     if not resolved_dir.exists() or not resolved_dir.is_dir():
         return {}, {}, {}
 
+    real_dir = resolved_dir.resolve()
     present = [
-        (stream_id, resolved_dir / fname, is_precip)
+        (stream_id, real_dir / fname, is_precip)
         for stream_id, fname, is_precip in STREAM_FILES
-        if (resolved_dir / fname).is_file()
+        if (real_dir / fname).is_symlink() or (real_dir / fname).exists()
     ]
     if not present:
         return {}, {}, {}
 
-    runs = load_run_metadata(resolved_dir)
+    runs = load_run_metadata(real_dir)
     if not runs:
         raise FileNotFoundError(
-            f'{resolved_dir} holds forecast stream files but no readable'
-            f' {RUN_METADATA_FILE}; the run init time and lead hours are'
-            ' unknown.'
+            f'{real_dir} holds forecast stream files but no readable'
+            f' {RUN_METADATA_FILE}; run init time and lead hours are unknown.'
         )
 
-    plane_bytes = N_LAT * N_LON * 2
-    specs: list[
-        tuple[str, Path, bool, int, list[int], Mapping[str, Any], int]
-    ] = []
-    for stream_id, fpath, is_precip in present:
-        n_steps, lead_hours, run, mtime_ns = _validate_stream_spec(
-            stream_id, fpath, runs, plane_bytes
-        )
-        specs.append(
-            (
-                stream_id,
-                fpath,
-                is_precip,
-                n_steps,
-                lead_hours,
-                run,
-                mtime_ns,
-            )
-        )
-
+    plane_bytes = N_LAT * N_LON * _BYTES_PER_FLOAT16
     handles: dict[str, StreamHandle] = {}
     infos: dict[str, dict[str, Any]] = {}
     arrays: dict[str, np.ndarray] = {}
-    for (
-        stream_id,
-        fpath,
-        is_precip,
-        n_steps,
-        lead_hours,
-        run,
-        mtime_ns,
-    ) in specs:
-        model_key, suffix = stream_id.rsplit('_', 1)
-        with fpath.open('rb') as f_handle:
-            mm = mmap.mmap(f_handle.fileno(), 0, access=mmap.ACCESS_READ)
-        handles[stream_id] = (mm, n_steps, N_LAT, N_LON, is_precip)
-        arrays[stream_id] = np.frombuffer(
-            mm, dtype=np.float16, count=n_steps * N_LAT * N_LON
-        ).reshape(n_steps, N_LAT, N_LON)
-        infos[stream_id] = {
-            'model': model_key,
-            'stream': suffix,
-            'file': str(fpath),
-            'n_steps': n_steps,
-            'lead_hours': lead_hours,
-            'archived_run': True,
-            'init_time': run['init_time'],
-            'downloaded_utc': run.get('downloaded_utc'),
-            'title': run.get('title'),
-            'offset': (
-                float(run['mslp_offset_hpa']) if suffix == 'mslp' else 0.0
-            ),
-            'mtime_ns': int(mtime_ns),
-            'size_bytes': n_steps * plane_bytes,
-        }
+    try:
+        for stream_id, fpath, is_precip in present:
+            fd, file_stat = _open_stream_fd(fpath, real_dir)
+            try:
+                n_steps, lead_hours, run = _validate_stream_spec(
+                    stream_id, fpath, file_stat, runs, plane_bytes
+                )
+                mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+            finally:
+                os.close(fd)
+            model_key, suffix = stream_id.rsplit('_', 1)
+            handles[stream_id] = (mm, n_steps, N_LAT, N_LON, is_precip)
+            arrays[stream_id] = np.frombuffer(
+                mm, dtype=np.float16, count=n_steps * N_LAT * N_LON
+            ).reshape(n_steps, N_LAT, N_LON)
+            infos[stream_id] = {
+                'model': model_key,
+                'stream': suffix,
+                'file': str(fpath),
+                'n_steps': n_steps,
+                'lead_hours': lead_hours,
+                'archived_run': True,
+                'init_time': run['init_time'],
+                'downloaded_utc': run.get('downloaded_utc'),
+                'title': run.get('title'),
+                'offset': (
+                    float(run['mslp_offset_hpa']) if suffix == 'mslp' else 0.0
+                ),
+                'mtime_ns': int(file_stat.st_mtime_ns),
+                'ino': int(file_stat.st_ino),
+                'size_bytes': n_steps * plane_bytes,
+            }
+    except BaseException:
+        arrays.clear()
+        close_unreferenced_mmaps(handles)
+        raise
 
     return handles, infos, arrays
 
 
-def _mmap_has_external_references(mm: mmap.mmap) -> bool:
-    """Return True when a NumPy array (or anything else) references ``mm``."""
-    return sys.getrefcount(mm) > _MMAP_BASELINE_REFCOUNT
+def close_unreferenced_mmaps(handles: Mapping[str, StreamHandle]) -> int:
+    """Close mappings in ``handles`` that no NumPy view references any more.
 
-
-def close_unreferenced_mmaps(handles: dict[str, StreamHandle]) -> int:
-    """Close mappings in ``handles`` that no array references any more.
-
-    Mappings still referenced by live NumPy views are left open; CPython
-    unmaps them as soon as the last view is garbage collected. ``handles`` is
-    emptied. The caller must not hold any other reference to the retired
-    mappings (for example a dict of arrays built from them) while calling
-    this.
-
-    Returns:
-      Number of mappings closed synchronously.
+    Mappings still exported to live NumPy views raise ``BufferError`` on
+    ``close()`` and remain open until garbage collected. ``handles`` is never
+    mutated.
     """
     closed = 0
-    for stream_id in list(handles):
-        mm = handles.pop(stream_id)[0]
+    for handle in handles.values():
+        mm = handle[0]
         if mm.closed:
             continue
-        if _mmap_has_external_references(mm):
+        try:
+            mm.close()
+        except BufferError:
             continue
-        mm.close()
         closed += 1
     return closed
-
-
-def _supported_variables_for_model(model_key: str) -> list[str]:
-    """Return physical variable keys supported by ``model_key``."""
-    model_streams = DYNAMICAL_MODELS.get(model_key, {}).get(
-        'streams', ('precip', 'temp', 'mslp', 'u10', 'v10')
-    )
-    supported: list[str] = []
-    if 'precip' in model_streams:
-        supported.extend(['precipitation', 'accumulated_precip'])
-    if 'temp' in model_streams:
-        supported.append('temperature')
-    if 'mslp' in model_streams:
-        supported.append('pressure')
-    if 'u10' in model_streams and 'v10' in model_streams:
-        supported.append('wind')
-    return supported
 
 
 def get_model_data_info_from_streams(
@@ -394,61 +483,42 @@ def get_model_data_info_from_streams(
     model_key: str,
 ) -> dict[str, Any]:
     """Inspect stream metadata to report available variables and run info."""
-    if model_key not in SUPPORTED_MODELS:
-        raise ValueError(f"Unknown weather model '{model_key}'")
+    _require_model(model_key)
 
-    real_variables: list[str] = []
-    init_time: str | None = None
-    downloaded_utc: str | None = None
-    title: str | None = None
-    max_lead: int = MAX_LEAD_HOURS
+    present_suffixes: list[str] = []
+    init_time = downloaded_utc = title = None
+    max_lead = MAX_LEAD_HOURS
     stored_leads: list[int] | None = None
 
-    for var_key, suffix in (
-        ('precipitation', 'precip'),
-        ('temperature', 'temp'),
-    ):
+    for suffix in _ALL_STREAM_SUFFIXES:
         info = stream_info.get(f'{model_key}_{suffix}')
-        if info and info.get('archived_run'):
-            real_variables.append(var_key)
-            init_time = info.get('init_time')
-            downloaded_utc = info.get('downloaded_utc')
-            title = info.get('title')
-            max_lead = min(max_lead, int(info['lead_hours'][-1]))
+        if not info or not info.get('archived_run'):
+            continue
+        present_suffixes.append(suffix)
+        init_time = init_time or info.get('init_time')
+        downloaded_utc = downloaded_utc or info.get('downloaded_utc')
+        title = title or info.get('title')
+        leads = info.get('lead_hours')
+        if leads:
+            max_lead = min(max_lead, int(leads[-1]))
             if stored_leads is None:
-                stored_leads = [int(h) for h in info['lead_hours']]
+                stored_leads = [int(h) for h in leads]
 
-    if 'precipitation' in real_variables:
-        real_variables.insert(1, 'accumulated_precip')
-    if real_variables:
-        mslp = stream_info.get(f'{model_key}_mslp')
-        if mslp and mslp.get('archived_run'):
-            real_variables.append('pressure')
-        if all(
-            (stream_info.get(f'{model_key}_{c}') or {}).get('archived_run')
-            for c in ('u10', 'v10')
-        ):
-            real_variables.append('wind')
-
-    all_variables = (
-        'precipitation',
-        'accumulated_precip',
-        'temperature',
-        'pressure',
-        'wind',
+    real_vars = _variables_from_streams(present_suffixes)
+    has_data = bool(real_vars)
+    model_streams = DYNAMICAL_MODELS.get(model_key, {}).get(
+        'streams', _ALL_STREAM_SUFFIXES
     )
     return {
-        'data_source': 'archived_run' if real_variables else 'unavailable',
-        'init_time': init_time,
-        'max_lead_hours': max_lead if real_variables else 0,
-        'stored_lead_hours': stored_leads,
-        'supported_variables': _supported_variables_for_model(model_key),
-        'real_variables': real_variables,
-        'missing_variables': [
-            v for v in all_variables if v not in real_variables
-        ],
-        'downloaded_utc': downloaded_utc,
-        'dataset_title': title,
+        'data_source': 'archived_run' if has_data else 'unavailable',
+        'init_time': init_time if has_data else None,
+        'max_lead_hours': max_lead if has_data else 0,
+        'stored_lead_hours': stored_leads if has_data else None,
+        'supported_variables': _variables_from_streams(model_streams),
+        'real_variables': real_vars,
+        'missing_variables': [v for v in _ALL_VARIABLES if v not in real_vars],
+        'downloaded_utc': downloaded_utc if has_data else None,
+        'dataset_title': title if has_data else None,
     }
 
 
@@ -459,43 +529,78 @@ def file_step_for_lead(
 ) -> int | None:
     """Return the index of the stored plane to use for ``lead_h``, or None.
 
-    Rain-rate planes (``is_rate=True``) hold the mean rate over the model
-    interval that ends at their lead hour, so the plane for ``lead_h`` is the
-    first stored lead ``>= lead_h`` (lead 0 maps to the first interval). State
-    variables (``is_rate=False``) are only returned when the model stored a
-    plane exactly at ``lead_h``; a neighbouring lead is never substituted.
-
-    Returns None for negative leads, leads beyond the run, and (for state
-    variables) leads the model did not store.
+    Rain-rate planes (``is_rate=True``) hold interval-mean rates, so ``lead_h``
+    maps to the first stored lead ``>= lead_h`` (lead 0 maps to the first
+    interval). State variables (``is_rate=False``) require an exact lead match.
     """
     leads = info['lead_hours']
-    if not leads or lead_h < 0 or lead_h > leads[-1]:
+    lead_val = _try_float(lead_h)
+    if (
+        not leads
+        or not math.isfinite(lead_val)
+        or not 0 <= lead_val <= leads[-1]
+    ):
         return None
     if is_rate:
-        target = lead_h if lead_h > 0 else _LEAD_TOLERANCE_H
-        for i, lead in enumerate(leads):
-            if lead >= target:
-                return i
-        return None
-    for i, lead in enumerate(leads):
-        if abs(float(lead) - float(lead_h)) < _LEAD_TOLERANCE_H:
-            return i
-    return None
+        target = lead_val if lead_val > 0 else _LEAD_TOLERANCE_H
+        return next((i for i, lead in enumerate(leads) if lead >= target), None)
+    return next(
+        (
+            i
+            for i, lead in enumerate(leads)
+            if abs(float(lead) - lead_val) < _LEAD_TOLERANCE_H
+        ),
+        None,
+    )
 
 
 def rate_file_steps(info: Mapping[str, Any], lead_h: float) -> list[int]:
-    """Return rain-rate plane indices averaged for the step at ``lead_h``."""
+    """Return rain-rate plane indices covering ``lead_h``.
+
+    When stored sub-3h intervals cleanly partition ``(lead_h - STEP_HOURS,
+    lead_h]`` ending at ``lead_h``, returns all indices in that partition so
+    callers can compute the duration-weighted 3-hour mean. Otherwise returns
+    ``[first]``, the single stored interval containing ``lead_h``.
+    """
     first = file_step_for_lead(info, lead_h, is_rate=True)
     if first is None:
         return []
-    if lead_h <= 0:
+    leads = info['lead_hours']
+    if (
+        lead_h <= 0
+        or first == 0
+        or abs(float(leads[first]) - float(lead_h)) >= _LEAD_TOLERANCE_H
+    ):
+        return [first]
+    window_start = float(lead_h) - STEP_HOURS
+    if window_start < -_LEAD_TOLERANCE_H:
         return [first]
     steps = [
         i
-        for i, lead in enumerate(info['lead_hours'])
-        if 0 < lead <= lead_h and lead > lead_h - STEP_HOURS
+        for i in range(1, first + 1)
+        if float(leads[i - 1]) >= window_start - _LEAD_TOLERANCE_H
     ]
-    return steps or [first]
+    if (
+        steps
+        and abs(float(leads[steps[0] - 1]) - window_start) < _LEAD_TOLERANCE_H
+    ):
+        return steps
+    return [first]
+
+
+def _rate_step_weights(
+    info: Mapping[str, Any], file_steps: Sequence[int]
+) -> np.ndarray:
+    """Return normalized interval-duration weights for ``file_steps``."""
+    leads = info.get('lead_hours')
+    if leads and all(0 < step < len(leads) for step in file_steps):
+        durations = np.array(
+            [float(leads[s] - leads[s - 1]) for s in file_steps],
+            dtype=np.float64,
+        )
+        if np.all(durations > 0.0):
+            return durations / durations.sum()
+    return np.full(len(file_steps), 1.0 / len(file_steps), dtype=np.float64)
 
 
 def grid_indices(
@@ -505,15 +610,7 @@ def grid_indices(
     n_lon: int = N_LON,
     grid_deg: float = GRID_DEG,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute nearest-cell row and column indices on a global regular grid.
-
-    Exact half-cell positions round towards the next cell
-    (``floor(x + 0.5)``), never with banker's rounding.
-
-    Raises:
-      ValueError: If latitudes are outside ``[-90, 90]`` or longitudes outside
-        ``[-180, 360]``.
-    """
+    """Compute nearest-cell row and column indices on a global regular grid."""
     lat_arr = np.asarray(lats, dtype=np.float64)
     lon_arr = np.asarray(lons, dtype=np.float64)
     _validate_lat_lon(lat_arr, lon_arr)
@@ -538,16 +635,8 @@ def bilinear_sample_grid(
 ) -> np.ndarray:
     """Bilinearly sample a global ``(lat, lon)`` plane on ``lats`` x ``lons``.
 
-    Returns an array of shape ``(len(lats), len(lons))``. Longitudes wrap
-    across the antimeridian and rows are clamped at the poles. ``NaN``
-    neighbours are excluded from the weighted mean; a sample is ``NaN`` unless
-    at least ``min_valid_weight`` (default 80%) of its bilinear weight comes
-    from finite cells, so a valid grid node next to a masked cell keeps its
-    value while points inside a masked region stay ``NaN``.
-
-    Raises:
-      ValueError: If latitudes are outside ``[-90, 90]`` or longitudes outside
-        ``[-180, 360]``.
+    Longitudes wrap across the antimeridian, rows clamp at the poles, and
+    samples with less than ``min_valid_weight`` finite weight stay ``NaN``.
     """
     n_lat, n_lon = plane.shape
     lat_arr = np.asarray(lats, dtype=np.float64)
@@ -598,15 +687,16 @@ def sample_stream_grid(  # noqa: PLR0913, PLR0917
     bilinear: bool = False,  # noqa: FBT001, FBT002
 ) -> np.ndarray:
     """Sample one stored plane on a ``(lats, lons)`` grid in physical units."""
-    if stream_id not in arrays or stream_id not in stream_info:
-        raise FileNotFoundError(f'Weather stream {stream_id!r} is not loaded.')
-    plane = arrays[stream_id][file_step]
-    if bilinear:
+    arr, info = _require_stream(arrays, stream_info, stream_id)
+    plane = arr[file_step]
+    if not bilinear and lats is GRID_LATS and lons is GRID_LONS:
+        values = plane.astype(np.float32)
+    elif bilinear:
         values = bilinear_sample_grid(plane, lats, lons, grid_deg=GRID_DEG)
     else:
         rows, cols = grid_indices(lats, lons)
         values = plane[np.ix_(rows, cols)].astype(np.float32)
-    offset = float(stream_info[stream_id].get('offset', 0.0))
+    offset = float(info.get('offset', 0.0))
     return values + offset if offset else values
 
 
@@ -619,10 +709,7 @@ def mean_rate_grid(  # noqa: PLR0913, PLR0917
     lons: np.ndarray,
     bilinear: bool = False,  # noqa: FBT001, FBT002
 ) -> np.ndarray:
-    """Compute the mean rain rate over stored planes on a ``(lats, lons)`` grid.
-
-    A cell that is ``NaN`` in any of the planes is ``NaN`` in the mean.
-    """
+    """Compute duration-weighted mean rain rate over stored planes."""
     if not file_steps:
         raise ValueError('file_steps must be non-empty.')
     sampled = [
@@ -633,18 +720,58 @@ def mean_rate_grid(  # noqa: PLR0913, PLR0917
     ]
     if len(sampled) == 1:
         return sampled[0]
-    return np.mean(np.stack(sampled, axis=0), axis=0).astype(np.float32)
+    weights = _rate_step_weights(stream_info[stream_id], file_steps)
+    stacked = np.stack(sampled, axis=0).astype(np.float64)
+    return np.tensordot(weights, stacked, axes=([0], [0])).astype(np.float32)
 
 
 def _accum_cache_base_key(
-    info: Mapping[str, Any], n_steps: int
-) -> tuple[str, str | None, int, int]:
+    stream_id: str,
+    info: Mapping[str, Any],
+    n_steps: int,
+    leads: Sequence[int],
+) -> _AccumBaseKey | None:
+    """Build cache key for file-backed streams, or None for in-memory ones."""
+    file_path = str(info.get('file') or '')
+    if not file_path:
+        return None
     return (
-        str(info.get('file') or ''),
+        file_path,
+        stream_id,
         info.get('init_time'),
         int(info.get('mtime_ns') or 0),
+        int(info.get('ino') or 0),
         int(n_steps),
+        tuple(int(h) for h in leads),
     )
+
+
+def _lookup_accum_cache(
+    base_key: _AccumBaseKey, k: int
+) -> tuple[np.ndarray | None, int, np.ndarray | None]:
+    """Return ``(exact_hit, best_prior_k, best_prior_total)`` from cache."""
+    cache_key = (*base_key, k)
+    start_k = 0
+    start_total: np.ndarray | None = None
+    with _ACCUM_GRID_LOCK:
+        cached = _ACCUM_GRID_CACHE.get(cache_key)
+        if cached is not None:
+            _ACCUM_GRID_CACHE.move_to_end(cache_key)
+            return cached, k, None
+        for key, c_total in _ACCUM_GRID_CACHE.items():
+            if key[:-1] == base_key and start_k <= key[-1] < k:
+                start_k = key[-1]
+                start_total = c_total
+    return None, start_k, start_total
+
+
+def _store_accum_cache(cache_key: _AccumKey, total: np.ndarray) -> None:
+    """Insert ``total`` into the bounded LRU accumulation cache."""
+    with _ACCUM_GRID_LOCK:
+        _ACCUM_GRID_CACHE[cache_key] = total
+        _ACCUM_GRID_CACHE.move_to_end(cache_key)
+        while len(_ACCUM_GRID_CACHE) > _ACCUM_GRID_CACHE_SIZE:
+            _ACCUM_GRID_CACHE.popitem(last=False)
 
 
 def compute_accumulated_precip_grid(
@@ -656,40 +783,29 @@ def compute_accumulated_precip_grid(
     """Compute rain (mm) accumulated from forecast start to ``lead_h``.
 
     Returns ``(grid, grid_deg)`` where ``grid`` is a read-only float32 array,
-    or ``None`` when ``lead_h`` lies beyond the run. Cells that are ``NaN`` in
-    any stored rate plane up to ``lead_h`` are ``NaN`` (including at lead 0 for
-    cells outside a regional model's domain).
-
-    Raises:
-      FileNotFoundError: If the model's precipitation stream is not loaded.
+    or ``None`` when ``lead_h`` lies beyond the run. Returns a read-only NaN
+    grid if the stream's first stored lead is strictly positive.
     """
+    lead_h = _validate_lead_hours(lead_h)
     stream_id = f'{model_key}_precip'
-    info = stream_info.get(stream_id)
-    if not info or stream_id not in arrays:
-        raise FileNotFoundError(
-            f'Precipitation stream {stream_id!r} not found in synced data'
-            ' directory.'
-        )
+    arr_obj, info = _require_stream(arrays, stream_info, stream_id)
     leads = info['lead_hours']
-    if lead_h < 0 or lead_h > leads[-1]:
+    if not leads or lead_h > leads[-1]:
         return None
-    k = max(i for i, lead in enumerate(leads) if lead <= lead_h)
-    arr_obj = arrays[stream_id]
-    n_steps = int(arr_obj.shape[0])
-    base_key = _accum_cache_base_key(info, n_steps)
-    cache_key = (*base_key, k)
+    if leads[0] > 0:
+        nan_grid = np.full(arr_obj.shape[1:], np.nan, dtype=np.float32)
+        nan_grid.flags.writeable = False
+        return nan_grid, GRID_DEG
 
+    k = max(i for i, lead in enumerate(leads) if lead <= lead_h)
+    n_steps = int(arr_obj.shape[0])
+    base_key = _accum_cache_base_key(stream_id, info, n_steps, leads)
     start_k = 0
     start_total: np.ndarray | None = None
-    with _ACCUM_GRID_LOCK:
-        cached = _ACCUM_GRID_CACHE.get(cache_key)
+    if base_key is not None:
+        cached, start_k, start_total = _lookup_accum_cache(base_key, k)
         if cached is not None:
-            _ACCUM_GRID_CACHE.move_to_end(cache_key)
             return cached, GRID_DEG
-        for key, c_total in _ACCUM_GRID_CACHE.items():
-            if key[:4] == base_key and start_k <= key[4] < k:
-                start_k = key[4]
-                start_total = c_total
 
     if start_total is None:
         domain_plane = arr_obj[1] if n_steps > 1 else arr_obj[0]
@@ -704,11 +820,8 @@ def compute_accumulated_precip_grid(
         )
     total.flags.writeable = False
 
-    with _ACCUM_GRID_LOCK:
-        _ACCUM_GRID_CACHE[cache_key] = total
-        _ACCUM_GRID_CACHE.move_to_end(cache_key)
-        while len(_ACCUM_GRID_CACHE) > _ACCUM_GRID_CACHE_SIZE:
-            _ACCUM_GRID_CACHE.popitem(last=False)
+    if base_key is not None:
+        _store_accum_cache((*base_key, k), total)
     return total, GRID_DEG
 
 
@@ -729,6 +842,13 @@ def _sample_accumulated_grid(  # noqa: PLR0913, PLR0917
     if accumulated is None:
         return None
     grid, res = accumulated
+    if (
+        not bilinear
+        and lats is GRID_LATS
+        and lons is GRID_LONS
+        and grid.shape == (N_LAT, N_LON)
+    ):
+        return grid
     if bilinear:
         return bilinear_sample_grid(grid, lats, lons, grid_deg=res)
     rows, cols = grid_indices(
@@ -750,19 +870,10 @@ def fetch_forecast_grid(  # noqa: PLR0913, PLR0917
 ) -> np.ndarray | None:
     """Fetch a 2D physical forecast array for ``(model_key, var_key, step)``.
 
-    ``step_idx`` counts 3-hour viewer steps (``lead = 3 * step_idx`` hours).
-    If ``lats`` and ``lons`` are omitted, returns the native ``721 x 1440``
-    (``0.25 deg``) global grid. Returns ``None`` when the lead is beyond the
-    run or, for temperature and pressure, when the model did not store that
-    exact lead. Masked cells are ``NaN``.
-
-    Raises:
-      FileNotFoundError: If the requested model/variable stream is not synced.
-      ValueError: If ``model_key``, ``var_key``, ``step_idx``, or the
-        coordinates are invalid.
+    Returns ``None`` when the lead is beyond the run or, for state variables,
+    when the model did not store that exact lead. Masked cells are ``NaN``.
     """
-    if model_key not in SUPPORTED_MODELS:
-        raise ValueError(f"Unknown weather model '{model_key}'")
+    _require_model(model_key)
     lead_h = _resolve_lead_hours(step_idx, lead_hours)
     target_lats = GRID_LATS if lats is None else lats
     target_lons = GRID_LONS if lons is None else lons
@@ -777,18 +888,13 @@ def fetch_forecast_grid(  # noqa: PLR0913, PLR0917
             target_lons,
             bilinear=bilinear,
         )
-
     suffix = STREAM_SUFFIX.get(var_key)
     if suffix is None:
         raise ValueError(
             f"Unsupported scalar forecast grid variable '{var_key}'."
         )
     stream_id = f'{model_key}_{suffix}'
-    info = stream_info.get(stream_id)
-    if not info or stream_id not in arrays:
-        raise FileNotFoundError(
-            f"Weather stream '{stream_id}' not found in synced data directory."
-        )
+    _, info = _require_stream(arrays, stream_info, stream_id)
     if suffix == 'precip':
         rate_steps = rate_file_steps(info, lead_h)
         if not rate_steps:
@@ -819,25 +925,26 @@ def fetch_forecast_grid(  # noqa: PLR0913, PLR0917
 def compute_wind_speed_and_direction(
     u: np.ndarray, v: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute wind speed (m/s) and meteorological direction in ``[0, 360)``."""
+    """Compute wind speed (m/s) and meteorological direction in ``[0, 360)``.
+
+    Direction is ``NaN`` where wind is calm (``speed == 0``) or non-finite.
+    """
     u_arr = np.asarray(u, dtype=np.float64)
     v_arr = np.asarray(v, dtype=np.float64)
-    speed = np.sqrt(u_arr**2 + v_arr**2)
-    direction = np.mod(
+    both_finite = np.isfinite(u_arr) & np.isfinite(v_arr)
+    speed = np.where(both_finite, np.hypot(u_arr, v_arr), np.nan)
+    raw_dir = np.mod(
         np.degrees(np.arctan2(-u_arr, -v_arr)) + _LON_SPAN_MAX_DEG,
         _LON_SPAN_MAX_DEG,
     )
+    direction = np.where(both_finite & (speed > 0.0), raw_dir, np.nan)
     return speed, direction
 
 
 def _resolve_base_time(
     stream_info: Mapping[str, Mapping[str, Any]], model_key: str
 ) -> datetime.datetime:
-    """Return the forecast issue time recorded in the run metadata.
-
-    Raises:
-      ValueError: If no synced stream of ``model_key`` records an init time.
-    """
+    """Return the forecast issue time recorded in the run metadata."""
     init_time = get_model_data_info_from_streams(stream_info, model_key).get(
         'init_time'
     )
@@ -853,7 +960,7 @@ def _wind_grid_step_deg(resolution_deg: float | None, subsample: int) -> float:
     """Validate wind spacing arguments and return the grid step in degrees."""
     if (
         isinstance(subsample, bool)
-        or int(subsample) != subsample
+        or not isinstance(subsample, (int, np.integer))
         or not 1 <= int(subsample) <= WIND_MAX_SUBSAMPLE
     ):
         raise ValueError(
@@ -861,17 +968,53 @@ def _wind_grid_step_deg(resolution_deg: float | None, subsample: int) -> float:
             f' {subsample!r}.'
         )
     if resolution_deg is not None:
-        if (
-            isinstance(resolution_deg, bool)
-            or not math.isfinite(float(resolution_deg))
-            or float(resolution_deg) <= 0.0
-        ):
+        step = _try_float(resolution_deg)
+        if not math.isfinite(step) or step < GRID_DEG:
             raise ValueError(
-                'resolution_deg must be a finite positive number, got'
+                f'resolution_deg must be a finite number >= {GRID_DEG}, got'
                 f' {resolution_deg!r}.'
             )
-        return float(resolution_deg)
+        return step
     return WIND_BASE_STEP_DEG * int(subsample)
+
+
+def _validate_wind_bbox(
+    bbox: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Validate wind bbox and return ``(lo1, min_lat, lo2, max_lat)``."""
+    if (
+        not isinstance(bbox, Sequence)
+        or isinstance(bbox, (str, bytes))
+        or len(bbox) != _BBOX_LEN
+    ):
+        raise ValueError(f'bbox must be 4 finite numbers, got {bbox!r}.')
+    min_lon, min_lat, max_lon, max_lat = (_try_float(b) for b in bbox)
+    if not all(math.isfinite(b) for b in (min_lon, min_lat, max_lon, max_lat)):
+        raise ValueError(f'bbox must be finite, got {bbox!r}.')
+    if not (
+        _LAT_MIN_DEG <= min_lat <= _LAT_MAX_DEG
+        and _LAT_MIN_DEG <= max_lat <= _LAT_MAX_DEG
+    ):
+        raise ValueError(
+            f'bbox latitudes must lie within [-90, 90] degrees: {bbox!r}.'
+        )
+    if min_lat >= max_lat:
+        raise ValueError(f'bbox min_lat must be less than max_lat: {bbox!r}.')
+    if not (
+        _LON_MIN_DEG <= min_lon <= _LON_MAX_DEG
+        and _LON_MIN_DEG <= max_lon <= _LON_MAX_DEG
+    ):
+        raise ValueError(
+            f'bbox longitudes must lie within [-180, 360] degrees: {bbox!r}.'
+        )
+    lo1, lo2 = min_lon, max_lon
+    if lo2 < lo1:
+        lo2 += _LON_SPAN_MAX_DEG
+    if not 0.0 < (lo2 - lo1) <= _LON_SPAN_MAX_DEG:
+        raise ValueError(
+            f'bbox longitude span must lie in (0, 360] degrees: {bbox!r}.'
+        )
+    return lo1, min_lat, lo2, max_lat
 
 
 def _wind_sample_axes(
@@ -880,41 +1023,32 @@ def _wind_sample_axes(
 ) -> tuple[float, float, np.ndarray, np.ndarray]:
     """Build latitude and header longitude axes for a wind grid query."""
     if bbox is not None:
-        min_lon, min_lat, max_lon, max_lat = (float(b) for b in bbox)
-        if not all(
-            math.isfinite(b) for b in (min_lon, min_lat, max_lon, max_lat)
-        ):
-            raise ValueError(f'bbox must be finite, got {bbox!r}.')
-        if min_lat > max_lat:
-            raise ValueError(f'bbox min_lat exceeds max_lat: {bbox!r}.')
-        la1 = min(_LAT_MAX_DEG, max(_LAT_MIN_DEG, max_lat))
-        la2 = min(_LAT_MAX_DEG, max(_LAT_MIN_DEG, min_lat))
-        lo1, lo2 = min_lon, max_lon
-        if lo2 < lo1:
-            lo2 += _LON_SPAN_MAX_DEG
-        if lo2 - lo1 > _LON_SPAN_MAX_DEG:
-            raise ValueError(
-                f'bbox spans more than 360 degrees of longitude: {bbox!r}.'
-            )
-        ny = max(1, round((la1 - la2) / step_deg) + 1)
-        nx = max(1, round((lo2 - lo1) / step_deg) + 1)
-        lats = np.clip(
-            la1 - step_deg * np.arange(ny, dtype=np.float64),
-            _LAT_MIN_DEG,
-            _LAT_MAX_DEG,
+        lo1, la2, lo2, la1 = _validate_wind_bbox(bbox)
+        ny = int(np.floor((la1 - la2) / step_deg + 0.5)) + 1
+        nx = int(np.floor((lo2 - lo1) / step_deg + 0.5)) + 1
+    else:
+        la1, lo1 = _LAT_MAX_DEG, _LON_MIN_DEG
+        ny = int(np.floor(_LAT_SPAN_DEG / step_deg)) + 1
+        nx = max(1, int(np.floor(_LON_SPAN_MAX_DEG / step_deg)))
+    if nx * ny > N_LAT * N_LON:
+        raise ValueError(
+            f'Wind grid size {nx}x{ny} exceeds native grid {N_LON}x{N_LAT}.'
         )
-        lons_header = lo1 + step_deg * np.arange(nx, dtype=np.float64)
-        return la1, lo1, lats, lons_header
-
-    la1 = _LAT_MAX_DEG
-    lo1 = _LON_MIN_DEG
-    lats = _LAT_MAX_DEG - step_deg * np.arange(
-        int(_POLYGON_MAX_LON_SPAN_DEG / step_deg) + 1, dtype=np.float64
+    lats = np.clip(
+        la1 - step_deg * np.arange(ny, dtype=np.float64),
+        _LAT_MIN_DEG,
+        _LAT_MAX_DEG,
     )
-    lons_header = _LON_MIN_DEG + step_deg * np.arange(
-        max(1, int(_LON_SPAN_MAX_DEG / step_deg)), dtype=np.float64
-    )
+    lons_header = lo1 + step_deg * np.arange(nx, dtype=np.float64)
     return la1, lo1, lats, lons_header
+
+
+def _to_json_list(values: np.ndarray) -> list[float | None]:
+    """Convert a 2D array to a flat JSON-ready list of rounded floats/None."""
+    return [
+        round(float(x), 2) if math.isfinite(x) else None
+        for x in values.astype(np.float64).ravel().tolist()
+    ]
 
 
 def fetch_wind_grid(  # noqa: PLR0913, PLR0917
@@ -930,40 +1064,16 @@ def fetch_wind_grid(  # noqa: PLR0913, PLR0917
 ) -> dict[str, Any]:
     """Fetch 10 m U/V wind components on a coarse grid plus grid metadata.
 
-    The grid spacing is ``1 deg * subsample`` (``subsample`` in ``1..4``), or
-    ``resolution_deg`` when explicitly provided. ``bbox`` is
-    ``(min_lon, min_lat, max_lon, max_lat)``; a box whose ``min_lon`` is
-    greater than ``max_lon`` crosses the antimeridian and is unwrapped
-    eastwards, so ``lo1`` in the header may exceed 180. Masked cells are
-    returned as ``None``.
-
-    Raises:
-      FileNotFoundError: If U10 or V10 wind streams are not available.
-      ValueError: If ``model_key``, ``step_idx``, ``subsample``,
-        ``resolution_deg``, or ``bbox`` is invalid, or if the model did not
-        store wind at the requested lead.
+    A grid vector is masked to ``None`` in both ``u`` and ``v`` whenever either
+    component is non-finite.
     """
-    if model_key not in SUPPORTED_MODELS:
-        raise ValueError(f"Unknown weather model '{model_key}'")
-
-    u_stream = f'{model_key}_u10'
-    v_stream = f'{model_key}_v10'
-    u_info = stream_info.get(u_stream)
-    v_info = stream_info.get(v_stream)
-    if (
-        not u_info
-        or not v_info
-        or u_stream not in arrays
-        or v_stream not in arrays
-    ):
-        raise FileNotFoundError(
-            f"Wind streams '{u_stream}' and '{v_stream}' not found in synced"
-            ' data.'
-        )
+    _require_model(model_key)
+    u_stream, v_stream = f'{model_key}_u10', f'{model_key}_v10'
+    _, u_info = _require_stream(arrays, stream_info, u_stream)
+    _, v_info = _require_stream(arrays, stream_info, v_stream)
 
     step_deg = _wind_grid_step_deg(resolution_deg, subsample)
     lead_h = _resolve_lead_hours(step_idx, lead_hours)
-
     fu = file_step_for_lead(u_info, lead_h, is_rate=False)
     fv = file_step_for_lead(v_info, lead_h, is_rate=False)
     if fu is None or fv is None:
@@ -976,24 +1086,16 @@ def fetch_wind_grid(  # noqa: PLR0913, PLR0917
     lons_sample = (
         (lons_header - _LON_MIN_DEG) % _LON_SPAN_MAX_DEG
     ) + _LON_MIN_DEG
-
     u = sample_stream_grid(
         arrays, stream_info, u_stream, fu, lats, lons_sample, bilinear=bilinear
     )
     v = sample_stream_grid(
         arrays, stream_info, v_stream, fv, lats, lons_sample, bilinear=bilinear
     )
+    valid = np.isfinite(u) & np.isfinite(v)
     valid_dt = _resolve_base_time(stream_info, model_key) + datetime.timedelta(
         hours=lead_h
     )
-
-    def _to_json_list(values: np.ndarray) -> list[float | None]:
-        return [
-            round(float(x), 2) if math.isfinite(x) else None
-            for x in values.astype(np.float64).ravel().tolist()
-        ]
-
-    u_list = _to_json_list(u)
     return {
         'header': {
             'model': model_key,
@@ -1006,10 +1108,10 @@ def fetch_wind_grid(  # noqa: PLR0913, PLR0917
             'dx': step_deg,
             'dy': step_deg,
             'data_source': 'archived_run',
-            'missing_count': sum(1 for x in u_list if x is None),
+            'missing_count': int(valid.size - np.count_nonzero(valid)),
         },
-        'u': u_list,
-        'v': _to_json_list(v),
+        'u': _to_json_list(np.where(valid, u, np.nan)),
+        'v': _to_json_list(np.where(valid, v, np.nan)),
     }
 
 
@@ -1029,21 +1131,11 @@ def extract_point_value(  # noqa: PLR0913, PLR0917
     lat: float,
     lon: float,
 ) -> float | None:
-    """Extract one nearest-cell forecast value at ``(lat, lon)``, or None.
-
-    Returns None when the lead is beyond the run, when a state variable was
-    not stored at exactly ``lead_h``, or when the cell is masked (``NaN``).
-    """
+    """Extract one nearest-cell forecast value at ``(lat, lon)``, or None."""
     suffix = _PROBE_STREAM_SUFFIX.get(var_key)
     if suffix is None:
         raise ValueError(f"Unsupported probe variable '{var_key}'")
-    stream_id = f'{model_key}_{suffix}'
-    info = stream_info.get(stream_id)
-    if not info or stream_id not in arrays:
-        raise FileNotFoundError(
-            f"Weather stream '{stream_id}' not found in synced data directory."
-        )
-
+    arr, info = _require_stream(arrays, stream_info, f'{model_key}_{suffix}')
     rows, cols = grid_indices(
         np.array([lat], dtype=np.float64), np.array([lon], dtype=np.float64)
     )
@@ -1051,28 +1143,24 @@ def extract_point_value(  # noqa: PLR0913, PLR0917
         rate_steps = rate_file_steps(info, lead_h)
         if not rate_steps:
             return None
-        values = arrays[stream_id][rate_steps, rows[0], cols[0]].astype(
-            np.float64
+        values = arr[rate_steps, rows[0], cols[0]].astype(np.float64)
+        value = (
+            float(values[0])
+            if len(rate_steps) == 1
+            else float(np.dot(_rate_step_weights(info, rate_steps), values))
         )
-        value = float(values.mean())
     else:
         file_step = file_step_for_lead(info, lead_h, is_rate=False)
         if file_step is None:
             return None
-        value = float(arrays[stream_id][file_step, rows[0], cols[0]]) + float(
+        value = float(arr[file_step, rows[0], cols[0]]) + float(
             info.get('offset', 0.0)
         )
     return value if math.isfinite(value) else None
 
 
 def _cumulative_totals(rates: np.ndarray, leads: Sequence[int]) -> np.ndarray:
-    """Compute cumulative rain (mm) per stored lead from interval-mean rates.
-
-    ``rates[i]`` is the mean rate over ``(leads[i-1], leads[i]]``. A ``NaN``
-    rate makes every later total ``NaN``; a cell that is ``NaN`` in its first
-    interval is treated as outside the model domain, so even its lead-0 total
-    is ``NaN``.
-    """
+    """Compute cumulative rain (mm) per stored lead from interval-mean rates."""
     n = len(leads)
     totals = np.empty(n, dtype=np.float64)
     domain_rate = rates[1] if n > 1 else rates[0]
@@ -1084,6 +1172,34 @@ def _cumulative_totals(rates: np.ndarray, leads: Sequence[int]) -> np.ndarray:
     return totals
 
 
+def _accum_series_from_column(
+    rates: np.ndarray,
+    leads: Sequence[int],
+    lead_hours: Sequence[float],
+) -> list[float | None]:
+    """Evaluate validated ``lead_hours`` against one cell's precip column."""
+    validated = [_validate_lead_hours(lh) for lh in lead_hours]
+    if not leads or leads[0] > 0:
+        return [None] * len(validated)
+    totals = _cumulative_totals(rates, leads)
+    return [
+        None
+        if lead_h > leads[-1]
+        else (
+            float(totals[idx])
+            if math.isfinite(
+                totals[
+                    idx := max(
+                        i for i, lead in enumerate(leads) if lead <= lead_h
+                    )
+                ]
+            )
+            else None
+        )
+        for lead_h in validated
+    ]
+
+
 def extract_accumulation_series(  # noqa: PLR0913, PLR0917
     arrays: Mapping[str, np.ndarray],
     stream_info: Mapping[str, Mapping[str, Any]],
@@ -1092,141 +1208,133 @@ def extract_accumulation_series(  # noqa: PLR0913, PLR0917
     lon: float,
     lead_hours: Sequence[float],
 ) -> list[float | None]:
-    """Compute cumulative rain (mm) since forecast start at ``(lat, lon)``.
-
-    Returns one value per requested lead: None beyond the run or where the
-    cell is masked; otherwise the total up to the last stored lead
-    ``<= lead_h``.
-    """
-    stream_id = f'{model_key}_precip'
-    info = stream_info.get(stream_id)
-    if not info or stream_id not in arrays:
-        raise FileNotFoundError(
-            f"Precipitation stream '{stream_id}' not found in synced data"
-            ' directory.'
-        )
+    """Compute cumulative rain (mm) since forecast start at ``(lat, lon)``."""
+    arr, info = _require_stream(arrays, stream_info, f'{model_key}_precip')
     rows, cols = grid_indices(
         np.array([lat], dtype=np.float64), np.array([lon], dtype=np.float64)
     )
-    rates = arrays[stream_id][:, rows[0], cols[0]].astype(np.float64)
-    leads = info['lead_hours']
-    totals = _cumulative_totals(rates, leads)
-    out: list[float | None] = []
-    for lead_h in lead_hours:
-        if lead_h < 0 or lead_h > leads[-1]:
-            out.append(None)
-            continue
-        idx = max(i for i, lead in enumerate(leads) if lead <= lead_h)
-        out.append(float(totals[idx]) if math.isfinite(totals[idx]) else None)
-    return out
+    return _accum_series_from_column(
+        arr[:, rows[0], cols[0]].astype(np.float64),
+        info['lead_hours'],
+        lead_hours,
+    )
 
 
-def _point_curves_for_model(  # noqa: PLR0913, PLR0917
+def _aligned_state_column(
+    arrays: Mapping[str, np.ndarray],
+    stream_info: Mapping[str, Mapping[str, Any]],
+    stream_id: str,
+    cell: tuple[int, int],
+    lead_hours: Sequence[int],
+) -> np.ndarray | None:
+    """Return a float64 1D series at ``cell`` aligned to ``lead_hours``."""
+    info, arr = stream_info.get(stream_id), arrays.get(stream_id)
+    if not info or arr is None:
+        return None
+    col = arr[:, cell[0], cell[1]].astype(np.float64) + float(
+        info.get('offset', 0.0)
+    )
+    lead_to_idx = {int(h): i for i, h in enumerate(info['lead_hours'])}
+    return np.array(
+        [
+            col[idx] if (idx := lead_to_idx.get(lh)) is not None else np.nan
+            for lh in lead_hours
+        ],
+        dtype=np.float64,
+    )
+
+
+def _rounded_series(
+    values: np.ndarray | None, n_leads: int, digits: int
+) -> list[float | None]:
+    """Round a 1D float series to JSON-ready floats/None."""
+    if values is None:
+        return [None] * n_leads
+    return [round_or_none(float(v), digits) for v in values]
+
+
+def _point_curves_for_model(  # noqa: PLR0913
     arrays: Mapping[str, np.ndarray],
     stream_info: Mapping[str, Mapping[str, Any]],
     m_key: str,
-    lat: float,
-    lon: float,
+    cell: tuple[int, int],
     lead_hours: Sequence[int],
     *,
     strict: bool,
 ) -> dict[str, Any]:
-    """Extract all meteogram curves and metadata for one model at one point."""
-    m_info = SUPPORTED_MODELS[m_key]
+    """Extract all meteogram curves and metadata for one model at one cell."""
+    if strict:
+        _require_stream(arrays, stream_info, f'{m_key}_precip')
     data_info = get_model_data_info_from_streams(stream_info, m_key)
+    n_leads = len(lead_hours)
 
-    has_precip = (
-        f'{m_key}_precip' in stream_info and f'{m_key}_precip' in arrays
+    p_info, p_arr = (
+        stream_info.get(f'{m_key}_precip'),
+        arrays.get(f'{m_key}_precip'),
     )
-    has_temp = f'{m_key}_temp' in stream_info and f'{m_key}_temp' in arrays
-    if strict and not has_precip:
-        raise FileNotFoundError(
-            f"Precipitation stream for '{m_key}' not found in synced data"
-            ' directory.'
-        )
-    has_wind = all(
-        f'{m_key}_{c}' in stream_info and f'{m_key}_{c}' in arrays
-        for c in ('u10', 'v10')
-    )
-    has_mslp = f'{m_key}_mslp' in stream_info and f'{m_key}_mslp' in arrays
-
-    accum = (
-        extract_accumulation_series(
-            arrays, stream_info, m_key, lat, lon, lead_hours
-        )
-        if has_precip
-        else [None] * len(lead_hours)
-    )
-
-    precip_curve: list[float | None] = []
-    temp_curve: list[float | None] = []
-    wind_spd_curve: list[float | None] = []
-    wind_dir_curve: list[int | None] = []
-    pressure_curve: list[float | None] = []
-
-    for lead_h in lead_hours:
-        precip_curve.append(
+    if p_info and p_arr is not None:
+        p_col = p_arr[:, cell[0], cell[1]].astype(np.float64)
+        precip_curve = [
             round_or_none(
-                extract_point_value(
-                    arrays,
-                    stream_info,
-                    m_key,
-                    'precipitation',
-                    lead_h,
-                    lat,
-                    lon,
+                float(p_col[steps[0]])
+                if len(steps) == 1
+                else float(
+                    np.dot(_rate_step_weights(p_info, steps), p_col[steps])
                 ),
                 2,
             )
-            if has_precip
+            if (steps := rate_file_steps(p_info, lh))
             else None
-        )
-        temp_curve.append(
-            round_or_none(
-                extract_point_value(
-                    arrays, stream_info, m_key, 'temperature', lead_h, lat, lon
-                ),
-                1,
+            for lh in lead_hours
+        ]
+        accum_curve = [
+            round_or_none(a, 1)
+            for a in _accum_series_from_column(
+                p_col, p_info['lead_hours'], lead_hours
             )
-            if has_temp
-            else None
-        )
-        u_w = v_w = None
-        if has_wind:
-            u_w = extract_point_value(
-                arrays, stream_info, m_key, 'wind_u', lead_h, lat, lon
-            )
-            v_w = extract_point_value(
-                arrays, stream_info, m_key, 'wind_v', lead_h, lat, lon
-            )
-        if u_w is not None and v_w is not None:
-            speed, direction = compute_wind_speed_and_direction(
-                np.array([u_w]), np.array([v_w])
-            )
-            wind_spd_curve.append(round(float(speed[0]), 1))
-            wind_dir_curve.append(int(direction[0]) % int(_LON_SPAN_MAX_DEG))
-        else:
-            wind_spd_curve.append(None)
-            wind_dir_curve.append(None)
-        pressure_curve.append(
-            round_or_none(
-                extract_point_value(
-                    arrays, stream_info, m_key, 'pressure', lead_h, lat, lon
-                ),
-                1,
-            )
-            if has_mslp
-            else None
-        )
+        ]
+    else:
+        precip_curve = [None] * n_leads
+        accum_curve = [None] * n_leads
+
+    u_vec = _aligned_state_column(
+        arrays, stream_info, f'{m_key}_u10', cell, lead_hours
+    )
+    v_vec = _aligned_state_column(
+        arrays, stream_info, f'{m_key}_v10', cell, lead_hours
+    )
+    if u_vec is not None and v_vec is not None:
+        speeds, dirs = compute_wind_speed_and_direction(u_vec, v_vec)
+        full_circle = int(_LON_SPAN_MAX_DEG)
+        wind_spd = _rounded_series(speeds, n_leads, 1)
+        wind_dir: list[int | None] = [
+            round(float(d)) % full_circle if math.isfinite(d) else None
+            for d in dirs
+        ]
+    else:
+        wind_spd = [None] * n_leads
+        wind_dir = [None] * n_leads
 
     return {
-        'name': m_info['name'],
+        'name': SUPPORTED_MODELS[m_key]['name'],
         'precip_rate_mmh': precip_curve,
-        'accum_precip_mm': [round_or_none(a, 1) for a in accum],
-        'temp_c': temp_curve,
-        'wind_speed_mps': wind_spd_curve,
-        'wind_direction_deg': wind_dir_curve,
-        'pressure_hpa': pressure_curve,
+        'accum_precip_mm': accum_curve,
+        'temp_c': _rounded_series(
+            _aligned_state_column(
+                arrays, stream_info, f'{m_key}_temp', cell, lead_hours
+            ),
+            n_leads,
+            1,
+        ),
+        'wind_speed_mps': wind_spd,
+        'wind_direction_deg': wind_dir,
+        'pressure_hpa': _rounded_series(
+            _aligned_state_column(
+                arrays, stream_info, f'{m_key}_mslp', cell, lead_hours
+            ),
+            n_leads,
+            1,
+        ),
         **data_info,
     }
 
@@ -1241,42 +1349,24 @@ def fetch_point_timeseries(  # noqa: PLR0913, PLR0917
 ) -> dict[str, Any]:
     """Fetch multi-model meteogram series at ``(lat, lon)`` on 3-hourly leads.
 
-    Each model entry reports ``stored_lead_hours``; curves hold None at leads
-    the model did not store, beyond its horizon, or where the cell is masked.
-
-    Args:
-      arrays: Loaded stream arrays.
-      stream_info: Loaded stream metadata.
-      lat: Latitude in degrees ``[-90, 90]``.
-      lon: Longitude in degrees ``[-180, 360]``.
-      models: Model keys to include; defaults to every model with a synced
-        precipitation stream.
-      strict: If True, every requested model must have a synced precipitation
-        stream (``FileNotFoundError`` otherwise). If False, unsynced requested
-        models are reported with ``data_source="unavailable"`` and None curves.
-
-    Raises:
-      FileNotFoundError: If no requested model is synced (always), or if a
-        requested model lacks precipitation (strict mode).
-      ValueError: If a model key or coordinate is invalid.
+    Duplicate model keys in ``models`` are deduplicated preserving order.
     """
-    _validate_lat_lon(
+    rows, cols = grid_indices(
         np.array([lat], dtype=np.float64), np.array([lon], dtype=np.float64)
     )
+    cell = (int(rows[0]), int(cols[0]))
     lead_hours = [i * STEP_HOURS for i in range(NUM_STEPS)]
     now_utc = datetime.datetime.now(datetime.UTC).replace(
         minute=0, second=0, microsecond=0
     )
 
-    if models is not None:
-        target_models = list(models)
-    else:
-        target_models = [
-            m for m in SUPPORTED_MODELS if f'{m}_precip' in stream_info
-        ]
+    target_models = (
+        list(dict.fromkeys(models))
+        if models is not None
+        else [m for m in SUPPORTED_MODELS if f'{m}_precip' in stream_info]
+    )
     for m_key in target_models:
-        if m_key not in SUPPORTED_MODELS:
-            raise ValueError(f"Unknown weather model '{m_key}'")
+        _require_model(m_key)
     if not target_models or not any(
         f'{m}_precip' in stream_info for m in target_models
     ):
@@ -1285,44 +1375,61 @@ def fetch_point_timeseries(  # noqa: PLR0913, PLR0917
             ' probe.'
         )
 
-    results: dict[str, Any] = {
+    return {
         'latitude': round(float(lat), 4),
         'longitude': round(float(lon), 4),
         'query_time_utc': now_utc.strftime('%Y-%m-%dT%H:%M:%SZ'),
         'lead_hours': lead_hours,
-        'models': {},
+        'models': {
+            m_key: _point_curves_for_model(
+                arrays,
+                stream_info,
+                m_key,
+                cell,
+                lead_hours,
+                strict=strict,
+            )
+            for m_key in target_models
+        },
     }
 
-    for m_key in target_models:
-        results['models'][m_key] = _point_curves_for_model(
-            arrays,
-            stream_info,
-            m_key,
-            lat,
-            lon,
-            lead_hours,
-            strict=strict,
+
+def _check_geojson_complexity(geom_type: str, coords: Sequence[Any]) -> None:
+    """Enforce ring and vertex count caps on raw GeoJSON coordinates."""
+    polygons = [coords] if geom_type == 'Polygon' else coords
+    if len(polygons) > _MAX_GEOJSON_RINGS:
+        raise ValueError(
+            f'Catchment geometry has {len(polygons)} polygons, exceeding'
+            f' maximum {_MAX_GEOJSON_RINGS}.'
         )
-
-    return results
-
-
-def geometry_points(geom: Mapping[str, Any]) -> tuple[list[float], list[float]]:
-    """Extract exterior-ring ``(lats, lons)`` vertices from GeoJSON geometry."""
-    lats: list[float] = []
-    lons: list[float] = []
-    coords = geom.get('coordinates', [])
-    rings = []
-    if geom.get('type') == 'Polygon' and coords:
-        rings = [coords[0]]
-    elif geom.get('type') == 'MultiPolygon' and coords:
-        rings = [poly[0] for poly in coords if poly]
-    for ring in rings:
-        for pt in ring:
-            if len(pt) >= _POLYGON_MIN_COORD_DIMS:
-                lons.append(float(pt[0]))
-                lats.append(float(pt[1]))
-    return lats, lons
+    ring_count = vertex_count = 0
+    for poly_rings in polygons:
+        if (
+            not isinstance(poly_rings, Sequence)
+            or isinstance(poly_rings, (str, bytes))
+            or not poly_rings
+        ):
+            raise ValueError('Catchment polygon rings must be non-empty lists.')
+        ring_count += len(poly_rings)
+        if ring_count > _MAX_GEOJSON_RINGS:
+            raise ValueError(
+                f'Catchment geometry has more than {_MAX_GEOJSON_RINGS} rings.'
+            )
+        for ring in poly_rings:
+            if (
+                not isinstance(ring, Sequence)
+                or isinstance(ring, (str, bytes))
+                or not ring
+            ):
+                raise ValueError(
+                    'Catchment polygon rings must contain coordinate lists.'
+                )
+            vertex_count += len(ring)
+            if vertex_count > _MAX_GEOJSON_VERTICES:
+                raise ValueError(
+                    'Catchment geometry exceeds maximum'
+                    f' {_MAX_GEOJSON_VERTICES} vertices.'
+                )
 
 
 def geojson_polygon_to_shapely(
@@ -1330,19 +1437,27 @@ def geojson_polygon_to_shapely(
 ) -> shapely.geometry.base.BaseGeometry:
     """Convert a GeoJSON Polygon/MultiPolygon mapping to a valid Shapely shape.
 
-    Raises:
-      ValueError: If the geometry is missing, not a Polygon/MultiPolygon,
-        empty, invalid, outside ``[-180, 180] x [-90, 90]``, or crosses the
-        antimeridian (longitude span above 180 degrees; split such polygons
-        first).
+    RFC 7946 antimeridian-split ``MultiPolygon`` geometries are accepted: the
+    180-degree longitude span limit is checked per constituent ``Polygon``.
     """
-    if not geometry or geometry.get('type') not in ('Polygon', 'MultiPolygon'):
+    if not isinstance(geometry, Mapping) or geometry.get('type') not in (
+        'Polygon',
+        'MultiPolygon',
+    ):
+        gtype = geometry.get('type') if isinstance(geometry, Mapping) else None
         raise ValueError(
             'Catchment geometry must be a GeoJSON Polygon or MultiPolygon, got'
-            f' {geometry.get("type") if geometry else None!r}.'
+            f' {gtype!r}.'
         )
-    if not geometry.get('coordinates'):
+    coords = geometry.get('coordinates')
+    if (
+        not isinstance(coords, Sequence)
+        or isinstance(coords, (str, bytes))
+        or not coords
+    ):
         raise ValueError('Catchment geometry has no coordinates.')
+    _check_geojson_complexity(str(geometry['type']), coords)
+
     polygon = shapely.geometry.shape(dict(geometry))
     if polygon.is_empty:
         raise ValueError('Catchment geometry is empty.')
@@ -1353,8 +1468,9 @@ def geojson_polygon_to_shapely(
         )
     minx, miny, maxx, maxy = polygon.bounds
     if (
-        minx < _LON_MIN_DEG
-        or maxx > _POLYGON_MAX_LON_SPAN_DEG
+        not all(math.isfinite(b) for b in (minx, miny, maxx, maxy))
+        or minx < _LON_MIN_DEG
+        or maxx > _POLYGON_MAX_LON_DEG
         or miny < _LAT_MIN_DEG
         or maxy > _LAT_MAX_DEG
     ):
@@ -1362,13 +1478,28 @@ def geojson_polygon_to_shapely(
             'Catchment geometry must use EPSG:4326 degrees within'
             f' [-180, 180] x [-90, 90]; bounds are {polygon.bounds}.'
         )
-    if maxx - minx > _POLYGON_MAX_LON_SPAN_DEG:
-        raise ValueError(
-            'Catchment geometry spans more than 180 degrees of longitude;'
-            ' polygons crossing the antimeridian must be split at +/-180'
-            ' first.'
-        )
+    parts = (
+        polygon.geoms
+        if isinstance(polygon, shapely.geometry.MultiPolygon)
+        else (polygon,)
+    )
+    for part in parts:
+        p_minx, _, p_maxx, _ = part.bounds
+        if p_maxx - p_minx > _POLYGON_MAX_LON_SPAN_DEG:
+            raise ValueError(
+                'Catchment geometry spans more than 180 degrees of longitude;'
+                ' polygons crossing the antimeridian must be split at +/-180'
+                ' first.'
+            )
     return polygon
+
+
+@functools.lru_cache(maxsize=1)
+def _zonal_weight_calculator() -> ZonalWeightCalculator:
+    """Return a cached zonal weight calculator for the native 0.25 deg grid."""
+    return ZonalWeightCalculator(
+        GRID_LATS, GRID_LONS, cell_res_lat=GRID_DEG, cell_res_lon=GRID_DEG
+    )
 
 
 def _basin_cell_values(  # noqa: PLR0913, PLR0917
@@ -1378,8 +1509,9 @@ def _basin_cell_values(  # noqa: PLR0913, PLR0917
     lat_idx: np.ndarray,
     lon_idx: np.ndarray,
     offset: float,
+    weights: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Return per-cell values (mean over ``file_steps``) at the basin cells."""
+    """Return per-cell values (weighted mean over ``file_steps``) at cells."""
     stacked = np.stack(
         [
             arrays[stream_id][step][lat_idx, lon_idx].astype(np.float64)
@@ -1387,29 +1519,55 @@ def _basin_cell_values(  # noqa: PLR0913, PLR0917
         ],
         axis=0,
     )
-    return stacked.mean(axis=0) + offset
+    if len(file_steps) == 1:
+        return stacked[0] + offset
+    if weights is None:
+        return stacked.mean(axis=0) + offset
+    return np.tensordot(weights, stacked, axes=([0], [0])) + offset
 
 
 def _parse_catchment_feature(
     geojson_feature: Mapping[str, Any],
 ) -> tuple[Any, shapely.geometry.base.BaseGeometry, float, str]:
     """Validate a catchment GeoJSON Feature and compute or validate its area."""
-    props = geojson_feature.get('properties') or {}
-    catchment_id = props.get('catchment_id') or geojson_feature.get('id')
-    if catchment_id is None or str(catchment_id).strip() == '':
+    if not isinstance(geojson_feature, Mapping):
+        raise ValueError(  # noqa: TRY004
+            'Catchment feature must be a GeoJSON Feature mapping.'
+        )
+    raw_props = geojson_feature.get('properties')
+    if raw_props is None:
+        props: Mapping[str, Any] = {}
+    elif isinstance(raw_props, Mapping):
+        props = raw_props
+    else:
+        raise ValueError(
+            'Catchment feature properties must be a mapping or None.'
+        )
+
+    catchment_id = props.get('catchment_id')
+    if catchment_id is None or (
+        isinstance(catchment_id, str) and not catchment_id.strip()
+    ):
+        catchment_id = geojson_feature.get('id')
+    if (
+        catchment_id is None
+        or isinstance(catchment_id, bool)
+        or str(catchment_id).strip() == ''
+    ):
         raise KeyError(
             "Catchment feature needs an 'id' or 'properties.catchment_id'."
         )
     polygon = geojson_polygon_to_shapely(geojson_feature.get('geometry') or {})
-    if 'area_km2' in props:
-        area_km2 = float(props['area_km2'])
-        if not math.isfinite(area_km2) or area_km2 <= 0.0:
-            raise ValueError(
-                'properties.area_km2 must be a positive number, got'
-                f' {props["area_km2"]!r}.'
-            )
-        return catchment_id, polygon, area_km2, 'properties'
-    return catchment_id, polygon, geodesic_area_km2(polygon), 'geometry'
+
+    raw_area = props.get('area_km2')
+    if raw_area is None:
+        return catchment_id, polygon, geodesic_area_km2(polygon), 'geometry'
+    area_km2 = _try_float(raw_area)
+    if not math.isfinite(area_km2) or area_km2 <= 0.0:
+        raise ValueError(
+            f'properties.area_km2 must be a positive number, got {raw_area!r}.'
+        )
+    return catchment_id, polygon, area_km2, 'properties'
 
 
 def _basin_temp_summary(  # noqa: PLR0913, PLR0917
@@ -1423,11 +1581,9 @@ def _basin_temp_summary(  # noqa: PLR0913, PLR0917
 ) -> tuple[float, float]:
     """Compute area-weighted basin temperature mean and missing fraction."""
     temp_stream = f'{model_key}_temp'
-    if temp_stream not in stream_info or temp_stream not in arrays:
+    temp_info = stream_info.get(temp_stream)
+    if not temp_info or temp_stream not in arrays or not len(weights):
         return float('nan'), 1.0
-    if not len(weights):
-        return float('nan'), 1.0
-    temp_info = stream_info[temp_stream]
     temp_step = file_step_for_lead(temp_info, lead_h, is_rate=False)
     if temp_step is None:
         return float('nan'), 1.0
@@ -1450,50 +1606,18 @@ def fetch_catchment_summary(  # noqa: PLR0913, PLR0917
     step_idx: int | None = None,
     lead_hours: float | None = None,
 ) -> dict[str, Any]:
-    """Compute exact area-weighted basin statistics for a catchment polygon.
-
-    Grid cells are weighted by their intersection area with the polygon (holes
-    excluded) times ``cos(latitude)``. A statistic is None when less than 80%
-    of the basin area has finite data, when the lead is not stored, or when
-    the lead lies beyond the run.
-
-    Args:
-      arrays: Loaded stream arrays.
-      stream_info: Loaded stream metadata.
-      geojson_feature: GeoJSON Feature with a Polygon/MultiPolygon
-        ``geometry``, an ``id`` or ``properties.catchment_id``, and optionally
-        ``properties.area_km2`` (otherwise the WGS84 geodesic area is
-        reported).
-      model_key: Supported model key.
-      step_idx: 3-hour viewer step (``lead = 3 * step_idx`` hours).
-      lead_hours: Physical forecast lead in hours.
-
-    Raises:
-      FileNotFoundError: If the model's precipitation stream is not synced.
-      KeyError: If the feature has neither ``id`` nor
-        ``properties.catchment_id``.
-      ValueError: If ``model_key``, ``step_idx``, the geometry, or
-        ``area_km2`` is invalid.
-    """
-    if model_key not in SUPPORTED_MODELS:
-        raise ValueError(f"Unknown weather model '{model_key}'")
+    """Compute exact area-weighted basin statistics for a catchment polygon."""
+    _require_model(model_key)
     precip_stream = f'{model_key}_precip'
-    if precip_stream not in stream_info or precip_stream not in arrays:
-        raise FileNotFoundError(
-            f"Synced precipitation stream for '{model_key}' not found."
-        )
+    _, precip_info = _require_stream(arrays, stream_info, precip_stream)
     lead_h = _resolve_lead_hours(step_idx, lead_hours)
     catchment_id, polygon, area_km2, area_source = _parse_catchment_feature(
         geojson_feature
     )
 
-    calculator = ZonalWeightCalculator(
-        GRID_LATS, GRID_LONS, cell_res_lat=GRID_DEG, cell_res_lon=GRID_DEG
+    lat_idx, lon_idx, weights = (
+        _zonal_weight_calculator().compute_weights_uncached(polygon)
     )
-    lat_idx, lon_idx, weights = calculator.compute_weights(
-        str(catchment_id), polygon
-    )
-    precip_info = stream_info[precip_stream]
     data_info = get_model_data_info_from_streams(stream_info, model_key)
     valid_dt = _resolve_base_time(stream_info, model_key) + datetime.timedelta(
         hours=lead_h
@@ -1503,8 +1627,13 @@ def fetch_catchment_summary(  # noqa: PLR0913, PLR0917
     rate_missing = 1.0
     rate_steps = rate_file_steps(precip_info, lead_h)
     if rate_steps and len(weights):
+        step_w = (
+            _rate_step_weights(precip_info, rate_steps)
+            if len(rate_steps) > 1
+            else None
+        )
         cell_rates = _basin_cell_values(
-            arrays, precip_stream, rate_steps, lat_idx, lon_idx, 0.0
+            arrays, precip_stream, rate_steps, lat_idx, lon_idx, 0.0, step_w
         )
         mean_rate, rate_missing = weighted_mean_valid_with_coverage(
             cell_rates, weights
@@ -1517,15 +1646,13 @@ def fetch_catchment_summary(  # noqa: PLR0913, PLR0917
     )
 
     window_h = int(data_info['max_lead_hours'] or 0)
-    accum_mean = float('nan')
-    accum_missing = 1.0
+    accum_mean, accum_missing = float('nan'), 1.0
     accumulated = compute_accumulated_precip_grid(
         arrays, stream_info, model_key, window_h
     )
     if accumulated is not None and len(weights):
-        accum_grid, _ = accumulated
         accum_mean, accum_missing = weighted_mean_valid_with_coverage(
-            accum_grid[lat_idx, lon_idx].astype(np.float64), weights
+            accumulated[0][lat_idx, lon_idx].astype(np.float64), weights
         )
 
     centroid = polygon.centroid
@@ -1559,19 +1686,28 @@ def fetch_catchment_summary(  # noqa: PLR0913, PLR0917
 class _StreamState:
     """Immutable snapshot of one loaded run (swapped atomically on reload)."""
 
-    handles: dict[str, StreamHandle]
-    stream_info: dict[str, dict[str, Any]]
-    arrays: dict[str, np.ndarray]
+    handles: Mapping[str, StreamHandle]
+    stream_info: Mapping[str, Mapping[str, Any]]
+    arrays: Mapping[str, np.ndarray]
     signature: tuple[str, int] | None
     directory: Path | None
 
 
+_EMPTY_STATE = _StreamState(
+    handles=types.MappingProxyType({}),
+    stream_info=types.MappingProxyType({}),
+    arrays=types.MappingProxyType({}),
+    signature=None,
+    directory=None,
+)
+
+
 def _default_xarray_variables(real_vars: Sequence[str]) -> list[str]:
     """Derive default xarray variables from a model's synced real variables."""
-    selected: list[str] = [
-        var_name
-        for var_name in ('precipitation', 'temperature', 'pressure')
-        if var_name in real_vars
+    selected = [
+        v
+        for v in ('precipitation', 'temperature', 'pressure')
+        if v in real_vars
     ]
     if 'wind' in real_vars:
         selected.extend(('wind_u', 'wind_v'))
@@ -1585,42 +1721,47 @@ def _extract_xarray_cube(
     var_key: str,
     leads_h: Sequence[int],
 ) -> np.ndarray:
-    """Extract a ``(lead_time, N_LAT, N_LON)`` float32 cube for one variable."""
-    if var_key in ('wind_u', 'wind_v'):
-        suffix = 'u10' if var_key == 'wind_u' else 'v10'
-        stream_id = f'{model_key}_{suffix}'
-        s_info = stream_info.get(stream_id)
-        if not s_info or stream_id not in arrays:
-            raise FileNotFoundError(
-                f"Weather stream '{stream_id}' not found in synced data"
-                ' directory.'
-            )
-        wind_cube: list[np.ndarray] = []
-        for lead in leads_h:
-            file_step = file_step_for_lead(s_info, lead, is_rate=False)
-            if file_step is None:
-                arr = np.full((N_LAT, N_LON), np.nan, dtype=np.float32)
-            else:
-                arr = sample_stream_grid(
-                    arrays,
-                    stream_info,
-                    stream_id,
-                    file_step,
-                    GRID_LATS,
-                    GRID_LONS,
+    """Extract a ``(lead_time, N_LAT, N_LON)`` float32 cube directly."""
+    nan_plane = np.full((N_LAT, N_LON), np.nan, dtype=np.float32)
+    if var_key == 'accumulated_precip':
+        return np.stack(
+            [
+                res[0]
+                if (
+                    res := compute_accumulated_precip_grid(
+                        arrays, stream_info, model_key, lead
+                    )
                 )
-            wind_cube.append(arr)
-        return np.stack(wind_cube, axis=0)
-
-    cube: list[np.ndarray] = []
-    for lead in leads_h:
-        arr = fetch_forecast_grid(
-            arrays, stream_info, model_key, var_key, lead_hours=lead
+                is not None
+                else nan_plane
+                for lead in leads_h
+            ],
+            axis=0,
         )
-        if arr is None:
-            arr = np.full((N_LAT, N_LON), np.nan, dtype=np.float32)
-        cube.append(arr)
-    return np.stack(cube, axis=0)
+
+    arr, s_info = _require_stream(
+        arrays, stream_info, f'{model_key}_{_PROBE_STREAM_SUFFIX[var_key]}'
+    )
+    offset = float(s_info.get('offset', 0.0))
+    stored_leads = [int(h) for h in s_info['lead_hours']]
+    if stored_leads == list(leads_h):
+        cube = arr.astype(np.float32)
+        return cube + offset if offset else cube
+
+    lead_to_idx = {h: i for i, h in enumerate(stored_leads)}
+    return np.stack(
+        [
+            (
+                arr[idx].astype(np.float32) + offset
+                if offset
+                else arr[idx].astype(np.float32)
+            )
+            if (idx := lead_to_idx.get(int(lead))) is not None
+            else nan_plane
+            for lead in leads_h
+        ],
+        axis=0,
+    )
 
 
 def streams_to_xarray(
@@ -1629,22 +1770,13 @@ def streams_to_xarray(
     model_key: str,
     variables: Sequence[str] | None = None,
 ) -> xr.Dataset:
-    """Convert stored planes to an ``xarray.Dataset`` with CF physical units.
+    """Convert stored planes to an ``xarray.Dataset`` with CF metadata.
 
-    When ``variables`` is omitted, only variables actually synced for
-    ``model_key`` (derived from ``get_model_data_info_from_streams``) are
-    included, so precipitation-only models (``nasa_imerg``, ``noaa_cpc``) and
-    partial runs export cleanly.
-
-    Raises:
-      ValueError: If ``model_key`` or an explicitly requested variable name is
-        unsupported.
-      FileNotFoundError: If ``model_key`` has no synced data, or an explicitly
-        requested variable stream is missing.
+    Reads stored binary planes directly (without viewer lead-0 substitution)
+    and stores ``valid_time`` as tz-naive UTC ``datetime64[ns]`` so the
+    dataset serializes cleanly with ``Dataset.to_netcdf()``.
     """
-    if model_key not in SUPPORTED_MODELS:
-        raise ValueError(f"Unknown model '{model_key}'")
-
+    _require_model(model_key)
     info = get_model_data_info_from_streams(stream_info, model_key)
     if info['data_source'] == 'unavailable' or not info['stored_lead_hours']:
         raise FileNotFoundError(f"Model '{model_key}' has no synced data.")
@@ -1659,32 +1791,42 @@ def streams_to_xarray(
             raise ValueError(f"Unsupported xarray variable '{var_key}'.")
 
     init_time = info['init_time']
-    leads_h: list[int] = list(info['stored_lead_hours'])
-    ds_vars: dict[str, tuple[list[str], np.ndarray, dict[str, str]]] = {}
-    for var_key in selected_vars:
-        cube = _extract_xarray_cube(
-            arrays, stream_info, model_key, var_key, leads_h
+    if not init_time:
+        raise ValueError(
+            f"No run init time is recorded for '{model_key}'; valid times"
+            ' cannot be computed.'
         )
-        ds_vars[var_key] = (
+    leads_h: list[int] = list(info['stored_lead_hours'])
+    ds_vars = {
+        var_key: (
             ['lead_time', 'latitude', 'longitude'],
-            cube.astype(np.float32),
+            _extract_xarray_cube(
+                arrays, stream_info, model_key, var_key, leads_h
+            ).astype(np.float32),
             dict(_XARRAY_VAR_META[var_key]),
         )
+        for var_key in selected_vars
+    }
 
+    init_utc_naive = pd.Timestamp(_parse_init_time(init_time)).tz_localize(None)
     lead_time = pd.to_timedelta(leads_h, unit='h')
-    valid_time = pd.Timestamp(init_time) + lead_time
+    valid_time = (init_utc_naive + lead_time).to_numpy(dtype='datetime64[ns]')
     init_attr = (
         init_time.isoformat()
         if hasattr(init_time, 'isoformat')
         else str(init_time)
     )
+    coord_data = {
+        'lead_time': (['lead_time'], lead_time),
+        'valid_time': (['lead_time'], valid_time),
+        'latitude': (['latitude'], GRID_LATS),
+        'longitude': (['longitude'], GRID_LONS),
+    }
     return xr.Dataset(
         data_vars=ds_vars,
         coords={
-            'lead_time': (['lead_time'], lead_time),
-            'valid_time': (['lead_time'], valid_time),
-            'latitude': (['latitude'], GRID_LATS),
-            'longitude': (['longitude'], GRID_LONS),
+            name: (*spec, dict(_XARRAY_COORD_ATTRS[name]))
+            for name, spec in coord_data.items()
         },
         attrs={'init_time': init_attr},
     )
@@ -1693,19 +1835,18 @@ def streams_to_xarray(
 class WeatherDataFetcher:
     """Backend weather data fetcher for synced gridded NWP forecast runs.
 
-    Requires an explicit ``data_dir`` and reads only the binary planes that
-    ``frontend.weather_fetcher.sync`` wrote there.
-    ``reload_if_changed()`` swaps in a newer run atomically: requests that are
-    still reading the previous run keep their arrays, and the old memory maps
-    are released once those requests finish. Call ``close()`` (or use the
-    instance as a context manager) when done.
+    Requires an explicit ``data_dir`` and reads only binary planes written by
+    ``frontend.weather_fetcher.sync``. ``reload_if_changed()`` swaps in newer
+    runs atomically; call ``close()`` (or use as a context manager) when done.
+    A closed fetcher cannot be reloaded.
     """
 
     def __init__(self, data_dir: str | Path):
         """Initialize the fetcher and memory-map the active run streams."""
         self.data_dir: Path = require_data_dir(data_dir)
         self._lock = threading.RLock()
-        self._state = _StreamState({}, {}, {}, None, None)
+        self._closed = False
+        self._state: _StreamState = _EMPTY_STATE
         self._load_streams()
 
     def __enter__(self) -> Self:
@@ -1718,24 +1859,24 @@ class WeatherDataFetcher:
         self.close()
 
     @property
-    def handles(self) -> dict[str, StreamHandle]:
-        """Memory-map handles of the currently loaded run."""
+    def handles(self) -> Mapping[str, StreamHandle]:
+        """Read-only view of memory-map handles of the loaded run."""
         return self._state.handles
 
     @property
-    def stream_info(self) -> dict[str, dict[str, Any]]:
-        """Stream metadata of the currently loaded run."""
+    def stream_info(self) -> Mapping[str, Mapping[str, Any]]:
+        """Read-only view of stream metadata of the loaded run."""
         return self._state.stream_info
 
     @property
-    def arrays(self) -> dict[str, np.ndarray]:
-        """Read-only ``(step, lat, lon)`` float16 arrays of the loaded run."""
+    def arrays(self) -> Mapping[str, np.ndarray]:
+        """Read-only view of ``(step, lat, lon)`` float16 arrays."""
         return self._state.arrays
 
     def snapshot(
         self,
-    ) -> tuple[dict[str, np.ndarray], dict[str, dict[str, Any]]]:
-        """Return a consistent ``(arrays, stream_info)`` pair from one run."""
+    ) -> tuple[Mapping[str, np.ndarray], Mapping[str, Mapping[str, Any]]]:
+        """Return a consistent read-only ``(arrays, stream_info)`` pair."""
         state = self._state
         return state.arrays, state.stream_info
 
@@ -1752,20 +1893,12 @@ class WeatherDataFetcher:
         return (str(resolved), mtime)
 
     def _swap_state(self, new_state: _StreamState) -> _StreamState:
-        """Install ``new_state`` atomically and return the replaced state."""
         with self._lock:
             old = self._state
             self._state = new_state
             return old
 
     def _retire_state(self, state: _StreamState) -> int:
-        """Release a replaced run: evict cached totals and close idle maps.
-
-        ``state`` must be the only remaining reference to the retired run
-        (callers pass the result of ``_swap_state`` directly) so that dropping
-        it releases the run's NumPy views before the mappings are checked for
-        external references.
-        """
         files = [info['file'] for info in state.stream_info.values()]
         handles = state.handles
         del state
@@ -1773,24 +1906,21 @@ class WeatherDataFetcher:
         return close_unreferenced_mmaps(handles)
 
     def close(self) -> None:
-        """Release the loaded run.
-
-        Memory maps that no NumPy view references any more are closed now;
-        maps still referenced by in-flight readers are closed by the garbage
-        collector when those readers finish.
-        """
-        self._retire_state(
-            self._swap_state(_StreamState({}, {}, {}, None, None))
-        )
+        """Release the loaded run and mark this fetcher closed."""
+        with self._lock:
+            self._closed = True
+            self._retire_state(self._swap_state(_EMPTY_STATE))
 
     def _load_streams(self) -> None:
         with self._lock:
             target_dir = self._resolve_active_dir()
             handles, infos, arrays = scan_streams(target_dir)
             new_state = _StreamState(
-                handles=handles,
-                stream_info=infos,
-                arrays=arrays,
+                handles=types.MappingProxyType(handles),
+                stream_info=types.MappingProxyType(
+                    {k: types.MappingProxyType(v) for k, v in infos.items()}
+                ),
+                arrays=types.MappingProxyType(arrays),
                 signature=self._compute_signature(target_dir),
                 directory=(
                     target_dir.resolve() if target_dir.exists() else None
@@ -1800,11 +1930,14 @@ class WeatherDataFetcher:
             self._retire_state(self._swap_state(new_state))
 
     def reload_if_changed(self) -> bool:
-        """Reload the streams if a newer run was swapped into ``data_dir``."""
+        """Reload streams if a newer run was swapped into ``data_dir``."""
         with self._lock:
+            if self._closed:
+                raise RuntimeError(
+                    'WeatherDataFetcher is closed and cannot be reloaded.'
+                )
             target_dir = self._resolve_active_dir()
-            sig = self._compute_signature(target_dir)
-            if sig == self._state.signature:
+            if self._compute_signature(target_dir) == self._state.signature:
                 return False
             self._load_streams()
             return True
@@ -1826,11 +1959,7 @@ class WeatherDataFetcher:
         ]
 
     def get_sync_status(self) -> dict[str, Any]:
-        """Return synchronization status from ``<data_dir>/sync_status.json``.
-
-        ``sync_status_found`` is False when no synchronizer has written a
-        status file yet; the other fields are then None/``"never"``.
-        """
+        """Return sync status from ``<data_dir>/sync_status.json``."""
         status = read_sync_status(self.data_dir)
         found = bool(status)
         if not found:
@@ -1861,17 +1990,17 @@ class WeatherDataFetcher:
         bilinear: bool = False,  # noqa: FBT001, FBT002
     ) -> np.ndarray | None:
         """Fetch a 2D forecast grid for ``(model_key, var_key, step_idx)``."""
-        arrays, stream_info = self.snapshot()
+        arrays, info = self.snapshot()
         return fetch_forecast_grid(
             arrays,
-            stream_info,
-            model_key=model_key,
-            var_key=var_key,
-            step_idx=step_idx,
-            lead_hours=lead_hours,
-            lats=lats,
-            lons=lons,
-            bilinear=bilinear,
+            info,
+            model_key,
+            var_key,
+            step_idx,
+            lead_hours,
+            lats,
+            lons,
+            bilinear,
         )
 
     def fetch_wind_grid(  # noqa: PLR0913, PLR0917
@@ -1885,17 +2014,17 @@ class WeatherDataFetcher:
         bilinear: bool = False,  # noqa: FBT001, FBT002
     ) -> dict[str, Any]:
         """Fetch coarse 10 m U/V wind component arrays and grid metadata."""
-        arrays, stream_info = self.snapshot()
+        arrays, info = self.snapshot()
         return fetch_wind_grid(
             arrays,
-            stream_info,
-            model_key=model_key,
-            step_idx=step_idx,
-            lead_hours=lead_hours,
-            resolution_deg=resolution_deg,
-            subsample=subsample,
-            bbox=bbox,
-            bilinear=bilinear,
+            info,
+            model_key,
+            step_idx,
+            lead_hours,
+            resolution_deg,
+            subsample,
+            bbox,
+            bilinear,
         )
 
     def to_xarray(
@@ -1903,9 +2032,9 @@ class WeatherDataFetcher:
         model_key: str,
         variables: Sequence[str] | None = None,
     ) -> xr.Dataset:
-        """Convert stored planes to an ``xarray.Dataset`` with CF units."""
-        arrays, stream_info = self.snapshot()
-        return streams_to_xarray(arrays, stream_info, model_key, variables)
+        """Convert stored planes to an ``xarray.Dataset`` with CF metadata."""
+        arrays, info = self.snapshot()
+        return streams_to_xarray(arrays, info, model_key, variables)
 
     def fetch_point_timeseries(
         self,
@@ -1915,15 +2044,8 @@ class WeatherDataFetcher:
         strict: bool = True,  # noqa: FBT001, FBT002
     ) -> dict[str, Any]:
         """Fetch multi-model meteogram time series at ``(lat, lon)``."""
-        arrays, stream_info = self.snapshot()
-        return fetch_point_timeseries(
-            arrays,
-            stream_info,
-            lat=lat,
-            lon=lon,
-            models=models,
-            strict=strict,
-        )
+        arrays, info = self.snapshot()
+        return fetch_point_timeseries(arrays, info, lat, lon, models, strict)
 
     def fetch_catchment_summary(
         self,
@@ -1933,12 +2055,7 @@ class WeatherDataFetcher:
         lead_hours: float | None = None,
     ) -> dict[str, Any]:
         """Compute area-weighted catchment precipitation/temperature stats."""
-        arrays, stream_info = self.snapshot()
+        arrays, info = self.snapshot()
         return fetch_catchment_summary(
-            arrays,
-            stream_info,
-            geojson_feature=geojson_feature,
-            model_key=model_key,
-            step_idx=step_idx,
-            lead_hours=lead_hours,
+            arrays, info, geojson_feature, model_key, step_idx, lead_hours
         )

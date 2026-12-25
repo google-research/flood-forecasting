@@ -11,14 +11,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Frontend Weather Viewer subpackage for tile, frame, colormap, and wind."""
+"""Frontend Weather Viewer subpackage for tiles, frames, and colormaps."""
 
+from frontend.weather_fetcher.fetcher import (
+    compute_wind_speed_and_direction,
+    fetch_wind_grid,
+)
 from frontend.weather_viewer.colormaps import (
     PRESSURE_LEVELS,
     RAIN_ACCUM_CLASSES,
     RAIN_RATE_CLASSES,
     SUPPORTED_VARIABLES,
     TEMP_LEVELS,
+    WIND_LEVELS,
     classify_values,
     colorize_indexed,
     colorize_rgba,
@@ -28,35 +33,33 @@ from frontend.weather_viewer.colormaps import (
     render_colorbar_lut_png,
 )
 from frontend.weather_viewer.tiles import (
+    DEFAULT_TILE_SIZE,
     FRAME_SIZE,
     FRAME_VARIABLES,
     FRAME_VERSION,
+    MAX_TILE_SIZE,
+    MAX_ZOOM,
     MERCATOR_MAX_LAT,
     TILE_VERSION,
     clear_frame_cache,
     compute_frame_index,
     empty_frame,
     evaluate_tile_field,
+    evict_frame_cache_for_files,
     frame_coordinates,
     render_raster_tile,
     render_weather_frame,
     tile_coordinates,
     transparent_tile,
 )
-from frontend.weather_viewer.viewer import (
-    WeatherViewer,
-    WeatherViewerEngine,
-)
-from frontend.weather_viewer.wind import (
-    compute_wind_speed_and_direction,
-    extract_wind_vectors,
-    format_wind_vectors,
-)
 
 __all__ = [
+    'DEFAULT_TILE_SIZE',
     'FRAME_SIZE',
     'FRAME_VARIABLES',
     'FRAME_VERSION',
+    'MAX_TILE_SIZE',
+    'MAX_ZOOM',
     'MERCATOR_MAX_LAT',
     'PRESSURE_LEVELS',
     'RAIN_ACCUM_CLASSES',
@@ -64,8 +67,7 @@ __all__ = [
     'SUPPORTED_VARIABLES',
     'TEMP_LEVELS',
     'TILE_VERSION',
-    'WeatherViewer',
-    'WeatherViewerEngine',
+    'WIND_LEVELS',
     'classify_values',
     'clear_frame_cache',
     'colorize_indexed',
@@ -76,8 +78,8 @@ __all__ = [
     'encode_indexed_png',
     'encode_rgba_png',
     'evaluate_tile_field',
-    'extract_wind_vectors',
-    'format_wind_vectors',
+    'evict_frame_cache_for_files',
+    'fetch_wind_grid',
     'frame_coordinates',
     'make_png_bytes',
     'render_colorbar_lut_png',

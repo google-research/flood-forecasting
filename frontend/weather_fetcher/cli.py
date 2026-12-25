@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from frontend.weather_fetcher.config import (
@@ -28,6 +27,7 @@ from frontend.weather_fetcher.config import (
 )
 from frontend.weather_fetcher.sync import (
     read_sync_status,
+    require_data_dir,
     sync_all_models,
 )
 
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 # Exit code 0 only when the data directory is fully consistent afterwards.
 _SUCCESS_RESULTS = ('updated', 'up_to_date', 'busy')
+_CLI_PROG = 'python -m frontend.weather_fetcher.cli'
 
 
 def _write_stdout(msg: str) -> None:
@@ -44,11 +45,24 @@ def _write_stdout(msg: str) -> None:
     sys.stdout.flush()
 
 
+def _parse_models_arg(raw_models: str | None) -> list[str] | None:
+    """Parse an optional comma-separated ``--models`` argument."""
+    if raw_models is None:
+        return None
+    models = [m.strip() for m in raw_models.split(',') if m.strip()]
+    if not models:
+        raise ValueError(
+            '--models must contain at least one model key from: '
+            + ', '.join(DYNAMICAL_MODELS.keys())
+        )
+    return models
+
+
 def build_parser() -> argparse.ArgumentParser:
-    """Build the argument parser for ``sync-weather-forecasts``."""
+    """Build the CLI argument parser."""
     sources = ', '.join(dict.fromkeys(SOURCE_LABELS.values()))
     parser = argparse.ArgumentParser(
-        prog='sync-weather-forecasts',
+        prog=_CLI_PROG,
         description=(
             'Synchronize operational gridded weather runs from '
             f'{sources} into float16 binary streams on the 0.25 degree global '
@@ -79,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--models',
         type=str,
-        default='',
+        default=None,
         help=(
             'Comma-separated subset of models to synchronize: '
             + ', '.join(DYNAMICAL_MODELS.keys())
@@ -102,33 +116,32 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the ``sync-weather-forecasts`` CLI entry point.
+    """Run the ``python -m frontend.weather_fetcher.cli`` entry point.
 
     Returns:
       ``0`` when the run directory is consistent afterwards (``updated``,
       ``up_to_date`` or ``busy``), ``1`` when any selected model failed
-      (``partial`` or ``error``). Unsupported model keys raise ``ValueError``.
+      (``partial`` or ``error``), and ``2`` on invalid CLI arguments.
     """
     parser = build_parser()
     args = parser.parse_args(argv)
-    data_dir = Path(args.data_dir).expanduser().resolve()
-
-    if args.status:
-        _write_stdout(json.dumps(read_sync_status(data_dir), indent=2))
-        return 0
-
-    models: list[str] | None = (
-        [m.strip() for m in args.models.split(',') if m.strip()]
-        if args.models
-        else None
-    )
-    result = sync_all_models(
-        data_dir=data_dir,
-        models=models,
-        force=args.force,
-        log=_write_stdout,
-        cpc_cache_dir=args.cpc_cache_dir,
-    )
+    try:
+        data_dir = require_data_dir(args.data_dir)
+        if args.status:
+            _write_stdout(json.dumps(read_sync_status(data_dir), indent=2))
+            return 0
+        models = _parse_models_arg(args.models)
+        result = sync_all_models(
+            data_dir=data_dir,
+            models=models,
+            force=args.force,
+            log=_write_stdout,
+            cpc_cache_dir=args.cpc_cache_dir,
+        )
+    except ValueError as exc:
+        sys.stderr.write(f'error: {exc}\n')
+        sys.stderr.flush()
+        return 2
     return 0 if result.get('last_result') in _SUCCESS_RESULTS else 1
 
 

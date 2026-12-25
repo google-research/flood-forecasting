@@ -18,8 +18,9 @@ catchment (river basin) averages.
 
 ## Entry Points
 
-Installing this repository with `pip install -e ".[frontend,dynamical]"` provides
-the `frontend.weather_fetcher` package and CLI (`python -m frontend.weather_fetcher.cli`).
+`frontend/` is a repository-only package (excluded from built wheels/sdists).
+Run commands and imports from the repository root (or with `PYTHONPATH=.`) after
+installing the editable package with `pip install -e ".[frontend,dynamical]"`.
 
 | Component | Entry point | Purpose |
 | :--- | :--- | :--- |
@@ -42,7 +43,7 @@ own forecast lead hours; the fetcher never interpolates between them.
 | `ecmwf_aifs` | ECMWF AIFS (AI model) | dynamical.org | `0.25°` global | every 6 h to 240 h | precipitation, temperature, pressure, wind |
 | `noaa_gfs` | NOAA GFS | dynamical.org | `0.25°` global | every 3 h to 240 h | precipitation, temperature, pressure, wind |
 | `noaa_gefs` | NOAA GEFS (control member) | dynamical.org | `0.25°` global | every 3 h to 240 h | precipitation, temperature, pressure, wind |
-| `noaa_hrrr` | NOAA HRRR (CONUS only) | dynamical.org | `3 km` CONUS, averaged onto `0.25°` | every 3 h to 48 h | precipitation, temperature, pressure, wind |
+| `noaa_hrrr` | NOAA HRRR (CONUS only) | dynamical.org | `3 km` CONUS, averaged onto `0.25°` (winds rotated to Earth-relative) | every 3 h to 48 h | precipitation, temperature, pressure, wind |
 | `nasa_imerg` | NASA GPM IMERG Early (satellite analysis) | dynamical.org | `0.10°` global, averaged onto `0.25°` | last 10 days, every 3 h | precipitation |
 | `noaa_cpc` | NOAA CPC Unified (gauge analysis) | NOAA PSL | `0.50°` land only, mapped onto `0.25°` | last 10 days, every 24 h | precipitation |
 
@@ -64,17 +65,22 @@ never replaced by zeros or by neighbouring cells.
 
 ## Prerequisites
 
+From the repository root:
+
 ```bash
+conda env create -f environments/environment_cpu.yml
 conda activate openhydronet
 pip install -e ".[frontend,dynamical]"
 ```
 
-The `dynamical` extra adds the download dependencies: `pystac` and `icechunk`
-(dynamical.org catalog and stores) and `eccodes` (GRIB2 decoding of ECMWF Open
-Data; `rasterio` is used when `eccodes` is not installed). Downloading also uses
-`xarray`, `zarr`, `gcsfs`, and `netCDF4` from the `openhydronet` environment and
-needs network access; no API keys are required. Reading synced data uses
-`numpy`, `shapely`, `geopandas`, `pyproj`, and `scipy`.
+The `dynamical` extra adds the download dependencies: `dynamical-catalog`,
+`pystac`, and `icechunk` (dynamical.org catalog and stores), plus `eccodes`
+(GRIB2 decoding of ECMWF Open Data; `rasterio` is used automatically when
+`eccodes` is not installed). The `frontend` extra installs `Pillow`.
+Downloading also uses `xarray`, `zarr`, `gcsfs`, `psutil`, and `netCDF4` from
+the `openhydronet` environment and needs network access; no API keys are
+required. Reading synced data uses `numpy`, `shapely`, `geopandas`, `pyproj`,
+and `scipy`.
 
 ---
 
@@ -82,7 +88,8 @@ needs network access; no API keys are required. Reading synced data uses
 
 ### 1. Command line (`python -m frontend.weather_fetcher.cli`)
 
-`--data-dir` is always required. There is no default location.
+`--data-dir` is always required and must point to a dedicated non-root,
+non-symlink directory. There is no default location.
 
 ```bash
 # Download the newest runs of all eight models
@@ -100,10 +107,13 @@ python -m frontend.weather_fetcher.cli --data-dir ~/.cache/openhydronet/weather 
 
 The command exits with code `0` when the data directory is consistent
 afterwards (`updated`, `up_to_date`, or `busy` because another process is
-already synchronizing) and `1` when a selected model failed (`partial` or
-`error`). An unknown model key raises `ValueError`.
+already synchronizing), `1` when a selected model failed (`partial` or
+`error`), and `2` on invalid arguments (empty or dangerous `--data-dir`, empty
+`--models`, or an unknown model key).
 
 ### 2. Python API
+
+Run from the repository root (or with `PYTHONPATH=.`):
 
 ```python
 from pathlib import Path
@@ -113,7 +123,7 @@ from frontend.weather_fetcher import (
     WeatherSynchronizer,
 )
 
-data_dir = Path('/tmp/weather_cache')
+data_dir = Path.home() / '.cache' / 'openhydronet' / 'weather'
 
 # Download runs (same work as the CLI).
 synchronizer = WeatherSynchronizer(
@@ -200,7 +210,7 @@ otherwise the WGS84 geodesic area of the polygon is computed
 
 ```
 <data-dir>/
-  current -> runs/<run>/            symlink to the active run (swapped atomically)
+  current -> runs/<run>/            symlink to the active run (or atomic CURRENT pointer fallback)
   .sync.lock                        OS/atomic lockfile preventing concurrent syncs
   runs/<run>/<model>_<stream>.bin   float16 planes, shape (n_leads, 721, 1440)
   runs/<run>/latest_dynamical_meta.json   init time, lead hours and units per model
@@ -244,7 +254,7 @@ in the metadata, 1000 hPa), `u10` and `v10` (m/s).
 
 ---
 
-## Command-Line Reference (`sync-weather-forecasts`)
+## Command-Line Reference (`python -m frontend.weather_fetcher.cli`)
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -268,10 +278,11 @@ comply with each upstream provider's license and attribution terms:
   modifications or derived products must be clearly indicated. See
   [ECMWF Open Data terms](https://www.ecmwf.int/en/forecasts/datasets/open-data).
 * **dynamical.org (`ecmwf_ifs`, `ecmwf_aifs`, `noaa_gfs`, `noaa_gefs`, `noaa_hrrr`, `nasa_imerg`)**:
-  Cloud-optimized Icechunk/Zarr mirrors published through the
-  [dynamical.org STAC catalog](https://dynamical.org/). Upstream datasets retain
-  their original provider licenses (ECMWF CC-BY-4.0, NOAA/NWS public domain,
-  NASA GPM/GES DISC open data).
+  Cloud-optimized Icechunk/Zarr mirrors published by
+  [dynamical.org](https://dynamical.org/) under the Creative Commons
+  Attribution 4.0 International License (**CC-BY-4.0**). Attribution to
+  dynamical.org is required in addition to each upstream provider's license
+  (ECMWF CC-BY-4.0, NOAA/NWS public domain, NASA GPM/GES DISC open data).
 * **NOAA PSL CPC Global Unified Gauge-Based Daily Precipitation (`noaa_cpc`)**:
   Provided by NOAA Physical Sciences Laboratory (PSL) / Climate Prediction
   Center (CPC) in the public domain with attribution requested (Chen et al.,
@@ -286,9 +297,11 @@ comply with each upstream provider's license and attribution terms:
 
 ## Running Tests
 
+From the repository root:
+
 ```bash
-pytest openhydronet/multimet/tests/test_weather_fetcher.py openhydronet/multimet/tests/test_weather_sync.py -v
+pytest frontend/tests/test_weather_fetcher.py frontend/tests/test_weather_fetcher_sync.py -v
 
 # Also run the live check against the dynamical.org catalog (needs network):
-pytest openhydronet/multimet/tests/test_weather_fetcher.py --run-canary -m canary
+pytest frontend/tests/test_weather_fetcher.py -m canary
 ```
