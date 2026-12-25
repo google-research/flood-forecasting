@@ -874,34 +874,6 @@ class ForecastZarrTest(unittest.TestCase):
                 rtol=1e-4,
             )
 
-    def test_notify_email_uses_send_email_with_html_escaping_and_url_check(
-        self,
-    ) -> None:
-        """Verify notification uses notifier.send_email, escapes HTML/URL."""
-        out_dir = self.root_path / 'xss_<script>alert(1)</script>'
-        extractor = ForecastZarrExtractor(
-            output_dir=out_dir,
-            hres_zarr_uri=self.hres_zarr,
-            graphcast_zarr_uri=self.gc_zarr,
-        )
-        with mock.patch(
-            'frontend.forecast_zarr.send_email', return_value=True
-        ) as mock_send:
-            extractor.fetch_and_archive_batch(
-                features=[self.feat1],
-                horizon_days=3,
-                notify_email='user@example.com',
-                server_url='javascript:alert(1)',
-            )
-        mock_send.assert_called_once()
-        kwargs = mock_send.call_args.kwargs
-        assert kwargs['to_email'] == 'user@example.com'
-        assert '<script>' not in kwargs['html_body']
-        assert '&lt;script&gt;' in kwargs['html_body']
-        assert 'javascript:' not in kwargs['text_body']
-        assert 'javascript:' not in kwargs['html_body']
-        assert 'dynamical.org' not in kwargs['text_body']
-
     def test_latest_issue_info_query(self) -> None:
         """Test querying forecast metadata and latest issue time."""
         extractor = ForecastZarrExtractor(

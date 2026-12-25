@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import html
 import importlib
 import importlib.util
 import math
@@ -50,20 +49,17 @@ from frontend._zarr_common import (
     sanitize_preview_list,
     to_naive_utc_index,
     validate_and_open_zarr,
-    validate_http_server_url,
     validate_output_dir,
     validate_positive_area_km2,
     zarr_path_lock,
 )
 from frontend.config import (
-    DEFAULT_LOCAL_SERVER_URL,
     FORECAST_DIR,
     FORECAST_LATEST_ZARR_NAME,
     GITHUB_FLOODHUB_CONFIG_URL,
     GITHUB_REPO_URL,
 )
 from frontend.jobs import check_current_job_cancelled
-from frontend.notifier import send_email
 from openhydronet.multimet.utils.spatial import slice_coordinates_by_bounds
 from openhydronet.multimet.utils.zonal import (
     MIN_VALID_COVERAGE_FRACTION,
@@ -1186,8 +1182,6 @@ class ForecastZarrExtractor:
         self,
         features: Sequence[Mapping[str, Any] | BaseGeometry],
         horizon_days: int = 10,
-        notify_email: str = '',
-        server_url: str = DEFAULT_LOCAL_SERVER_URL,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Fetch daily HRES and GraphCast forecasts for multiple catchments.
@@ -1309,17 +1303,6 @@ class ForecastZarrExtractor:
             res['zarr_rel_path'] = rel_path
             res['size_kb'] = size_kb
 
-        if notify_email:
-            self._send_notification_email(
-                notify_email=notify_email,
-                server_url=server_url,
-                basins_count=len(individual_results),
-                init_time=init_time_iso,
-                master_path=str(unified_path),
-                master_size_mb=size_mb,
-                provenance=provenance,
-            )
-
         return {
             'status': 'success',
             'source': provenance['source'],
@@ -1410,55 +1393,3 @@ class ForecastZarrExtractor:
 
             atomic_write_zarr_v2(combined, master_path, chunk_spec=chunk_spec)
             return combined
-
-    def _send_notification_email(  # noqa: PLR0913
-        self,
-        *,
-        notify_email: str,
-        server_url: str,
-        basins_count: int,
-        init_time: str,
-        master_path: str,
-        master_size_mb: float,
-        provenance: Mapping[str, Any],
-    ) -> None:
-        """Send sanitized email notification upon forecast completion."""
-        subject = (
-            f'[OpenHydroNet] Real-Time Forecast Extracted'
-            f' ({basins_count} Basins - {init_time[:10]})'
-        )
-        src_datasets = provenance['source_datasets']
-        features_lines = '\n'.join(
-            f'  - {feat}' for feat in FORECAST_FEATURE_SPECS
-        )
-        safe_url = validate_http_server_url(server_url)
-        url_block = (
-            f'Web Dashboard:\n--------------\n{safe_url}\n\n'
-            if safe_url
-            else ''
-        )
-        text_body = (
-            'OpenHydroNet - Real-Time Forecast Extraction Complete\n'
-            '============================================================\n\n'
-            f'Forecast source: {provenance["provider"]}\n'
-            f'  - HRES dataset: {src_datasets["hres"]}\n'
-            f'  - GraphCast dataset: {src_datasets["graphcast"]}\n\n'
-            'Details:\n'
-            '--------\n'
-            f'Issue Time: {init_time}\n'
-            f'Basins Extracted: {basins_count}\n'
-            'Features Included:\n'
-            f'{features_lines}\n\n'
-            'Storage Location:\n'
-            '-----------------\n'
-            f'Master Forecast Zarr: {master_path} ({master_size_mb} MB)\n\n'
-            f'{url_block}'
-            'Best regards,\n'
-            'OpenHydroNet Team\n'
-        )
-        send_email(
-            to_email=notify_email,
-            subject=subject,
-            text_body=text_body,
-            html_body=f'<pre>{html.escape(text_body, quote=True)}</pre>',
-        )
