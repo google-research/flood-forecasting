@@ -14,7 +14,7 @@ The `openhydronet.multimet` package provides spatial, hydrography, gridded archi
 
 ## Quick Links
 
-- **Hosted Read-Only Tier A Archives & HydroATLAS Mirror (explicit opt-in URIs):** `gs://open-multimet-public/` (`CPC`, `IMERG`, `ERA5_LAND` daily Zarr snapshots, HydroATLAS v1.0 / `era5_climate`, and `benchmark_basins_500.parquet`; pass URIs explicitly — no implicit runtime defaults; see `gs://open-multimet-public/LICENSE` and `NOTICE` for per-dataset terms)
+- **Hosted Read-Only Gridded Archives & HydroATLAS Mirror (explicit opt-in URIs):** `gs://open-multimet-public/` (`CPC`, `IMERG`, `ERA5_LAND`, `HRES` daily Zarr snapshots, HydroATLAS v1.0 / `era5_climate`, and `benchmark_basins_500.parquet`; pass URIs explicitly — no implicit runtime defaults; see `gs://open-multimet-public/LICENSE` and `NOTICE` for per-dataset terms)
 - **Create watershed polygons for new gauges:** [`openhydronet/multimet/catchment_delineation/README.md`](catchment_delineation/README.md)
 - **Extract Caravan static attributes for custom watersheds:** [`openhydronet/multimet/static_extractor/README.md`](static_extractor/README.md)
 - **Build daily gridded CPC & IMERG precipitation archives:** [`openhydronet/multimet/gridded_archive_builders/README.md`](gridded_archive_builders/README.md)

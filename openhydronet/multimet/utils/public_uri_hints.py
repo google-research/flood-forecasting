@@ -16,8 +16,7 @@
 
 All URIs defined here are surfaced **solely** inside missing-argument error
 hints and documentation examples; runtime code must never treat them as
-implicit defaults or silent fallbacks. Only Tier A datasets cleared for
-public redistribution are listed (``HRES`` is intentionally excluded).
+implicit defaults or silent fallbacks.
 """
 
 from __future__ import annotations
@@ -44,6 +43,10 @@ PUBLIC_ARCHIVE_URI_HINTS: Final[MappingProxyType[str, str]] = MappingProxyType(
             f'{PUBLIC_BUCKET_ROOT}/gridded-data-archives/ERA5_LAND/'
             'daily_surface.zarr'
         ),
+        'HRES': (
+            f'{PUBLIC_BUCKET_ROOT}/gridded-data-archives/HRES/'
+            'daily_surface.zarr'
+        ),
         'IMERG': (
             f'{PUBLIC_BUCKET_ROOT}/gridded-data-archives/IMERG/'
             'daily_surface.zarr'
@@ -51,14 +54,15 @@ PUBLIC_ARCHIVE_URI_HINTS: Final[MappingProxyType[str, str]] = MappingProxyType(
     }
 )
 PUBLIC_ERA5_LAND_ZARR_URI: Final[str] = PUBLIC_ARCHIVE_URI_HINTS['ERA5_LAND']
+PUBLIC_HRES_ZARR_URI: Final[str] = PUBLIC_ARCHIVE_URI_HINTS['HRES']
 
 
 def format_archive_uri_hint(product_name: object) -> str:
-    """Return a leading-space parenthetical URI hint for Tier A products.
+    """Return a leading-space parenthetical URI hint for hosted archives.
 
-    Returns ``' (e.g. gs://open-multimet-public/...)'`` for Tier A products
-    (``CPC``, ``ERA5_LAND``, ``IMERG``), and ``''`` for non-Tier-A products
-    (such as ``HRES``) or non-string / empty inputs so callers can safely
+    Returns ``' (e.g. gs://open-multimet-public/...)'`` for hosted gridded
+    products (``CPC``, ``ERA5_LAND``, ``HRES``, ``IMERG``), and ``''`` for
+    unlisted products or non-string / empty inputs so callers can safely
     interpolate the result inside exception messages.
     """
     if isinstance(product_name, str):

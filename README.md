@@ -23,7 +23,7 @@ The deep learning architectures in this repository (`MeanEmbeddingForecastLSTM` 
 - **Interactive Tutorial Notebook:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google/github/google-research/flood-forecasting/blob/main/tutorial/OpenHydroNet_Tutorial.ipynb) ([YouTube Walkthrough](https://www.youtube.com/watch?v=431Kr3mxidU))
 - **Full Documentation (ReadTheDocs):** [openhydronet.readthedocs.io](https://openhydronet.readthedocs.io/)
 - **Pre-Built Caravan-MultiMet Dataset:** `gs://caravan-multimet/v1.1` ([Shalev et al., 2026](https://arxiv.org/abs/2601.04886))
-- **Public Gridded Archives & Ancillary Data (explicit opt-in URIs):** `gs://open-multimet-public/` (`CPC`, `IMERG`, `ERA5_LAND` daily Zarr archives, HydroATLAS v1.0 / `era5_climate`, and `benchmark_basins_500.parquet`; pass explicitly via `--archive-store` / `--gcs-gdb-uri` — no silent runtime defaults; see `gs://open-multimet-public/LICENSE` and `NOTICE` for per-dataset license terms)
+- **Public Gridded Archives & Ancillary Data (explicit opt-in URIs):** `gs://open-multimet-public/` (`CPC`, `IMERG`, `ERA5_LAND`, `HRES` daily Zarr archives, HydroATLAS v1.0 / `era5_climate`, and `benchmark_basins_500.parquet`; pass explicitly via `--archive-store` / `--gcs-gdb-uri` — no silent runtime defaults; see `gs://open-multimet-public/LICENSE` and `NOTICE` for per-dataset license terms)
 - **Pre-Trained Global Model Checkpoint:** [`pretrained-models/Pretrained-Models-README.md`](./pretrained-models/Pretrained-Models-README.md)
 
 ---

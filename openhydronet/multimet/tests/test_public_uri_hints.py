@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Verify missing-argument errors stay explicit and include Tier A URI hints."""
+"""Verify missing-argument errors stay explicit and include public URI hints."""
 
 from __future__ import annotations
 
@@ -51,6 +51,7 @@ from openhydronet.multimet.utils.public_uri_hints import (
     PUBLIC_ARCHIVE_URI_HINTS,
     PUBLIC_ERA5_CLIMATE_URI,
     PUBLIC_ERA5_LAND_ZARR_URI,
+    PUBLIC_HRES_ZARR_URI,
     PUBLIC_HYDROATLAS_GDB_URI,
     PUBLIC_HYDROATLAS_URI,
 )
@@ -62,12 +63,18 @@ _PUBLIC_PREFIX = 'gs://open-multimet-public/'
 
 
 @pytest.mark.unit
-def test_public_archive_hints_registry_is_immutable_tier_a_only() -> None:
-    """Public URI hint map is immutable and restricted to Tier A products."""
+def test_public_archive_hints_registry_is_immutable() -> None:
+    """Public URI hint map is immutable and lists all four hosted archives."""
     assert isinstance(PUBLIC_ARCHIVE_URI_HINTS, MappingProxyType)
-    assert set(PUBLIC_ARCHIVE_URI_HINTS) == {'CPC', 'ERA5_LAND', 'IMERG'}
+    assert set(PUBLIC_ARCHIVE_URI_HINTS) == {
+        'CPC',
+        'ERA5_LAND',
+        'HRES',
+        'IMERG',
+    }
+    assert PUBLIC_ARCHIVE_URI_HINTS['HRES'] == PUBLIC_HRES_ZARR_URI
     with pytest.raises(TypeError):
-        PUBLIC_ARCHIVE_URI_HINTS['HRES'] = 'gs://should-fail'  # type: ignore[index]
+        PUBLIC_ARCHIVE_URI_HINTS['GFS'] = 'gs://should-fail'  # type: ignore[index]
 
 
 @pytest.mark.unit
@@ -76,16 +83,21 @@ def test_public_archive_hints_registry_is_immutable_tier_a_only() -> None:
     [
         'CPC',
         'ERA5_LAND',
+        'HRES',
         'IMERG',
         'cpc',
+        'hres',
         ' imerg ',
         Product.CPC,
         Product.ERA5_LAND,
+        Product.HRES,
         Product.IMERG,
     ],
 )
-def test_format_archive_uri_hint_tier_a(product: str | Product) -> None:
-    """Tier A gridded products receive a copy-paste example URI hint."""
+def test_format_archive_uri_hint_hosted_products(
+    product: str | Product,
+) -> None:
+    """Hosted gridded products receive a copy-paste example URI hint."""
     hint = format_archive_uri_hint(product)
     name = (
         product.name
@@ -101,12 +113,12 @@ def test_format_archive_uri_hint_tier_a(product: str | Product) -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize(
     'product',
-    ['HRES', 'hres', 'GFS', 'UNKNOWN', '', '   ', Product.HRES, None, 123],
+    ['GFS', 'UNKNOWN', '', '   ', None, 123],
 )
 def test_format_archive_uri_hint_excludes_unlisted_products(
     product: object,
 ) -> None:
-    """Non-Tier-A products and non-strings must not emit a public hint."""
+    """Unlisted products and non-strings must not emit a public hint."""
     assert format_archive_uri_hint(product) == ''
 
 
@@ -146,14 +158,16 @@ def test_extractors_still_require_explicit_uri_with_hint() -> None:
         )
     assert '))' not in str(era5_exc.value)
 
-    with pytest.raises(ValueError, match='explicit') as exc_info:
+    with pytest.raises(
+        ValueError,
+        match=r'gs://open-multimet-public/gridded-data-archives/HRES/daily_surface\.zarr',
+    ):
         HRESExtractor(source='archive')
-    assert 'open-multimet-public' not in str(exc_info.value)
 
 
 @pytest.mark.unit
-def test_gridded_archive_direct_extractors_emit_tier_a_hints() -> None:
-    """Direct archive extraction helpers emit Tier A hints and omit HRES."""
+def test_gridded_archive_direct_extractors_emit_hints() -> None:
+    """Direct archive extraction helpers emit hosted URI hints."""
     empty_gdf = gpd.GeoDataFrame(geometry=[])
     for prod in (Product.CPC, Product.IMERG, Product.ERA5_LAND):
         with pytest.raises(
@@ -168,7 +182,10 @@ def test_gridded_archive_direct_extractors_emit_tier_a_hints() -> None:
                 end_date='2024-01-02',
             )
 
-    with pytest.raises(GriddedArchiveError, match='explicit') as hres_exc:
+    with pytest.raises(
+        GriddedArchiveError,
+        match=r'gs://open-multimet-public/gridded-data-archives/HRES/daily_surface\.zarr',
+    ):
         extract_forecast_from_archive(
             Product.HRES,
             store_uri=None,  # type: ignore[arg-type]
@@ -176,13 +193,12 @@ def test_gridded_archive_direct_extractors_emit_tier_a_hints() -> None:
             start_date='2024-01-01',
             end_date='2024-01-02',
         )
-    assert 'open-multimet-public' not in str(hres_exc.value)
 
 
 @pytest.mark.unit
-def test_serial_and_dask_runners_emit_tier_a_hints_without_hres() -> None:
-    """Shared archive resolution emits Tier A hints and omits HRES."""
-    for prod in ('CPC', 'IMERG', 'ERA5_LAND'):
+def test_serial_and_dask_runners_emit_hints() -> None:
+    """Shared archive resolution emits hosted URI hints for all archives."""
+    for prod in ('CPC', 'IMERG', 'ERA5_LAND', 'HRES'):
         with pytest.raises(
             ValueError,
             match=rf'gs://open-multimet-public/gridded-data-archives/{prod}/daily_surface\.zarr',
@@ -203,12 +219,6 @@ def test_serial_and_dask_runners_emit_tier_a_hints_without_hres() -> None:
                 end_date='2024-01-02',
                 source='archive',
             )
-
-    with pytest.raises(ValueError, match='explicit') as exc_info:
-        runner.resolve_product_source_and_uri(
-            'HRES', 'archive', archive_stores={}, data_dirs={}
-        )
-    assert 'open-multimet-public' not in str(exc_info.value)
 
 
 @pytest.mark.unit
