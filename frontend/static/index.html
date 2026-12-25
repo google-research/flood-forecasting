@@ -1275,20 +1275,6 @@
                 </label>
               </div>
             </div>
-
-            <!-- Notification Email Input -->
-            <div class="bg-white p-2.5 rounded-lg border border-[#dadce0] space-y-1">
-              <div class="flex items-center justify-between">
-                <label class="text-[11px] font-bold text-[#3c4043] flex items-center gap-1">
-                  <i data-lucide="mail" class="w-3.5 h-3.5 text-[#b06000]"></i> Notification Email (optional)
-                </label>
-                <span class="text-[10px] bg-[#fef7e0] text-[#b06000] border border-[#fde293] px-1.5 py-0.5 rounded font-mono">Background Alerts</span>
-              </div>
-              <input id="histNotifyEmail" type="email" placeholder="user@example.com" class="w-full bg-white border border-[#dadce0] focus:border-[#1a73e8] focus:ring-1 focus:ring-[#1a73e8] text-xs rounded px-2.5 py-1.5 text-[#202124] font-mono transition">
-              <span class="text-[10px] text-[#5f6368] block leading-tight pt-0.5">
-                Processes in the background and sends an email summary with local file links upon completion.
-              </span>
-            </div>
           </div>
 
           <div class="flex items-center gap-2">
@@ -2409,7 +2395,6 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           <div id="forecastServerBadge"><span id="forecastIssueLabel"></span></div>
           <select id="forecastScopeSelect"><option value="selected" selected>Selected</option><option value="all">All</option></select>
           <select id="forecastHorizonSelect"><option value="10" selected>10</option></select>
-          <input type="email" id="forecastNotifyEmail" />
           <button id="fetchForecastBtn" type="button"></button>
           <div id="forecastResult">
             <span id="forecastResultBasinCount"></span>
@@ -3094,12 +3079,6 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         } else {
           console.warn(`Profile setting default_hydro_dataset='${prefDs}' is not an available dataset; keeping '${dsSelect.value}'.`);
         }
-      }
-
-      // Pre-fill email in Section 3 if available
-      if (activeProfileInfo.email) {
-        const hEmail = document.getElementById('histNotifyEmail');
-        if (hEmail && !hEmail.value) hEmail.value = activeProfileInfo.email;
       }
     }
 
@@ -5859,7 +5838,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       });
     }
 
-    // Generate Historical Zarr Archive (Async Background Job + Email Notification)
+    // Generate Historical Zarr Archive (Async Background Job)
     let currentHistJobPollInterval = null;
     let activeHistJobId = null;
     let currentForecastJobPollInterval = null;
@@ -5909,7 +5888,6 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       }
 
       const isBatch = (activeWatersheds.length > 1 && document.getElementById('scopeAll') && document.getElementById('scopeAll').checked);
-      const notifyEmail = (document.getElementById('histNotifyEmail') ? document.getElementById('histNotifyEmail').value.trim() : '');
       
       const btn = document.getElementById('extractHistBtn');
       const stopBtn = document.getElementById('stopHistJobBtn');
@@ -5933,7 +5911,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           start_date: sDate,
           end_date: eDate,
           frequency: '1D',
-          notify_email: notifyEmail
+          async: true
         };
 
         if (isBatch) {
@@ -5972,9 +5950,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         const resultCard = document.getElementById('histResult');
         resultCard.classList.remove('hidden');
         document.getElementById('histPath').innerText = `Job ID: ${jobId} (Background Processing)`;
-        document.getElementById('histBasinCount').innerText = notifyEmail
-          ? `⏳ Processing on backend... Notification will be sent to ${notifyEmail}`
-          : `⏳ Processing on backend...`;
+        document.getElementById('histBasinCount').innerText = '⏳ Processing on backend...';
         document.getElementById('histMeta').innerText = `Source: ${res.weather_source} | Scope: ${res.basin_count || 1} basin(s)`;
 
         btn.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i> Processing in Background...`;
@@ -6001,11 +5977,10 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
               const r = jData.result || {};
               document.getElementById('histPath').innerText = r.master_zarr_rel_path || r.zarr_rel_path || r.master_zarr_path;
               
-              const emailMsg = jData.email_sent ? ` (✓ Email sent to ${jData.notify_email})` : (jData.notify_email ? ` (Email queued to ${jData.notify_email})` : '');
               if (r.batch) {
-                document.getElementById('histBasinCount').innerText = `✓ Batch Appended: ${r.basins_extracted_count || (r.extracted_basins ? r.extracted_basins.length : 1)} Basins | Total in Master: ${r.total_basins_in_master || r.basins_extracted_count}${emailMsg}`;
+                document.getElementById('histBasinCount').innerText = `✓ Batch Appended: ${r.basins_extracted_count || (r.extracted_basins ? r.extracted_basins.length : 1)} Basins | Total in Master: ${r.total_basins_in_master || r.basins_extracted_count}`;
               } else {
-                document.getElementById('histBasinCount').innerText = `✓ Appended Basin ${r.basin_id} to Master Store | Total: ${r.total_basins_in_master || 1}${emailMsg}`;
+                document.getElementById('histBasinCount').innerText = `✓ Appended Basin ${r.basin_id} to Master Store | Total: ${r.total_basins_in_master || 1}`;
               }
               document.getElementById('histMeta').innerText = `Source: ${r.weather_source_name || r.weather_source} | Size: ${r.master_size_mb || r.size_mb} MB | ${r.n_timesteps} days`;
 
@@ -6086,7 +6061,6 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
     document.getElementById('fetchForecastBtn').addEventListener('click', async () => {
       const scope = document.getElementById('forecastScopeSelect').value;
       const horizonDays = parseInt(document.getElementById('forecastHorizonSelect').value, 10) || 10;
-      const notifyEmail = (document.getElementById('forecastNotifyEmail')?.value || '').trim();
 
       const activeFeat = activeWatersheds.find(f => f.properties.catchment_id === activeCatchmentId);
       if (scope === 'selected' && !activeFeat) {
@@ -6108,7 +6082,6 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       try {
         const payload = {
           horizon_days: horizonDays,
-          notify_email: notifyEmail,
           username: activeProfileInfo.username || 'guest'
         };
 

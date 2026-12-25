@@ -33,7 +33,7 @@ conda activate openhydronet
 pip install -e ".[frontend]"
 ```
 
-You can configure local dataset caches, explicit opt-in GCS archive URIs, SMTP notifications, and API credentials using the following optional environment variables:
+You can configure local dataset caches, explicit opt-in GCS archive URIs, and API credentials using the following optional environment variables:
 
 | Environment Variable | Default Path / Value | Purpose |
 | :--- | :--- | :--- |
@@ -47,8 +47,7 @@ You can configure local dataset caches, explicit opt-in GCS archive URIs, SMTP n
 | `OPENHYDRONET_EE_PROJECT` | *(none)* | Google Cloud project ID for Google Earth Engine when downloading missing MERIT-Hydro 90 m D8 tiles on demand. |
 | `OPENHYDRONET_HYDROATLAS_GCS_URI` | *(unset; explicit opt-in)* | Explicit GCS URI for HydroATLAS v1.0 ancillary data (e.g., `gs://open-multimet-public/ancillary-data/hydroatlas/BasinATLAS_v10.gdb`). Never falls back silently. |
 | `OPENHYDRONET_ERA5_CLIMATE_GCS_URI` | *(unset; explicit opt-in)* | Explicit GCS URI for pre-computed ERA5-Land climate indices (e.g., `gs://open-multimet-public/ancillary-data/era5_climate`). |
-| `OPENHYDRONET_ERA5_ARCHIVE_URI`, `OPENHYDRONET_CPC_ARCHIVE_URI`, `OPENHYDRONET_IMERG_ARCHIVE_URI`, `OPENHYDRONET_HRES_ARCHIVE_URI` | *(unset; explicit opt-in)* | Explicit local or GCS Zarr archive URIs for historical extraction (`CPC`, `IMERG`, `ERA5_LAND` public examples live in `gs://open-multimet-public/`; see `gs://open-multimet-public/LICENSE` and [`NOTICE`](../NOTICE)). |
-| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USE_TLS`, `SMTP_FROM`, `SMTP_USER`, `SMTP_PASSWORD` | `localhost` / `587` / `starttls` / *(unset)* | Optional SMTP settings for background extraction completion emails (`frontend.notifier`). Authentication is refused when `SMTP_USE_TLS=none`. |
+| `OPENHYDRONET_ERA5_ARCHIVE_URI`, `OPENHYDRONET_CPC_ARCHIVE_URI`, `OPENHYDRONET_IMERG_ARCHIVE_URI`, `OPENHYDRONET_HRES_ARCHIVE_URI` | *(unset; explicit opt-in)* | Explicit local or GCS Zarr archive URIs for historical extraction (`CPC`, `IMERG`, `ERA5_LAND`, `HRES` public examples live in `gs://open-multimet-public/`; see `gs://open-multimet-public/LICENSE` and [`NOTICE`](../NOTICE)). |
 
 ---
 

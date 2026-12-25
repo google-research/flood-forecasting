@@ -46,7 +46,6 @@ from frontend._safety import (
     validate_public_https_url,
 )
 from frontend.config import (
-    DEFAULT_LOCAL_SERVER_URL,
     HISTORICAL_MASTER_ZARR_NAME,
     HYDRO_DATASETS,
     RAINVIEWER_MAPS_URL,
@@ -1474,13 +1473,6 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
             return _validate_username(q['username'][0])
         return pm.active_username
 
-    def _get_server_url(self) -> str:
-        """Build the server base URL from the bound `server_address`."""
-        addr = getattr(self.server, 'server_address', None)
-        if isinstance(addr, tuple) and len(addr) >= _COORD_PAIR_MIN_LEN:
-            return _format_server_url(str(addr[0]), int(addr[1]))
-        return DEFAULT_LOCAL_SERVER_URL
-
     def do_OPTIONS(self) -> None:
         """Handle CORS pre-flight requests."""
         if not self._validate_host_header():
@@ -2483,15 +2475,12 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
         task_kwargs: dict[str, Any],
         queued_response: dict[str, Any],
         metadata: dict[str, Any],
-        notify_email: str = '',
     ) -> None:
         """Submit `task_fn` to `JobManager` when async or execute inline."""
         if run_async:
             job_id = get_job_manager().submit_job(
                 job_type=job_type,
                 task_fn=task_fn,
-                notify_email=notify_email or None,
-                server_url=self._get_server_url(),
                 metadata=metadata,
                 **task_kwargs,
             )
@@ -3047,8 +3036,7 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
         )
         frequency = str(data.get('frequency', '1D'))
         variables = data.get('variables')
-        notify_email = str(data.get('notify_email') or '').strip()
-        run_async = bool(data.get('async') or 'notify_email' in data)
+        run_async = bool(data.get('async'))
 
         pm = get_profile_manager()
         extractor = HistoricalZarrExtractor(
@@ -3094,7 +3082,6 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                     ),
                     'batch': True,
                     'basin_count': len(features_to_extract),
-                    'notify_email': notify_email,
                     'weather_source': weather_source,
                 },
                 metadata={
@@ -3103,7 +3090,6 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                     'start_date': start_date,
                     'end_date': end_date,
                 },
-                notify_email=notify_email,
             )
             return
 
@@ -3145,7 +3131,6 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                 ),
                 'batch': False,
                 'basin_id': catchment_id,
-                'notify_email': notify_email,
                 'weather_source': weather_source,
             },
             metadata={
@@ -3154,7 +3139,6 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                 'start_date': start_date,
                 'end_date': end_date,
             },
-            notify_email=notify_email,
         )
 
     def _resolve_batch_features(
@@ -3231,8 +3215,7 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
             or data.get('extract_all')
             or data.get('batch')
         )
-        notify_email = str(data.get('notify_email') or '').strip()
-        run_async = bool(data.get('async') or notify_email)
+        run_async = bool(data.get('async'))
         horizon_days = self._parse_forecast_horizon_days(data)
 
         extractor = ForecastZarrExtractor(output_dir=pm.get_forecast_dir(user))
@@ -3269,7 +3252,6 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                     ),
                     'batch': True,
                     'basin_count': len(features_to_extract),
-                    'notify_email': notify_email,
                 },
                 metadata={
                     'source': 'dynamical.org',
@@ -3277,7 +3259,6 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                     'horizon_days': horizon_days,
                     'username': user,
                 },
-                notify_email=notify_email,
             )
             return
 
@@ -3317,7 +3298,6 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                 ),
                 'batch': False,
                 'catchment_id': catchment_id,
-                'notify_email': notify_email,
             },
             metadata={
                 'source': 'dynamical.org',
@@ -3325,7 +3305,6 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                 'horizon_days': horizon_days,
                 'username': user,
             },
-            notify_email=notify_email,
         )
 
     def _post_attributes_extract(self, data: dict[str, Any]) -> None:
@@ -3578,7 +3557,6 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
             job_id = get_job_manager().submit_job(
                 job_type='realtime_forcing_fetch',
                 task_fn=_bg_fetch,
-                server_url=self._get_server_url(),
                 metadata={
                     'username': user,
                     'basin_id': catchment_id,

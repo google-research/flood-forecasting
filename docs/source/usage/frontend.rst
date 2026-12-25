@@ -96,8 +96,5 @@ Environment Variables & Data Paths
    * - ``OPENHYDRONET_*_URI``
      - Not set (explicit opt-in)
      - Explicit local or GCS archive URIs: ``OPENHYDRONET_HYDROATLAS_GCS_URI``, ``OPENHYDRONET_ERA5_CLIMATE_GCS_URI``, ``OPENHYDRONET_ERA5_ARCHIVE_URI``, ``OPENHYDRONET_CPC_ARCHIVE_URI``, ``OPENHYDRONET_IMERG_ARCHIVE_URI``, and ``OPENHYDRONET_HRES_ARCHIVE_URI``. There is no silent runtime fallback to public buckets.
-   * - ``SMTP_*``
-     - ``localhost`` / ``587`` / ``starttls``
-     - Optional SMTP settings (``SMTP_HOST``, ``SMTP_PORT``, ``SMTP_USE_TLS``, ``SMTP_FROM``, ``SMTP_USER``, ``SMTP_PASSWORD``) for background job email summaries.
 
 DEM tiles, river networks, and HydroATLAS tables cached locally by the server are stored in ``~/.cache/openhydronet/data/``. This cache folder is fixed: ``OPENHYDRONET_DATA_DIR`` does not change it. Publicly redistributable archives hosted in ``gs://open-multimet-public/`` require explicit opt-in via the ``OPENHYDRONET_*_URI`` environment variables above; review ``gs://open-multimet-public/LICENSE`` and the repository ``NOTICE`` file for per-dataset license terms.
