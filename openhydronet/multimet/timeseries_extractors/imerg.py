@@ -46,6 +46,7 @@ from openhydronet.multimet.timeseries_extractors.config import (
 )
 from openhydronet.multimet.timeseries_extractors.gridded_archive import (
     extract_nowcast_from_archive,
+    format_archive_uri_hint,
 )
 from openhydronet.multimet.utils.earthdata import (
     DEFAULT_GESDISC_URL,
@@ -151,9 +152,10 @@ class IMERGExtractor(ThreadLocalSessionMixin, BaseExtractor):
         )
         if self.source == 'archive':
             if data_dir is None or not str(data_dir).strip():
+                hint = format_archive_uri_hint('IMERG')
                 raise ValueError(
                     "IMERGExtractor with source='archive' requires an "
-                    'explicit Zarr store URI or path via data_dir.'
+                    f'explicit Zarr store URI or path via data_dir{hint}.'
                 )
             self.data_dir = str(data_dir)
         elif self.source == 'h5':

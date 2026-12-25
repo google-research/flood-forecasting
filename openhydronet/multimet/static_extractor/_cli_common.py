@@ -24,6 +24,11 @@ from openhydronet.multimet.static_extractor.climate import normalize_zarr_uris
 from openhydronet.multimet.static_extractor.config import (
     validate_era5_source_spec,
 )
+from openhydronet.multimet.utils.public_uri_hints import (
+    PUBLIC_ERA5_CLIMATE_URI,
+    PUBLIC_ERA5_LAND_ZARR_URI,
+    PUBLIC_HYDROATLAS_URI,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -225,18 +230,20 @@ def validate_extractor_args(
         if not parsed.gdb_path and not parsed.gcs_gdb_uri:
             parser.error(
                 'Either --gdb-path or --gcs-gdb-uri is required when '
-                '--no-download is set.'
+                '--no-download is set (e.g. --gcs-gdb-uri '
+                f'{PUBLIC_HYDROATLAS_URI}).'
             )
     elif not parsed.gdb_path:
         parser.error(
             '--gdb-path is required unless --no-download is set with '
-            '--gcs-gdb-uri.'
+            f'--gcs-gdb-uri (e.g. {PUBLIC_HYDROATLAS_URI}).'
         )
 
     sources = {
         'timeseries': (
             bool(getattr(parsed, 'era5_timeseries_zarr', None)),
             '--era5-timeseries-zarr',
+            '',
         ),
         'hybas': (
             bool(
@@ -246,8 +253,17 @@ def validate_extractor_args(
             'Either --era5-cache-dir or --gcs-era5-climate-uri'
             if parsed.no_download
             else '--era5-cache-dir',
+            ' with --no-download (e.g. --gcs-era5-climate-uri '
+            f'{PUBLIC_ERA5_CLIMATE_URI})'
+            if parsed.no_download
+            else ' (or pass --no-download with --gcs-era5-climate-uri '
+            f'{PUBLIC_ERA5_CLIMATE_URI})',
         ),
-        'gridded': (bool(parsed.gridded_era5_uri), '--gridded-era5-uri'),
+        'gridded': (
+            bool(parsed.gridded_era5_uri),
+            '--gridded-era5-uri',
+            f' (e.g. {PUBLIC_ERA5_LAND_ZARR_URI})',
+        ),
     }
 
     if (
@@ -256,27 +272,24 @@ def validate_extractor_args(
     ):
         parser.error(
             '--gridded-era5-uri is required when --prefer-gridded-over-hybas '
-            'is set.'
+            f'is set (e.g. {PUBLIC_ERA5_LAND_ZARR_URI}).'
         )
 
     if parsed.era5_source != 'auto':
         for src in parsed.era5_source.split(','):
-            configured, flag = sources[src]
+            configured, flag, suffix = sources[src]
             if not configured:
-                suffix = (
-                    ' with --no-download'
-                    if src == 'hybas' and parsed.no_download
-                    else ''
-                )
                 parser.error(
                     f'{flag} is required when --era5-source includes '
                     f'{src!r}{suffix}.'
                 )
 
-    if not any(configured for configured, _ in sources.values()):
+    if not any(configured for configured, _, _ in sources.values()):
         parser.error(
             'At least one ERA5 climate source must be provided '
             '(--era5-timeseries-zarr, --era5-cache-dir / '
-            '--gcs-era5-climate-uri, or --gridded-era5-uri).'
+            f'--gcs-era5-climate-uri {PUBLIC_ERA5_CLIMATE_URI} with '
+            f'--no-download, or --gridded-era5-uri '
+            f'{PUBLIC_ERA5_LAND_ZARR_URI}).'
         )
     return parsed

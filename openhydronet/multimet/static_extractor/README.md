@@ -2,7 +2,7 @@
 
 Extract Caravan-compatible static watershed attributes from user-supplied watershed polygons (`.geojson`, `.shp`, `.gpkg`, `.parquet`, or `.geoparquet`) using community [HydroATLAS](https://www.hydrosheds.org/hydroatlas) (BasinATLAS v10 Level 12) and [ERA5-Land](https://cds.climate.copernicus.eu/) (1981–2020) datasets, with a typed attribute registry (`ATTRIBUTE_REGISTRY`) and physical-unit conversion (`to_physical_units`).
 
-Supports three ERA5 climate sources (`timeseries`, `hybas`, `gridded`) with automatic priority routing (`--era5-source auto`, default), local or `gs://` storage, in-memory Parquet streaming (`--no-download`), and single-file (`extract-caravan-static`) or multi-dataset batch (`extract-caravan-static-batch`) CLI workflows.
+Supports three ERA5 climate sources (`timeseries`, `hybas`, `gridded`) with automatic priority routing (`--era5-source auto`, default), local or `gs://` storage (for example, explicit opt-in URIs under `gs://open-multimet-public/ancillary-data/hydroatlas` and `gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr` — no implicit defaults), in-memory Parquet streaming (`--no-download`), and single-file (`extract-caravan-static`) or multi-dataset batch (`extract-caravan-static-batch`) CLI workflows.
 
 ## Quickstart (CLI)
 
@@ -57,7 +57,7 @@ For reference dataset requirements, `--no-download` Parquet layouts, `hybas` JSO
 
 ## Third-Party Data Licenses
 
-OpenHydroNet does not bundle or redistribute third-party HydroATLAS, HydroSHEDS, SoilGrids, or Copernicus ERA5-Land datasets (aside from a tiny 5-basin unit-test fixture under `openhydronet/multimet/tests/test_data/`). Obtain raw datasets directly from their upstream providers and comply with their license terms (see [`openhydronet/multimet/README.md`](../README.md) for full attribution details):
+The OpenHydroNet repository and Python package do not bundle or redistribute third-party HydroATLAS, HydroSHEDS, SoilGrids, or Copernicus ERA5-Land datasets (aside from a tiny 5-basin unit-test fixture under `openhydronet/multimet/tests/test_data/`). Obtain datasets from their upstream providers or pass explicit opt-in URIs to the hosted read-only mirror (`gs://open-multimet-public/`, governed by `gs://open-multimet-public/LICENSE` and `NOTICE`) and comply with all applicable license terms (see [`openhydronet/multimet/README.md`](../README.md) for full attribution details):
 
 - **HydroATLAS** (Linke et al., 2019): **CC BY 4.0** (scientific, educational, and commercial use permitted with attribution).
 - **HydroSHEDS / HydroBASINS / HydroRIVERS** (Lehner et al., 2008; Lehner & Grill, 2013): Freely available for scientific, educational, and commercial use under the HydroSHEDS License Agreement (and CC BY 4.0 for newer v2 products), with redistribution of raw datasets subject to the dataset terms at [hydrosheds.org](https://www.hydrosheds.org/).

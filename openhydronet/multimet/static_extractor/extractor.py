@@ -70,6 +70,12 @@ from openhydronet.multimet.utils.geometry import (
     extract_polygonal,
     geodesic_area_km2,
 )
+from openhydronet.multimet.utils.public_uri_hints import (
+    PUBLIC_ERA5_CLIMATE_URI,
+    PUBLIC_ERA5_LAND_ZARR_URI,
+    PUBLIC_HYDROATLAS_GDB_URI,
+    PUBLIC_HYDROATLAS_URI,
+)
 from openhydronet.multimet.utils.storage import (
     decode_basin_id,
     remove_created_cache_files,
@@ -444,7 +450,8 @@ class StaticAttributesExtractor:
         if self.prefer_gridded_over_hybas and self.gridded_extractor is None:
             raise ValueError(
                 'gridded_era5_uri must be provided when '
-                'prefer_gridded_over_hybas=True.'
+                'prefer_gridded_over_hybas=True '
+                f'(e.g. {PUBLIC_ERA5_LAND_ZARR_URI!r}).'
             )
         if self.era5_timeseries_zarr is not None:
             self.timeseries_loader = ERA5TimeseriesZarrLoader(
@@ -500,18 +507,24 @@ class StaticAttributesExtractor:
             if not active:
                 raise ValueError(
                     'Either gdb_path or gcs_gdb_uri must be explicitly '
-                    'provided.'
+                    f'provided (e.g. gcs_gdb_uri={PUBLIC_HYDROATLAS_URI!r}).'
                 )
             return active
 
         if self.gdb_path is None:
-            raise ValueError('gdb_path must be explicitly provided.')
+            raise ValueError(
+                'gdb_path must be explicitly provided (or set '
+                f'no_download=True with gcs_gdb_uri={PUBLIC_HYDROATLAS_URI!r}).'
+            )
         if not self.gdb_path.exists() or (
             self.gdb_path.is_dir() and not any(self.gdb_path.iterdir())
         ):
             if not gcs_gdb_uri:
                 raise FileNotFoundError(
-                    f'BasinATLAS dataset not found at {self.gdb_path}.'
+                    f'BasinATLAS dataset not found at {self.gdb_path}. '
+                    f'Provide gcs_gdb_uri={PUBLIC_HYDROATLAS_GDB_URI!r} to '
+                    'download locally, or set no_download=True with '
+                    f'gcs_gdb_uri={PUBLIC_HYDROATLAS_URI!r} to stream Parquet.'
                 )
             logger.info(
                 'BasinATLAS GDB not found at %s. Downloading from %s...',
@@ -648,7 +661,7 @@ class StaticAttributesExtractor:
             raise ValueError(
                 'StaticAttributesExtractor has no precomputed HydroATLAS '
                 'climate table configured (provide era5_cache_dir or '
-                'gcs_era5_climate_uri).'
+                f'gcs_era5_climate_uri={PUBLIC_ERA5_CLIMATE_URI!r}).'
             )
         return self.era5_loader.get_indices_table(hybas_ids)
 
@@ -658,8 +671,8 @@ class StaticAttributesExtractor:
             'hybas': (
                 self.era5_loader,
                 (
-                    'era5_cache_dir (or gcs_era5_climate_uri with '
-                    'no_download=True)'
+                    'era5_cache_dir (or gcs_era5_climate_uri='
+                    f'{PUBLIC_ERA5_CLIMATE_URI!r} with no_download=True)'
                 ),
             ),
             'gridded': (self.gridded_extractor, 'gridded_era5_uri'),
@@ -673,8 +686,13 @@ class StaticAttributesExtractor:
         for src in sources:
             backend, label = backends[src]
             if backend is None:
+                hint = (
+                    f' (e.g. {PUBLIC_ERA5_LAND_ZARR_URI!r})'
+                    if src == 'gridded'
+                    else ''
+                )
                 raise ValueError(
-                    f'{label} must be provided when era5_source={spec!r}.'
+                    f'{label} must be provided when era5_source={spec!r}{hint}.'
                 )
 
     def _resolve_prefer_gridded(
@@ -702,7 +720,8 @@ class StaticAttributesExtractor:
         if prefer_gridded and self.gridded_extractor is None:
             raise ValueError(
                 'gridded_era5_uri must be provided when '
-                'prefer_gridded_over_hybas=True.'
+                'prefer_gridded_over_hybas=True '
+                f'(e.g. {PUBLIC_ERA5_LAND_ZARR_URI!r}).'
             )
         if spec == 'auto':
             order = (
@@ -716,7 +735,8 @@ class StaticAttributesExtractor:
                 raise ValueError(
                     'At least one ERA5 climate source must be configured '
                     '(era5_timeseries_zarr, era5_cache_dir/'
-                    'gcs_era5_climate_uri, or gridded_era5_uri).'
+                    f'gcs_era5_climate_uri={PUBLIC_ERA5_CLIMATE_URI!r}, or '
+                    f'gridded_era5_uri={PUBLIC_ERA5_LAND_ZARR_URI!r}).'
                 )
             return active
 
@@ -1038,7 +1058,8 @@ class StaticAttributesExtractor:
             if self.gridded_extractor is None:
                 raise ValueError(
                     'gridded_era5_uri must be provided when using '
-                    "'gridded' ERA5 source."
+                    f"'gridded' ERA5 source "
+                    f'(e.g. {PUBLIC_ERA5_LAND_ZARR_URI!r}).'
                 )
             climate_map.update(
                 self.gridded_extractor.extract_climate_metrics_for_polygons_batch(

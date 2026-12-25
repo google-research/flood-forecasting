@@ -16,7 +16,7 @@
 
 By design, ``ERA5LandExtractor`` reads **exclusively** from a user-supplied
 ERA5-Land gridded Zarr archive (e.g.
-``gs://<your-bucket>/gridded-data-archives/ERA5_LAND/daily_surface.zarr``).
+``gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr``).
 Direct extraction from third-party/upstream sources (such as WeatherBench 2's
 0.25 deg atmospheric ERA5 store) is intentionally disabled to prevent silent
 model/resolution substitution.
@@ -38,6 +38,7 @@ from openhydronet.multimet.timeseries_extractors.base import BaseExtractor
 from openhydronet.multimet.timeseries_extractors.config import Product
 from openhydronet.multimet.timeseries_extractors.gridded_archive import (
     extract_nowcast_from_archive,
+    format_archive_uri_hint,
 )
 
 if TYPE_CHECKING:
@@ -87,10 +88,11 @@ class ERA5LandExtractor(BaseExtractor):
     def _require_archive_uri(self) -> str:
         """Return the explicit archive URI or raise ``ValueError``."""
         if not self.data_dir:
+            hint = format_archive_uri_hint('ERA5_LAND')
             raise ValueError(
                 'ERA5LandExtractor requires an explicit gridded archive Zarr '
-                'URI or path via data_dir (or --archive-store '
-                'ERA5_LAND=<URI>). Default or fallback paths are not '
+                'URI or path via data_dir or --archive-store '
+                f'ERA5_LAND=<URI>{hint}. Default or fallback paths are not '
                 'permitted.'
             )
         return self.data_dir

@@ -22,11 +22,11 @@ Supported Weather Products
 The extractor supports **4 core historical/operational products** plus **6 dynamical.org Icechunk products**. For every product, the extractor also writes a companion ``<prefix>_missing_fraction`` variable that records the area-weighted fraction (from ``0.0`` to ``1.0``) of the watershed that had missing (``NaN``) grid cells on each day:
 
 1. **ERA5-Land (ECMWF)** (``ERA5_LAND``):
-   Daily global reanalysis at ``0.1°`` resolution (``1801 × 3600`` grid cells). Extracted from a user-supplied ERA5-Land gridded Zarr archive (``--source archive``, e.g. ``gs://<your-bucket>/gridded-data-archives/ERA5_LAND/daily_surface.zarr``). Produces **39 daily variables** (12 state and radiation variables with daily mean, ``_min``, and ``_max``, plus ``era5land_total_precipitation`` in ``mm/day``, ``era5land_potential_evaporation_FAO_PENMAN_MONTEITH`` in ``mm/day``, and ``era5land_potential_evaporation_DEPRECATED``), plus ``era5land_missing_fraction``.
+   Daily global reanalysis at ``0.1°`` resolution (``1801 × 3600`` grid cells). Extracted from a user-supplied ERA5-Land gridded Zarr archive (``--source archive``, e.g. ``gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr``). Produces **39 daily variables** (12 state and radiation variables with daily mean, ``_min``, and ``_max``, plus ``era5land_total_precipitation`` in ``mm/day``, ``era5land_potential_evaporation_FAO_PENMAN_MONTEITH`` in ``mm/day``, and ``era5land_potential_evaporation_DEPRECATED``), plus ``era5land_missing_fraction``.
 2. **CPC Global Unified Precipitation (NOAA PSL)** (``CPC``):
-   Daily rain-gauge precipitation analysis at ``0.5°`` resolution (``360 × 720`` grid cells). Produces ``cpc_precipitation`` (``mm/day``), ``cpc_num_stations`` (number of reporting rain gauges per grid cell; populated from local CPC binary files and ``NaN`` when using the default NOAA PSL NetCDF source), and ``cpc_missing_fraction``. Reads from a user-supplied gridded Zarr archive (``--source archive``) or directly from NOAA PSL NetCDF / local binary files (``--source public`` or ``--source local --data-dir CPC=/path/to/cpc``).
+   Daily rain-gauge precipitation analysis at ``0.5°`` resolution (``360 × 720`` grid cells). Produces ``cpc_precipitation`` (``mm/day``), ``cpc_num_stations`` (number of reporting rain gauges per grid cell; populated from local CPC binary files and ``NaN`` when using the default NOAA PSL NetCDF source), and ``cpc_missing_fraction``. Reads from a user-supplied gridded Zarr archive (``--source archive``, e.g. ``gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr``) or directly from NOAA PSL NetCDF / local binary files (``--source public`` or ``--source local --data-dir CPC=/path/to/cpc``).
 3. **IMERG Early V07 (NASA GPM)** (``IMERG``):
-   Global satellite precipitation on a ``0.1°`` full-globe grid (``1800 × 3600`` grid cells spanning ``-89.95°`` to ``+89.95°`` latitude and ``-179.95°`` to ``+179.95°`` longitude). Produces ``imerg_precipitation`` (``mm/day``) and ``imerg_missing_fraction``. Reads from a user-supplied gridded Zarr archive (``--source archive``), NASA GES DISC (``--source public``, credentials via ``~/.netrc`` or ``EARTHDATA_TOKEN`` / ``EARTHDATA_USERNAME`` + ``EARTHDATA_PASSWORD``), or local HDF5 granules (``--source local --data-dir IMERG=/path/to/imerg``).
+   Global satellite precipitation on a ``0.1°`` full-globe grid (``1800 × 3600`` grid cells spanning ``-89.95°`` to ``+89.95°`` latitude and ``-179.95°`` to ``+179.95°`` longitude). Produces ``imerg_precipitation`` (``mm/day``) and ``imerg_missing_fraction``. Reads from a user-supplied gridded Zarr archive (``--source archive``, e.g. ``gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr``), NASA GES DISC (``--source public``, credentials via ``~/.netrc`` or ``EARTHDATA_TOKEN`` / ``EARTHDATA_USERNAME`` + ``EARTHDATA_PASSWORD``), or local HDF5 granules (``--source local --data-dir IMERG=/path/to/imerg``).
 4. **ECMWF IFS HRES** (``HRES``):
    High-resolution 10-day numerical weather forecasts at ``0.1°`` resolution (``1801 × 3600`` grid cells) for gridded archives, or ``0.25°`` resolution (``721 × 1440`` grid cells) for ECMWF Open Data (``gs://ecmwf-open-data``, ``ifs/0p25`` available from ``2024-02-29`` to present, with ``ssr``/``str`` radiation available from ``2024-03-06`` onward) and WeatherBench 2 (``2016-01-01`` through ``2023-01-10``, where surface solar/thermal radiation are marked unavailable). Note that public ``HRES`` feeds have a coverage gap from ``2023-01-11`` through ``2024-02-28`` (use a user-supplied gridded archive via ``--source archive`` if continuous coverage across that gap is required). Produces daily forecast precipitation (``mm/day``), 2 m temperature, surface pressure, and solar/thermal radiation fluxes across lead days ``1..10``, plus ``hres_missing_fraction``. Reads from a user-supplied gridded Zarr archive (``--source archive``), ECMWF Open Data on GCS (``--source open_data``), or WeatherBench 2 (``--source public`` / ``--source wb2``).
 5. **dynamical.org Deterministic & Ensemble Forecasts** (``GFS``, ``GEFS``, ``IFS_ENS``, ``AIFS``, ``AIFS_ENS``):
@@ -57,9 +57,9 @@ Use ``extract-multimet`` to extract one or more products over a date range (``YY
      --start-date 2022-01-01 \
      --end-date 2022-01-05 \
      --source archive \
-     --archive-store CPC=gs://<your-bucket>/gridded-data-archives/CPC/daily_surface.zarr \
-     --archive-store ERA5_LAND=gs://<your-bucket>/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
-     --archive-store IMERG=gs://<your-bucket>/gridded-data-archives/IMERG/daily_surface.zarr \
+     --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
+     --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
+     --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
      --archive-store HRES=gs://<your-bucket>/gridded-data-archives/HRES/daily_surface.zarr
 
 2. Command-Line: Parallel Dask Extraction (``extract-multimet-dask``)
@@ -77,10 +77,18 @@ For multi-year historical backfills across many watersheds, use ``extract-multim
      --end-date 2023-12-31 \
      --num-workers 16 \
      --source archive \
-     --archive-store CPC=gs://<your-bucket>/gridded-data-archives/CPC/daily_surface.zarr \
-     --archive-store ERA5_LAND=gs://<your-bucket>/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
-     --archive-store IMERG=gs://<your-bucket>/gridded-data-archives/IMERG/daily_surface.zarr \
+     --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
+     --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
+     --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
      --archive-store HRES=gs://<your-bucket>/gridded-data-archives/HRES/daily_surface.zarr
+
+.. note::
+
+   ``HRES`` gridded archives are not hosted in ``gs://open-multimet-public/``;
+   supply your own ``HRES`` archive URI or extract directly from public feeds
+   via ``--source public`` / ``--source open_data``. See
+   ``gs://open-multimet-public/LICENSE`` and ``NOTICE`` for per-dataset
+   attribution terms on hosted ``CPC``, ``IMERG``, and ``ERA5_LAND`` snapshots.
 
 3. Python API (``extract_multimet_serial`` & ``extract_multimet_dask``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -100,9 +108,9 @@ For multi-year historical backfills across many watersheds, use ``extract-multim
        end_date='2022-01-05',
        source='archive',
        archive_stores={
-           'CPC': 'gs://<your-bucket>/gridded-data-archives/CPC/daily_surface.zarr',
-           'ERA5_LAND': 'gs://<your-bucket>/gridded-data-archives/ERA5_LAND/daily_surface.zarr',
-           'IMERG': 'gs://<your-bucket>/gridded-data-archives/IMERG/daily_surface.zarr',
+           'CPC': 'gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr',
+           'ERA5_LAND': 'gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr',
+           'IMERG': 'gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr',
            'HRES': 'gs://<your-bucket>/gridded-data-archives/HRES/daily_surface.zarr',
        },
    )

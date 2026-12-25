@@ -58,6 +58,10 @@ from openhydronet.multimet.utils.gcs import (
     split_local_or_gcs,
     validate_gcs_uri,
 )
+from openhydronet.multimet.utils.public_uri_hints import (
+    PUBLIC_ERA5_CLIMATE_URI,
+    PUBLIC_ERA5_LAND_ZARR_URI,
+)
 from openhydronet.multimet.utils.spatial import find_lat_lon_dims
 from openhydronet.multimet.utils.storage import (
     decode_basin_id,
@@ -723,11 +727,16 @@ class ERA5ClimateLoader:
             ):
                 raise ValueError(
                     'gcs_source_uri (or an existing cache_dir) must be '
-                    'explicitly provided when no_download=True.'
+                    'explicitly provided when no_download=True '
+                    f'(e.g. gcs_source_uri={PUBLIC_ERA5_CLIMATE_URI!r}).'
                 )
         else:
             if local_cache is None:
-                raise ValueError('cache_dir must be explicitly provided.')
+                raise ValueError(
+                    'cache_dir must be explicitly provided (or set '
+                    'no_download=True with '
+                    f'gcs_source_uri={PUBLIC_ERA5_CLIMATE_URI!r}).'
+                )
             self.cache_dir = local_cache
             self._created_cache_dir = not self.cache_dir.exists()
             self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -787,7 +796,7 @@ class ERA5ClimateLoader:
             raise FileNotFoundError(
                 f'Continental climate indices file not found at {txt_path}. '
                 'Provide a directory containing the climate index files or '
-                'specify --gcs-era5-climate-uri.'
+                f'specify --gcs-era5-climate-uri {PUBLIC_ERA5_CLIMATE_URI}.'
             )
         gcs_src = self._continent_gcs_uri(continent_code)
         logger.info(
@@ -941,7 +950,10 @@ class ERA5GriddedExtractor:
     def __init__(self, zarr_uri: str | Path) -> None:
         """Configure gridded ERA5 Zarr location."""
         if not zarr_uri:
-            raise ValueError('zarr_uri must be explicitly provided.')
+            raise ValueError(
+                'zarr_uri must be explicitly provided '
+                f'(e.g. {PUBLIC_ERA5_LAND_ZARR_URI!r}).'
+            )
         self.zarr_uri = str(zarr_uri)
         self._ds: zarr.Group | None = None
         self._lats: np.ndarray | None = None

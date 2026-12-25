@@ -31,10 +31,10 @@ extract-multimet-dask \
   --end-date 2022-01-05 \
   --num-workers 8 \
   --source archive \
-  --archive-store CPC=gs://<your-bucket>/gridded-data-archives/CPC/daily_surface.zarr \
-  --archive-store ERA5_LAND=gs://<your-bucket>/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
-  --archive-store IMERG=gs://<your-bucket>/gridded-data-archives/IMERG/daily_surface.zarr \
-  --archive-store HRES=gs://<your-bucket>/gridded-data-archives/HRES/daily_surface.zarr
+  --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
+  --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
+  --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
+  --archive-store HRES=gs://<your-bucket>/gridded-data-archives/HRES/daily_surface.zarr  # HRES is not hosted in gs://open-multimet-public/
 
 # Operational real-time Cold-Start / Hot-Start fetcher
 multimet-realtime \

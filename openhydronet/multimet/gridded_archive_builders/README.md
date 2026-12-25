@@ -3,7 +3,7 @@
 Command-line tools to download public gridded precipitation datasets from NOAA and NASA and build standardized daily Zarr archives.
 
 > **Do you need these tools?**
-> If you only want to train or evaluate flood-forecasting models using the published MultiMet dataset, point `dynamics_data_dir` to `gs://caravan-multimet/v1.1` instead. Use these tools only when building or extending your own gridded precipitation Zarr archives.
+> If you only want to train or evaluate flood-forecasting models using the published MultiMet dataset, point `dynamics_data_dir` to `gs://caravan-multimet/v1.1` instead. For custom basins that only need historical `CPC` or `IMERG` snapshots, read-only archives are also hosted at `gs://open-multimet-public/gridded-data-archives/{CPC,IMERG}/daily_surface.zarr` (see `gs://open-multimet-public/LICENSE` and `NOTICE`). Use these tools when building or extending your own writable gridded precipitation Zarr archives.
 
 ## CLI Tools
 
