@@ -703,3 +703,41 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
         persisted = ws.read_sync_status(self.root)
         assert persisted['last_result'] == 'error'
         assert 'OPENHYDRONET_WEATHER_SYNC_PYTHON' in persisted['message']
+
+    def test_weather_data_root_and_sync_latest_security_guards(self) -> None:
+        """Verify env root rejects symlinks/traversal and empty models fail."""
+        from frontend._safety import validate_public_https_url  # noqa: PLC0415
+        from frontend._zarr_common import (  # noqa: PLC0415
+            validate_remote_zarr_url,
+        )
+
+        # NAT64-embedded metadata/loopback and multicast IP literals blocked.
+        for bad_url in (
+            'https://[0064:ff9b:0:0:0:0:a9fe:a9fe]/latest/meta-data/',
+            'https://[0064:ff9b:0:0:0:0:7f00:0001]/',
+            'https://224.0.0.1/store.zarr',
+            'https://239.255.255.250/store.zarr',
+            'https://[ff02:0:0:0:0:0:0:1]/store.zarr',
+        ):
+            with pytest.raises(ValueError, match='public IP'):
+                validate_public_https_url(bad_url)
+            with pytest.raises(ValueError, match='public IP'):
+                validate_remote_zarr_url(bad_url)
+
+        # OPENHYDRONET_WEATHER_DATA_DIR must not bypass symlink/.. guards.
+        data_env = 'OPENHYDRONET_WEATHER_DATA_DIR'
+        self.addCleanup(restore_env, data_env, os.environ.get(data_env))
+        real_target = Path(self.root) / 'real_target'
+        real_target.mkdir()
+        sym_root = Path(self.root) / 'sym_root'
+        make_symlink(sym_root, real_target)
+        os.environ[data_env] = str(sym_root)
+        with pytest.raises(ValueError, match='symlink'):
+            ws.weather_data_root()
+        os.environ[data_env] = str(sym_root / '..' / 'real_target')
+        with pytest.raises(ValueError, match=r'parent traversal|\.\.'):
+            ws.weather_data_root()
+
+        # sync_latest(models=[]) must raise consistently with subprocess/CLI.
+        with pytest.raises(ValueError, match='at least one model'):
+            ws.sync_latest(root=self.root, models=[])

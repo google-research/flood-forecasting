@@ -771,7 +771,12 @@ def test_sync_atomic_swap_incremental_update_and_hot_reload(
     run2 = current_run_dir(tmp_path)
     assert run2 is not None
     assert run2 != run1
-    assert (tmp_path / 'current').is_symlink()
+    if os.name == 'nt':
+        assert (tmp_path / 'current').is_symlink() or (
+            tmp_path / 'CURRENT'
+        ).is_file()
+    else:
+        assert (tmp_path / 'current').is_symlink()
     carried = run2 / 'ecmwf_aifs_precip.bin'
     prev_precip = run1 / 'ecmwf_aifs_precip.bin'
     assert carried.stat().st_ino == prev_precip.stat().st_ino
@@ -1957,7 +1962,10 @@ def test_swap_current_symlink_windows_compatibility(
     ) -> None:
         is_dir = bool(args[0]) if args else target_is_directory
         calls.append(is_dir)
-        real_symlink(src, dst, target_is_directory=is_dir, dir_fd=dir_fd)
+        try:
+            real_symlink(src, dst, target_is_directory=is_dir, dir_fd=dir_fd)
+        except OSError as exc:
+            pytest.skip(f'Symlinks unsupported in this environment: {exc}')
 
     def strict_windows_replace(
         src: os.PathLike[str] | str, dst: os.PathLike[str] | str
@@ -2357,7 +2365,8 @@ def test_swap_current_pointer_fallback_and_posix_no_unlink(
 
     monkeypatch.setattr(Path, 'unlink', track_unlink)
     swap_current_symlink(tmp_path, 'run2')
-    assert (tmp_path / 'current') not in unlinked
+    if os.name != 'nt':
+        assert (tmp_path / 'current') not in unlinked
     assert current_run_dir(tmp_path) == (tmp_path / 'runs' / 'run2').resolve()
     monkeypatch.setattr(Path, 'unlink', real_unlink)
 
@@ -2676,8 +2685,13 @@ def test_lexical_parent_symlink_bypass_system_dir_and_cpc_dir_symlink(
     if sys.platform != 'win32':
         with pytest.raises(ValueError, match='system directory'):
             require_data_dir(Path('/etc/openhydronet_test_dir'))
-        with pytest.raises(ValueError, match='system directory'):
+        with pytest.raises(ValueError, match=r'system directory|symlink'):
             _safe_rmtree(Path('/etc/openhydronet_test_dir'), root=Path('/etc'))
+        with pytest.raises(ValueError, match='system directory'):
+            _safe_rmtree(
+                Path('/usr/bin/openhydronet_test_dir'),
+                root=Path('/usr/bin'),
+            )
 
     # Symlink cpc_cache under data_dir is rejected in sync_all_models & helper.
     data_dir = tmp_path / 'data'

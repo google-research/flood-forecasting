@@ -163,12 +163,13 @@ def weather_data_root() -> str:
     """Return local-disk root of downloaded runs used by the frontend server.
 
     ``$OPENHYDRONET_WEATHER_DATA_DIR`` overrides the default of
-    ``~/.cache/openhydronet/weather``. The core sync library takes the
-    directory explicitly; this convention exists only for the server process.
+    ``~/.cache/openhydronet/weather``. Any configured override is validated via
+    ``require_data_dir`` so symlinks, parent traversal, and protected system
+    roots cannot bypass storage guards.
     """
     env = os.environ.get(OPENHYDRONET_WEATHER_DATA_DIR_ENV, '').strip()
     if env:
-        return str(Path(env).expanduser().resolve())
+        return str(require_data_dir(env))
     return str(OPENHYDRONET_WEATHER_CACHE_DIR)
 
 
@@ -217,9 +218,10 @@ def sync_latest(  # noqa: PLR0913
         ValueError: If ``root`` is unsafe or ``models`` is invalid.
     """
     resolved_root = _resolve_root(root)
+    validated_models = _validate_models(models)
     return sync_all_models(
         data_dir=resolved_root,
-        models=models,
+        models=validated_models,
         force=force,
         log=log,
         catalog=catalog,

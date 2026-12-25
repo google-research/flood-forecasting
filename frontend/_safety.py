@@ -220,6 +220,18 @@ def validate_safe_directory(
     if isinstance(path, str) and not path.strip():
         raise ValueError(f'{label} must be a non-empty path.')
     raw = Path(path).expanduser()
+    if '..' in raw.parts:
+        raise ValueError(
+            f'{label} must not contain parent traversal (..): {path}'
+        )
+
+    subtrees = _system_subtrees()
+    for protected in subtrees:
+        if raw == protected or raw.is_relative_to(protected):
+            raise ValueError(
+                f'Refusing to use system directory as {label}: {raw}'
+            )
+
     resolved = assert_no_symlink_components(raw, label=label)
 
     if is_dangerous_root(raw) or is_dangerous_root(resolved):
@@ -233,13 +245,11 @@ def validate_safe_directory(
             f'Refusing to use protected directory as {label}: {resolved}'
         )
 
-    subtrees = _system_subtrees()
-    for candidate in (raw, resolved):
-        for protected in subtrees:
-            if candidate == protected or candidate.is_relative_to(protected):
-                raise ValueError(
-                    f'Refusing to use system directory as {label}: {resolved}'
-                )
+    for protected in subtrees:
+        if resolved == protected or resolved.is_relative_to(protected):
+            raise ValueError(
+                f'Refusing to use system directory as {label}: {resolved}'
+            )
 
     return resolved
 
@@ -258,10 +268,25 @@ def _parse_ip_literal(
     return addr
 
 
+def _is_non_public_address(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """Return True if ``addr`` is private, loopback, multicast, or reserved."""
+    return (
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
 def _is_non_public_ip(ip_str: str) -> bool:
-    """Return True if ``ip_str`` is non-public (private/loopback/reserved)."""
+    """Return True if ``ip_str`` is non-public (private/multicast/reserved)."""
     addr = _parse_ip_literal(ip_str)
-    return addr is None or not addr.is_global
+    return addr is None or _is_non_public_address(addr)
 
 
 def _assert_host_resolves_public(host: str, port: int, *, label: str) -> None:
@@ -325,7 +350,7 @@ def validate_public_https_url(
 
     literal = _parse_ip_literal(host)
     if literal is not None:
-        if not literal.is_global:
+        if _is_non_public_address(literal):
             raise ValueError(
                 f'{label} must target a public IP address, got {host!r}'
             )
