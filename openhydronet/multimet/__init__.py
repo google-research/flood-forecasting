@@ -14,14 +14,26 @@
 
 """MultiMet data workflows for static and dynamic watershed data."""
 
-from typing import Any
+from __future__ import annotations
 
-_STATIC_EXTRACTOR_EXPORTS = frozenset({
-    'ERA5ClimateLoader',
-    'ERA5GriddedExtractor',
-    'StaticAttributesExtractor',
-    'compute_caravan_climate_metrics',
-})
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from openhydronet.multimet.static_extractor import (
+        ERA5ClimateLoader,
+        ERA5GriddedExtractor,
+        StaticAttributesExtractor,
+        compute_caravan_climate_metrics,
+    )
+
+_STATIC_EXTRACTOR_EXPORTS = frozenset(
+    {
+        'ERA5ClimateLoader',
+        'ERA5GriddedExtractor',
+        'StaticAttributesExtractor',
+        'compute_caravan_climate_metrics',
+    }
+)
 
 __all__ = [
     'ERA5ClimateLoader',
@@ -31,10 +43,19 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> Any:  # noqa: ANN401
-    """Lazily resolve static_extractor exports on first attribute access."""
-    if name in _STATIC_EXTRACTOR_EXPORTS:
-        from openhydronet.multimet import static_extractor  # noqa: PLC0415
+if not TYPE_CHECKING:
 
-        return getattr(static_extractor, name)
-    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+    def __getattr__(name: str) -> Any:  # noqa: ANN401 - PEP 562 lazy hook
+        """Lazily resolve static_extractor exports on first attribute access."""
+        if name in _STATIC_EXTRACTOR_EXPORTS:
+            from openhydronet.multimet import static_extractor  # noqa: PLC0415
+
+            value = getattr(static_extractor, name)
+            globals()[name] = value
+            return value
+        raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
+def __dir__() -> list[str]:
+    """Return sorted list of module and lazy-exported attributes."""
+    return sorted({*globals(), *__all__})
