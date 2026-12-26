@@ -331,6 +331,18 @@ def _part_coordinates(part: BaseGeometry) -> np.ndarray:
     return shapely.get_coordinates(part, include_z=has_z)
 
 
+def _part_rings(part: BaseGeometry) -> tuple[BaseGeometry, ...]:
+    """Return exterior and non-empty interior rings for a polygon part."""
+    if not isinstance(part, shapely.geometry.Polygon):
+        return (part,)
+    if part.exterior.is_empty:
+        raise ValueError('Polygon geometry contains non-finite coordinates.')
+    return (
+        part.exterior,
+        *(ring for ring in part.interiors if not ring.is_empty),
+    )
+
+
 def _validate_epsg4326_bounds(geom: BaseGeometry) -> None:
     """Enforce EPSG:4326 bounds and per-polygon longitude span <= 180 deg."""
     parts = (
@@ -341,12 +353,7 @@ def _validate_epsg4326_bounds(geom: BaseGeometry) -> None:
     if not parts:
         raise ValueError('Polygon geometry contains non-finite coordinates.')
     for part in parts:
-        rings: tuple[BaseGeometry, ...] = (
-            (part.exterior, *part.interiors)
-            if isinstance(part, shapely.geometry.Polygon)
-            else (part,)
-        )
-        for ring in rings:
+        for ring in _part_rings(part):
             ring_coords = _part_coordinates(ring)
             if ring_coords.size == 0 or not np.all(np.isfinite(ring_coords)):
                 raise ValueError(

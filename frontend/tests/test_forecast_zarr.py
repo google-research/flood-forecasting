@@ -1675,6 +1675,21 @@ class ForecastZarrTest(unittest.TestCase):
             zc._validate_epsg4326_bounds(  # noqa: SLF001
                 Polygon(ring_2d_outer, [nan_z_inner])
             )
+        zc._validate_epsg4326_bounds(  # noqa: SLF001
+            Polygon([(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)], [[]])
+        )
+        for empty_geom in (
+            Polygon(),
+            Polygon([], [[]]),
+            zc.shapely.geometry.MultiPolygon(),
+            zc.shapely.geometry.LinearRing(),
+        ):
+            with pytest.raises(ValueError, match='non-finite'):
+                zc._validate_epsg4326_bounds(empty_geom)  # noqa: SLF001
+        with pytest.raises(ValueError, match='non-finite'):
+            zc._validate_epsg4326_bounds(  # noqa: SLF001
+                Polygon(ring_2d_outer, [[], nan_z_inner])
+            )
         if zc._HAS_GET_COORDS_INCLUDE_M:  # noqa: SLF001
             mixed_m = Polygon(
                 zc.shapely.from_wkt(
