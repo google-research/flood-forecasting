@@ -2038,13 +2038,23 @@ def test_download_tile_from_gcs_validation_concurrency_and_cleanup(
 
 def test_hydrography_io_nullable_dbf_and_antimeridian() -> None:
     """Verify _hydrography_io handles nullable attributes cleanly."""
+    assert hydro_io.is_null_value(pd.NA) is True
+    assert hydro_io.is_null_value(pd.NaT) is True
     assert (
-        hydro_io.safe_int_at(np.array([None, float('nan')], dtype=object), 0, 7)
+        hydro_io.safe_int_at(
+            np.array([None, float('nan'), pd.NA], dtype=object), 0, 7
+        )
         == 7
     )
     assert (
-        hydro_io.safe_int_at(np.array([None, float('nan')], dtype=object), 1, 7)
+        hydro_io.safe_int_at(
+            np.array([None, float('nan'), pd.NA], dtype=object), 1, 7
+        )
         == 7
+    )
+    assert hydro_io.safe_int_at(np.array([pd.NA], dtype=object), 0, 7) == 7
+    assert (
+        hydro_io.safe_float_at(np.array([pd.NA], dtype=object), 0, 2.5) == 2.5
     )
     assert (
         hydro_io.safe_float_at(np.array([float('inf')], dtype=float), 0, 2.5)

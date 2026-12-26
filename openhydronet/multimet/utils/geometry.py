@@ -20,7 +20,6 @@ import functools
 import hashlib
 import logging
 import os
-import stat
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -34,7 +33,11 @@ import shapely.geometry.polygon
 
 from openhydronet.multimet.utils.gcs import configure_gcp_project
 from openhydronet.multimet.utils.spatial import BoundingBox
-from openhydronet.utils.file_paths import atomic_write_path, get_cache_root
+from openhydronet.utils.file_paths import (
+    atomic_write_path,
+    ensure_private_cache_dir,
+    get_cache_root,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -69,40 +72,15 @@ _GENERIC_DIR_NAMES: frozenset[str] = frozenset(
 )
 _REMOTE_PROTOCOLS: frozenset[str] = frozenset({'gs', 'gcs', 's3'})
 _GLOB_CHARS: tuple[str, ...] = ('*', '?', '[')
-_PRIVATE_DIR_MODE = 0o700
 _PRIVATE_FILE_MODE = 0o600
-_GROUP_OTHER_MASK = 0o077
 _SQ_METERS_PER_KM2 = 1_000_000.0
 
 
 def _ensure_private_cache_dir(path: Path) -> Path:
-    """Create a 0o700 user-private cache directory and verify ownership/mode."""
-    cache_root = get_cache_root()
-    if path == cache_root or cache_root in path.parents:
-        cache_root.parent.mkdir(parents=True, exist_ok=True)
-        cur = cache_root
-        cur.mkdir(mode=_PRIVATE_DIR_MODE, exist_ok=True)
-        for part in path.relative_to(cache_root).parts:
-            cur /= part
-            cur.mkdir(mode=_PRIVATE_DIR_MODE, exist_ok=True)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.mkdir(mode=_PRIVATE_DIR_MODE, exist_ok=True)
-
-    st = path.lstat()
-    if not stat.S_ISDIR(st.st_mode):
-        raise PermissionError(f'Geometry cache path is not a directory: {path}')
-    if hasattr(os, 'geteuid'):
-        if st.st_uid != os.geteuid():
-            raise PermissionError(
-                f'Geometry cache directory is not owned by current user: {path}'
-            )
-        if (st.st_mode & _GROUP_OTHER_MASK) != 0:
-            raise PermissionError(
-                'Geometry cache directory is accessible by group/others:'
-                f' {path}'
-            )
-    return path
+    """Create and verify a 0o700 user-private geometry cache directory."""
+    return ensure_private_cache_dir(
+        path, auto_chmod=False, label='Geometry cache directory'
+    )
 
 
 def _validate_safe_cache_filename(name: str) -> str:

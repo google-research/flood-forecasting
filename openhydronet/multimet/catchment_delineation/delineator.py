@@ -66,7 +66,7 @@ from openhydronet.multimet.utils.gcs import is_gcs_path, normalize_gcs_path
 from openhydronet.multimet.utils.storage import remove_created_cache_files
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -222,6 +222,54 @@ def _sanitize_status_reason(reason: str) -> str:
     return _WIN_PATH_RE.sub(r'\1', cleaned)
 
 
+def _build_feature_envelope(  # noqa: PLR0913 - canonical feature fields
+    catchment_id: str,
+    dataset: DemDataset,
+    input_coord: tuple[float, float],
+    *,
+    status: str,
+    delineation_mode: str = 'dem_flow_direction',
+    area_km2: float = float('nan'),
+    outlet_extra: Mapping[str, Any] | None = None,
+    props_extra: Mapping[str, Any] | None = None,
+    geometry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble the canonical GeoJSON Feature envelope for DEM delineation."""
+    nan = float('nan')
+    outlet: dict[str, Any] = {
+        'input_latitude': input_coord[0],
+        'input_longitude': input_coord[1],
+        'latitude': nan,
+        'longitude': nan,
+        'reach_id': None,
+        'snap_distance_m': nan,
+    }
+    if outlet_extra:
+        outlet.update(outlet_extra)
+    extra = props_extra or {}
+    return {
+        'type': 'Feature',
+        'properties': {
+            'catchment_id': catchment_id,
+            'gauge_id': catchment_id,
+            'area_km2': area_km2,
+            'area': area_km2,
+            'upstream_cells_count': extra.get('upstream_cells_count'),
+            'tiles_spanned_count': extra.get('tiles_spanned_count'),
+            'grid_resolution': dataset.resolution_label,
+            'dem_id': dataset.id,
+            'dem_name': dataset.name,
+            'outlet': outlet,
+            'reach_attributes': extra.get('reach_attributes'),
+            'bbox': extra.get('bbox'),
+            'delineation_method': _format_delineation_method(dataset),
+            'delineation_mode': delineation_mode,
+            'status': status,
+        },
+        'geometry': geometry,
+    }
+
+
 def build_missing_feature(  # noqa: PLR0913 - explicit public feature fields
     lat: float,
     lon: float,
@@ -237,36 +285,13 @@ def build_missing_feature(  # noqa: PLR0913 - explicit public feature fields
         if catchment_id is not None and str(catchment_id).strip()
         else _synthesize_catchment_id(lat, lon)
     )
-    sanitized_reason = _sanitize_status_reason(reason)
-    nan_val = float('nan')
-    return {
-        'type': 'Feature',
-        'properties': {
-            'catchment_id': resolved_id,
-            'gauge_id': resolved_id,
-            'area_km2': nan_val,
-            'area': nan_val,
-            'upstream_cells_count': None,
-            'tiles_spanned_count': None,
-            'grid_resolution': dataset.resolution_label,
-            'dem_id': dataset.id,
-            'dem_name': dataset.name,
-            'outlet': {
-                'input_latitude': lat,
-                'input_longitude': lon,
-                'latitude': nan_val,
-                'longitude': nan_val,
-                'reach_id': None,
-                'snap_distance_m': nan_val,
-            },
-            'reach_attributes': None,
-            'bbox': None,
-            'delineation_method': _format_delineation_method(dataset),
-            'delineation_mode': delineation_mode,
-            'status': f'MISSING_DATA: {sanitized_reason}',
-        },
-        'geometry': None,
-    }
+    return _build_feature_envelope(
+        resolved_id,
+        dataset,
+        (lat, lon),
+        status=f'MISSING_DATA: {_sanitize_status_reason(reason)}',
+        delineation_mode=delineation_mode,
+    )
 
 
 def _trace_downstream_chain(
@@ -305,55 +330,19 @@ def _trace_downstream_chain(
     return chain
 
 
-def _expand_wave_interior(
-    grid_1d: np.ndarray, v_1d: np.ndarray, idx_arr: np.ndarray
-) -> list[np.ndarray]:
-    """Expand one BFS wave when all cells lie strictly inside tile interior."""
-    next_parts: list[np.ndarray] = []
-    for _, _, d_idx, req_val in _OFFSETS_1D:
-        n_idx = idx_arr + d_idx
-        hit = (grid_1d[n_idx] == req_val) & (~v_1d[n_idx])
-        if np.any(hit):
-            h_idx = n_idx[hit]
-            v_1d[h_idx] = True
-            next_parts.append(h_idx)
-    return next_parts
-
-
-def _expand_wave_boundary(
+def _record_wave_hits(
     grid_1d: np.ndarray,
     v_1d: np.ndarray,
-    idx_arr: np.ndarray,
-    crossings: list[tuple[int, int, int, int]],
-) -> list[np.ndarray]:
-    """Expand one BFS wave touching tile edges and record crossings."""
-    r_arr = idx_arr // TILE_CELLS
-    c_arr = idx_arr % TILE_CELLS
-    next_parts: list[np.ndarray] = []
-    for dr, dc, d_idx, req_val in _OFFSETS_1D:
-        nr = r_arr + dr
-        nc = c_arr + dc
-        inside = (nr >= 0) & (nr < TILE_CELLS) & (nc >= 0) & (nc < TILE_CELLS)
-        if np.any(inside):
-            n_idx = idx_arr[inside] + d_idx
-            hit = (grid_1d[n_idx] == req_val) & (~v_1d[n_idx])
-            if np.any(hit):
-                h_idx = n_idx[hit]
-                v_1d[h_idx] = True
-                next_parts.append(h_idx)
-        if not np.all(inside):
-            out = ~inside
-            req_int = int(req_val)
-            crossings.extend(
-                (rr, cc, req_int, cc_src)
-                for rr, cc, cc_src in zip(
-                    nr[out].tolist(),
-                    nc[out].tolist(),
-                    c_arr[out].tolist(),
-                    strict=True,
-                )
-            )
-    return next_parts
+    n_idx: np.ndarray,
+    req_val: np.uint8,
+    next_parts: list[np.ndarray],
+) -> None:
+    """Mark matching unvisited neighbor cells and append them to next_parts."""
+    hit = (grid_1d[n_idx] == req_val) & (~v_1d[n_idx])
+    if np.any(hit):
+        h_idx = n_idx[hit]
+        v_1d[h_idx] = True
+        next_parts.append(h_idx)
 
 
 def _expand_tile_numpy(
@@ -363,8 +352,7 @@ def _expand_tile_numpy(
     remaining_budget: int,
 ) -> tuple[int, list[tuple[int, int, int, int]] | None]:
     """Expand reverse-flow BFS inside one tile using NumPy wave operations."""
-    grid_1d = grid.ravel()
-    v_1d = v_mask.ravel()
+    grid_1d, v_1d = grid.ravel(), v_mask.ravel()
     idx_arr = np.asarray(seed_list, dtype=np.int32)
     popped = 0
     crossings: list[tuple[int, int, int, int]] = []
@@ -375,19 +363,39 @@ def _expand_tile_numpy(
             return popped, None
         popped += n_cur
 
-        r_arr = idx_arr // TILE_CELLS
-        c_arr = idx_arr % TILE_CELLS
+        r_arr, c_arr = idx_arr // TILE_CELLS, idx_arr % TILE_CELLS
         all_interior = (
             int(r_arr.min()) > 0
             and int(r_arr.max()) < TILE_CELLS - 1
             and int(c_arr.min()) > 0
             and int(c_arr.max()) < TILE_CELLS - 1
         )
-        next_parts = (
-            _expand_wave_interior(grid_1d, v_1d, idx_arr)
-            if all_interior
-            else _expand_wave_boundary(grid_1d, v_1d, idx_arr, crossings)
-        )
+        next_parts: list[np.ndarray] = []
+        for dr, dc, d_idx, req_val in _OFFSETS_1D:
+            if all_interior:
+                _record_wave_hits(
+                    grid_1d, v_1d, idx_arr + d_idx, req_val, next_parts
+                )
+                continue
+            nr, nc = r_arr + dr, c_arr + dc
+            inside = (
+                (nr >= 0) & (nr < TILE_CELLS) & (nc >= 0) & (nc < TILE_CELLS)
+            )
+            if np.any(inside):
+                _record_wave_hits(
+                    grid_1d, v_1d, idx_arr[inside] + d_idx, req_val, next_parts
+                )
+            if not np.all(inside):
+                out, req_int = ~inside, int(req_val)
+                crossings.extend(
+                    (rr, cc, req_int, cc_src)
+                    for rr, cc, cc_src in zip(
+                        nr[out].tolist(),
+                        nc[out].tolist(),
+                        c_arr[out].tolist(),
+                        strict=True,
+                    )
+                )
         if not next_parts:
             break
         idx_arr = (
@@ -398,72 +406,52 @@ def _expand_tile_numpy(
     return popped, crossings
 
 
-@dataclass(frozen=True)
-class _AreaHintConfig:
-    """Parameters governing area-hinted pour-point channel search."""
-
-    expected_area_km2: float
-    area_tolerance: float
-    snap_window_cells: int
-    max_cells: int | None
-
-
 class _AreaHintSearcher:
     """Searches nearby D8 channels to match a target drainage area."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - internal search configuration
         self,
         delineator: DemDelineator,
         coord: tuple[float, float],
-        config: _AreaHintConfig,
+        *,
+        expected_area_km2: float,
+        area_tolerance: float,
+        snap_window_cells: int,
+        max_cells: int | None,
     ) -> None:
         self.delineator = delineator
         self.lat, self.lon = coord
-        self.expected_area_km2 = config.expected_area_km2
-        self.min_area = config.expected_area_km2 * max(
-            0.05, 1.0 - config.area_tolerance
-        )
-        self.max_area = config.expected_area_km2 * (1.0 + config.area_tolerance)
-        self.snap_window_cells = config.snap_window_cells
+        self.expected_area_km2 = expected_area_km2
+        self.min_area = expected_area_km2 * max(0.05, 1.0 - area_tolerance)
+        self.max_area = expected_area_km2 * (1.0 + area_tolerance)
+        self.snap_window_cells = snap_window_cells
 
         abs_lat = abs(self.lat)
         cos_lat = max(0.05, math.cos(math.radians(abs_lat)))
-        cell_area = (RES_DEG * _KM_PER_DEGREE) ** 2 * cos_lat
-        exp_cells = config.expected_area_km2 / max(cell_area, 1e-6)
-        min_cells = max(
-            1,
-            int(exp_cells * max(0.04, 0.95 * (1.0 - config.area_tolerance))),
+        exp_cells = expected_area_km2 / max(
+            (RES_DEG * _KM_PER_DEGREE) ** 2 * cos_lat, 1e-6
         )
-        poleward_lat = min(
-            _MAX_POLEWARD_LAT, abs_lat + _POLEWARD_LAT_MARGIN_DEG
-        )
-        cos_pole = max(0.05, math.cos(math.radians(poleward_lat)))
+        pole_lat = min(_MAX_POLEWARD_LAT, abs_lat + _POLEWARD_LAT_MARGIN_DEG)
+        cos_pole = max(0.05, math.cos(math.radians(pole_lat)))
         lat_factor = min(_MAX_LAT_CAP_FACTOR, max(1.0, cos_lat / cos_pole))
-        hint_cap = (
-            int(exp_cells * (1.15 + config.area_tolerance) * lat_factor) + 100
-        )
+        hint_cap = int(exp_cells * (1.15 + area_tolerance) * lat_factor) + 100
         self.hint_cap = (
-            min(hint_cap, config.max_cells)
-            if config.max_cells is not None
-            else hint_cap
+            min(hint_cap, max_cells) if max_cells is not None else hint_cap
         )
-        self.probe_cap = min(min_cells, _AREA_HINT_PROBE_CAP)
-        self.search_w = max(
-            config.snap_window_cells, _AREA_HINT_MAX_WINDOW_CELLS
+        self.probe_cap = min(
+            max(1, int(exp_cells * max(0.04, 0.95 * (1.0 - area_tolerance)))),
+            _AREA_HINT_PROBE_CAP,
         )
+        self.search_w = max(snap_window_cells, _AREA_HINT_MAX_WINDOW_CELLS)
         self.closest_area_seen = 0.0
         self.min_oversized_area_km2: float | None = None
         self.start_key: tuple[int, int] = (0, 0)
-        self.lat_top: float = 0.0
-        self.lon_left: float = 0.0
+        self.lat_top = self.lon_left = 0.0
         self.rejected: np.ndarray = np.empty((0, 0), dtype=bool)
 
-    def _record_oversized(self, area_km2: float) -> None:
-        if (
-            self.min_oversized_area_km2 is None
-            or area_km2 < self.min_oversized_area_km2
-        ):
-            self.min_oversized_area_km2 = area_km2
+    def _set_start_key(self, key: tuple[int, int]) -> None:
+        self.start_key = key
+        self.lat_top, self.lon_left = float(key[0]), float(key[1])
 
     def _probe(
         self, r: int, c: int, limit: int
@@ -477,11 +465,15 @@ class _AreaHintSearcher:
         )
         if cnt < 0:
             if cnt == -1 and limit >= self.hint_cap:
-                self._record_oversized(self.max_area)
+                self.min_oversized_area_km2 = min(
+                    self.min_oversized_area_km2 or self.max_area, self.max_area
+                )
             return vt, cnt, -1.0
         area = _compute_visited_area_km2(vt)
         if area > self.max_area:
-            self._record_oversized(area)
+            self.min_oversized_area_km2 = min(
+                self.min_oversized_area_km2 or area, area
+            )
         if abs(area - self.expected_area_km2) < abs(
             self.closest_area_seen - self.expected_area_km2
         ):
@@ -489,35 +481,21 @@ class _AreaHintSearcher:
         return vt, cnt, area
 
     def _pack_hit(
-        self,
-        r: int,
-        c: int,
-        vt: dict[tuple[int, int], np.ndarray],
-        cnt: int,
+        self, r: int, c: int, vt: dict[tuple[int, int], np.ndarray], cnt: int
     ) -> _DelineationHit:
         out_lat, out_lon = _cell_center_latlon(
             r, c, self.lat_top, self.lon_left
         )
+        dist_m = _approx_dist_m(self.lat, self.lon, out_lat, out_lon)
         return _DelineationHit(
-            outlet_lat=out_lat,
-            outlet_lon=out_lon,
-            row=r,
-            col=c,
-            start_key=self.start_key,
-            snap_dist_m=_approx_dist_m(self.lat, self.lon, out_lat, out_lon),
-            visited_tiles=vt,
-            total_accum=cnt,
+            out_lat, out_lon, r, c, self.start_key, dist_m, vt, cnt
         )
 
     def _bisect_chain(
         self,
         chain: list[tuple[int, int]],
-        er: int,
-        ec: int,
-        vt_e: dict[tuple[int, int], np.ndarray],
-        cnt_e: int,
+        best: tuple[int, int, dict[tuple[int, int], np.ndarray], int],
     ) -> _DelineationHit:
-        best = (er, ec, vt_e, cnt_e)
         lo, hi = 0, len(chain) - 1
         while lo <= hi:
             mid = (lo + hi) // 2
@@ -526,8 +504,7 @@ class _AreaHintSearcher:
             if cnt_m < 0 or area_m > self.max_area:
                 hi = mid - 1
             elif area_m >= self.min_area:
-                best = (mr, mc, vt_m, cnt_m)
-                hi = mid - 1
+                best, hi = (mr, mc, vt_m, cnt_m), mid - 1
             else:
                 lo = mid + 1
         return self._pack_hit(*best)
@@ -542,33 +519,6 @@ class _AreaHintSearcher:
         for rr, cc in chain:
             self.rejected[rr, cc] = True
 
-    def _probe_chain_exit(
-        self, chain: list[tuple[int, int]], er: int, ec: int
-    ) -> tuple[_DelineationHit | None, bool]:
-        """Probe chain exit cell; return (hit_or_None, was_resolved)."""
-        skip_full = False
-        if self.probe_cap > 1:
-            vt_p, cnt_p, area_p = self._probe(er, ec, self.probe_cap)
-            if cnt_p >= 0:
-                if self.min_area <= area_p <= self.max_area:
-                    return self._bisect_chain(chain, er, ec, vt_p, cnt_p), True
-                if area_p < self.min_area:
-                    self._mark_rejected(chain, vt_p)
-                    return None, True
-                skip_full = True
-            elif cnt_p == _COVERAGE_ABORT_CODE:
-                skip_full = True
-
-        if not skip_full:
-            vt_e, cnt_e, area_e = self._probe(er, ec, self.hint_cap)
-            if cnt_e >= 0:
-                if area_e < self.min_area:
-                    self._mark_rejected(chain, vt_e)
-                    return None, True
-                if self.min_area <= area_e <= self.max_area:
-                    return self._bisect_chain(chain, er, ec, vt_e, cnt_e), True
-        return None, False
-
     def _evaluate_candidate(
         self, grid: np.ndarray, r0: int, c0: int, tr: int, tc: int
     ) -> _DelineationHit | None:
@@ -580,9 +530,22 @@ class _AreaHintSearcher:
             self._mark_rejected(chain)
             return None
 
-        exit_hit, resolved = self._probe_chain_exit(chain, er, ec)
-        if resolved:
-            return exit_hit
+        limits = (
+            (self.probe_cap, self.hint_cap)
+            if self.probe_cap > 1
+            else (self.hint_cap,)
+        )
+        for limit in limits:
+            vt, cnt, area = self._probe(er, ec, limit)
+            if cnt >= 0:
+                if self.min_area <= area <= self.max_area:
+                    return self._bisect_chain(chain, (er, ec, vt, cnt))
+                if area < self.min_area:
+                    self._mark_rejected(chain, vt)
+                    return None
+                break
+            if cnt == _COVERAGE_ABORT_CODE:
+                break
 
         vt_t, cnt_t, area_t = self._probe(tr, tc, self.hint_cap)
         if cnt_t >= 0:
@@ -596,59 +559,47 @@ class _AreaHintSearcher:
 
     def search(self) -> _DelineationHit | None:
         """Return the closest matching _DelineationHit or None."""
-        outlet_lat, outlet_lon, best_r, best_c, start_key, snap_dist_m = (
-            self.delineator.snap_outlet(
-                self.lat, self.lon, snap_window_cells=self.snap_window_cells
-            )
+        _, _, best_r, best_c, snap_key, _ = self.delineator.snap_outlet(
+            self.lat, self.lon, snap_window_cells=self.snap_window_cells
         )
-        self.start_key = start_key
-        self.lat_top, self.lon_left = float(start_key[0]), float(start_key[1])
-
+        self._set_start_key(snap_key)
         vt0, cnt0, area0 = self._probe(best_r, best_c, self.hint_cap)
         if cnt0 >= 0 and self.min_area <= area0 <= self.max_area:
-            return _DelineationHit(
-                outlet_lat,
-                outlet_lon,
-                best_r,
-                best_c,
-                start_key,
-                snap_dist_m,
-                vt0,
-                cnt0,
-            )
+            return self._pack_hit(best_r, best_c, vt0, cnt0)
 
-        self.start_key = latlon_to_tile_key(
-            self.lat, self.lon, dataset=self.delineator.dataset
-        )
-        self.lat_top, self.lon_left = (
-            float(self.start_key[0]),
-            float(self.start_key[1]),
+        self._set_start_key(
+            latlon_to_tile_key(
+                self.lat, self.lon, dataset=self.delineator.dataset
+            )
         )
         r0, c0 = _latlon_to_cell(
             self.lat, self.lon, self.lat_top, self.lon_left
         )
         grid = self.delineator.get_tile(*self.start_key)
-        r_min = max(0, r0 - self.search_w)
-        r_max = min(TILE_CELLS - 1, r0 + self.search_w)
-        c_min = max(0, c0 - self.search_w)
-        c_max = min(TILE_CELLS - 1, c0 + self.search_w)
-
+        r_min, r_max = (
+            max(0, r0 - self.search_w),
+            min(TILE_CELLS - 1, r0 + self.search_w),
+        )
+        c_min, c_max = (
+            max(0, c0 - self.search_w),
+            min(TILE_CELLS - 1, c0 + self.search_w),
+        )
         rel_r, rel_c = np.nonzero(
             grid[r_min : r_max + 1, c_min : c_max + 1] > 0
         )
         cand_r, cand_c = rel_r + r_min, rel_c + c_min
         order = np.argsort(np.hypot(cand_r - r0, cand_c - c0), kind='stable')
-        cand_r, cand_c = cand_r[order], cand_c[order]
 
         self.rejected = np.zeros((TILE_CELLS, TILE_CELLS), dtype=bool)
         if cnt0 >= 0 and 0.0 <= area0 < self.min_area and self.start_key in vt0:
             self.rejected |= vt0[self.start_key]
 
-        for tr, tc in zip(cand_r.tolist(), cand_c.tolist(), strict=True):
-            if self.rejected[tr, tc]:
-                continue
-            hit = self._evaluate_candidate(grid, r0, c0, tr, tc)
-            if hit is not None:
+        for tr, tc in zip(
+            cand_r[order].tolist(), cand_c[order].tolist(), strict=True
+        ):
+            if not self.rejected[tr, tc] and (
+                hit := self._evaluate_candidate(grid, r0, c0, tr, tc)
+            ):
                 return hit
         return None
 
@@ -682,8 +633,7 @@ class DemDelineator:
                 raise ValueError(
                     'Provide either a gs:// tiles_dir or gcs_uri, not both.'
                 )
-            gcs_uri = normalize_gcs_path(tiles_dir)
-            tiles_dir = None
+            gcs_uri, tiles_dir = normalize_gcs_path(tiles_dir), None
 
         if tiles_dir is not None and gcs_uri is not None:
             raise ValueError(
@@ -695,42 +645,38 @@ class DemDelineator:
                 '(local directory) or gcs_uri + cache_dir (or tile_fetcher + '
                 'cache_dir).'
             )
-
-        if tiles_dir is not None:
-            resolved_tiles = Path(tiles_dir).expanduser().resolve()
-            if not resolved_tiles.is_dir():
-                raise FileNotFoundError(
-                    f'DEM tiles_dir does not exist: {resolved_tiles}'
-                )
-            self.tiles_dir: Path | None = resolved_tiles
-            self.gcs_uri: str | None = None
-            self.cache_dir: Path | None = (
-                Path(cache_dir).expanduser().resolve() if cache_dir else None
+        if tiles_dir is None and cache_dir is None:
+            raise ValueError(
+                'An explicit cache_dir is required when using gcs_uri '
+                'or tile_fetcher without tiles_dir.'
             )
-            self._created_cache_dir = False
-        else:
-            if cache_dir is None:
-                raise ValueError(
-                    'An explicit cache_dir is required when using gcs_uri '
-                    'or tile_fetcher without tiles_dir.'
-                )
-            self.tiles_dir = None
-            self.gcs_uri = (
-                normalize_gcs_path(gcs_uri) if gcs_uri is not None else None
-            )
-            resolved_cache = Path(cache_dir).expanduser().resolve()
-            self._created_cache_dir = not resolved_cache.exists()
-            self.cache_dir = resolved_cache
 
-        self.dataset_cache_dir: Path | None = (
-            self.cache_dir / self.dataset.id
-            if self.cache_dir is not None
+        self.tiles_dir: Path | None = (
+            Path(tiles_dir).expanduser().resolve()
+            if tiles_dir is not None
             else None
         )
-        self._created_dataset_cache_dir: bool = (
-            not self.dataset_cache_dir.exists()
-            if self.dataset_cache_dir is not None
-            else False
+        if self.tiles_dir is not None and not self.tiles_dir.is_dir():
+            raise FileNotFoundError(
+                f'DEM tiles_dir does not exist: {self.tiles_dir}'
+            )
+        self.gcs_uri: str | None = (
+            normalize_gcs_path(gcs_uri) if gcs_uri is not None else None
+        )
+        self.cache_dir: Path | None = (
+            Path(cache_dir).expanduser().resolve() if cache_dir else None
+        )
+        self._created_cache_dir = bool(
+            self.tiles_dir is None
+            and self.cache_dir is not None
+            and not self.cache_dir.exists()
+        )
+        self.dataset_cache_dir: Path | None = (
+            self.cache_dir / self.dataset.id if self.cache_dir else None
+        )
+        self._created_dataset_cache_dir = bool(
+            self.dataset_cache_dir is not None
+            and not self.dataset_cache_dir.exists()
         )
         self.cache_tiles = cache_tiles
         self._tile_cache: dict[tuple[int, int], np.ndarray] = {}
@@ -809,30 +755,23 @@ class DemDelineator:
         """Locate an existing tile or fetch a missing tile into cache."""
         tile_name = tile_key_to_filename(tile_lat, tile_lon)
         for directory in (self.tiles_dir, self.dataset_cache_dir):
-            if directory is not None:
-                candidate = directory / tile_name
-                if candidate.is_file():
-                    return candidate
+            if (
+                directory is not None
+                and (cand := directory / tile_name).is_file()
+            ):
+                return cand
 
+        msg = (
+            f'Missing flow direction tile {tile_name} '
+            f'for ({tile_lat}, {tile_lon}).'
+        )
         try:
             dl_path = self._fetch_missing_tile(tile_lat, tile_lon, tile_name)
         except FileNotFoundError as exc:
-            logger.warning(
-                'Missing flow direction tile %s for (%s, %s): %s',
-                tile_name,
-                tile_lat,
-                tile_lon,
-                exc,
-            )
-            raise FileNotFoundError(
-                f'Missing flow direction tile {tile_name} '
-                f'for ({tile_lat}, {tile_lon}).'
-            ) from exc
+            logger.warning('%s: %s', msg, exc)
+            raise FileNotFoundError(msg) from exc
         if dl_path is None or not dl_path.is_file():
-            raise FileNotFoundError(
-                f'Missing flow direction tile {tile_name} '
-                f'for ({tile_lat}, {tile_lon}).'
-            )
+            raise FileNotFoundError(msg)
         return dl_path
 
     def get_tile(self, lat_top: float, lon_left: float) -> np.ndarray:
@@ -854,20 +793,13 @@ class DemDelineator:
         tile_path = self._resolve_tile_path(tile_lat, tile_lon)
         arr = np.load(tile_path, mmap_mode='r', allow_pickle=False)
         if arr.shape != (TILE_CELLS, TILE_CELLS) or arr.dtype != np.uint8:
-            logger.error(
-                'Invalid DEM tile %s: expected shape (%d, %d) and dtype '
-                'uint8, got shape %s and dtype %s.',
-                tile_path,
-                TILE_CELLS,
-                TILE_CELLS,
-                arr.shape,
-                arr.dtype,
-            )
-            raise ValueError(
+            msg = (
                 f'Invalid DEM tile {tile_path.name}: expected shape '
                 f'({TILE_CELLS}, {TILE_CELLS}) and dtype uint8, '
                 f'got shape {arr.shape} and dtype {arr.dtype}.'
             )
+            logger.error('%s (path=%s)', msg, tile_path)
+            raise ValueError(msg)
         if self.cache_tiles:
             self._tile_cache[key] = arr
         return arr
@@ -901,13 +833,14 @@ class DemDelineator:
         patch = np.zeros((r_max - r_min + 1, c_max - c_min + 1), dtype=np.uint8)
         loaded_tiles: set[tuple[int, int]] = {start_key}
 
-        min_tr = math.floor(r_min / TILE_CELLS)
-        max_tr = math.floor(r_max / TILE_CELLS)
-        min_tc = math.floor(c_min / TILE_CELLS)
-        max_tc = math.floor(c_max / TILE_CELLS)
-
-        for dt_r in range(min_tr, max_tr + 1):
-            for dt_c in range(min_tc, max_tc + 1):
+        tr_range = range(
+            math.floor(r_min / TILE_CELLS), math.floor(r_max / TILE_CELLS) + 1
+        )
+        tc_range = range(
+            math.floor(c_min / TILE_CELLS), math.floor(c_max / TILE_CELLS) + 1
+        )
+        for dt_r in tr_range:
+            for dt_c in tc_range:
                 nt_lat = start_lat - dt_r * _TILE_STEP
                 nt_lon = start_lon + dt_c * _TILE_STEP
                 nkey = (nt_lat, nt_lon)
@@ -924,12 +857,15 @@ class DemDelineator:
                         continue
                     loaded_tiles.add(nkey)
 
-                tile_r0 = dt_r * TILE_CELLS
-                tile_c0 = dt_c * TILE_CELLS
-                ir0 = max(r_min, tile_r0)
-                ir1 = min(r_max + 1, tile_r0 + TILE_CELLS)
-                ic0 = max(c_min, tile_c0)
-                ic1 = min(c_max + 1, tile_c0 + TILE_CELLS)
+                tile_r0, tile_c0 = dt_r * TILE_CELLS, dt_c * TILE_CELLS
+                ir0, ir1 = (
+                    max(r_min, tile_r0),
+                    min(r_max + 1, tile_r0 + TILE_CELLS),
+                )
+                ic0, ic1 = (
+                    max(c_min, tile_c0),
+                    min(c_max + 1, tile_c0 + TILE_CELLS),
+                )
                 patch[ir0 - r_min : ir1 - r_min, ic0 - c_min : ic1 - c_min] = (
                     tile_grid[
                         ir0 - tile_r0 : ir1 - tile_r0,
@@ -949,75 +885,59 @@ class DemDelineator:
         r0, c0 = origin_cell
         start_lat, start_lon = start_key
         pad = snap_window_cells + _SNAP_BFS_MAX_DEPTH
-        r_min, r_max = r0 - pad, r0 + pad
-        c_min, c_max = c0 - pad, c0 + pad
         patch, loaded_tiles = self._build_snap_patch(
-            start_key, start_grid, (r_min, r_max, c_min, c_max)
+            start_key, start_grid, (r0 - pad, r0 + pad, c0 - pad, c0 + pad)
         )
 
-        best_tr_g, best_tc_g, best_score = r0, c0, -1.0
-        for dr in range(-snap_window_cells, snap_window_cells + 1):
-            for dc in range(-snap_window_cells, snap_window_cells + 1):
-                tr_g, tc_g = r0 + dr, c0 + dc
-                cand_dt_r, _ = divmod(tr_g, TILE_CELLS)
-                cand_dt_c, _ = divmod(tc_g, TILE_CELLS)
-                cand_key = (
-                    start_lat - cand_dt_r * _TILE_STEP,
-                    start_lon + cand_dt_c * _TILE_STEP,
-                )
-                if cand_key not in loaded_tiles:
-                    continue
-                cnt = _local_upstream_count(patch, tr_g - r_min, tc_g - c_min)
-                penalty = float(math.hypot(dr, dc)) * _SNAP_DIST_PENALTY_WEIGHT
-                if cnt - penalty > best_score:
-                    best_score = cnt - penalty
-                    best_tr_g, best_tc_g = tr_g, tc_g
+        def _global_to_tile(
+            tr_g: int, tc_g: int
+        ) -> tuple[int, int, tuple[int, int]]:
+            dt_r, loc_r = divmod(tr_g, TILE_CELLS)
+            dt_c, loc_c = divmod(tc_g, TILE_CELLS)
+            return (
+                loc_r,
+                loc_c,
+                (start_lat - dt_r * _TILE_STEP, start_lon + dt_c * _TILE_STEP),
+            )
 
-        best_dt_r, best_r = divmod(best_tr_g, TILE_CELLS)
-        best_dt_c, best_c = divmod(best_tc_g, TILE_CELLS)
-        best_key = (
-            start_lat - best_dt_r * _TILE_STEP,
-            start_lon + best_dt_c * _TILE_STEP,
+        dr, dc = _score_snap_window(
+            patch,
+            pad,
+            pad,
+            snap_window_cells,
+            lambda d_r, d_c: (
+                _global_to_tile(r0 + d_r, c0 + d_c)[2] in loaded_tiles
+            ),
         )
-        return best_r, best_c, best_key
+        return _global_to_tile(r0 + dr, c0 + dc)
 
     def snap_outlet(
         self, lat: float, lon: float, snap_window_cells: int = 12
     ) -> tuple[float, float, int, int, tuple[int, int], float]:
         """Snap input coordinates to the nearest channel outlet cell."""
-        cov_err = self._check_coord_coverage(lat, lon)
-        if cov_err is not None:
+        if (cov_err := self._check_coord_coverage(lat, lon)) is not None:
             raise CatchmentCoverageError(cov_err)
 
         start_key = latlon_to_tile_key(lat, lon, dataset=self.dataset)
-        lat_top, lon_left = float(start_key[0]), float(start_key[1])
-        r0, c0 = _latlon_to_cell(lat, lon, lat_top, lon_left)
+        r0, c0 = _latlon_to_cell(
+            lat, lon, float(start_key[0]), float(start_key[1])
+        )
         start_grid = self.get_tile(*start_key)
 
         if snap_window_cells <= 0:
             best_r, best_c, best_key = r0, c0, start_key
         else:
             pad = snap_window_cells + _SNAP_BFS_MAX_DEPTH
-            fits_single_tile = (
+            if (
                 r0 - pad >= 0
                 and r0 + pad < TILE_CELLS
                 and c0 - pad >= 0
                 and c0 + pad < TILE_CELLS
-            )
-            if fits_single_tile:
-                best_r, best_c, best_score = r0, c0, -1.0
-                for dr in range(-snap_window_cells, snap_window_cells + 1):
-                    for dc in range(-snap_window_cells, snap_window_cells + 1):
-                        tr, tc = r0 + dr, c0 + dc
-                        cnt = _local_upstream_count(start_grid, tr, tc)
-                        penalty = (
-                            float(math.hypot(dr, dc))
-                            * _SNAP_DIST_PENALTY_WEIGHT
-                        )
-                        if cnt - penalty > best_score:
-                            best_score = cnt - penalty
-                            best_r, best_c = tr, tc
-                best_key = start_key
+            ):
+                dr, dc = _score_snap_window(
+                    start_grid, r0, c0, snap_window_cells
+                )
+                best_r, best_c, best_key = r0 + dr, c0 + dc, start_key
             else:
                 best_r, best_c, best_key = self._snap_on_stitched_patch(
                     start_key, start_grid, (r0, c0), snap_window_cells
@@ -1032,24 +952,25 @@ class DemDelineator:
     def _format_out_of_coverage_msg(
         self, nt_lat: int, nt_lon: int, t_lon: int, cc_src: int
     ) -> str:
-        min_tile_lat_top = _min_tile_lat_top(self.dataset)
         lon_str = f'{t_lon + cc_src * RES_DEG:.4f}°'
         if nt_lat > round(self.dataset.max_lat):
-            return (
+            head = (
                 'Watershed extends north past the DEM coverage boundary '
-                f'({self.dataset.max_lat}°N) at longitude {lon_str}. '
-                'Delineation stopped to prevent returning a partial catchment.'
+                f'({self.dataset.max_lat}°N) at longitude {lon_str}.'
             )
-        if nt_lat < min_tile_lat_top:
-            return (
+        elif nt_lat < _min_tile_lat_top(self.dataset):
+            head = (
                 'Watershed extends south past the DEM coverage boundary '
-                f'({abs(self.dataset.min_lat)}°S) at longitude {lon_str}. '
-                'Delineation stopped to prevent returning a partial catchment.'
+                f'({abs(self.dataset.min_lat)}°S) at longitude {lon_str}.'
+            )
+        else:
+            head = (
+                'Watershed extends past the longitude domain boundary into '
+                f'tile ({nt_lat}, {nt_lon}).'
             )
         return (
-            'Watershed extends past the longitude domain boundary into tile '
-            f'({nt_lat}, {nt_lon}). Delineation stopped to prevent returning '
-            'a partial catchment.'
+            f'{head} Delineation stopped to prevent returning a partial '
+            'catchment.'
         )
 
     def _expand_tile_c(
@@ -1115,15 +1036,10 @@ class DemDelineator:
         """Translate one tile-edge crossing into the neighbor tile seed list."""
         t_lat, t_lon = tile_key
         rr, cc, req_val, cc_src = crossing
-        nt_lat, nt_lon = t_lat, t_lon
-        if rr < 0:
-            rr, nt_lat = rr + TILE_CELLS, nt_lat + _TILE_STEP
-        elif rr >= TILE_CELLS:
-            rr, nt_lat = rr - TILE_CELLS, nt_lat - _TILE_STEP
-        if cc < 0:
-            cc, nt_lon = cc + TILE_CELLS, nt_lon - _TILE_STEP
-        elif cc >= TILE_CELLS:
-            cc, nt_lon = cc - TILE_CELLS, nt_lon + _TILE_STEP
+        dt_r, rr = divmod(rr, TILE_CELLS)
+        dt_c, cc = divmod(cc, TILE_CELLS)
+        nt_lat = t_lat - dt_r * _TILE_STEP
+        nt_lon = t_lon + dt_c * _TILE_STEP
 
         if not is_tile_in_coverage(nt_lat, nt_lon, dataset=self.dataset):
             msg = self._format_out_of_coverage_msg(
@@ -1225,42 +1141,33 @@ class DemDelineator:
                 f'({lat}, {lon}): expected_area_km2={expected_area_km2} must '
                 'be a positive finite number.'
             )
-            logger.error(msg)
-            self._last_coverage_error = msg
-            if raise_on_mismatch:
-                raise CatchmentAreaMismatchError(msg)
-            return None
-
-        searcher = _AreaHintSearcher(
-            self,
-            (lat, lon),
-            _AreaHintConfig(
+        else:
+            searcher = _AreaHintSearcher(
+                self,
+                (lat, lon),
                 expected_area_km2=expected_area_km2,
                 area_tolerance=area_tolerance,
                 snap_window_cells=snap_window_cells,
                 max_cells=max_cells,
-            ),
-        )
-        hit = searcher.search()
-        if hit is not None:
-            return hit
-
-        oversized_note = (
-            f'; a larger channel (> {searcher.min_oversized_area_km2:.2f} km2) '
-            'also exceeded the allowed maximum'
-            if searcher.min_oversized_area_km2 is not None
-            else ''
-        )
-        msg = (
-            f'[AREA HINT FAILURE] Catchment {catchment_id or "unnamed"} at '
-            f'({lat:.4f}, {lon:.4f}) failed '
-            f'expected_area_km2={expected_area_km2:.2f} km2 '
-            f'(allowed range [{searcher.min_area:.2f}, '
-            f'{searcher.max_area:.2f}] km2; closest candidate '
-            f'found={searcher.closest_area_seen:.2f} km2 within '
-            f'{searcher.search_w}-cell search window{oversized_note}). '
-            'Refusing to output a polygon.'
-        )
+            )
+            if (hit := searcher.search()) is not None:
+                return hit
+            oversized_note = (
+                f'; a larger channel (> {searcher.min_oversized_area_km2:.2f}'
+                ' km2) also exceeded the allowed maximum'
+                if searcher.min_oversized_area_km2 is not None
+                else ''
+            )
+            msg = (
+                f'[AREA HINT FAILURE] Catchment {catchment_id or "unnamed"} at '
+                f'({lat:.4f}, {lon:.4f}) failed '
+                f'expected_area_km2={expected_area_km2:.2f} km2 '
+                f'(allowed range [{searcher.min_area:.2f}, '
+                f'{searcher.max_area:.2f}] km2; closest candidate '
+                f'found={searcher.closest_area_seen:.2f} km2 within '
+                f'{searcher.search_w}-cell search window{oversized_note}). '
+                'Refusing to output a polygon.'
+            )
         logger.error(msg)
         self._last_coverage_error = msg
         if raise_on_mismatch:
@@ -1269,7 +1176,6 @@ class DemDelineator:
 
     def _build_feature_from_hit(
         self,
-        *,
         lat: float,
         lon: float,
         hit: _DelineationHit,
@@ -1281,55 +1187,48 @@ class DemDelineator:
         tol = (
             RES_DEG * 0.4 if simplify_tolerance is None else simplify_tolerance
         )
-        non_empty_tiles = [
+        non_empty = [
             (t_lat, t_lon, mask)
             for (t_lat, t_lon), mask in hit.visited_tiles.items()
             if mask.any()
         ]
-        if not non_empty_tiles:
+        if not non_empty:
             raise RuntimeError(
                 'Failed to vectorize delineated catchment mask into a polygon.'
             )
-        per_tile_tol = tol if len(non_empty_tiles) == 1 else 0.0
+        per_tile_tol = tol if len(non_empty) == 1 else 0.0
         tile_polys = [
             self._vectorize_tile_mask(
                 mask, float(t_lat), float(t_lon), per_tile_tol
             )
-            for t_lat, t_lon, mask in non_empty_tiles
+            for t_lat, t_lon, mask in non_empty
         ]
         if len(tile_polys) == 1:
             poly: Polygon | MultiPolygon = tile_polys[0]
         else:
             unioned = unary_union(tile_polys)
-            if not unioned.is_valid:
-                unioned = unioned.buffer(0)
+            unioned = unioned if unioned.is_valid else unioned.buffer(0)
             poly = unioned.simplify(tol) if tol else unioned
 
         b0, b1, b2, b3 = poly.bounds
-        if catchment_id is None:
-            catchment_id = _synthesize_catchment_id(
-                hit.outlet_lat, hit.outlet_lon
-            )
-        return {
-            'type': 'Feature',
-            'properties': {
-                'catchment_id': catchment_id,
-                'gauge_id': catchment_id,
-                'area_km2': total_area_km2,
-                'area': total_area_km2,
+        cid = catchment_id or _synthesize_catchment_id(
+            hit.outlet_lat, hit.outlet_lon
+        )
+        return _build_feature_envelope(
+            cid,
+            self.dataset,
+            (lat, lon),
+            status='SUCCESS',
+            area_km2=total_area_km2,
+            outlet_extra={
+                'latitude': round(hit.outlet_lat, 5),
+                'longitude': round(hit.outlet_lon, 5),
+                'reach_id': f'DEM_{int(hit.row)}_{int(hit.col)}',
+                'snap_distance_m': round(hit.snap_dist_m, 1),
+            },
+            props_extra={
                 'upstream_cells_count': int(hit.total_accum),
                 'tiles_spanned_count': len(tile_polys),
-                'grid_resolution': self.dataset.resolution_label,
-                'dem_id': self.dataset.id,
-                'dem_name': self.dataset.name,
-                'outlet': {
-                    'input_latitude': lat,
-                    'input_longitude': lon,
-                    'latitude': round(hit.outlet_lat, 5),
-                    'longitude': round(hit.outlet_lon, 5),
-                    'reach_id': f'DEM_{int(hit.row)}_{int(hit.col)}',
-                    'snap_distance_m': round(hit.snap_dist_m, 1),
-                },
                 'reach_attributes': {
                     'reach_id': f'DEM_CELL_{int(hit.row)}_{int(hit.col)}',
                     'dataset': 'dem_flow_direction',
@@ -1341,12 +1240,9 @@ class DemDelineator:
                     'max_lon': round(float(b2), 5),
                     'max_lat': round(float(b3), 5),
                 },
-                'delineation_method': _format_delineation_method(self.dataset),
-                'delineation_mode': 'dem_flow_direction',
-                'status': 'SUCCESS',
             },
-            'geometry': mapping(poly),
-        }
+            geometry=mapping(poly),
+        )
 
     def delineate_safe(  # noqa: PLR0913, PLR0917 - mirrors delineate() API
         self,
@@ -1369,10 +1265,11 @@ class DemDelineator:
         (``FileNotFoundError``) and unexpected runtime errors always propagate.
         When ``strict`` is True, coverage and area-hint errors raise directly.
         """
-        if not strict:
-            cov_err = self._check_coord_coverage(lat, lon)
-            if cov_err is not None:
-                return None, cov_err
+        if (
+            not strict
+            and (cov_err := self._check_coord_coverage(lat, lon)) is not None
+        ):
+            return None, cov_err
 
         if expected_area_km2 is not None:
             hit = self._delineate_with_area_hint(
@@ -1415,14 +1312,12 @@ class DemDelineator:
                 total_accum,
             )
 
-        feat = self._build_feature_from_hit(
-            lat=lat,
-            lon=lon,
-            hit=hit,
-            simplify_tolerance=simplify_tolerance,
-            catchment_id=catchment_id,
+        return (
+            self._build_feature_from_hit(
+                lat, lon, hit, simplify_tolerance, catchment_id
+            ),
+            None,
         )
-        return feat, None
 
     def delineate_or_missing(  # noqa: PLR0913, PLR0917 - mirrors delineate()
         self,
@@ -1438,14 +1333,14 @@ class DemDelineator:
         """Delineate a catchment or return a MISSING_DATA Feature on error."""
         try:
             feat, err_msg = self.delineate_safe(
-                lat=lat,
-                lon=lon,
-                snap_window_cells=snap_window_cells,
-                max_cells=max_cells,
-                simplify_tolerance=simplify_tolerance,
-                catchment_id=catchment_id,
-                expected_area_km2=expected_area_km2,
-                area_tolerance=area_tolerance,
+                lat,
+                lon,
+                snap_window_cells,
+                max_cells,
+                simplify_tolerance,
+                catchment_id,
+                expected_area_km2,
+                area_tolerance,
             )
         except (CatchmentCoverageError, FileNotFoundError) as exc:
             feat, err_msg = None, str(exc)
@@ -1500,14 +1395,14 @@ class DemDelineator:
             ``bbox``, and ``status``.
         """
         feat, _ = self.delineate_safe(
-            lat=lat,
-            lon=lon,
-            snap_window_cells=snap_window_cells,
-            max_cells=max_cells,
-            simplify_tolerance=simplify_tolerance,
-            catchment_id=catchment_id,
-            expected_area_km2=expected_area_km2,
-            area_tolerance=area_tolerance,
+            lat,
+            lon,
+            snap_window_cells,
+            max_cells,
+            simplify_tolerance,
+            catchment_id,
+            expected_area_km2,
+            area_tolerance,
             strict=True,
         )
         if feat is None:
@@ -1537,22 +1432,24 @@ class DemDelineator:
             if expected_areas_km2 is not None
             else [None] * len(coords_list)
         )
-        features = [
-            self.delineate_or_missing(
-                lat=lat,
-                lon=lon,
-                snap_window_cells=snap_window_cells,
-                max_cells=max_cells,
-                simplify_tolerance=simplify_tolerance,
-                catchment_id=cid,
-                expected_area_km2=exp_area,
-                area_tolerance=area_tolerance,
-            )
-            for (lat, lon), cid, exp_area in zip(
-                coords_list, ids_list, areas_list, strict=True
-            )
-        ]
-        return {'type': 'FeatureCollection', 'features': features}
+        return {
+            'type': 'FeatureCollection',
+            'features': [
+                self.delineate_or_missing(
+                    lat,
+                    lon,
+                    snap_window_cells,
+                    max_cells,
+                    simplify_tolerance,
+                    cid,
+                    exp_area,
+                    area_tolerance,
+                )
+                for (lat, lon), cid, exp_area in zip(
+                    coords_list, ids_list, areas_list, strict=True
+                )
+            ],
+        }
 
     def _vectorize_tile_mask(
         self,
@@ -1592,6 +1489,28 @@ class DemDelineator:
         if not poly.is_valid:
             poly = poly.buffer(0)
         return poly.simplify(simplify_tolerance) if simplify_tolerance else poly
+
+
+def _score_snap_window(
+    grid: np.ndarray,
+    center_r: int,
+    center_c: int,
+    window: int,
+    is_allowed: Callable[[int, int], bool] | None = None,
+) -> tuple[int, int]:
+    """Return ``(best_dr, best_dc)`` maximizing local upstream score."""
+    best_dr, best_dc, best_score = 0, 0, -1.0
+    for dr in range(-window, window + 1):
+        for dc in range(-window, window + 1):
+            if is_allowed is not None and not is_allowed(dr, dc):
+                continue
+            score = (
+                _local_upstream_count(grid, center_r + dr, center_c + dc)
+                - math.hypot(dr, dc) * _SNAP_DIST_PENALTY_WEIGHT
+            )
+            if score > best_score:
+                best_score, best_dr, best_dc = score, dr, dc
+    return best_dr, best_dc
 
 
 def _local_upstream_count(grid: np.ndarray, tr: int, tc: int) -> int:

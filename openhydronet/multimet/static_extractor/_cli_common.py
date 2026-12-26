@@ -18,11 +18,16 @@ from __future__ import annotations
 
 import argparse
 import logging
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
+from openhydronet.multimet.static_extractor.climate import normalize_zarr_uris
 from openhydronet.multimet.static_extractor.config import (
     validate_era5_source_spec,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
 
 _QUIET_LOGGERS: Final[tuple[str, ...]] = (
     'openhydronet.multimet.static_extractor',
@@ -92,104 +97,56 @@ def add_extractor_args(
     """Add shared HydroATLAS, ERA5, GCS, and worker flags to ``parser``."""
     if include_output_dir:
         parser.add_argument(
-            '--output-dir',
-            '-o',
-            required=True,
-            type=str,
-            help=output_dir_help,
+            '--output-dir', '-o', required=True, help=output_dir_help
         )
     parser.add_argument(
         '--gdb-path',
         '-g',
-        default=None,
-        type=str,
         help=(
-            'Path to local BasinATLAS_v10.gdb directory, shapefile, or '
-            'GeoParquet file (required unless --no-download is used with '
-            '--gcs-gdb-uri).'
+            'Path to local BasinATLAS_v10.gdb, shapefile, or GeoParquet '
+            '(required unless --no-download is used with --gcs-gdb-uri).'
         ),
     )
     parser.add_argument(
         '--era5-source',
         default='auto',
-        type=str,
         help=(
-            "Source or comma-separated priority order ('auto', "
-            "'timeseries', 'hybas', 'gridded', e.g. "
-            "'timeseries,gridded,hybas')."
-        ),
-    )
-    parser.add_argument(
-        '--prefer-gridded-over-hybas',
-        action='store_true',
-        default=False,
-        help=(
-            "Prioritize gridded ERA5 Zarr ahead of 'hybas' tables when "
-            "--era5-source is 'auto'. Requires --gridded-era5-uri."
+            "Source or comma-separated priority ('auto', 'timeseries', "
+            "'hybas', 'gridded', e.g. 'timeseries,gridded,hybas')."
         ),
     )
     parser.add_argument(
         '--era5-timeseries-zarr',
         nargs='+',
-        default=None,
-        type=str,
         help=(
-            'Optional path(s) or gs:// URI(s) to pre-extracted basin-level '
+            'Path(s) or gs:// URI(s) to pre-extracted basin-level '
             'ERA5_LAND/timeseries.zarr store(s).'
         ),
     )
-    parser.add_argument(
-        '--era5-cache-dir',
-        default=None,
-        type=str,
-        help=(
-            'Local directory containing continental ERA5 climate index tables '
-            "(required when using 'hybas' unless --no-download is used with "
-            '--gcs-era5-climate-uri).'
+    for flag, help_text in (
+        (
+            '--era5-cache-dir',
+            'Local dir with continental ERA5 climate index tables.',
         ),
-    )
-    parser.add_argument(
-        '--gridded-era5-uri',
-        default=None,
-        type=str,
-        help=(
-            'GCS URI or local path to gridded daily ERA5 Zarr store '
-            "(required when using 'gridded' or --prefer-gridded-over-hybas)."
+        (
+            '--gridded-era5-uri',
+            'GCS URI or local path to gridded daily ERA5 Zarr store.',
         ),
-    )
-    parser.add_argument(
-        '--gcs-gdb-uri',
-        default=None,
-        type=str,
-        help=(
-            'Optional GCS URI for HydroATLAS data (downloaded into --gdb-path '
-            'by default, or streamed in memory when --no-download is set).'
+        (
+            '--gcs-gdb-uri',
+            'Optional GCS URI for HydroATLAS (downloaded or streamed).',
         ),
-    )
-    parser.add_argument(
-        '--gcs-era5-climate-uri',
-        default=None,
-        type=str,
-        help=(
-            'Optional GCS URI for continental ERA5 climate tables (downloaded '
-            'into --era5-cache-dir by default, or streamed in memory when '
-            '--no-download is set).'
+        (
+            '--gcs-era5-climate-uri',
+            'Optional GCS URI for continental ERA5 climate tables.',
         ),
-    )
-    parser.add_argument(
-        '--no-download',
-        action='store_true',
-        help=(
-            'Stream HydroATLAS and ERA5 data directly from GCS in memory '
-            'without downloading files to local disk.'
-        ),
-    )
+    ):
+        parser.add_argument(flag, help=help_text)
     parser.add_argument(
         '--id-column',
         '--id-col',
         dest='id_column',
         default='gauge_id',
-        type=str,
         help='Column name in vector file with the watershed or gauge ID.',
     )
     parser.add_argument(
@@ -199,55 +156,57 @@ def add_extractor_args(
         help='Minimum sub-basin intersection area threshold in km².',
     )
     parser.add_argument(
-        '--clean-cache',
-        action='store_true',
-        help=clean_cache_help,
-    )
-    parser.add_argument(
         '--workers',
         '-w',
         default=default_workers,
         type=int,
         help='Number of parallel worker processes to use.',
     )
-    parser.add_argument(
-        '--verbose',
-        '-v',
-        action='store_true',
-        help='Show detailed debug/info log messages.',
-    )
+    for flags, help_text in (
+        (
+            ('--prefer-gridded-over-hybas',),
+            "Prioritize gridded ERA5 Zarr ahead of 'hybas' in 'auto' mode.",
+        ),
+        (
+            ('--no-download',),
+            'Stream HydroATLAS and ERA5 data from GCS in memory.',
+        ),
+        (('--clean-cache',), clean_cache_help),
+        (('--verbose', '-v'), 'Show detailed debug/info log messages.'),
+    ):
+        parser.add_argument(*flags, action='store_true', help=help_text)
 
 
-def _validate_era5_tokens(
-    parser: argparse.ArgumentParser,
+def build_cleanup_targets(
     parsed: argparse.Namespace,
     *,
-    has_ts: bool,
-    has_hybas: bool,
-    has_gridded: bool,
-) -> None:
-    """Validate that every explicitly listed ERA5 source token is configured."""
-    tokens = parsed.era5_source.split(',')
-    if 'hybas' in tokens and not has_hybas:
-        if parsed.no_download:
-            parser.error(
-                'Either --era5-cache-dir or --gcs-era5-climate-uri is '
-                "required when --era5-source includes 'hybas' with "
-                '--no-download.'
-            )
-        parser.error(
-            "--era5-cache-dir is required when --era5-source includes 'hybas'."
-        )
-    if 'gridded' in tokens and not has_gridded:
-        parser.error(
-            '--gridded-era5-uri is required when --era5-source includes '
-            "'gridded'."
-        )
-    if 'timeseries' in tokens and not has_ts:
-        parser.error(
-            '--era5-timeseries-zarr is required when --era5-source includes '
-            "'timeseries'."
-        )
+    extra_protected: Sequence[str | Path | None] = (),
+    staging_cache: Path | None = None,
+) -> tuple[
+    list[str | Path | None],
+    list[str | Path | None],
+    list[str | Path | None],
+]:
+    """Compute cache/staging cleanup targets and protected paths."""
+    cache_targets: list[str | Path | None] = (
+        [parsed.gdb_path, parsed.era5_cache_dir]
+        if parsed.clean_cache and not parsed.no_download
+        else []
+    )
+    clean_staging = bool(getattr(parsed, 'clean_staging', False))
+    staging_targets: list[str | Path | None] = (
+        [staging_cache]
+        if staging_cache is not None and (parsed.clean_cache or clean_staging)
+        else []
+    )
+    protected: list[str | Path | None] = [
+        parsed.gridded_era5_uri,
+        *(normalize_zarr_uris(parsed.era5_timeseries_zarr) or ()),
+        *extra_protected,
+    ]
+    if clean_staging and not parsed.clean_cache:
+        protected.extend((parsed.gdb_path, parsed.era5_cache_dir))
+    return cache_targets, staging_targets, protected
 
 
 def validate_extractor_args(
@@ -274,29 +233,47 @@ def validate_extractor_args(
             '--gcs-gdb-uri.'
         )
 
-    has_ts = bool(getattr(parsed, 'era5_timeseries_zarr', None))
-    has_hybas = bool(
-        parsed.era5_cache_dir
-        or (parsed.no_download and parsed.gcs_era5_climate_uri)
-    )
-    has_gridded = bool(parsed.gridded_era5_uri)
+    sources = {
+        'timeseries': (
+            bool(getattr(parsed, 'era5_timeseries_zarr', None)),
+            '--era5-timeseries-zarr',
+        ),
+        'hybas': (
+            bool(
+                parsed.era5_cache_dir
+                or (parsed.no_download and parsed.gcs_era5_climate_uri)
+            ),
+            'Either --era5-cache-dir or --gcs-era5-climate-uri'
+            if parsed.no_download
+            else '--era5-cache-dir',
+        ),
+        'gridded': (bool(parsed.gridded_era5_uri), '--gridded-era5-uri'),
+    }
 
-    if getattr(parsed, 'prefer_gridded_over_hybas', False) and not has_gridded:
+    if (
+        getattr(parsed, 'prefer_gridded_over_hybas', False)
+        and not sources['gridded'][0]
+    ):
         parser.error(
             '--gridded-era5-uri is required when --prefer-gridded-over-hybas '
             'is set.'
         )
 
     if parsed.era5_source != 'auto':
-        _validate_era5_tokens(
-            parser,
-            parsed,
-            has_ts=has_ts,
-            has_hybas=has_hybas,
-            has_gridded=has_gridded,
-        )
+        for src in parsed.era5_source.split(','):
+            configured, flag = sources[src]
+            if not configured:
+                suffix = (
+                    ' with --no-download'
+                    if src == 'hybas' and parsed.no_download
+                    else ''
+                )
+                parser.error(
+                    f'{flag} is required when --era5-source includes '
+                    f'{src!r}{suffix}.'
+                )
 
-    if not (has_ts or has_hybas or has_gridded):
+    if not any(configured for configured, _ in sources.values()):
         parser.error(
             'At least one ERA5 climate source must be provided '
             '(--era5-timeseries-zarr, --era5-cache-dir / '

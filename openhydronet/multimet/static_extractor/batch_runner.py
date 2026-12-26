@@ -30,6 +30,7 @@ from tqdm.auto import tqdm
 from openhydronet.multimet.static_extractor._cli_common import (
     CliHelpFormatter,
     add_extractor_args,
+    build_cleanup_targets,
     extractor_kwargs_from_args,
     setup_logging,
     validate_extractor_args,
@@ -521,79 +522,48 @@ def parse_args(args: Sequence[str] | None = None) -> argparse.Namespace:
         action='append',
         nargs='+',
         dest='parent_dirs',
-        help=(
-            'Parent directory containing dataset subdirectories (local path '
-            'or gs://...). Repeatable.'
-        ),
+        help='Parent dir of dataset subdirs (local or gs://...). Repeatable.',
     )
     parser.add_argument(
-        '--input-dirs',
-        '-d',
-        nargs='+',
-        default=None,
-        help='List of dataset directories.',
+        '--input-dirs', '-d', nargs='+', help='List of dataset directories.'
     )
     parser.add_argument(
         '--input-files',
         '-f',
         nargs='+',
-        default=None,
         help='List of specific vector polygon files.',
     )
     add_extractor_args(
         parser,
         include_output_dir=True,
         clean_cache_help=(
-            'Delete files and directories newly downloaded or staged in '
-            '--gdb-path, --era5-cache-dir, and --staging-dir during this run '
-            '(pre-existing local files are preserved).'
+            'Delete files/dirs newly downloaded or staged in --gdb-path, '
+            '--era5-cache-dir, and --staging-dir during this run.'
         ),
     )
     parser.add_argument(
         '--staging-dir',
-        default=None,
-        type=str,
-        help=(
-            'Local directory for staging input shapefiles or output CSVs when '
-            'reading from or writing to gs:// URIs.'
-        ),
-    )
-    parser.add_argument(
-        '--partition-outputs',
-        '-P',
-        action='store_true',
-        default=False,
-        help=(
-            'Partition output attributes per subdataset into '
-            'attributes_hydroatlas_<ds>.csv, attributes_caravan_<ds>.csv, and '
-            'attributes_<ds>.parquet.'
-        ),
+        help='Local staging dir for gs:// input shapefiles or output CSVs.',
     )
     parser.add_argument(
         '--gcs-output-uri',
-        default=None,
-        type=str,
-        help=(
-            'Optional GCS URI to upload extracted files when --output-dir is '
-            'a local path.'
-        ),
+        help='Optional GCS URI to upload extracted files from local output.',
     )
-    parser.add_argument(
-        '--clean-staging',
-        action='store_true',
-        help=(
-            'Delete files and directories newly created in --staging-dir '
-            'during this run (pre-existing local files are preserved).'
+    for flags, help_text in (
+        (
+            ('--partition-outputs', '-P'),
+            'Partition outputs into HydroATLAS CSV, Caravan CSV, and Parquet.',
         ),
-    )
-    parser.add_argument(
-        '--combine',
-        action='store_true',
-        help=(
-            'Also save a combined attributes_caravan_combined.csv containing '
-            'all processed datasets.'
+        (
+            ('--clean-staging',),
+            'Delete newly created files/dirs in --staging-dir after this run.',
         ),
-    )
+        (
+            ('--combine',),
+            'Also save a combined attributes_caravan_combined.csv file.',
+        ),
+    ):
+        parser.add_argument(*flags, action='store_true', help=help_text)
     parser.add_argument(
         '--no-resume',
         action='store_false',
@@ -609,34 +579,6 @@ def parse_args(args: Sequence[str] | None = None) -> argparse.Namespace:
         help='Disable interactive progress bars.',
     )
     return validate_extractor_args(parser, parser.parse_args(args))
-
-
-def _build_cleanup_spec(
-    parsed: argparse.Namespace, staging_cache: Path | None
-) -> tuple[
-    list[str | Path | None],
-    list[str | Path | None],
-    list[str | Path | None],
-]:
-    """Compute cache/staging cleanup targets and protected paths."""
-    cache_targets: list[str | Path | None] = []
-    if parsed.clean_cache and not parsed.no_download:
-        cache_targets.extend((parsed.gdb_path, parsed.era5_cache_dir))
-    staging_targets: list[str | Path | None] = []
-    if parsed.clean_cache or parsed.clean_staging:
-        staging_targets.append(staging_cache)
-
-    protected_paths: list[str | Path | None] = [
-        parsed.output_dir,
-        parsed.gridded_era5_uri,
-        *(normalize_zarr_uris(parsed.era5_timeseries_zarr) or ()),
-        *(parsed.parent_dirs or ()),
-        *(parsed.input_dirs or ()),
-        *(parsed.input_files or ()),
-    ]
-    if parsed.clean_staging and not parsed.clean_cache:
-        protected_paths.extend((parsed.gdb_path, parsed.era5_cache_dir))
-    return cache_targets, staging_targets, protected_paths
 
 
 def main(args: Sequence[str] | None = None) -> None:
@@ -664,8 +606,15 @@ def main(args: Sequence[str] | None = None) -> None:
         )
         sys.exit(1)
 
-    cache_targets, staging_targets, protected_paths = _build_cleanup_spec(
-        parsed, staging_cache
+    cache_targets, staging_targets, protected_paths = build_cleanup_targets(
+        parsed,
+        staging_cache=staging_cache,
+        extra_protected=(
+            parsed.output_dir,
+            *(parsed.parent_dirs or ()),
+            *(parsed.input_dirs or ()),
+            *(parsed.input_files or ()),
+        ),
     )
     upload_succeeded = False
     try:

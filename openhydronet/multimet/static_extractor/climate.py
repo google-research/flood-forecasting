@@ -55,9 +55,12 @@ from openhydronet.multimet.utils.gcs import (
     download_file_from_gcs,
     is_gcs_path,
     read_bytes_from_gcs,
+    split_local_or_gcs,
     validate_gcs_uri,
 )
+from openhydronet.multimet.utils.spatial import find_lat_lon_dims
 from openhydronet.multimet.utils.storage import (
+    decode_basin_id,
     open_zarr_store,
     parse_cf_time_coordinate,
     remove_created_cache_files,
@@ -65,6 +68,7 @@ from openhydronet.multimet.utils.storage import (
 from openhydronet.multimet.utils.zonal import (
     MIN_VALID_COVERAGE_FRACTION,
     ZonalWeightCalculator,
+    weighted_mean_valid,
 )
 
 if TYPE_CHECKING:
@@ -311,58 +315,43 @@ def _compute_fao_pm_from_df(
         clipped = np.where(np.isfinite(fao_mm), np.maximum(fao_mm, 0.0), np.nan)
         return pd.Series(clipped, index=ts_df.index)
 
-    ssr_col, str_col, sp_col, d2m_col, u10_col, v10_col = (
-        resolved[role] for role in ('ssr', 'str', 'sp', 'd2m', 'u10', 'v10')
-    )
-    if (
-        ssr_col is None
-        or str_col is None
-        or sp_col is None
-        or d2m_col is None
-        or u10_col is None
-        or v10_col is None
-    ):
+    aux = {role: resolved[role] for role in _FAO_AUX_ROLES}
+    if any(col is None or ts_df[col].isna().all() for col in aux.values()):
         return None
-    if any(
-        ts_df[c].isna().all()
-        for c in (ssr_col, str_col, sp_col, d2m_col, u10_col, v10_col)
-    ):
-        return None
-    ssr_u = units_map.get(ssr_col)
-    str_u = units_map.get(str_col)
+    cols = {role: str(col) for role, col in aux.items()}
+    ssr_u, str_u = units_map.get(cols['ssr']), units_map.get(cols['str'])
     if (
         ssr_u is not None
         and str_u is not None
         and str(ssr_u).strip().lower() != str(str_u).strip().lower()
     ):
         raise ValueError(
-            f'Mismatched radiation units between {ssr_col!r} ({ssr_u!r}) '
-            f'and {str_col!r} ({str_u!r}).'
+            f'Mismatched radiation units between {cols["ssr"]!r} ({ssr_u!r}) '
+            f'and {cols["str"]!r} ({str_u!r}).'
         )
-    rad_units = ssr_u or str_u or 'W/m^2'
     pet = calculate_fao_pm_pet(
         surface_pressure_kpa=pd.Series(
             pressure_to_kpa(
-                ts_df[sp_col].to_numpy(dtype=float),
-                units_map.get(sp_col),
-                sp_col,
+                ts_df[cols['sp']].to_numpy(dtype=float),
+                units_map.get(cols['sp']),
+                cols['sp'],
             ),
             index=ts_df.index,
         ),
         temperature_2m_c=t_series,
         dewpoint_temperature_2m_c=pd.Series(
             temp_to_celsius(
-                ts_df[d2m_col].to_numpy(dtype=float),
-                units_map.get(d2m_col),
-                d2m_col,
+                ts_df[cols['d2m']].to_numpy(dtype=float),
+                units_map.get(cols['d2m']),
+                cols['d2m'],
             ),
             index=ts_df.index,
         ),
-        u_component_of_wind_10m=ts_df[u10_col],
-        v_component_of_wind_10m=ts_df[v10_col],
-        surface_net_solar_radiation_mean=ts_df[ssr_col],
-        surface_net_thermal_radiation_mean=ts_df[str_col],
-        radiation_units=rad_units,
+        u_component_of_wind_10m=ts_df[cols['u10']],
+        v_component_of_wind_10m=ts_df[cols['v10']],
+        surface_net_solar_radiation_mean=ts_df[cols['ssr']],
+        surface_net_thermal_radiation_mean=ts_df[cols['str']],
+        radiation_units=ssr_u or str_u or 'W/m^2',
     )
     return pet if isinstance(pet, pd.Series) else pd.Series(pet, ts_df.index)
 
@@ -444,13 +433,6 @@ def compute_climate_metrics_from_dataframe(
     )
 
 
-def _decode_basin_id(raw: object) -> str:
-    """Decode byte-string or scalar basin identifiers into UTF-8 strings."""
-    if isinstance(raw, (bytes, np.bytes_)):
-        return raw.decode('utf-8')
-    return str(raw)
-
-
 class ERA5TimeseriesZarrLoader:
     """Load pre-extracted basin-level ERA5-Land daily series from Zarr."""
 
@@ -503,7 +485,7 @@ class ERA5TimeseriesZarrLoader:
                 f"('date' or 'time'); found dims={list(ds.dims)}, "
                 f'coords={list(ds.coords)}.'
             )
-        basin_vals = [_decode_basin_id(b) for b in ds[basin_dim].to_numpy()]
+        basin_vals = [decode_basin_id(b) for b in ds[basin_dim].to_numpy()]
         dates = pd.DatetimeIndex(
             pd.to_datetime(ds[time_dim].to_numpy()).floor('D')
         )
@@ -724,22 +706,18 @@ class ERA5ClimateLoader:
     ) -> None:
         """Initialize local cache or in-memory GCS climate table loader."""
         self.no_download = bool(no_download)
-        if cache_dir is not None and is_gcs_path(cache_dir):
-            if not gcs_source_uri:
-                gcs_source_uri = str(cache_dir)
-            cache_dir = None
-
-        self.gcs_source_uri = (
-            gcs_source_uri.rstrip('/') if gcs_source_uri else None
+        local_cache, resolved_gcs = split_local_or_gcs(
+            cache_dir, gcs_source_uri
         )
+        self.gcs_source_uri = resolved_gcs.rstrip('/') if resolved_gcs else None
         self._created_cache_dir: bool = False
         self.created_cache_files: set[Path] = set()
 
         if self.no_download or (
-            cache_dir is None and self.gcs_source_uri is not None
+            local_cache is None and self.gcs_source_uri is not None
         ):
             self.no_download = True
-            self.cache_dir = Path(cache_dir) if cache_dir else None
+            self.cache_dir = local_cache
             if self.gcs_source_uri is None and (
                 self.cache_dir is None or not self.cache_dir.exists()
             ):
@@ -748,9 +726,9 @@ class ERA5ClimateLoader:
                     'explicitly provided when no_download=True.'
                 )
         else:
-            if not cache_dir:
+            if local_cache is None:
                 raise ValueError('cache_dir must be explicitly provided.')
-            self.cache_dir = Path(cache_dir)
+            self.cache_dir = local_cache
             self._created_cache_dir = not self.cache_dir.exists()
             self.cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -778,20 +756,15 @@ class ERA5ClimateLoader:
             )
         )
 
-    def _download_from_gcs(
-        self, continent_code: str, target_file: Path
-    ) -> None:
-        """Download a continental climate indices file from GCS."""
+    def _continent_gcs_uri(self, continent_code: str) -> str:
+        """Build the GCS URI for ``continent_code`` or raise if unconfigured."""
         _validate_continent_code(continent_code)
         if not self.gcs_source_uri:
             raise FileNotFoundError(
-                f'Climate indices file not found at {target_file} and no '
+                f"Climate indices for '{continent_code}' unavailable: no "
                 'gcs_source_uri was provided.'
             )
-        gcs_src = f'{self.gcs_source_uri}/{continent_code}_climate_indices.txt'
-        download_file_from_gcs(
-            source_uri=gcs_src, dest_path=target_file, timeout=120
-        )
+        return f'{self.gcs_source_uri}/{continent_code}_climate_indices.txt'
 
     def _ensure_file_on_disk(self, continent_code: str) -> Path:
         _validate_continent_code(continent_code)
@@ -810,20 +783,21 @@ class ERA5ClimateLoader:
                 txt_path,
                 self.gcs_source_uri,
             )
-
         if not self.gcs_source_uri:
             raise FileNotFoundError(
                 f'Continental climate indices file not found at {txt_path}. '
                 'Provide a directory containing the climate index files or '
                 'specify --gcs-era5-climate-uri.'
             )
-
+        gcs_src = self._continent_gcs_uri(continent_code)
         logger.info(
             "Downloading ERA5 climate indices for '%s' from %s...",
             continent_code,
             self.gcs_source_uri,
         )
-        self._download_from_gcs(continent_code, txt_path)
+        download_file_from_gcs(
+            source_uri=gcs_src, dest_path=txt_path, timeout=120
+        )
         if not existed_before:
             self.created_cache_files.add(txt_path)
         return txt_path
@@ -851,23 +825,6 @@ class ERA5ClimateLoader:
             continent_code,
         )
 
-    def _stream_continent_from_gcs(self, continent_code: str) -> None:
-        """Stream a continental climate indices file from GCS into memory."""
-        _validate_continent_code(continent_code)
-        if not self.gcs_source_uri:
-            raise FileNotFoundError(
-                f"Cannot stream climate indices for '{continent_code}': no "
-                'gcs_source_uri was provided.'
-            )
-        gcs_src = f'{self.gcs_source_uri}/{continent_code}_climate_indices.txt'
-        logger.info(
-            "Streaming ERA5 climate indices for '%s' in memory from %s...",
-            continent_code,
-            gcs_src,
-        )
-        raw_text = read_bytes_from_gcs(gcs_src).decode('utf-8')
-        self._parse_climate_lines(raw_text.splitlines(), continent_code)
-
     def ensure_continent(self, continent_code: str) -> None:
         """Ensure continental climate records are loaded in memory."""
         _validate_continent_code(continent_code)
@@ -877,21 +834,32 @@ class ERA5ClimateLoader:
         with self._load_lock:
             if continent_code in self.loaded_continents:
                 return
+            local_path: Path | None = None
             if self.no_download:
                 if self.cache_dir is not None:
-                    local_txt = (
+                    cand = (
                         self.cache_dir / f'{continent_code}_climate_indices.txt'
                     )
-                    if self._is_usable_local_table(local_txt):
-                        with local_txt.open(encoding='utf-8') as f:
-                            self._parse_climate_lines(f, continent_code)
-                        return
-                self._stream_continent_from_gcs(continent_code)
+                    if self._is_usable_local_table(cand):
+                        local_path = cand
+            else:
+                local_path = self._ensure_file_on_disk(continent_code)
+
+            if local_path is not None:
+                with local_path.open(encoding='utf-8') as f:
+                    self._parse_climate_lines(f, continent_code)
                 return
 
-            txt_path = self._ensure_file_on_disk(continent_code)
-            with txt_path.open(encoding='utf-8') as f:
-                self._parse_climate_lines(f, continent_code)
+            gcs_src = self._continent_gcs_uri(continent_code)
+            logger.info(
+                "Streaming ERA5 climate indices for '%s' in memory from %s...",
+                continent_code,
+                gcs_src,
+            )
+            self._parse_climate_lines(
+                read_bytes_from_gcs(gcs_src).decode('utf-8').splitlines(),
+                continent_code,
+            )
 
     @staticmethod
     def _continents_for(hybas_ids: Sequence[int]) -> set[str]:
@@ -930,37 +898,27 @@ class ERA5ClimateLoader:
         for continent in sorted(self._continents_for(hybas_ids)):
             self.ensure_continent(continent)
 
-        total_requested_w = sum(float(w) for w in weights)
-        valid_weights: list[float] = []
-        valid_records: list[dict[str, Any]] = []
-        for hid, w in zip(hybas_ids, weights, strict=True):
-            if hid in self.records:
-                valid_records.append(self.records[hid])
-                valid_weights.append(float(w))
-
-        if (
-            not valid_records
-            or total_requested_w <= 0
-            or sum(valid_weights) == 0
-        ):
+        total_w = sum(float(w) for w in weights)
+        matched = [
+            (self.records[hid], float(w))
+            for hid, w in zip(hybas_ids, weights, strict=True)
+            if hid in self.records
+        ]
+        if not matched or total_w <= 0:
             return expand_caravan_climate_aliases({})
 
-        norm_w = np.asarray(valid_weights, dtype=float) / total_requested_w
-        raw_res: dict[str, float] = {}
-        for k in CARAVAN_CLIMATE_STORED_KEYS:
-            vals = np.array(
-                [_get_climate_value(r, k) for r in valid_records], dtype=float
-            )
-            finite = np.isfinite(vals)
-            valid_cov = float(np.sum(norm_w[finite])) if np.any(finite) else 0.0
-            if valid_cov >= (MIN_VALID_COVERAGE_FRACTION - _COVERAGE_TOL):
-                raw_res[k] = float(
-                    np.sum(vals[finite] * norm_w[finite]) / valid_cov
+        recs = [rec for rec, _ in matched]
+        w_arr = np.asarray([w for _, w in matched], dtype=float)
+        return expand_caravan_climate_aliases(
+            {
+                k: weighted_mean_valid(
+                    np.array([_get_climate_value(r, k) for r in recs]),
+                    w_arr,
+                    total_weight=total_w,
                 )
-            else:
-                raw_res[k] = float('nan')
-
-        return expand_caravan_climate_aliases(raw_res)
+                for k in CARAVAN_CLIMATE_STORED_KEYS
+            }
+        )
 
 
 def _weighted_nanmean(cells: np.ndarray, w_matrix: np.ndarray) -> np.ndarray:
@@ -1000,12 +958,12 @@ class ERA5GriddedExtractor:
             configure_gcp_project()
         logger.info('Opening gridded ERA5 Zarr store at: %s', self.zarr_uri)
         self._ds = zarr.open_group(self.zarr_uri, mode='r')
-        lat_key = next((k for k in ('latitude', 'lat') if k in self._ds), None)
-        lon_key = next((k for k in ('longitude', 'lon') if k in self._ds), None)
-        if lat_key is None or lon_key is None:
+        try:
+            lat_key, lon_key = find_lat_lon_dims(self._ds)
+        except ValueError as err:
             raise KeyError(
                 f'Latitude/Longitude coordinates not found in {self.zarr_uri}'
-            )
+            ) from err
 
         self._lats = np.asarray(self._ds[lat_key][:], dtype=np.float64)
         self._lons = np.asarray(self._ds[lon_key][:], dtype=np.float64)

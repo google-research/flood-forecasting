@@ -45,7 +45,7 @@ from openhydronet.multimet.catchment_delineation.delineator import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from shapely.geometry.base import BaseGeometry
 
@@ -203,28 +203,29 @@ class RiverNetwork:
     ) -> list[Reach]:
         """Query reaches intersecting bbox and meeting order/area filters."""
         if self.dataset == 'hydroatlas':
-            if self._hydrorivers_shp is None:
-                raise RuntimeError('HydroRIVERS shapefile path is not set.')
-            reaches = read_hydrorivers(
+            reader, source, missing_msg = (
+                read_hydrorivers,
                 self._hydrorivers_shp,
-                bbox=bbox,
-                min_stream_order=min_stream_order,
-                min_upstream_area_km2=min_upstream_area_km2,
+                'HydroRIVERS shapefile path is not set.',
             )
         elif self.dataset == 'merit-hydro':
-            if self._merit_partitions is None:
-                raise RuntimeError('MERIT-Basins partitions are not set.')
-            reaches = read_merit_basins_rivers(
+            reader, source, missing_msg = (
+                read_merit_basins_rivers,
                 self._merit_partitions,
-                bbox=bbox,
-                min_stream_order=min_stream_order,
-                min_upstream_area_km2=min_upstream_area_km2,
+                'MERIT-Basins partitions are not set.',
             )
         else:
             raise ValueError(
                 f'Unsupported river network dataset: {self.dataset}'
             )
-
+        if source is None:
+            raise RuntimeError(missing_msg)
+        reaches = reader(
+            source,
+            bbox=bbox,
+            min_stream_order=min_stream_order,
+            min_upstream_area_km2=min_upstream_area_km2,
+        )
         if simplify_tolerance_deg is not None and simplify_tolerance_deg > 0.0:
             reaches = [
                 replace(r, geometry=r.geometry.simplify(simplify_tolerance_deg))
@@ -557,9 +558,9 @@ class HydroBasinsLayer(BaseUnitCatchmentLayer):
         if outlet_unit.unit_id not in by_id:
             by_id[outlet_unit.unit_id] = outlet_unit
 
-        down_to_up: dict[int, list[int]] = {}
-        for u in by_id.values():
-            down_to_up.setdefault(u.next_down, []).append(u.unit_id)
+        down_to_up = _build_down_to_up(
+            (u.unit_id, u.next_down) for u in by_id.values()
+        )
 
         visited = _bfs_upstream_ids(
             int(unit_id),
@@ -568,6 +569,16 @@ class HydroBasinsLayer(BaseUnitCatchmentLayer):
             dataset_label='HydroBASINS',
         )
         return [by_id[uid] for uid in visited if uid in by_id]
+
+
+def _build_down_to_up(
+    edges: Iterable[tuple[int, int]],
+) -> dict[int, list[int]]:
+    """Build a ``next_down -> [upstream_ids]`` adjacency mapping."""
+    down_to_up: dict[int, list[int]] = {}
+    for uid, nid in edges:
+        down_to_up.setdefault(nid, []).append(uid)
+    return down_to_up
 
 
 def _bfs_upstream_ids(
@@ -725,7 +736,6 @@ class MeritBasinsLayer(BaseUnitCatchmentLayer):
             raise LookupError(f'Invalid MERIT-Basins COMID: {unit_id}')
         riv_parts = self._resolve_river_partitions(comid_str)
 
-        down_to_up: dict[int, list[int]] = {}
         next_down_by_id: dict[int, int] = {}
         for r_part in riv_parts:
             cols, _ = read_raw_layer(
@@ -740,10 +750,7 @@ class MeritBasinsLayer(BaseUnitCatchmentLayer):
             for i in range(len(comids)):
                 if is_null_value(comids[i]):
                     continue
-                cid = int(comids[i])
-                nid = safe_int_at(next_downs, i, 0)
-                next_down_by_id[cid] = nid
-                down_to_up.setdefault(nid, []).append(cid)
+                next_down_by_id[int(comids[i])] = safe_int_at(next_downs, i, 0)
 
         if int(unit_id) not in next_down_by_id:
             raise LookupError(
@@ -752,7 +759,7 @@ class MeritBasinsLayer(BaseUnitCatchmentLayer):
 
         visited = _bfs_upstream_ids(
             int(unit_id),
-            down_to_up,
+            _build_down_to_up(next_down_by_id.items()),
             max_units=max_units,
             dataset_label='MERIT-Basins',
         )

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import logging
@@ -31,16 +32,18 @@ import xarray as xr
 import zarr
 
 from openhydronet.multimet.utils.gcs import (
-    _make_gcs_filesystem,
     configure_gcp_project,
     is_gcs_path,
+    make_gcs_filesystem,
     normalize_gcs_path,
     strip_gcs_prefix,
 )
-from openhydronet.utils.file_paths import is_dangerous_root
+from openhydronet.utils.file_paths import is_dangerous_root, is_link_or_junction
+from openhydronet.utils.safety import safe_rmtree
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    import datetime
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
     from fsspec.mapping import FSMap
 
@@ -50,6 +53,48 @@ logger = logging.getLogger(__name__)
 # A Windows drive letter ("C:\\data" or "C:/data") has no "//" after the colon.
 _URI_SCHEME_RE = re.compile(r'^(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*)://')
 _FILE_SCHEME_PREFIX = 'file://'
+
+
+def normalize_utc_date(
+    value: str | datetime.date | pd.Timestamp | np.datetime64,
+) -> pd.Timestamp:
+    """Normalize a date-like value to a tz-naive UTC midnight Timestamp."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(f'Invalid date value: {value!r}')
+    if isinstance(value, str) and not value.strip():
+        raise ValueError(f'Invalid date value: {value!r}')
+    ts = pd.Timestamp(value)
+    if pd.isna(ts):
+        raise ValueError(f'Invalid date value: {value!r}')
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert('UTC').tz_localize(None)
+    return ts.normalize()
+
+
+def positive_int(value: str) -> int:
+    """Parse a strictly positive integer (>= 1) CLI argument."""
+    if isinstance(value, bool):
+        raise argparse.ArgumentTypeError(
+            f'invalid positive integer value: {value!r}'
+        )
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            f'invalid positive integer value: {value!r}'
+        ) from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(
+            f'expected a positive integer (>= 1), got {parsed}.'
+        )
+    return parsed
+
+
+def decode_basin_id(raw: object) -> str:
+    """Decode byte-string or scalar basin identifiers into UTF-8 strings."""
+    if isinstance(raw, (bytes, np.bytes_)):
+        return raw.decode('utf-8')
+    return str(raw)
 
 
 def resolve_zarr_target(target: str) -> tuple[str, bool]:
@@ -83,7 +128,7 @@ def get_zarr_mapper(
     if is_remote:
         if is_gcs_path(full_url):
             clean_path = strip_gcs_prefix(full_url).rstrip('/')
-            fs = _make_gcs_filesystem(project=project)
+            fs = make_gcs_filesystem(project=project)
             return full_url, True, fs.get_mapper(clean_path)
         return full_url, True, fsspec.get_mapper(full_url)
     return full_url, False, full_url
@@ -623,20 +668,32 @@ def cleanup_created_paths(
 
 def remove_created_cache_files(
     created_files: set[Path],
-    cache_dir: Path | None,
+    cache_dir: Path | None = None,
     *,
-    created_cache_dir: bool,
+    created_cache_dir: bool = False,
+    extra_dirs: Sequence[Path | None] = (),
 ) -> None:
-    """Delete files in ``created_files`` and an empty new ``cache_dir``."""
+    """Delete files in ``created_files``, safe ``extra_dirs``, and empty dir."""
     for file_path in list(created_files):
         with contextlib.suppress(OSError):
-            if file_path.is_file() and not file_path.is_symlink():
+            if not is_link_or_junction(file_path) and file_path.is_file():
                 file_path.unlink(missing_ok=True)
         created_files.discard(file_path)
+    for extra in extra_dirs:
+        if extra is None:
+            continue
+        try:
+            safe_rmtree(extra, allow_file=True, label='downloaded cache path')
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                'Skipping unsafe or non-removable cache path %s: %s',
+                extra,
+                exc,
+            )
     if (
         created_cache_dir
         and cache_dir is not None
-        and not cache_dir.is_symlink()
+        and not is_link_or_junction(cache_dir)
         and not is_dangerous_root(cache_dir)
         and cache_dir.is_dir()
     ):
@@ -694,15 +751,18 @@ def managed_cache_dir(
 
 __all__ = [
     'cleanup_created_paths',
+    'decode_basin_id',
     'decode_zarr_time_index',
     'get_zarr_mapper',
     'inspect_zarr_store',
     'is_dangerous_root',
     'is_remote_target',
     'managed_cache_dir',
+    'normalize_utc_date',
     'open_zarr_store',
     'parse_cf_time_coordinate',
     'plan_archive_resume',
+    'positive_int',
     'remove_created_cache_files',
     'resolve_zarr_target',
     'write_dataset_batch_in_place',

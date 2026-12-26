@@ -22,9 +22,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pandas as pd
 import pyogrio
 import pyogrio.raw
 import shapely
+
+from openhydronet.multimet.utils.spatial import bboxes_intersect
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -103,8 +106,8 @@ _MERIT_RIVERS_SCHEMA = _ReachSchema(
 
 
 def is_null_value(val: object) -> bool:
-    """Return True if a DBF attribute value is None or non-finite float."""
-    if val is None:
+    """Return True if a DBF attribute value is null, pd.NA, or non-finite."""
+    if val is None or val is pd.NA or val is pd.NaT:
         return True
     if isinstance(val, (float, np.floating)):
         return not math.isfinite(float(val))
@@ -113,24 +116,16 @@ def is_null_value(val: object) -> bool:
 
 def safe_int_at(arr: np.ndarray | None, idx: int, default: int = 0) -> int:
     """Extract an integer from a nullable column array at ``idx``."""
-    if arr is None:
-        return default
-    val = arr[idx]
-    if is_null_value(val):
-        return default
-    return int(val)
+    return default if arr is None or is_null_value(arr[idx]) else int(arr[idx])
 
 
 def safe_float_at(
     arr: np.ndarray | None, idx: int, default: float = 0.0
 ) -> float:
     """Extract a finite float from a nullable column array at ``idx``."""
-    if arr is None:
+    if arr is None or is_null_value(arr[idx]):
         return default
-    val = arr[idx]
-    if is_null_value(val):
-        return default
-    fval = float(val)
+    fval = float(arr[idx])
     return fval if math.isfinite(fval) else default
 
 
@@ -190,12 +185,21 @@ def _extract_pfaf_code(stem: str) -> str | None:
     return None
 
 
-def _bboxes_intersect(
-    a: tuple[float, float, float, float],
-    b: tuple[float, float, float, float],
-) -> bool:
-    """Return whether two (min_lon, min_lat, max_lon, max_lat) boxes overlap."""
-    return not (a[2] < b[0] or a[0] > b[2] or a[3] < b[1] or a[1] > b[3])
+def _parse_valid_bounds(
+    raw_bounds: object,
+) -> tuple[float, float, float, float] | None:
+    """Return a 4-tuple of finite bounds floats, or None when invalid."""
+    if (
+        not isinstance(raw_bounds, (tuple, list, np.ndarray))
+        or len(raw_bounds) != _BBOX_COORDS_LEN
+    ):
+        return None
+    b0, b1, b2, b3 = (float(raw_bounds[i]) for i in range(_BBOX_COORDS_LEN))
+    return (
+        (b0, b1, b2, b3)
+        if all(math.isfinite(v) for v in (b0, b1, b2, b3))
+        else None
+    )
 
 
 def discover_partitions(
@@ -213,36 +217,37 @@ def discover_partitions(
             f'Hydrography directory does not exist: {base_dir}'
         )
 
-    l2_dir = base_dir / 'pfaf_level_02'
-    l1_dir = base_dir / 'pfaf_level_01'
-    if l2_dir.is_dir() and any(l2_dir.glob(glob_pattern)):
-        shp_paths = sorted(l2_dir.glob(glob_pattern))
-    elif l1_dir.is_dir() and any(l1_dir.glob(glob_pattern)):
-        shp_paths = sorted(l1_dir.glob(glob_pattern))
-    else:
-        shp_paths = sorted(base_dir.glob(glob_pattern))
-        if not shp_paths:
-            all_matches = sorted(base_dir.rglob(glob_pattern))
-            l2_matches = [p for p in all_matches if 'pfaf_level_02' in p.parts]
-            shp_paths = l2_matches or all_matches
+    candidates = (
+        base_dir / 'pfaf_level_02',
+        base_dir / 'pfaf_level_01',
+        base_dir,
+    )
+    shp_paths = next(
+        (
+            matches
+            for d in candidates
+            if d.is_dir() and (matches := sorted(d.glob(glob_pattern)))
+        ),
+        [],
+    )
+    if not shp_paths:
+        all_m = sorted(base_dir.rglob(glob_pattern))
+        shp_paths = [p for p in all_m if 'pfaf_level_02' in p.parts] or all_m
 
     partitions: list[Partition] = []
-    for shp_path in shp_paths:
-        info = pyogrio.read_info(str(shp_path))
-        raw_bounds = info.get('total_bounds')
-        if raw_bounds is None or len(raw_bounds) != _BBOX_COORDS_LEN:
-            continue
-        bounds = tuple(float(raw_bounds[i]) for i in range(_BBOX_COORDS_LEN))
-        if not all(math.isfinite(v) for v in bounds):
-            continue
-        partitions.append(
-            Partition(
-                path=shp_path,
-                bounds=(bounds[0], bounds[1], bounds[2], bounds[3]),
-                name=shp_path.name,
-                pfaf_code=_extract_pfaf_code(shp_path.stem),
-            )
+    for path in shp_paths:
+        bounds = _parse_valid_bounds(
+            pyogrio.read_info(str(path)).get('total_bounds')
         )
+        if bounds is not None:
+            partitions.append(
+                Partition(
+                    path=path,
+                    bounds=bounds,
+                    name=path.name,
+                    pfaf_code=_extract_pfaf_code(path.stem),
+                )
+            )
     return tuple(partitions)
 
 
@@ -274,14 +279,11 @@ def merit_partition_for_comid(
     comid_str = str(int(comid))
     if len(comid_str) < _MIN_COMID_LEN:
         raise LookupError(f'Invalid MERIT COMID: {comid}')
-    pfaf2 = comid_str[:2]
-    pfaf1 = comid_str[:1]
-    for p in partitions:
-        if p.pfaf_code == pfaf2:
-            return p
-    for p in partitions:
-        if p.pfaf_code == pfaf1:
-            return p
+    pfaf2, pfaf1 = comid_str[:2], comid_str[:1]
+    for prefix in (pfaf2, pfaf1):
+        for p in partitions:
+            if p.pfaf_code == prefix:
+                return p
     raise LookupError(
         f'No MERIT-Basins partition found for COMID {comid} '
         f'(checked Pfafstetter prefixes {pfaf2!r} and {pfaf1!r}).'
@@ -361,7 +363,7 @@ def _read_reaches(
             if (
                 sub_bbox is not None
                 and part_bounds is not None
-                and not _bboxes_intersect(sub_bbox, part_bounds)
+                and not bboxes_intersect(sub_bbox, part_bounds)
             ):
                 continue
             cols, wkb = read_raw_layer(

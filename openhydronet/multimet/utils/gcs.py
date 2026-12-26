@@ -24,6 +24,7 @@ import re
 import secrets
 import shutil
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
@@ -47,10 +48,15 @@ _GCP_PROJECT_ENV_KEYS = (
 )
 
 
-def _make_gcs_filesystem(
-    *, timeout: int | None = None, project: str | None = None
+def make_gcs_filesystem(
+    *,
+    timeout: float | None = None,
+    project: str | None = None,
+    token: Any = None,  # noqa: ANN401 - gcsfs accepts str, credentials, or None
+    aiohttp_timeout: Any = None,  # noqa: ANN401 - aiohttp.ClientTimeout or kwargs
+    session_kwargs: Mapping[str, Any] | None = None,
 ) -> gcsfs.GCSFileSystem:
-    """Instantiate a gcsfs.GCSFileSystem with optional timeout and project."""
+    """Instantiate a ``gcsfs.GCSFileSystem`` with optional auth and timeouts."""
     import gcsfs  # noqa: PLC0415 - lazy optional cloud dependency
 
     kwargs: dict[str, Any] = {}
@@ -59,7 +65,34 @@ def _make_gcs_filesystem(
         kwargs['timeout'] = timeout
     if project:
         kwargs['project'] = project
+    if token is not None:
+        kwargs['token'] = token
+    merged_session_kwargs = dict(session_kwargs) if session_kwargs else {}
+    if aiohttp_timeout is not None:
+        if isinstance(aiohttp_timeout, Mapping):
+            import aiohttp  # noqa: PLC0415 - lazy optional cloud dependency
+
+            merged_session_kwargs['timeout'] = aiohttp.ClientTimeout(
+                **aiohttp_timeout
+            )
+        else:
+            merged_session_kwargs['timeout'] = aiohttp_timeout
+    if merged_session_kwargs:
+        kwargs['session_kwargs'] = merged_session_kwargs
     return gcsfs.GCSFileSystem(**kwargs)
+
+
+_make_gcs_filesystem = make_gcs_filesystem
+
+
+def split_local_or_gcs(
+    path: str | PurePath | None,
+    gcs_uri: str | None = None,
+) -> tuple[Path | None, str | None]:
+    """Split a local-or-GCS path and explicit GCS URI into ``(local, gcs)``."""
+    if path is not None and is_gcs_path(path):
+        return None, gcs_uri or str(path)
+    return (Path(path) if path else None), gcs_uri
 
 
 def _coerce_gcs_candidate(path: str | PurePath) -> str:
@@ -577,8 +610,10 @@ __all__ = [
     'download_hydroatlas_from_gcs',
     'gcs_path_exists',
     'is_gcs_path',
+    'make_gcs_filesystem',
     'normalize_gcs_path',
     'read_bytes_from_gcs',
+    'split_local_or_gcs',
     'strip_gcs_prefix',
     'sync_gcs_directory',
     'upload_file_to_gcs',

@@ -23,14 +23,14 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import geopandas as gpd
 import numpy as np
 import shapely.geometry
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     import xarray as xr
 
@@ -272,13 +272,25 @@ def coerce_bounding_box(
     return BoundingBox.from_tuple(bounds, buffer_degrees=buffer_degrees)
 
 
+def bboxes_intersect(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> bool:
+    """Return True if two (minx, miny, maxx, maxy) bounding boxes overlap."""
+    return not (a[2] < b[0] or a[0] > b[2] or a[3] < b[1] or a[1] > b[3])
+
+
 def find_lat_lon_dims(
-    ds: xr.Dataset | xr.DataArray,
+    ds: xr.Dataset | xr.DataArray | Mapping[str, Any],
     lat_dim: str | None = None,
     lon_dim: str | None = None,
 ) -> tuple[str, str]:
-    """Detect latitude and longitude coordinate names in an Xarray object."""
-    coords_and_dims = set(ds.coords) | set(ds.dims)
+    """Detect latitude and longitude coordinate names in Xarray or Zarr."""
+    coords_and_dims = (
+        set(ds.coords) | set(ds.dims)
+        if hasattr(ds, 'coords') and hasattr(ds, 'dims')
+        else set(ds.keys())
+    )
     lat_dim = lat_dim or next(
         (c for c in ('latitude', 'lat', 'y') if c in coords_and_dims), None
     )

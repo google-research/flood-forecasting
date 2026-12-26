@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import argparse
+import datetime
 import json
 import os
 import sys
@@ -23,17 +25,22 @@ import tempfile
 import types
 from pathlib import Path, PureWindowsPath
 
+import aiohttp
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
 import zarr
 
+from openhydronet.multimet import utils as mm_utils
 from openhydronet.multimet.utils import gcs as gcs_utils
 from openhydronet.multimet.utils import storage
 from openhydronet.multimet.utils.storage import (
+    decode_basin_id,
     is_remote_target,
+    normalize_utc_date,
     parse_cf_time_coordinate,
+    positive_int,
     resolve_zarr_target,
 )
 
@@ -680,3 +687,128 @@ class TestGcsUtilities:
         with pytest.raises(ValueError, match='GCS bucket root'):
             storage.inspect_zarr_store('gs://example-bucket', overwrite=True)
         assert rm_called == []
+
+    def test_make_gcs_filesystem_token_and_aiohttp_timeout_and_split(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify make_gcs_filesystem forwards auth/aiohttp args and split."""
+        captured: list[dict[str, object]] = []
+
+        class _CapturingFS:
+            def __init__(self, **kwargs: object) -> None:
+                captured.append(kwargs)
+
+        _install_fake_gcsfs(monkeypatch, _CapturingFS)
+
+        mm_utils.make_gcs_filesystem(
+            token='anon',  # noqa: S106
+            project='demo-proj',
+            timeout=30,
+            aiohttp_timeout={'total': 45, 'sock_read': 15},
+            session_kwargs={'trust_env': True},
+        )
+        assert captured[-1]['token'] == 'anon'  # noqa: S105
+        assert captured[-1]['project'] == 'demo-proj'
+        assert captured[-1]['timeout'] == 30
+        assert captured[-1]['requests_timeout'] == 30
+        sess_kw = captured[-1]['session_kwargs']
+        assert isinstance(sess_kw, dict)
+        assert sess_kw['trust_env'] is True
+        assert isinstance(sess_kw['timeout'], aiohttp.ClientTimeout)
+        assert sess_kw['timeout'].total == 45
+        assert sess_kw['timeout'].sock_read == 15
+
+        assert gcs_utils.split_local_or_gcs('gs://b/a') == (None, 'gs://b/a')
+        assert gcs_utils.split_local_or_gcs('gs://b/a', 'gs://b/explicit') == (
+            None,
+            'gs://b/explicit',
+        )
+        assert gcs_utils.split_local_or_gcs('/local/dir', 'gs://b/a') == (
+            Path('/local/dir'),
+            'gs://b/a',
+        )
+        assert gcs_utils.split_local_or_gcs(None, None) == (None, None)
+
+
+class TestSharedStoragePrimitives:
+    """Verify normalize_utc_date, positive_int, decode_basin_id, & cleanup."""
+
+    def test_normalize_utc_date_variants_and_rejections(self) -> None:
+        """Verify UTC midnight normalization and NaT/None/bool rejections."""
+        expected = pd.Timestamp('2025-03-15')
+        tz_plus3 = datetime.timezone(datetime.timedelta(hours=3))
+        for raw in (
+            '2025-03-15',
+            '2025-03-15 18:30:00',
+            '2025-03-16 01:00:00+03:00',
+            datetime.date(2025, 3, 15),
+            datetime.datetime(2025, 3, 15, 22, 0),  # noqa: DTZ001
+            datetime.datetime(2025, 3, 16, 1, 0, tzinfo=tz_plus3),
+            pd.Timestamp('2025-03-15T12:00:00Z'),
+            np.datetime64('2025-03-15'),
+        ):
+            res = normalize_utc_date(raw)
+            assert res == expected
+            assert res.tzinfo is None
+
+        for bad in (
+            None,
+            True,
+            False,
+            pd.NaT,
+            'NaT',
+            '',
+            '   ',
+            np.datetime64('NaT'),
+            float('nan'),
+        ):
+            with pytest.raises(ValueError, match='Invalid date value'):
+                normalize_utc_date(bad)  # type: ignore[arg-type]
+
+    def test_positive_int_and_decode_basin_id(self) -> None:
+        """Verify positive_int validator and byte/string basin ID decoding."""
+        assert positive_int('1') == 1
+        assert positive_int('42') == 42
+        for bad in ('0', '-3', 'abc', True, False):
+            with pytest.raises(argparse.ArgumentTypeError):
+                positive_int(bad)  # type: ignore[arg-type]
+
+        assert decode_basin_id(b'camels_01013500') == 'camels_01013500'
+        assert decode_basin_id(np.bytes_(b'hybas_712')) == 'hybas_712'
+        assert decode_basin_id('us_01') == 'us_01'
+        assert decode_basin_id(12345) == '12345'
+        assert mm_utils.normalize_utc_date is normalize_utc_date
+        assert mm_utils.positive_int is positive_int
+        assert mm_utils.decode_basin_id is decode_basin_id
+
+    def test_remove_created_cache_files_extra_dirs_safety(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify extra_dirs removes real caches but never symlinks/roots."""
+        real_dir = tmp_path / 'downloaded_gdb'
+        real_dir.mkdir()
+        (real_dir / 'layer.bin').write_bytes(b'data')
+        real_file = tmp_path / 'downloaded.parquet'
+        real_file.write_bytes(b'pq')
+
+        victim_dir = tmp_path / 'victim_dir'
+        victim_dir.mkdir()
+        sentinel = victim_dir / 'keep.txt'
+        sentinel.write_text('precious', encoding='utf-8')
+        symlink_dir = tmp_path / 'gdb_symlink'
+        symlink_dir.symlink_to(victim_dir, target_is_directory=True)
+
+        storage.remove_created_cache_files(
+            set(),
+            extra_dirs=(
+                real_dir,
+                real_file,
+                symlink_dir,
+                Path('/'),
+                Path.cwd(),
+            ),
+        )
+        assert not real_dir.exists()
+        assert not real_file.exists()
+        assert symlink_dir.is_symlink()
+        assert sentinel.read_text(encoding='utf-8') == 'precious'

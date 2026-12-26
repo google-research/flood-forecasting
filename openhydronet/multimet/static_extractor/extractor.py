@@ -29,7 +29,6 @@ import json
 import logging
 import math
 import multiprocessing as mp
-import shutil
 from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
@@ -50,7 +49,6 @@ from openhydronet.multimet.static_extractor.climate import (
     ERA5ClimateLoader,
     ERA5GriddedExtractor,
     ERA5TimeseriesZarrLoader,
-    _decode_basin_id,
     compute_climate_metrics_from_dataframe,
     normalize_zarr_uris,
 )
@@ -66,10 +64,15 @@ from openhydronet.multimet.static_extractor.schema import CatchmentAttributes
 from openhydronet.multimet.utils.gcs import (
     download_hydroatlas_from_gcs,
     is_gcs_path,
+    split_local_or_gcs,
 )
 from openhydronet.multimet.utils.geometry import (
     extract_polygonal,
     geodesic_area_km2,
+)
+from openhydronet.multimet.utils.storage import (
+    decode_basin_id,
+    remove_created_cache_files,
 )
 from openhydronet.utils.file_paths import atomic_write_path
 
@@ -264,6 +267,24 @@ def compute_pour_point_properties(
     return aggregated
 
 
+def _to_wgs84[T: (gpd.GeoDataFrame, gpd.GeoSeries)](geoframe: T) -> T:
+    """Reproject a GeoDataFrame or GeoSeries to EPSG:4326 if needed."""
+    if geoframe.crs is not None and geoframe.crs.to_epsg() != _EPSG_WGS84:
+        return geoframe.to_crs(epsg=_EPSG_WGS84)
+    return geoframe
+
+
+def _feature_id(props: Mapping[str, Any]) -> str | None:
+    """Return ``gauge_id`` or ``catchment_id`` from a property mapping."""
+    raw = props.get('gauge_id') or props.get('catchment_id')
+    return str(raw) if raw else None
+
+
+def _unpack_geojson_geom(obj: dict[str, Any]) -> BaseGeometry:
+    """Convert a GeoJSON Feature or Geometry dict to a Shapely geometry."""
+    return shape(obj['geometry'] if obj.get('type') == 'Feature' else obj)
+
+
 def _extract_geoframe_geom_and_id(
     geoframe: gpd.GeoDataFrame | gpd.GeoSeries,
     catchment_id: str | None,
@@ -274,15 +295,16 @@ def _extract_geoframe_geom_and_id(
             'Expected a single-row GeoDataFrame or GeoSeries, got '
             f'{len(geoframe)} rows.'
         )
-    if geoframe.crs is not None and geoframe.crs.to_epsg() != _EPSG_WGS84:
-        geoframe = geoframe.to_crs(epsg=_EPSG_WGS84)
+    geoframe = _to_wgs84(geoframe)
     if isinstance(geoframe, gpd.GeoDataFrame):
         geom = geoframe.geometry.iloc[0]
         if catchment_id is None:
-            for id_col in ('gauge_id', 'catchment_id'):
-                if id_col in geoframe.columns:
-                    catchment_id = str(geoframe[id_col].iloc[0])
-                    break
+            id_col = next(
+                (c for c in ('gauge_id', 'catchment_id') if c in geoframe),
+                None,
+            )
+            if id_col is not None:
+                catchment_id = str(geoframe[id_col].iloc[0])
     else:
         geom = geoframe.iloc[0]
     return geom, catchment_id
@@ -300,14 +322,11 @@ def _parse_polygon_input(
             polygon_geojson, catchment_id
         )
     elif isinstance(polygon_geojson, dict):
+        geom = _unpack_geojson_geom(polygon_geojson)
         if polygon_geojson.get('type') == 'Feature':
-            geom = shape(polygon_geojson['geometry'])
-            props = polygon_geojson.get('properties') or {}
-            catchment_id = catchment_id or (
-                props.get('gauge_id') or props.get('catchment_id')
+            catchment_id = catchment_id or _feature_id(
+                polygon_geojson.get('properties') or {}
             )
-        else:
-            geom = shape(polygon_geojson)
     else:
         geom = polygon_geojson
 
@@ -393,19 +412,8 @@ class StaticAttributesExtractor:
             p for p in self.use_properties if p not in ADDITIONAL_PROPERTIES
         ]
 
-        self.era5_cache_dir = (
-            Path(era5_cache_dir)
-            if (era5_cache_dir and not is_gcs_path(era5_cache_dir))
-            else None
-        )
-        self.gcs_era5_climate_uri = (
-            str(era5_cache_dir)
-            if (
-                era5_cache_dir
-                and is_gcs_path(era5_cache_dir)
-                and not gcs_era5_climate_uri
-            )
-            else gcs_era5_climate_uri
+        self.era5_cache_dir, self.gcs_era5_climate_uri = split_local_or_gcs(
+            era5_cache_dir, gcs_era5_climate_uri
         )
         self.era5_loader = (
             ERA5ClimateLoader(
@@ -455,36 +463,24 @@ class StaticAttributesExtractor:
         self, gdb_path: str | Path | None, gcs_gdb_uri: str | None
     ) -> str:
         """Resolve local or GCS HydroATLAS source path and fetch if needed."""
+        local_gdb, resolved_gcs = split_local_or_gcs(gdb_path, gcs_gdb_uri)
+        if gdb_path is not None and is_gcs_path(gdb_path):
+            self.no_download = True
+        if resolved_gcs and self.gcs_gdb_uri is None:
+            self.gcs_gdb_uri = resolved_gcs
+        self.gdb_path = local_gdb
+
         if self.no_download:
-            if gcs_gdb_uri:
-                active_source = str(gcs_gdb_uri)
-            elif gdb_path:
-                active_source = str(gdb_path)
-                if is_gcs_path(gdb_path) and self.gcs_gdb_uri is None:
-                    self.gcs_gdb_uri = active_source
-            else:
+            active = resolved_gcs or (str(local_gdb) if local_gdb else None)
+            if not active:
                 raise ValueError(
                     'Either gdb_path or gcs_gdb_uri must be explicitly '
                     'provided.'
                 )
-            self.gdb_path = (
-                Path(gdb_path)
-                if (gdb_path and not is_gcs_path(gdb_path))
-                else None
-            )
-            return active_source
+            return active
 
-        if not gdb_path:
+        if self.gdb_path is None:
             raise ValueError('gdb_path must be explicitly provided.')
-        if is_gcs_path(gdb_path):
-            active_source = str(gdb_path)
-            self.gdb_path = None
-            self.no_download = True
-            if self.gcs_gdb_uri is None:
-                self.gcs_gdb_uri = active_source
-            return active_source
-
-        self.gdb_path = Path(gdb_path)
         if not self.gdb_path.exists() or (
             self.gdb_path.is_dir() and not any(self.gdb_path.iterdir())
         ):
@@ -505,14 +501,10 @@ class StaticAttributesExtractor:
 
     def clean_created_cache(self) -> None:
         """Delete only HydroATLAS and ERA5 cache artifacts downloaded here."""
-        if (
-            self._downloaded_gdb_path is not None
-            and self._downloaded_gdb_path.exists()
-        ):
-            if self._downloaded_gdb_path.is_dir():
-                shutil.rmtree(self._downloaded_gdb_path)
-            else:
-                self._downloaded_gdb_path.unlink(missing_ok=True)
+        if self._downloaded_gdb_path is not None:
+            remove_created_cache_files(
+                set(), extra_dirs=(self._downloaded_gdb_path,)
+            )
             self._downloaded_gdb_path = None
         if self.era5_loader is not None:
             self.era5_loader.clean_created_cache()
@@ -635,33 +627,29 @@ class StaticAttributesExtractor:
             )
         return self.era5_loader.get_indices_table(hybas_ids)
 
-    def _is_source_configured(self, src: str) -> bool:
-        return (
-            (src == 'timeseries' and self.timeseries_loader is not None)
-            or (src == 'hybas' and self.era5_loader is not None)
-            or (src == 'gridded' and self.gridded_extractor is not None)
-        )
+    def _era5_source_backends(self) -> dict[str, tuple[object | None, str]]:
+        return {
+            'timeseries': (self.timeseries_loader, 'era5_timeseries_zarr'),
+            'hybas': (
+                self.era5_loader,
+                (
+                    'era5_cache_dir (or gcs_era5_climate_uri with '
+                    'no_download=True)'
+                ),
+            ),
+            'gridded': (self.gridded_extractor, 'gridded_era5_uri'),
+        }
 
     def _validate_configured_sources(
         self, sources: Sequence[str], spec: str
     ) -> None:
         """Verify every explicitly requested ERA5 source is configured."""
+        backends = self._era5_source_backends()
         for src in sources:
-            if src == 'hybas' and self.era5_loader is None:
+            backend, label = backends[src]
+            if backend is None:
                 raise ValueError(
-                    'era5_cache_dir (or gcs_era5_climate_uri with '
-                    f'no_download=True) must be provided when '
-                    f'era5_source={spec!r}.'
-                )
-            if src == 'gridded' and self.gridded_extractor is None:
-                raise ValueError(
-                    f'gridded_era5_uri must be provided when '
-                    f'era5_source={spec!r}.'
-                )
-            if src == 'timeseries' and self.timeseries_loader is None:
-                raise ValueError(
-                    f'era5_timeseries_zarr must be provided when '
-                    f'era5_source={spec!r}.'
+                    f'{label} must be provided when era5_source={spec!r}.'
                 )
 
     def _resolve_prefer_gridded(
@@ -697,7 +685,8 @@ class StaticAttributesExtractor:
                 if prefer_gridded
                 else ('timeseries', 'hybas', 'gridded')
             )
-            active = tuple(s for s in order if self._is_source_configured(s))
+            backends = self._era5_source_backends()
+            active = tuple(s for s in order if backends[s][0] is not None)
             if not active:
                 raise ValueError(
                     'At least one ERA5 climate source must be configured '
@@ -714,6 +703,7 @@ class StaticAttributesExtractor:
         self, basin_id: str, priority: tuple[str, ...]
     ) -> str:
         """Select the first available ERA5 source serving ``basin_id``."""
+        backends = self._era5_source_backends()
         for src in priority:
             if src == 'timeseries':
                 if (
@@ -721,10 +711,8 @@ class StaticAttributesExtractor:
                     and self.timeseries_loader.has_basin(basin_id)
                 ):
                     return 'timeseries'
-            elif src == 'hybas' and self.era5_loader is not None:
-                return 'hybas'
-            elif src == 'gridded' and self.gridded_extractor is not None:
-                return 'gridded'
+            elif backends[src][0] is not None:
+                return src
         raise KeyError(
             f'Catchment {basin_id!r} was not found in era5_timeseries_zarr '
             "and no fallback ERA5 source ('hybas' or 'gridded') is available "
@@ -1074,11 +1062,7 @@ class StaticAttributesExtractor:
             skip_climate = chosen_src in ('timeseries', 'gridded')
             if chosen_src == 'gridded':
                 geom = (
-                    shape(
-                        geom_or_feat['geometry']
-                        if geom_or_feat.get('type') == 'Feature'
-                        else geom_or_feat
-                    )
+                    _unpack_geojson_geom(geom_or_feat)
                     if isinstance(geom_or_feat, dict)
                     else geom_or_feat
                 )
@@ -1087,6 +1071,13 @@ class StaticAttributesExtractor:
                 ts_basin_ids.append(gid)
             tasks.append((geom_or_feat, gid, chosen_src, skip_climate))
 
+        pbar_kw = {
+            'desc': f'  ↳ {progress_label}',
+            'unit': 'basin',
+            'leave': False,
+            'dynamic_ncols': True,
+            'disable': not show_progress,
+        }
         if workers > 1 and len(tasks) > 1:
             spec = self._build_worker_spec(prefer_gridded=prefer_gridded)
             worker_args = [
@@ -1116,11 +1107,7 @@ class StaticAttributesExtractor:
                 for future in tqdm(
                     concurrent.futures.as_completed(future_to_idx),
                     total=len(tasks),
-                    desc=f'  ↳ {progress_label}',
-                    unit='basin',
-                    leave=False,
-                    dynamic_ncols=True,
-                    disable=not show_progress,
+                    **pbar_kw,
                 ):
                     results_by_idx[future_to_idx[future]] = future.result()
             results = [results_by_idx[i] for i in range(len(tasks))]
@@ -1135,12 +1122,7 @@ class StaticAttributesExtractor:
                     skip_climate=skip_climate,
                 )
                 for geom, gid, chosen_src, skip_climate in tqdm(
-                    tasks,
-                    desc=f'  ↳ {progress_label}',
-                    unit='basin',
-                    leave=False,
-                    dynamic_ncols=True,
-                    disable=not show_progress,
+                    tasks, **pbar_kw
                 )
             ]
 
@@ -1170,14 +1152,13 @@ class StaticAttributesExtractor:
                     "dictionary containing 'properties' with 'gauge_id' or "
                     "'catchment_id'."
                 )
-            props = feat.get('properties') or {}
-            c_id = props.get('gauge_id') or props.get('catchment_id')
+            c_id = _feature_id(feat.get('properties') or {})
             if not c_id:
                 raise ValueError(
                     'Each feature in extract_attributes_batch must specify '
                     "'gauge_id' or 'catchment_id' in its 'properties'."
                 )
-            items.append((feat, str(c_id)))
+            items.append((feat, c_id))
 
         return self._extract_routed_tasks(
             items,
@@ -1222,8 +1203,7 @@ class StaticAttributesExtractor:
                 f'Input file {in_path} has no coordinate reference system '
                 '(CRS) defined.'
             )
-        if gdf.crs.to_epsg() != _EPSG_WGS84:
-            gdf = gdf.to_crs(epsg=_EPSG_WGS84)
+        gdf = _to_wgs84(gdf)
 
         target_id_col = id_column if id_column is not None else 'gauge_id'
         if target_id_col not in gdf.columns:
@@ -1274,17 +1254,16 @@ class StaticAttributesExtractor:
         if isinstance(results, pd.DataFrame):
             df = results
         else:
-            rows = []
-            gauge_ids = []
-            for r in results:
-                if isinstance(r, CatchmentAttributes):
-                    gauge_ids.append(r.catchment_id)
-                    rows.append(dict(r.attributes))
-                else:
-                    gauge_ids.append(r['catchment_id'])
-                    rows.append(dict(r['attributes']))
-            df = pd.DataFrame(rows, index=gauge_ids)
-            df.index.name = 'gauge_id'
+            pairs = [
+                (r.catchment_id, dict(r.attributes))
+                if isinstance(r, CatchmentAttributes)
+                else (r['catchment_id'], dict(r['attributes']))
+                for r in results
+            ]
+            df = pd.DataFrame(
+                [row for _, row in pairs],
+                index=pd.Index([gid for gid, _ in pairs], name='gauge_id'),
+            )
 
         sorted_cols = sorted(df.columns, key=lambda c: (c != 'basin_area', c))
         df = df[sorted_cols].sort_index(axis=0)
@@ -1334,29 +1313,18 @@ class StaticAttributesExtractor:
         n_basins, basin_idx = shape_and_idx
         created = var_name not in root
         if created:
+            kwargs: dict[str, Any] = {
+                'shape': (n_basins,),
+                'dtype': np.float64,
+                'fill_value': np.nan,
+            }
             if zarr_format == _ZARR_V3:
-                arr = root.create_array(
-                    var_name,
-                    shape=(n_basins,),
-                    dtype=np.float64,
-                    fill_value=np.nan,
-                    dimension_names=('basin',),
-                )
-            else:
-                arr = root.create_array(
-                    var_name,
-                    shape=(n_basins,),
-                    dtype=np.float64,
-                    fill_value=np.nan,
-                )
+                kwargs['dimension_names'] = ('basin',)
+            arr = root.create_array(var_name, **kwargs)
+            if zarr_format != _ZARR_V3:
                 arr.attrs['_ARRAY_DIMENSIONS'] = ['basin']
         else:
             arr = root[var_name]
-            if tuple(arr.shape) != (n_basins,):
-                raise ValueError(
-                    f'Existing variable {var_name!r} has shape {arr.shape}, '
-                    f'expected ({n_basins},).'
-                )
         arr[basin_idx] = value
         return created
 
@@ -1402,7 +1370,7 @@ class StaticAttributesExtractor:
             raise KeyError(
                 f"Dimension 'basin' not found in Zarr store {master_path}."
             )
-        basin_list = [_decode_basin_id(b) for b in np.asarray(root['basin'][:])]
+        basin_list = [decode_basin_id(b) for b in np.asarray(root['basin'][:])]
         target_id = str(basin_id)
         if target_id not in basin_list:
             raise KeyError(

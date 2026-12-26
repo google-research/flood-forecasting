@@ -25,11 +25,11 @@ from typing import TYPE_CHECKING
 from openhydronet.multimet.static_extractor._cli_common import (
     CliHelpFormatter,
     add_extractor_args,
+    build_cleanup_targets,
     extractor_kwargs_from_args,
     setup_logging,
     validate_extractor_args,
 )
-from openhydronet.multimet.static_extractor.climate import normalize_zarr_uris
 from openhydronet.multimet.static_extractor.extractor import (
     StaticAttributesExtractor,
 )
@@ -81,16 +81,8 @@ def main(args: Sequence[str] | None = None) -> None:
         logger.error("Input file '%s' does not exist.", input_path)
         sys.exit(1)
 
-    cleanup_targets = (
-        (parsed.gdb_path, parsed.era5_cache_dir)
-        if parsed.clean_cache and not parsed.no_download
-        else ()
-    )
-    protected_paths = (
-        parsed.output,
-        input_path,
-        parsed.gridded_era5_uri,
-        *(normalize_zarr_uris(parsed.era5_timeseries_zarr) or ()),
+    cleanup_targets, _, protected_paths = build_cleanup_targets(
+        parsed, extra_protected=(parsed.output, input_path)
     )
 
     with cleanup_created_paths(
