@@ -13,8 +13,15 @@
 # limitations under the License.
 """Unit tests for openhydronet.utils.file_paths."""
 
-from pathlib import Path
+from __future__ import annotations
 
+import json
+import os
+import stat
+import tempfile
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+import numpy as np
 import pytest
 
 from openhydronet import utils
@@ -69,3 +76,252 @@ def test_get_cache_root_rejects_unsafe_xdg_values(
     assert (
         file_paths.get_cache_root() == Path.home() / '.cache' / 'openhydronet'
     )
+
+
+@pytest.mark.unit
+def test_gcs_zarr_and_safe_path_segment_helpers(tmp_path: Path) -> None:
+    """Validate GCS URI normalization, Zarr detection, and segment checks."""
+    assert file_paths.is_gcs_uri('gs://bucket/path')
+    assert file_paths.is_gcs_uri(Path('gs://bucket/path'))
+    assert file_paths.is_gcs_uri(PureWindowsPath('gs://bucket/path'))
+    assert file_paths.is_gcs_uri('gs:\\bucket\\path')
+    assert not file_paths.is_gcs_uri('/local/path')
+
+    assert (
+        file_paths.normalize_gcs_uri('gs://bucket/gs:/sub/')
+        == 'gs://bucket/gs:/sub'
+    )
+    assert (
+        file_paths.normalize_gcs_uri(Path('gs://bucket/path'))
+        == 'gs://bucket/path'
+    )
+    with pytest.raises(ValueError, match='Not a GCS URI'):
+        file_paths.normalize_gcs_uri('/local/path')
+    with pytest.raises(ValueError, match='missing bucket'):
+        file_paths.normalize_gcs_uri('gs://')
+
+    zarr_dir = tmp_path / 'store'
+    zarr_dir.mkdir()
+    assert not file_paths.is_zarr_dir(zarr_dir)
+    (zarr_dir / '.zgroup').write_text('{}', encoding='utf-8')
+    assert file_paths.is_zarr_dir(zarr_dir)
+
+    assert file_paths.validate_safe_path_segment('ERA5_LAND') == 'ERA5_LAND'
+    assert file_paths.validate_safe_path_segment('basin.01-a') == 'basin.01-a'
+    for bad in (
+        '',
+        '.',
+        '..',
+        '../x',
+        'a/b',
+        r'a\b',
+        'C:foo',
+        'a\x00b',
+        'ERA5?alt=media',
+        'ERA5#frag',
+        '%2e%2e',
+        'ERA5.',
+        '.hidden',
+        'ERA5 ',
+        'CON',
+        'NUL.txt',
+        'a\nb',
+    ):
+        with pytest.raises(ValueError, match='Invalid name'):
+            file_paths.validate_safe_path_segment(bad)
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX mode bits only')
+def test_atomic_write_path_preserves_umask_and_existing_mode(
+    tmp_path: Path,
+) -> None:
+    """atomic_write_path honors umask, preserves existing mode, and mode arg."""
+    old_umask = os.umask(0o022)
+    try:
+        new_file = tmp_path / 'new.txt'
+        with file_paths.atomic_write_path(new_file) as tmp_file:
+            tmp_file.write_text('hello', encoding='utf-8')
+        assert stat.S_IMODE(new_file.stat().st_mode) == 0o644
+
+        new_file.chmod(0o640)
+        with file_paths.atomic_write_path(new_file) as tmp_file:
+            tmp_file.write_text('updated', encoding='utf-8')
+        assert stat.S_IMODE(new_file.stat().st_mode) == 0o640
+
+        private_file = tmp_path / 'private.txt'
+        with file_paths.atomic_write_path(private_file, mode=0o600) as tmp_file:
+            tmp_file.write_text('secret', encoding='utf-8')
+        assert stat.S_IMODE(private_file.stat().st_mode) == 0o600
+
+        with file_paths.atomic_write_path(new_file, mode=0o600) as tmp_file:
+            tmp_file.write_text('restricted', encoding='utf-8')
+        assert stat.S_IMODE(new_file.stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
+
+
+@pytest.mark.unit
+def test_is_dangerous_root_rejects_ancestors(tmp_path: Path) -> None:
+    """is_dangerous_root rejects root, home, temp, cwd, and their ancestors."""
+    cwd = Path.cwd().resolve()
+    assert file_paths.is_dangerous_root(Path('/')) is True
+    assert file_paths.is_dangerous_root(Path.home()) is True
+    assert file_paths.is_dangerous_root(Path(tempfile.gettempdir())) is True
+    assert file_paths.is_dangerous_root(cwd) is True
+    assert file_paths.is_dangerous_root(cwd.parent) is True
+    safe_dir = tmp_path / 'safe_subdir'
+    safe_dir.mkdir()
+    assert file_paths.is_dangerous_root(safe_dir) is False
+
+
+@pytest.mark.unit
+def test_is_link_or_junction(tmp_path: Path) -> None:
+    """is_link_or_junction distinguishes symlinks from regular entries."""
+    regular = tmp_path / 'regular.txt'
+    regular.write_text('ok', encoding='utf-8')
+    assert file_paths.is_link_or_junction(regular) is False
+    assert file_paths.is_link_or_junction(tmp_path / 'missing') is False
+
+    link = tmp_path / 'link.txt'
+    try:
+        link.symlink_to(regular)
+    except (OSError, NotImplementedError):
+        pytest.skip('Symlinks are not permitted in this environment')
+    assert file_paths.is_link_or_junction(link) is True
+    assert file_paths.is_link_or_junction(str(link)) is True
+
+
+@pytest.mark.unit
+def test_sanitize_json_value_and_dumps_strict_json() -> None:
+    """sanitize_json_value normalizes NaN/Inf, NumPy, tuples, and Paths."""
+    raw = {
+        'nan': float('nan'),
+        'inf': float('inf'),
+        'ninf': float('-inf'),
+        'ok_float': 1.5,
+        'py_bool': True,
+        'np_bool': np.bool_(0),
+        'np_int': np.int64(42),
+        'np_float': np.float32(2.5),
+        'np_nan': np.float64('nan'),
+        'np_0d': np.array(7),
+        'np_arr': np.array([[1.0, float('nan')], [float('inf'), 2.0]]),
+        'tuple': (np.int64(1), float('nan'), PurePosixPath('a/b')),
+        'path': Path('foo/bar.json'),
+        'none': None,
+    }
+    sanitized = file_paths.sanitize_json_value(raw)
+    assert sanitized['nan'] is None
+    assert sanitized['inf'] is None
+    assert sanitized['ninf'] is None
+    assert sanitized['ok_float'] == 1.5
+    assert sanitized['py_bool'] is True
+    assert sanitized['np_bool'] is False
+    assert type(sanitized['np_int']) is int
+    assert sanitized['np_int'] == 42
+    assert type(sanitized['np_float']) is float
+    assert sanitized['np_float'] == 2.5
+    assert sanitized['np_nan'] is None
+    assert sanitized['np_0d'] == 7
+    assert sanitized['np_arr'] == [[1.0, None], [None, 2.0]]
+    assert sanitized['tuple'] == [1, None, 'a/b']
+    assert sanitized['path'] == str(Path('foo/bar.json'))
+    assert sanitized['none'] is None
+
+    # Strict mode rejects NaN/Inf when sanitize=False.
+    with pytest.raises(ValueError, match='Out of range float values'):
+        file_paths.dumps_strict_json({'x': float('nan')})
+
+    encoded = file_paths.dumps_strict_json(
+        {'b': float('nan'), 'a': np.int64(3)},
+        sanitize=True,
+        indent=2,
+        sort_keys=True,
+    )
+    assert json.loads(encoded) == {'a': 3, 'b': None}
+    assert encoded.index('"a"') < encoded.index('"b"')
+
+
+@pytest.mark.unit
+def test_atomic_write_json_strict_sanitize_and_symlink_rejection(
+    tmp_path: Path,
+) -> None:
+    """atomic_write_json writes strict JSON and blocks symlink destinations."""
+    out = tmp_path / 'nested' / 'meta.json'
+    written = file_paths.atomic_write_json(
+        out,
+        {'z': np.float64('nan'), 'a': np.int64(9)},
+        sanitize=True,
+        sort_keys=True,
+    )
+    assert written == out.resolve()
+    assert json.loads(out.read_text(encoding='utf-8')) == {'a': 9, 'z': None}
+
+    bad_out = tmp_path / 'bad.json'
+    with pytest.raises(ValueError, match='Out of range float values'):
+        file_paths.atomic_write_json(bad_out, {'x': float('inf')})
+    assert not bad_out.exists()
+
+    target = tmp_path / 'real.json'
+    target.write_text('{}', encoding='utf-8')
+    link = tmp_path / 'link.json'
+    real_dir = tmp_path / 'real_dir'
+    real_dir.mkdir()
+    link_dir = tmp_path / 'link_dir'
+    try:
+        link.symlink_to(target)
+        link_dir.symlink_to(real_dir)
+    except (OSError, NotImplementedError):
+        pytest.skip('Symlinks are not permitted in this environment')
+
+    with pytest.raises(ValueError, match='symlink'):
+        file_paths.atomic_write_json(link, {'ok': 1})
+    with pytest.raises(ValueError, match='symlink'):
+        file_paths.atomic_write_json(link_dir / 'child.json', {'ok': 1})
+
+    # Explicit opt-out permits writing through symlink path when requested.
+    file_paths.atomic_write_json(
+        link_dir / 'allowed.json', {'ok': 1}, reject_symlinks=False
+    )
+    assert json.loads(
+        (real_dir / 'allowed.json').read_text(encoding='utf-8')
+    ) == {'ok': 1}
+
+
+@pytest.mark.unit
+def test_ensure_private_cache_dir_permissions_and_validation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ensure_private_cache_dir enforces 0o700, auto_chmod, and safety."""
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'xdg'))
+    cache_sub = file_paths.get_cache_root() / 'geometries'
+    created = file_paths.ensure_private_cache_dir(cache_sub)
+    assert created == cache_sub.resolve()
+    assert created.is_dir()
+    if hasattr(os, 'geteuid'):
+        assert (created.lstat().st_mode & 0o077) == 0
+        assert (file_paths.get_cache_root().lstat().st_mode & 0o077) == 0
+
+    # Reject existing regular file.
+    not_a_dir = tmp_path / 'file_not_dir'
+    not_a_dir.write_text('x', encoding='utf-8')
+    with pytest.raises(PermissionError, match='not a directory'):
+        file_paths.ensure_private_cache_dir(not_a_dir)
+
+    # Reject dangerous roots.
+    with pytest.raises(ValueError, match='dangerous root'):
+        file_paths.ensure_private_cache_dir(Path.cwd())
+
+    if hasattr(os, 'geteuid'):
+        unsafe_dir = tmp_path / 'shared_cache'
+        unsafe_dir.mkdir(mode=0o755)
+        unsafe_dir.chmod(0o755)
+        with pytest.raises(PermissionError, match='group/others'):
+            file_paths.ensure_private_cache_dir(unsafe_dir, auto_chmod=False)
+
+        tightened = file_paths.ensure_private_cache_dir(
+            unsafe_dir, auto_chmod=True
+        )
+        assert tightened == unsafe_dir.resolve()
+        assert stat.S_IMODE(unsafe_dir.lstat().st_mode) == 0o700

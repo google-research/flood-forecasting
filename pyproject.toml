@@ -56,6 +56,7 @@ dependencies = [
     "pyogrio>=0.10",
     "pyproj>=3.7",
     "rasterio>=1.4",
+    "requests>=2.31",
     "ruamel.yaml>=0.18",
     "scipy>=1.14",
     "shapely>=2.0",
@@ -125,7 +126,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"**/tests/**" = ["S101"]
+"**/tests/**" = ["S101", "PLR2004"]
 
 [tool.ruff.format]
 quote-style = "single"

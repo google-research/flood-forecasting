@@ -46,6 +46,7 @@ dependencies:
   - pytest-xdist
   - pyyaml>=6.0
   - rasterio=1.5.*
+  - requests>=2.31
   - ruamel.yaml=0.18.*
   - scipy=1.16.*
   - shapely=2.1.*
