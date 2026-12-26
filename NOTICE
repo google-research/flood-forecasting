@@ -177,15 +177,33 @@ License: Creative Commons Attribution-NonCommercial-ShareAlike 4.0
 International (CC BY-NC-SA 4.0). Not bundled or redistributed by OpenHydroNet;
 users download raw archives directly from the ReachHydro portal.
 
-14. USGS Bulletin 17B Reference Table (bulletin17b_kn_table.csv)
+14. MERIT Hydro (User-Downloaded Only)
+--------------------------------------
+Yamazaki, D., Ikeshima, D., Sosa, J., Bates, P. D., Allen, G. H., and
+Pavelsky, T. M. (2019). MERIT Hydro: A high-resolution global hydrography map
+based on latest topography dataset. Water Resources Research, 55(6),
+5053-5073.
+DOI: https://doi.org/10.1029/2019WR024873
+License: Creative Commons Attribution-NonCommercial 4.0 International
+(CC BY-NC 4.0) / Open Database License (ODbL 1.0). Not bundled or redistributed
+by OpenHydroNet; users download tiles directly via `download-merit-d8-tiles`.
+
+15. USGS Bulletin 17B Reference Table (bulletin17b_kn_table.csv)
 ----------------------------------------------------------------
 Bundled in openhydronet/return_periods/bulletin17b_kn_table.csv (derived from
 U.S. Geological Survey Bulletin 17B Appendix 4, Interagency Advisory Committee
 on Water Data, 1982).
 License: U.S. Government Public Domain Work (17 U.S.C. § 105).
 
-15. External APIs & Catalogs (Repo-Only Frontend / Optional Fetchers)
+16. External APIs & Catalogs (Repo-Only Frontend / Optional Fetchers)
 ---------------------------------------------------------------------
+- Esri World_Shaded_Relief (repo-only frontend): Optional public shaded-relief
+  basemap tile service queried directly by the local frontend, subject to
+  Esri's terms of service.
+- Google FloodHub API (https://floodforecasting.googleapis.com): Optional
+  operational flood-forecasting API accessed when a user configures an API key
+  (e.g., `FLOODHUB_API_KEY`), subject to Google FloodHub / Google APIs terms of
+  service.
 - Open-Meteo Flood API (https://flood-api.open-meteo.com): Free public endpoint
   access is non-commercial only under the Open-Meteo Terms of Use
   (https://open-meteo.com/en/terms; CC BY 4.0 attribution; rate-limited).

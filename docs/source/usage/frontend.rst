@@ -40,7 +40,14 @@ After installing the package with the optional frontend extra (``pip install -e 
 Then open ``http://127.0.0.1:8080`` in your browser. If you leave out ``--port``, the server uses port ``8080``, or the value of the ``PORT`` environment variable if it is set.
 
 .. warning::
-   Do **not** pass ``--host 0.0.0.0`` on an untrusted or shared network. Profile and workspace endpoints accept a client-supplied username without password authentication; keep the default ``127.0.0.1`` loopback binding unless the server is protected behind an authenticated proxy or SSH tunnel.
+   Do **not** pass ``--host 0.0.0.0`` on an untrusted or shared network. Profile and workspace endpoints accept a client-supplied username without password authentication; keep the default ``127.0.0.1`` loopback binding unless the server is protected behind an authenticated proxy or SSH tunnel. Even when bound to ``0.0.0.0`` or ``::``, the server defaults to allowing only loopback ``Host`` headers (``localhost``, ``127.0.0.1``, ``::1``); when bound to a specific non-loopback address, only that bound address is allowed unless overridden with ``--allowed-hosts`` or ``OPENHYDRONET_ALLOWED_HOSTS``.
+
+HTTP Host, CORS, CSRF, and Header Checks
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+* **Allowed ``Host`` headers:** Controlled by ``--allowed-hosts`` (or ``OPENHYDRONET_ALLOWED_HOSTS``). Defaults to loopback-only (``localhost``, ``127.0.0.1``, ``::1``) on loopback or wildcard (``0.0.0.0``, ``::``) bindings, and to the bound IP alone when bound to a specific non-loopback interface.
+* **Exact-port single-``Origin`` CORS & CSRF:** ``Access-Control-Allow-Origin`` reflects only a single, exact-port loopback ``http(s)`` ``Origin`` header, and only when the server is bound to a loopback address or that loopback hostname appears in the effective allowed-hosts list (non-loopback bindings, and wildcard bindings whose allowed-hosts omit loopback, do not reflect loopback origins). Mutating ``POST`` requests also enforce a matching ``Origin`` / ``Referer`` header (exact-port loopback on loopback bindings; same-host on non-loopback bindings) and ``Content-Type: application/json``.
+* **Duplicate single-value header rejection:** Requests containing more than one ``Host``, ``Origin``, ``Referer``, ``Sec-Fetch-Site``, ``Content-Type``, ``Content-Length``, ``Transfer-Encoding``, or ``X-User-Profile`` header are rejected with HTTP ``400``.
 
 Command-Line Options
 ^^^^^^^^^^^^^^^^^^^^
@@ -58,6 +65,9 @@ Command-Line Options
    * - ``--port``, ``-p``
      - ``8080`` (or ``$PORT``)
      - TCP port for the HTTP server.
+   * - ``--allowed-hosts``
+     - Loopback-only (or bound non-loopback IP)
+     - Comma-separated list of allowed ``Host`` header hostnames (overrides ``OPENHYDRONET_ALLOWED_HOSTS``).
 
 Environment Variables & Data Paths
 ----------------------------------
@@ -72,6 +82,9 @@ Environment Variables & Data Paths
    * - ``OPENHYDRONET_DATA_DIR``
      - ``<repo>/frontend/data``
      - Root folder for the server's local data, including user accounts (``profiles/``).
+   * - ``OPENHYDRONET_ALLOWED_HOSTS``
+     - Not set (loopback-only, or bound non-loopback IP)
+     - Comma-separated list of allowed ``Host`` header hostnames used when ``--allowed-hosts`` is not supplied.
    * - ``OPENHYDRONET_PROFILES_DIR``
      - ``profiles/`` inside the data folder
      - Folder for user accounts. Each account is stored in ``<folder>/<username>/``.

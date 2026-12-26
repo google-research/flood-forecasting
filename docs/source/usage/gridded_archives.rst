@@ -55,7 +55,11 @@ run ``pip install -e .`` from the repository root:
 Each tool downloads raw files from the upstream weather agency, validates
 coordinates and dimensions, converts them to a consistent daily
 ``(time, latitude, longitude)`` grid, replaces missing values with ``NaN``, and
-saves the result to the ``--target-zarr`` location you provide.
+saves the result to the ``--target-zarr`` location you provide. Under the
+default Zarr v3 configuration, both tools write Zarr v3 archives **without**
+consolidated metadata (``consolidated=True`` is applied only when writing or
+appending to a Zarr v2 store, in contrast to ``MultiMetZarrWriter`` which
+explicitly writes Zarr v2 with ``consolidated=True``).
 
 -------------
 Prerequisites
@@ -141,10 +145,10 @@ All multi-word flags use ``--kebab-case`` as the primary spelling (legacy
    written to the Zarr archive. Recommended to save disk space.
 -  ``--overwrite``: Deletes the existing Zarr archive at ``--target-zarr`` and
    rebuilds it from scratch. If not set, the tool resumes and appends only new
-   dates.
+   dates. Mutually exclusive with ``--extend-archive``.
 -  ``--extend-archive``: Extends an existing archive in place without reusing
    any pre-cached NetCDF files; raises an error if ``--target-zarr`` does not
-   already exist.
+   already exist. Mutually exclusive with ``--overwrite``.
 -  ``--num-workers``: Number of years to download and process in parallel
    (integer, default: number of CPU cores up to ``8``). Set to ``1`` to run
    one year at a time.
@@ -238,6 +242,10 @@ Command-Line Arguments (``build-imerg-archive``)
 -  ``--extend-archive``: Extends an existing archive in place without reusing
    any pre-cached files; raises an error if ``--target-zarr`` does not already
    exist.
+
+   .. note::
+      ``--overwrite``, ``--in-place``, and ``--extend-archive`` are **pairwise
+      mutually exclusive**; combining any two raises an error.
 -  ``--gcp-project`` (or ``--project``): Google Cloud project ID used when
    writing to a ``gs://`` bucket (default: ``None``).
 -  ``--gesdisc-url``: Custom HTTPS base URL for NASA GES DISC IMERG V07 daily

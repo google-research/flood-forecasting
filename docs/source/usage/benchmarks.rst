@@ -86,7 +86,7 @@ Key CLI flags (run ``python -m benchmarks.catchment_delineation --help`` for all
      - Delineation mode: ``dem`` (default) or ``hybrid`` (requires ``--river-network-path``).
    * - ``--river-network-path``
      - Conditional
-     - Path to a CC-BY-4.0 RiverATLAS v1.0 single-file vector (``.gpkg``, ``.geoparquet``, ``.parquet``, ``.shp``), HydroRIVERS shapefile, or MERIT-Basins river directory (required when ``--mode hybrid``; note that the standalone ``delineate-catchment`` CLI uses ``--riveratlas-path`` / ``--hydrorivers-shp``).
+     - Path to a CC-BY-4.0 RiverATLAS v1.0 vector file (``.gpkg``, ``.geoparquet``, ``.parquet``, ``.shp``), FileGDB directory (``.gdb``), regional or nested RiverATLAS / HydroRIVERS directory, HydroRIVERS shapefile, or MERIT-Basins river directory (required when ``--mode hybrid``; note that the standalone ``delineate-catchment`` CLI uses ``--riveratlas-path`` / ``--hydrorivers-shp``).
    * - ``--tiles-dir``
      - Conditional
      - Local directory or ``gs://`` URI (paired with ``--cache-dir``) containing 5° × 5° ``.npy`` D8 flow-direction tiles (provide ``--tiles-dir`` or ``--gcs-uri``).

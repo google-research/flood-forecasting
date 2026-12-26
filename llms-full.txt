@@ -51,7 +51,7 @@ All installable Python modules live under the single `openhydronet` namespace:
 | **Forecasting Models** | [`openhydronet/model/`](./openhydronet/model/) | Trains, fine-tunes, evaluates, and runs deep learning river flow models (`MeanEmbeddingForecastLSTM`, `HandoffForecastLSTM`), including variational data assimilation, hot-start state handoff (`.npz` / `.csv`), training-time input dropout, and Zarr + NetCDF input support (`openhydronet-run`, `openhydronet-schedule-runs`). | [`pretrained-models/Pretrained-Models-README.md`](./pretrained-models/Pretrained-Models-README.md) |
 | **Watershed Delineation** | [`openhydronet/multimet/catchment_delineation/`](./openhydronet/multimet/catchment_delineation/) | Traces upstream river basin boundaries (`Polygon` / `MultiPolygon`) and calculates drainage area (km²) from 90-meter (`3-arc-second`) D8 flow-direction maps and hydrography networks (`delineate-catchment`, `download-hydrography`, `download-merit-d8-tiles`, `slice-continental-dems`). | [`openhydronet/multimet/catchment_delineation/README.md`](./openhydronet/multimet/catchment_delineation/README.md) |
 | **Static Basin Attributes** | [`openhydronet/multimet/static_extractor/`](./openhydronet/multimet/static_extractor/) | Computes 216 Caravan-compatible static attributes from HydroATLAS v1.0 (`BasinATLAS_v10.gdb`) Level 12 and ERA5-Land climate indices (`extract-caravan-static`, `extract-caravan-static-batch`). | [`openhydronet/multimet/static_extractor/README.md`](./openhydronet/multimet/static_extractor/README.md) |
-| **Gridded Weather Archives** | [`openhydronet/multimet/gridded_archive_builders/`](./openhydronet/multimet/gridded_archive_builders/) | Downloads daily global precipitation grids from NOAA CPC (`0.5°`) and NASA GPM IMERG V07 (`0.1°`) into consolidated Zarr archives (`build-cpc-archive`, `build-imerg-archive`). | [`openhydronet/multimet/gridded_archive_builders/README.md`](./openhydronet/multimet/gridded_archive_builders/README.md) |
+| **Gridded Weather Archives** | [`openhydronet/multimet/gridded_archive_builders/`](./openhydronet/multimet/gridded_archive_builders/) | Downloads daily global precipitation grids from NOAA CPC (`0.5°`) and NASA GPM IMERG V07 (`0.1°`) into Zarr archives (Zarr v3 by default without consolidated metadata; `build-cpc-archive`, `build-imerg-archive`). | [`openhydronet/multimet/gridded_archive_builders/README.md`](./openhydronet/multimet/gridded_archive_builders/README.md) |
 | **Basin Weather Time Series** | [`openhydronet/multimet/timeseries_extractors/`](./openhydronet/multimet/timeseries_extractors/) | Computes area-weighted daily weather time series over watershed polygons from historical archives (`extract-multimet`, `extract-multimet-dask`) and live operational feeds (`multimet-realtime`). | [`openhydronet/multimet/timeseries_extractors/README.md`](./openhydronet/multimet/timeseries_extractors/README.md) |
 | **External Flood Forecasts (MaaS)** | [`openhydronet/maas/`](./openhydronet/maas/) | Queries, aligns, and compares operational river forecasts and return-period thresholds across Google FloodHub, Copernicus GloFAS v4, and GEOGLOWS ECMWF v2 (`fetch-maas-forecast`). | [`openhydronet/maas/README.md`](./openhydronet/maas/README.md) |
 | **Flood Return Periods** | [`openhydronet/return_periods/`](./openhydronet/return_periods/) | Computes flood return periods using the official USGS Bulletin 17C methodology (`MultipleGrubbsBeckTester` + `GEMAFitter` Expected Moments Algorithm) and causal flood-event forecast evaluation. | [`openhydronet/return_periods/README.md`](./openhydronet/return_periods/README.md) |
@@ -596,7 +596,7 @@ Key CLI flags (run ``python -m benchmarks.catchment_delineation --help`` for all
      - Delineation mode: ``dem`` (default) or ``hybrid`` (requires ``--river-network-path``).
    * - ``--river-network-path``
      - Conditional
-     - Path to a CC-BY-4.0 RiverATLAS v1.0 single-file vector (``.gpkg``, ``.geoparquet``, ``.parquet``, ``.shp``), HydroRIVERS shapefile, or MERIT-Basins river directory (required when ``--mode hybrid``; note that the standalone ``delineate-catchment`` CLI uses ``--riveratlas-path`` / ``--hydrorivers-shp``).
+     - Path to a CC-BY-4.0 RiverATLAS v1.0 vector file (``.gpkg``, ``.geoparquet``, ``.parquet``, ``.shp``), FileGDB directory (``.gdb``), regional or nested RiverATLAS / HydroRIVERS directory, HydroRIVERS shapefile, or MERIT-Basins river directory (required when ``--mode hybrid``; note that the standalone ``delineate-catchment`` CLI uses ``--riveratlas-path`` / ``--hydrorivers-shp``).
    * - ``--tiles-dir``
      - Conditional
      - Local directory or ``gs://`` URI (paired with ``--cache-dir``) containing 5° × 5° ``.npy`` D8 flow-direction tiles (provide ``--tiles-dir`` or ``--gcs-uri``).
@@ -1382,6 +1382,7 @@ Data settings
 -  ``custom_normalization``: Optional dictionary mapping feature names to ``{centering: <method>, scaling: <method>}`` overrides (default is ``mean`` centering and ``std`` scaling). Accepted methods (case-insensitive) are ``mean``, ``median``, ``min``, ``max``, ``minmax``, ``std``, and ``none``. For example, ``custom_normalization: {const_flag: {scaling: none}}`` prevents zero-variance static indicators from raising a zero-scale error.
 -  ``forecast_inputs``: Dynamic features for the forecast period (used in forecast models). Accepts a flat list or a ``product: [features]`` mapping (required for ``masked_mean`` and ``attention``).
 -  ``hindcast_inputs``: Dynamic features for the hindcast period (used in forecast models). Accepts a flat list or a ``product: [features]`` mapping (required for ``masked_mean`` and ``attention``).
+-  ``union_mapping``: Optional dictionary mapping ``target_feature: fallback_feature`` (default ``None``). When loading ``multimet`` datasets, missing values in each configured target feature are filled from its mapped fallback feature (fallback features whose target is configured are automatically fetched alongside the primary inputs). When inheriting from a base config that defines ``union_mapping`` (for example, the pre-trained ``google-floodhub-settings-110-epochs`` checkpoint, which gap-fills using ``ERA5_LAND``) and omitting ``ERA5_LAND`` from ``dynamics_data_dir``, set ``union_mapping: {}`` to clear the inherited mapping.
 -  ``target_variables``: List of target variables to predict.
 -  ``static_attributes``: List of global static attributes to use.
 -  ``local_static_attributes``: Optional ``group: [attributes]`` mapping (preferred, so group names match ``finetune_modules`` explicitly) or flat list of local static catchment attributes embedded via zero-initialized residual networks (``local_static_embeddings_fc``) on ``mean_embedding_forecast_lstm`` (replacing all-``NaN`` rows of the residual with ``0.0`` so epoch-0 predictions match the pre-trained model). Supported only by ``mean_embedding_forecast_lstm``.
@@ -1691,7 +1692,14 @@ After installing the package with the optional frontend extra (``pip install -e 
 Then open ``http://127.0.0.1:8080`` in your browser. If you leave out ``--port``, the server uses port ``8080``, or the value of the ``PORT`` environment variable if it is set.
 
 .. warning::
-   Do **not** pass ``--host 0.0.0.0`` on an untrusted or shared network. Profile and workspace endpoints accept a client-supplied username without password authentication; keep the default ``127.0.0.1`` loopback binding unless the server is protected behind an authenticated proxy or SSH tunnel.
+   Do **not** pass ``--host 0.0.0.0`` on an untrusted or shared network. Profile and workspace endpoints accept a client-supplied username without password authentication; keep the default ``127.0.0.1`` loopback binding unless the server is protected behind an authenticated proxy or SSH tunnel. Even when bound to ``0.0.0.0`` or ``::``, the server defaults to allowing only loopback ``Host`` headers (``localhost``, ``127.0.0.1``, ``::1``); when bound to a specific non-loopback address, only that bound address is allowed unless overridden with ``--allowed-hosts`` or ``OPENHYDRONET_ALLOWED_HOSTS``.
+
+HTTP Host, CORS, CSRF, and Header Checks
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+* **Allowed ``Host`` headers:** Controlled by ``--allowed-hosts`` (or ``OPENHYDRONET_ALLOWED_HOSTS``). Defaults to loopback-only (``localhost``, ``127.0.0.1``, ``::1``) on loopback or wildcard (``0.0.0.0``, ``::``) bindings, and to the bound IP alone when bound to a specific non-loopback interface.
+* **Exact-port single-``Origin`` CORS & CSRF:** ``Access-Control-Allow-Origin`` reflects only a single, exact-port loopback ``http(s)`` ``Origin`` header, and only when the server is bound to a loopback address or that loopback hostname appears in the effective allowed-hosts list (non-loopback bindings, and wildcard bindings whose allowed-hosts omit loopback, do not reflect loopback origins). Mutating ``POST`` requests also enforce a matching ``Origin`` / ``Referer`` header (exact-port loopback on loopback bindings; same-host on non-loopback bindings) and ``Content-Type: application/json``.
+* **Duplicate single-value header rejection:** Requests containing more than one ``Host``, ``Origin``, ``Referer``, ``Sec-Fetch-Site``, ``Content-Type``, ``Content-Length``, ``Transfer-Encoding``, or ``X-User-Profile`` header are rejected with HTTP ``400``.
 
 Command-Line Options
 ^^^^^^^^^^^^^^^^^^^^
@@ -1709,6 +1717,9 @@ Command-Line Options
    * - ``--port``, ``-p``
      - ``8080`` (or ``$PORT``)
      - TCP port for the HTTP server.
+   * - ``--allowed-hosts``
+     - Loopback-only (or bound non-loopback IP)
+     - Comma-separated list of allowed ``Host`` header hostnames (overrides ``OPENHYDRONET_ALLOWED_HOSTS``).
 
 Environment Variables & Data Paths
 ----------------------------------
@@ -1723,6 +1734,9 @@ Environment Variables & Data Paths
    * - ``OPENHYDRONET_DATA_DIR``
      - ``<repo>/frontend/data``
      - Root folder for the server's local data, including user accounts (``profiles/``).
+   * - ``OPENHYDRONET_ALLOWED_HOSTS``
+     - Not set (loopback-only, or bound non-loopback IP)
+     - Comma-separated list of allowed ``Host`` header hostnames used when ``--allowed-hosts`` is not supplied.
    * - ``OPENHYDRONET_PROFILES_DIR``
      - ``profiles/`` inside the data folder
      - Folder for user accounts. Each account is stored in ``<folder>/<username>/``.
@@ -1825,7 +1839,11 @@ run ``pip install -e .`` from the repository root:
 Each tool downloads raw files from the upstream weather agency, validates
 coordinates and dimensions, converts them to a consistent daily
 ``(time, latitude, longitude)`` grid, replaces missing values with ``NaN``, and
-saves the result to the ``--target-zarr`` location you provide.
+saves the result to the ``--target-zarr`` location you provide. Under the
+default Zarr v3 configuration, both tools write Zarr v3 archives **without**
+consolidated metadata (``consolidated=True`` is applied only when writing or
+appending to a Zarr v2 store, in contrast to ``MultiMetZarrWriter`` which
+explicitly writes Zarr v2 with ``consolidated=True``).
 
 -------------
 Prerequisites
@@ -1911,10 +1929,10 @@ All multi-word flags use ``--kebab-case`` as the primary spelling (legacy
    written to the Zarr archive. Recommended to save disk space.
 -  ``--overwrite``: Deletes the existing Zarr archive at ``--target-zarr`` and
    rebuilds it from scratch. If not set, the tool resumes and appends only new
-   dates.
+   dates. Mutually exclusive with ``--extend-archive``.
 -  ``--extend-archive``: Extends an existing archive in place without reusing
    any pre-cached NetCDF files; raises an error if ``--target-zarr`` does not
-   already exist.
+   already exist. Mutually exclusive with ``--overwrite``.
 -  ``--num-workers``: Number of years to download and process in parallel
    (integer, default: number of CPU cores up to ``8``). Set to ``1`` to run
    one year at a time.
@@ -2008,6 +2026,10 @@ Command-Line Arguments (``build-imerg-archive``)
 -  ``--extend-archive``: Extends an existing archive in place without reusing
    any pre-cached files; raises an error if ``--target-zarr`` does not already
    exist.
+
+   .. note::
+      ``--overwrite``, ``--in-place``, and ``--extend-archive`` are **pairwise
+      mutually exclusive**; combining any two raises an error.
 -  ``--gcp-project`` (or ``--project``): Google Cloud project ID used when
    writing to a ``gs://`` bucket (default: ``None``).
 -  ``--gesdisc-url``: Custom HTTPS base URL for NASA GES DISC IMERG V07 daily
@@ -2727,7 +2749,7 @@ OpenHydroNet ships two ready-to-use fine-tuning configurations in ``example-conf
 
 Use target fine-tuning when you have local streamflow observations and want to adapt the model's static attribute interpreter and output head while keeping the global weather embeddings and LSTM backbone frozen.
 
-1. Copy ``example-configs/finetune-target-config.yml`` and update ``dynamics_data_dir``, ``targets_data_dir``, ``statics_data_dir``, and the basin list paths (always override data paths explicitly so fine-tuning does not inherit paths stored in ``base_run_dir/config.yml``).
+1. Copy ``example-configs/finetune-target-config.yml`` and update ``dynamics_data_dir``, ``targets_data_dir``, ``statics_data_dir``, and the basin list paths (always override data paths explicitly so fine-tuning does not inherit paths stored in ``base_run_dir/config.yml``). If you omit ``ERA5_LAND`` from ``dynamics_data_dir``, also set ``union_mapping: {}`` to clear the gap-fill mapping inherited from ``base_run_dir/config.yml``.
 2. Keep ``finetune_modules`` focused on ``static_embedding_fc`` and ``head`` with a smaller learning rate (for example ``initial_learning_rate: 0.0005``).
 3. Launch fine-tuning and evaluate the adapted checkpoint:
 
@@ -2741,7 +2763,7 @@ Use target fine-tuning when you have local streamflow observations and want to a
 
 Use local-input fine-tuning when you want to add new regional weather forcings (such as Daymet, local radar, or regional NWP forecasts) or optional local static attributes to a pre-trained ``MeanEmbeddingForecastLSTM`` without re-scaling or overwriting the global product embeddings.
 
-1. Organize each new local dynamic product under ``<local_dyn>/<PRODUCT_UPPER>/timeseries.zarr`` (for example ``/path/to/local_dyn/DAYMET/timeseries.zarr``) and pass both the global MultiMet store and your local directory as a list in ``dynamics_data_dir``.
+1. Organize each new local dynamic product under ``<local_dyn>/<PRODUCT_UPPER>/timeseries.zarr`` (for example ``/path/to/local_dyn/DAYMET/timeseries.zarr``) and pass both the global MultiMet store and your local directory as a list in ``dynamics_data_dir``. If you omit ``ERA5_LAND`` from ``dynamics_data_dir``, also set ``union_mapping: {}`` to clear the gap-fill mapping inherited from ``base_run_dir/config.yml``.
 2. Set ``nan_handling_method: masked_mean`` and append the new products to ``hindcast_inputs`` and/or ``forecast_inputs`` (unused base products are dropped cleanly, and missing dates or basins are masked automatically).
 3. List only the newly added product embeddings under ``finetune_modules`` (and optionally add ``local_static_attributes`` with ``local_static_embeddings_fc`` — zero-initialized as a residual onto ``static_embedding_fc`` so epoch-0 predictions match the base checkpoint — or uncomment ``static_embedding_fc`` / ``head`` to adapt them jointly):
 
@@ -4140,6 +4162,9 @@ learning_rate_epochs_drop: 5
 targets_data_dir: /path/to/your/Caravan-zarr
 statics_data_dir: /path/to/your/Caravan-zarr
 dynamics_data_dir: gs://caravan-multimet/v1.1
+# The base config's union_mapping fills gaps using ERA5_LAND; uncomment below
+# (and set nan_handling_method: masked_mean) if you omit ERA5_LAND.
+# union_mapping: {}
 
 train_basin_file: /path/to/your/local_finetune_basins.txt
 train_start_date: 01/01/1990
@@ -4167,13 +4192,15 @@ openhydronet-run finetune --config-file finetune_config.yml
 You can also add local historical weather observations (such as rain gauge or radar QPE), local weather forecasts (QPF), and local static catchment attributes alongside the global Caravan-MultiMet inputs:
 
 1. **Zarr / NetCDF Layout & Naming Contract:** Store each local dynamic product in `<local_dynamics_dir>/<PRODUCT>/timeseries.zarr` (or as NetCDF files in `<local_dynamics_dir>/<PRODUCT>/*.nc` / `*.nc4`), where `<PRODUCT>` is the canonical uppercase product name (e.g., `DAYMET`, `GEFS_REFORECAST`) and variable names start with the lowercase product prefix (`<product>_<band>`). For compound product names containing underscores (such as `gefs_reforecast`), use the dictionary form of `hindcast_inputs` / `forecast_inputs` (and prefer the dictionary form for `local_static_attributes` so group names match `finetune_modules` explicitly). All floating-point variables must have dtype `float32`, `date` must be daily `datetime64[ns]`, and forecast products must have a 1-indexed `lead_time` coordinate (`timedelta64[ns]`) starting at `1 day`.
-2. **Multi-Directory `dynamics_data_dir` and `statics_data_dir`:** Pass a list of per-product root directories to `dynamics_data_dir` (every local directory in the list must exist on disk; a list `dynamics_data_dir` cannot contain a single unified `.zarr` store). The loader resolves local Zarr and NetCDF product stores first and falls back to cloud paths (`gs://caravan-multimet/v1.1`) for global products. Similarly, `statics_data_dir` accepts a list of attribute Zarr stores or flat NetCDF directories (resolved in list order) when combining global Caravan attributes with local static attributes configured via `local_static_attributes`.
+2. **Multi-Directory `dynamics_data_dir` and `statics_data_dir`:** Pass a list of per-product root directories to `dynamics_data_dir` (every local directory in the list must exist on disk; a list `dynamics_data_dir` cannot contain a single unified `.zarr` store). The loader resolves local Zarr and NetCDF product stores first and falls back to cloud paths (`gs://caravan-multimet/v1.1`) for global products. If you omit `ERA5_LAND` from `dynamics_data_dir`, also set `union_mapping: {}` to clear the gap-fill mapping inherited from `base_run_dir/config.yml`. Similarly, `statics_data_dir` accepts a list of attribute Zarr stores or flat NetCDF directories (resolved in list order) when combining global Caravan attributes with local static attributes configured via `local_static_attributes`.
 3. **Preserve Base Products & Unfreeze New Embeddings:** Setting `hindcast_inputs` or `forecast_inputs` in `finetune_config.yml` **replaces** the lists from `base_run_dir/config.yml`. Include all retained base products with their exact band lists (and do not move a pretrained product between hindcast-only, forecast-only, and shared groups). Every newly added product or local static group key **must** be listed in `finetune_modules` (leaving a newly initialized embedding frozen raises a `ValueError`). Local static embeddings are added as a zero-initialized residual onto `static_embedding_fc`, preserving the pretrained global prior at epoch 0:
 
 ```yaml
 # Required for product-grouped hindcast_inputs / forecast_inputs and
 # partial-record local products or NaN-tolerant local_static_attributes.
 nan_handling_method: masked_mean
+# Clear inherited ERA5_LAND gap-filling if ERA5_LAND is omitted.
+# union_mapping: {}
 
 statics_data_dir:
   - /path/to/your/Caravan-zarr
@@ -4371,7 +4398,7 @@ run_server(host='127.0.0.1', port=8080)
 
 ## What to Watch Out For
 
-- **Localhost binding (`127.0.0.1`):** The server binds to `127.0.0.1` by default because profile and workspace endpoints accept a client-supplied username without password authentication. Do not pass `--host 0.0.0.0` on an untrusted network.
+- **Localhost binding (`127.0.0.1`) & `Host`/CORS/header hardening:** The server binds to `127.0.0.1` by default because profile and workspace endpoints accept a client-supplied username without password authentication. Do not pass `--host 0.0.0.0` on an untrusted network. By default, the server accepts only loopback `Host` headers (`localhost`, `127.0.0.1`, `::1`) even when bound to `0.0.0.0` or `::`, and only the bound address when bound to a specific non-loopback IP; pass `--allowed-hosts` or set `OPENHYDRONET_ALLOWED_HOSTS` to authorize additional `Host` hostnames. CORS (`Access-Control-Allow-Origin`) reflects only a single, exact-port loopback `http(s)` `Origin`, and only when bound to loopback or when that loopback host is in the effective allowed-hosts list (so non-loopback bindings do not reflect loopback origins); mutating `POST` requests also enforce matching `Origin`/`Referer` and `Content-Type: application/json`. Requests with duplicate single-value headers (`Host`, `Origin`, `Referer`, `Sec-Fetch-Site`, `Content-Type`, `Content-Length`, `Transfer-Encoding`, or `X-User-Profile`) are rejected with HTTP `400`.
 - **Explicit opt-in public archives & licensing:** OpenHydroNet never silently falls back to `gs://open-multimet-public/` at runtime. Set the desired `OPENHYDRONET_*_URI` environment variables explicitly and review `gs://open-multimet-public/LICENSE` and [`NOTICE`](../NOTICE) for per-dataset license terms (including non-commercial restrictions on the free Open-Meteo Flood API and MERIT datasets).
 - **80% valid spatial coverage threshold:** Area-weighted catchment aggregation requires at least **80%** of the polygon's area to have finite (non-`NaN`) values. If fewer than 80% of a basin is covered by valid data on a given date, the extracted value is set to `NaN`.
 - **Cold-Start before Hot-Start:** Before running a Hot-Start forecast for a basin, run a Cold-Start forecast first so the model executes the 365-day historical spin-up and writes a saved `(h, c)` state file (`save_state`) to `models/hot_start/`.
@@ -4386,7 +4413,9 @@ run_server(host='127.0.0.1', port=8080)
 | :--- | :--- | :--- | :--- |
 | `--host` | `str` | `127.0.0.1` | Host interface address to bind the HTTP server to. Use `127.0.0.1` for local use. |
 | `--port`, `-p` | `int` | `8080` | TCP port number for the HTTP server (overrides the `PORT` environment variable). |
+| `--allowed-hosts` | `str` | loopback-only (or bound non-loopback IP) | Comma-separated list of allowed `Host` header hostnames (overrides `OPENHYDRONET_ALLOWED_HOSTS`). |
 | `PORT` | env var (`int`) | `8080` | Fallback TCP port used when `--port` / `-p` is not passed on the command line. |
+| `OPENHYDRONET_ALLOWED_HOSTS` | env var (`str`) | Not set | Fallback comma-separated list of allowed `Host` header hostnames when `--allowed-hosts` is omitted. Defaults to loopback-only (`localhost`, `127.0.0.1`, `::1`) on loopback or wildcard (`0.0.0.0`, `::`) bindings, or the bound IP on a specific non-loopback binding. |
 
 ---
 
@@ -4810,15 +4839,33 @@ License: Creative Commons Attribution-NonCommercial-ShareAlike 4.0
 International (CC BY-NC-SA 4.0). Not bundled or redistributed by OpenHydroNet;
 users download raw archives directly from the ReachHydro portal.
 
-14. USGS Bulletin 17B Reference Table (bulletin17b_kn_table.csv)
+14. MERIT Hydro (User-Downloaded Only)
+--------------------------------------
+Yamazaki, D., Ikeshima, D., Sosa, J., Bates, P. D., Allen, G. H., and
+Pavelsky, T. M. (2019). MERIT Hydro: A high-resolution global hydrography map
+based on latest topography dataset. Water Resources Research, 55(6),
+5053-5073.
+DOI: https://doi.org/10.1029/2019WR024873
+License: Creative Commons Attribution-NonCommercial 4.0 International
+(CC BY-NC 4.0) / Open Database License (ODbL 1.0). Not bundled or redistributed
+by OpenHydroNet; users download tiles directly via `download-merit-d8-tiles`.
+
+15. USGS Bulletin 17B Reference Table (bulletin17b_kn_table.csv)
 ----------------------------------------------------------------
 Bundled in openhydronet/return_periods/bulletin17b_kn_table.csv (derived from
 U.S. Geological Survey Bulletin 17B Appendix 4, Interagency Advisory Committee
 on Water Data, 1982).
 License: U.S. Government Public Domain Work (17 U.S.C. § 105).
 
-15. External APIs & Catalogs (Repo-Only Frontend / Optional Fetchers)
+16. External APIs & Catalogs (Repo-Only Frontend / Optional Fetchers)
 ---------------------------------------------------------------------
+- Esri World_Shaded_Relief (repo-only frontend): Optional public shaded-relief
+  basemap tile service queried directly by the local frontend, subject to
+  Esri's terms of service.
+- Google FloodHub API (https://floodforecasting.googleapis.com): Optional
+  operational flood-forecasting API accessed when a user configures an API key
+  (e.g., `FLOODHUB_API_KEY`), subject to Google FloodHub / Google APIs terms of
+  service.
 - Open-Meteo Flood API (https://flood-api.open-meteo.com): Free public endpoint
   access is non-commercial only under the Open-Meteo Terms of Use
   (https://open-meteo.com/en/terms; CC BY 4.0 attribution; rate-limited).

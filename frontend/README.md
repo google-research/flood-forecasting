@@ -93,7 +93,7 @@ run_server(host='127.0.0.1', port=8080)
 
 ## What to Watch Out For
 
-- **Localhost binding (`127.0.0.1`):** The server binds to `127.0.0.1` by default because profile and workspace endpoints accept a client-supplied username without password authentication. Do not pass `--host 0.0.0.0` on an untrusted network.
+- **Localhost binding (`127.0.0.1`) & `Host`/CORS/header hardening:** The server binds to `127.0.0.1` by default because profile and workspace endpoints accept a client-supplied username without password authentication. Do not pass `--host 0.0.0.0` on an untrusted network. By default, the server accepts only loopback `Host` headers (`localhost`, `127.0.0.1`, `::1`) even when bound to `0.0.0.0` or `::`, and only the bound address when bound to a specific non-loopback IP; pass `--allowed-hosts` or set `OPENHYDRONET_ALLOWED_HOSTS` to authorize additional `Host` hostnames. CORS (`Access-Control-Allow-Origin`) reflects only a single, exact-port loopback `http(s)` `Origin`, and only when bound to loopback or when that loopback host is in the effective allowed-hosts list (so non-loopback bindings do not reflect loopback origins); mutating `POST` requests also enforce matching `Origin`/`Referer` and `Content-Type: application/json`. Requests with duplicate single-value headers (`Host`, `Origin`, `Referer`, `Sec-Fetch-Site`, `Content-Type`, `Content-Length`, `Transfer-Encoding`, or `X-User-Profile`) are rejected with HTTP `400`.
 - **Explicit opt-in public archives & licensing:** OpenHydroNet never silently falls back to `gs://open-multimet-public/` at runtime. Set the desired `OPENHYDRONET_*_URI` environment variables explicitly and review `gs://open-multimet-public/LICENSE` and [`NOTICE`](../NOTICE) for per-dataset license terms (including non-commercial restrictions on the free Open-Meteo Flood API and MERIT datasets).
 - **80% valid spatial coverage threshold:** Area-weighted catchment aggregation requires at least **80%** of the polygon's area to have finite (non-`NaN`) values. If fewer than 80% of a basin is covered by valid data on a given date, the extracted value is set to `NaN`.
 - **Cold-Start before Hot-Start:** Before running a Hot-Start forecast for a basin, run a Cold-Start forecast first so the model executes the 365-day historical spin-up and writes a saved `(h, c)` state file (`save_state`) to `models/hot_start/`.
@@ -108,7 +108,9 @@ run_server(host='127.0.0.1', port=8080)
 | :--- | :--- | :--- | :--- |
 | `--host` | `str` | `127.0.0.1` | Host interface address to bind the HTTP server to. Use `127.0.0.1` for local use. |
 | `--port`, `-p` | `int` | `8080` | TCP port number for the HTTP server (overrides the `PORT` environment variable). |
+| `--allowed-hosts` | `str` | loopback-only (or bound non-loopback IP) | Comma-separated list of allowed `Host` header hostnames (overrides `OPENHYDRONET_ALLOWED_HOSTS`). |
 | `PORT` | env var (`int`) | `8080` | Fallback TCP port used when `--port` / `-p` is not passed on the command line. |
+| `OPENHYDRONET_ALLOWED_HOSTS` | env var (`str`) | Not set | Fallback comma-separated list of allowed `Host` header hostnames when `--allowed-hosts` is omitted. Defaults to loopback-only (`localhost`, `127.0.0.1`, `::1`) on loopback or wildcard (`0.0.0.0`, `::`) bindings, or the bound IP on a specific non-loopback binding. |
 
 ---
 
