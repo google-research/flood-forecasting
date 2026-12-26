@@ -15,7 +15,7 @@ The :doc:`modelzoo <usage/models>` lists the models available in this repository
 The :doc:`configuration reference <usage/config>` documents all config arguments, including the ``assimilation_config`` block for data assimilation, which corrects forecasts of a trained Mean-Embedding-Forecast-LSTM with recent streamflow observations at evaluation time.
 The :doc:`catchment delineation guide <usage/catchment_delineation>` explains how to extract watershed boundary polygons directly from DEM flow direction grids.
 If you are working with your own watersheds, the :doc:`static attribute extractor guide <usage/static_extractor>` shows how to create Caravan-compatible static attribute tables from watershed boundary files.
-Finally, the :doc:`API docs <api/googlehydrology>` show in-depth information on all modules, classes, and functions within OpenHydroNet.
+Finally, the :doc:`API docs <api/openhydronet>` show in-depth information on all modules, classes, and functions within OpenHydroNet.
 
 You might also be interested in our `team's webpage <https://sites.research.google/gr/floodforecasting/>`_.
 

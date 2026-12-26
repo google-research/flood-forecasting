@@ -1,4 +1,4 @@
-# **Google Flood Hub: Pre-trained NeuralHydrology Weights**
+# **OpenHydroNet: Pre-trained Google FloodHub Weights**
 
 This directory contains a pre-trained model run (`google-floodhub-settings-110-epochs`) based on the Google Flood Hub architecture (Mean Embedding Forecast LSTM). This release is intended to accelerate hydrological research, enable warm-started fine-tuning for local catchments, and support Prediction in Ungauged Basins (PUB) experiments.
 
@@ -12,7 +12,7 @@ Please see the **"Appropriate Use Cases"** section below for instructions on how
 
 ## **0\. Compatibility Note (version 1.13.0)**
 
-Version 1.13.0 of `googlehydrology` corrected an off-by-one error in how forecast lead times were aligned with hindcast inputs and targets (GitHub issue #332). The weights in this directory were **retrained with the corrected code**. Weights produced by earlier versions of the code base (including the previous release of this model) are not compatible with version 1.13.0 and later: they expect inputs shifted by one day and will produce degraded forecasts. Likewise, do not load these weights with code older than 1.13.0.
+Version 1.13.0 of the codebase corrected an off-by-one error in how forecast lead times were aligned with hindcast inputs and targets (GitHub issue #332). The weights in this directory were **retrained with the corrected code**. Weights produced by earlier versions of the code base (including the previous release of this model) are not compatible with version 1.13.0 and later: they expect inputs shifted by one day and will produce degraded forecasts. Likewise, do not load these weights with code older than 1.13.0.
 
 ## **1\. Model Overview**
 
@@ -51,7 +51,7 @@ To ensure the integrity of your research, please adhere to the following usage g
 
 ## **4\. How to Use for Fine-Tuning**
 
-The primary intended use case for this model is transfer learning via fine-tuning. The OpenHydroNet codebase supports this, with an example given in the tutorial directory **(`~/tutorial/OpenHydroNet_Tutorial.ipynb`)**.
+The primary intended use case for this model is transfer learning via fine-tuning. The OpenHydroNet codebase supports this, with an example given in [`tutorial/OpenHydroNet_Tutorial.ipynb`](../tutorial/OpenHydroNet_Tutorial.ipynb).
 
 Instead of initializing random weights, you can have your new model load our pre-trained weights and pre-computed scalers by setting the `base_run_dir` parameter in a new fine-tuning config file. Please follow the procedure outlined in the tutorial.
 
@@ -59,31 +59,38 @@ Instead of initializing random weights, you can have your new model load our pre
 
 Create a new configuration file for your local basins (e.g., `finetune_config.yml`). Add the `base_run_dir` argument pointing to the extracted run directory you downloaded from this repository:
 
-\# Please note that this is just an example of a fine tuning config file.  
-\# You will need to modify this for your own data.
+```yaml
+# Please note that this is just an example of a fine-tuning config file.
+# You will need to modify this for your own data.
 
-\# \--- Fine-Tuning specific arguments \---  
-\# Point this to the directory containing the pre-trained model  
-base\_run\_dir: /path/to/downloaded/google-floodhub-settings-110-epochs
+# --- Fine-Tuning specific arguments ---
+# Point this to the directory containing the pre-trained model
+base_run_dir: /path/to/downloaded/google-floodhub-settings-110-epochs
+finetune_modules:
+  - static_embedding_fc
+  - head
 
-\# Fine-tuning parameters  
-epochs: 30                    \# Require fewer epochs since we are warm-starting  
-initial\_learning\_rate: 0.0001 \# Use a lower learning rate to avoid destroying pre-trained features  
-learning\_rate\_strategy: ReduceLROnPlateau
+# Fine-tuning parameters
+epochs: 30                     # Require fewer epochs since we are warm-starting
+initial_learning_rate: 0.0001  # Use a lower learning rate to avoid destroying pre-trained features
+learning_rate_strategy: ReduceLROnPlateau
 
-\# \--- Standard configurations \---  
-train\_basin\_file: /path/to/your/local\_finetune\_basins.txt  
-train\_start\_date: 01/01/1990  
-train\_end\_date: 31/12/2015
+# --- Standard configurations ---
+train_basin_file: /path/to/your/local_finetune_basins.txt
+train_start_date: 01/01/1990
+train_end_date: 31/12/2015
 
-\# FOR FINE-TUNING, YOU MUST HAVE A VALID TEST SPLIT  
-test\_basin\_file: /path/to/your/local\_finetune\_basins.txt  
-test\_start\_date: 01/01/2016  
-test\_end\_date: 31/12/2023
+# FOR FINE-TUNING, YOU MUST HAVE A VALID TEST SPLIT
+test_basin_file: /path/to/your/local_finetune_basins.txt
+test_start_date: 01/01/2016
+test_end_date: 31/12/2023
+```
 
 **To run the fine-tuning process:**
 
-run finetune \--config-file finetune\_config.yml
+```bash
+openhydronet-run finetune --config-file finetune_config.yml
+```
 
 ### **Note on Data Scaling**
 
@@ -91,7 +98,7 @@ When fine-tuning using `base_run_dir`, OpenHydroNet will automatically load the 
 
 ## **5\. How to Use for Data Assimilation**
 
-The released model (`mean_embedding_forecast_lstm` with a CMAL head) is compatible with the gradient-based data assimilation (DA) of OpenHydroNet (see `googlehydrology/evaluation/assimilation.py` and the "Data assimilation settings" section of the configuration docs). DA does not train or change the weights: at every forecast issue date it adjusts the model's `hindcast_embedding` and `static_embedding` so that the output matches the streamflow observed in a window before the issue date, then rolls the forecast out from the corrected state. This is a valid use of the released weights for *future inference* and *spatially held-out basins*; the in-sample caveat above still applies to the training period.
+The released model (`mean_embedding_forecast_lstm` with a CMAL head) is compatible with the gradient-based data assimilation (DA) of OpenHydroNet (see `openhydronet/model/evaluation/assimilation.py` and the "Data assimilation settings" section of the configuration docs). DA does not train or change the weights: at every forecast issue date it adjusts the model's `hindcast_embedding` and `static_embedding` so that the output matches the streamflow observed in a window before the issue date, then rolls the forecast out from the corrected state. This is a valid use of the released weights for *future inference* and *spatially held-out basins*; the in-sample caveat above still applies to the training period.
 
 The shipped `config.yml` contains **no** `assimilation_config` block. Add one to a **copy** of the config (do not edit the file in the run directory) and pass the copy via `--config-file` together with `--run-dir`. For `evaluate` / `infer`, `--config-file` *replaces* the run's `config.yml` entirely, so the copy must keep all other settings. In that copy you must also set the paths and basin files for your data (`run_dir`, `test_basin_file`, `test_start_date` / `test_end_date`, `statics_data_dir`, `targets_data_dir`, `dynamics_data_dir`), as the released values are empty or point to the original training machine.
 
@@ -118,7 +125,7 @@ assimilation_config:
 **To run inference with data assimilation:**
 
 ```
-run infer --run-dir /path/to/downloaded/google-floodhub-settings-110-epochs --config-file /path/to/config_with_da.yml --assimilate
+openhydronet-run infer --run-dir /path/to/downloaded/google-floodhub-settings-110-epochs --config-file /path/to/config_with_da.yml --assimilate
 ```
 
 Outputs are written next to the regular results with the suffix `_data_assimilation` (`test_metrics_data_assimilation.csv`, `test_results_data_assimilation.zarr`), so unassimilated results are never overwritten.

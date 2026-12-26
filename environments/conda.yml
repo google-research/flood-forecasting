@@ -15,19 +15,16 @@
 # How to install:
 # conda env create -f environments/conda.yml
 
-name: googlehydrology
+name: openhydronet
 channels:  # Keep order
   - conda-forge
-  - defaults
+  - nodefaults
 dependencies:
-  - absl-py=2.3.*
-  - bokeh=3.8.1
   - cachey=0.2.1
   - dask=2025.12.0
+  - fsspec>=2025.1
   - gcsfs=2025.12.*
   - geopandas=1.1.*
-  - gh
-  - google-cloud-storage
   - h5netcdf=1.7.3
   - h5py=3.15.1  # Sets the underlying C library "hdf5", letting h5py set it.
   - ipython
@@ -38,28 +35,28 @@ dependencies:
   - netcdf4=1.7.3
   - numpy=2.4.*
   - pandas=2.3.*
-  - parso=0.8.5
-  - conda-forge::pyarrow
+  - pip
+  - pyarrow>=18.0
   - pydantic=2.12.*
-  - pyogrio
-  - pyproj
+  - pyogrio>=0.10
+  - pyproj>=3.7
   - pytest
   - pytest-cov
   - pytest-xdist
   - python=3.12.*
   - pytorch>=2.10
+  - pyyaml>=6.0
   - rasterio=1.5.*
+  - requests>=2.32.4
   - ruamel.yaml=0.18.17
   - ruff
   - scipy=1.16.*
   - seaborn
+  - setuptools>=77,<82
   - shapely=2.1.*
   - sphinx=8.2.3
   - sphinx-rtd-theme=3.0.2
   - tensorboard=2.20.*
-  - torchaudio>=2.10
-  - torchvision>=0.25
   - tqdm=4.67.*
   - xarray=2025.12.0
   - zarr=3.1.5
-

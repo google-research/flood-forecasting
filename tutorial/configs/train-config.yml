@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # ==============================================================================
-# GoogleHydrology Tutorial Configuration File
+# OpenHydroNet Tutorial Configuration File
 # ==============================================================================
 # This YAML file defines all parameters for a specific training run.
 # It is organized into logical sections to help you understand the workflow.
@@ -245,7 +245,7 @@ target_noise_std: 0.005
 
 # Metrics to calculate during validation and print to the console.
 # Include `all` to calculate all available metrics, which are listed in 
-# ~/googlehydrology/evaluation/metrics.py
+# ~/flood-forecasting/openhydronet/model/evaluation/metrics.py
 metrics:
 # - all        # Calculate all available metrics.
 - NSE      # Nash-Sutcliffe Efficiency (standard hydrology metric, 1=perfect, <0=worse than mean).

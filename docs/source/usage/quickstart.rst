@@ -28,7 +28,7 @@ If you do not use git, you can download the source code as a zip file:
 .. code-block:: bash
 
    # Download the source code zip file
-   curl -L https://github.com/google-research/flood-forecasting/zipball/master -o flood-forecasting.zip
+   curl -L https://github.com/google-research/flood-forecasting/zipball/main -o flood-forecasting.zip
 
    # Extract the archive
    unzip flood-forecasting.zip
@@ -53,23 +53,23 @@ The environment file is located in the ``environments/`` directory of the code y
    conda env create -f environments/conda.yml
 
    # Activate the environment (MANDATORY)
-   conda activate googlehydrology
+   conda activate openhydronet
 
 Manual Setup
 ^^^^^^^^^^^^
 
-If you prefer not to use Conda, ensure you have **Python >= 3.12** and install the dependencies listed in ``environments/rtd_requirements.txt`` using your preferred package manager.
+If you prefer not to use Conda, ensure you have **Python >= 3.12** and install the package and its dependencies directly with ``pip install -e .`` from the repository root.
 
 ------------
 Installation
 ------------
 
-Once your environment is active, install the package in **editable mode**. This allows you to run the model scripts and have any changes you make to the code reflected immediately.
+Once your Conda environment is active, install the package in **editable mode** without overwriting Conda-managed binaries. This allows you to run the model scripts and have any changes you make to the code reflected immediately.
 
 .. code-block:: bash
 
    # Run this from the root of the flood-forecasting directory
-   pip install -e .
+   pip install --no-deps -e .
 
 ----------
 Data Setup
@@ -156,7 +156,7 @@ Training a model
 
 .. code-block:: bash
 
-   run train --config-file tutorial/configs/train-config.yml
+   openhydronet-run train --config-file tutorial/configs/train-config.yml
 
 Evaluation
 ^^^^^^^^^^
@@ -165,7 +165,7 @@ To calculate performance metrics on the test set:
 
 .. code-block:: bash
 
-   run evaluate --run-dir /path/to/your/model_run/
+   openhydronet-run evaluate --run-dir /path/to/your/model_run/
 
 Inference
 ^^^^^^^^^
@@ -174,7 +174,7 @@ To generate predictions without skipping NaN observations:
 
 .. code-block:: bash
 
-   run infer --run-dir /path/to/your/model_run/
+   openhydronet-run infer --run-dir /path/to/your/model_run/
 
 Evaluation with data assimilation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -185,14 +185,14 @@ block). It is enabled with the ``--assimilate`` flag in ``evaluate`` and ``infer
 
 .. code-block:: bash
 
-   run evaluate --run-dir /path/to/your/model_run/ --assimilate
+   openhydronet-run evaluate --run-dir /path/to/your/model_run/ --assimilate
 
 If the run's ``config.yml`` has no ``assimilation_config`` block, add one to a copy of
 the config and pass it via ``--config-file`` (it replaces the run's ``config.yml``):
 
 .. code-block:: bash
 
-   run infer --run-dir /path/to/your/model_run/ --config-file /path/to/config_with_da.yml --assimilate
+   openhydronet-run infer --run-dir /path/to/your/model_run/ --config-file /path/to/config_with_da.yml --assimilate
 
 Results are written with the suffix ``_data_assimilation`` (``test_metrics_data_assimilation.csv``,
 ``test_results_data_assimilation.zarr``), so the regular results are not overwritten.

@@ -39,7 +39,7 @@ from tqdm.notebook import tqdm
 # Local Module Imports
 # Get the current working directory and go one level up
 sys.path.append(os.path.abspath(os.path.join(os.getcwd(), '..')))
-from googlehydrology.evaluation import metrics
+from openhydronet.model.evaluation import metrics
 
 # --- Model Selection and Data Loading ---
 

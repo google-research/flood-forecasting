@@ -28,7 +28,7 @@ Validation settings
 
 -  ``validate_every``: Integer that specifies in which interval a validation is performed. If empty, no validation is done during training.
 -  ``validate_n_random_basins``: Integer specifying how many random basins to use per validation.
--  ``metrics``: List of metrics to calculate. See :py:mod:`googlehydrology.evaluation.metrics`. Can also be a dictionary mapping target variables to lists of metrics. You can also pass a single metric name (such as ``NSE`` or ``all`` for every metric) or ``[]`` to disable metrics; metric names are case-insensitive except ``all``.
+-  ``metrics``: List of metrics to calculate. See :py:mod:`openhydronet.model.evaluation.metrics`. Can also be a dictionary mapping target variables to lists of metrics. You can also pass a single metric name (such as ``NSE`` or ``all`` for every metric) or ``[]`` to disable metrics; metric names are case-insensitive except ``all``.
 -  ``save_validation_results``: True/False. If True, stores validation results to disk in a Zarr store.
 
 Evaluation settings
@@ -48,7 +48,7 @@ General model configuration
 -  ``initial_forget_bias``: Initial value of the forget gate bias. A larger value (like 3) helps the model learn long-timescale dependencies.
 -  ``output_dropout``: Dropout applied to the output of the LSTM.
 -  ``weight_init_opts``: List of weight initialization options (e.g., ``lstm-ih-xavier``, ``fc-xavier``).
--  ``compile``: True/False. Whether to compile the model using ``torch.compile``. This 
+-  ``compile``: True/False. Whether to compile the model using ``torch.compile``.
 
 Regression head
 ~~~~~~~~~~~~~~~
@@ -87,7 +87,7 @@ Training settings
 -  ``optimizer``: Optimizer to use (``Adam``, ``AdamW``, ``SGD``, etc.).
 -  ``loss``: Loss function (``MSE``, ``NSE``, ``RMSE``, ``CMALLoss``).
 -  ``target_loss_weights``: A list of float values specifying the per-target loss weight, when training on multiple targets at once. Can be combined with any loss. By default, the weight of each target is ``1/n`` with ``n`` being the number of target variables. The order of the weights corresponds to the order of the ``target_variables``.
--  ``regularization``: List of regularization terms. Supported are ``forecast_overlap`` (for the ``handoff_forecast_lstm``) and ``bg_embedding`` (the background term used by data assimilation; see :py:func:`googlehydrology.training.get_regularization_obj`).
+-  ``regularization``: List of regularization terms. Supported are ``forecast_overlap`` (for the ``handoff_forecast_lstm``) and ``bg_embedding`` (the background term used by data assimilation; see :py:func:`openhydronet.model.training.get_regularization_obj`).
 -  ``learning_rate_strategy``: ``ConstantLR``, ``StepLR``, or ``ReduceLROnPlateau``.
 -  ``initial_learning_rate``: Float. Starting learning rate.
 -  ``learning_rate_drop_factor``: Factor by which to reduce the learning rate.
@@ -272,13 +272,13 @@ Data assimilation settings
 Data assimilation (DA) is only supported by the ``mean_embedding_forecast_lstm``.
 It is run during ``evaluate`` / ``infer`` when ``assimilate: True`` is set in
 the config or the command-line flag ``--assimilate`` is given
-(``run evaluate --run-dir <run> --assimilate``). For every forecast issue date,
+(``openhydronet-run evaluate --run-dir <run> --assimilate``). For every forecast issue date,
 the selected latent model components are optimized by gradient descent so that
 the model output matches the observations in a window of
 ``assimilation_window`` time steps ending at the issue date, while a background
 term keeps them close to their unassimilated (prior) values. The model weights
-are never changed. See :py:mod:`googlehydrology.evaluation.assimilation` and
-:py:class:`googlehydrology.utils.assimilationconfig.AssimilationConfig`.
+are never changed. See :py:mod:`openhydronet.model.evaluation.assimilation` and
+:py:class:`openhydronet.model.utils.assimilationconfig.AssimilationConfig`.
 
 All DA settings live in the nested ``assimilation_config`` block. The block is
 validated strictly (unknown keys raise a ``ValueError``). The run config's keys

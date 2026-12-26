@@ -272,7 +272,7 @@ cache:
 
 # Data assimilation is off by default so that a plain `evaluate` reproduces the
 # regular forecasts. Enable it either here (`assimilate: true`) or per run with
-# the CLI flag `run evaluate --assimilate`.
+# the CLI flag `openhydronet-run evaluate --assimilate`.
 assimilate: false
 
 assimilation_config:

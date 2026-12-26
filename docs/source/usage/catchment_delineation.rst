@@ -130,7 +130,7 @@ You can also run delineation directly inside a Python script or notebook:
 
 .. code-block:: python
 
-   from catchment_delineation import DemDelineator
+   from openhydronet.multimet.catchment_delineation import DemDelineator
 
    delineator = DemDelineator(tiles_dir="/path/to/tiles_5deg")
 
@@ -177,7 +177,7 @@ Please keep these five rules in mind when running the tool:
 Command-Line Arguments (CLI)
 ------------------------------
 
-All arguments for ``delineate-catchment`` (also runnable as ``python -m catchment_delineation``) are listed below by group.
+All arguments for ``delineate-catchment`` (also runnable as ``python -m openhydronet.multimet.catchment_delineation``) are listed below by group.
 
 Coordinate Input Options
 ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -215,15 +215,15 @@ Output & Utility Options
 -  ``--clean-cache`` *(flag, default: False)*: Deletes only the ``.npy`` tile files that were downloaded into ``--cache-dir`` during this run, leaving any previously existing files untouched.
 -  ``--list-tiles`` *(flag, default: False)*: Lists all ``.npy`` tile files found in ``--tiles-dir`` and exits immediately.
 
----------------------------------------
-Benchmark CLI (``benchmark-catchment``)
----------------------------------------
+-------------
+Benchmark CLI
+-------------
 
-The repository also provides ``benchmark-catchment`` to measure polygon accuracy (Intersection-over-Union, Dice score, and relative area error) against a reference dataset of published gauge polygons:
+The repository also provides a benchmark runner (``python -m openhydronet.multimet.catchment_delineation.benchmark``) to measure polygon accuracy (Intersection-over-Union, Dice score, and relative area error) against a reference dataset of published gauge polygons:
 
 .. code-block:: bash
 
-   benchmark-catchment \
+   python -m openhydronet.multimet.catchment_delineation.benchmark \
      --dataset /path/to/benchmark_basins_1000.parquet \
      --tiles-dir /path/to/tiles_5deg \
      --workers 16 \
