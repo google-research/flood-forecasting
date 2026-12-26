@@ -154,7 +154,7 @@ python -m benchmarks.timeseries_extractors \
   --num-workers 8
 ```
 
-*(See `gs://open-multimet-public/LICENSE` and `gs://open-multimet-public/NOTICE` for per-dataset attribution and license terms covering `benchmark_basins_500.parquet` and hosted gridded archives.)*
+*(See the repository [`NOTICE`](../NOTICE) alongside `gs://open-multimet-public/LICENSE` and `gs://open-multimet-public/NOTICE` for per-dataset attribution and license terms covering `benchmark_basins_500.parquet` and hosted gridded archives.)*
 
 ### 3.5 `python -m benchmarks.return_periods`
 
