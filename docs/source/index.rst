@@ -16,6 +16,7 @@ The :doc:`configuration reference <usage/config>` documents all config arguments
 The :doc:`catchment delineation guide <usage/catchment_delineation>` explains how to extract watershed boundary polygons directly from DEM flow direction grids.
 If you are working with your own watersheds, the :doc:`static attribute extractor guide <usage/static_extractor>` shows how to create Caravan-compatible static attribute tables from watershed boundary files, while the :doc:`gridded weather archives guide <usage/gridded_archives>` and :doc:`MultiMet forcing extractor guide <usage/multimet_extractor>` cover building daily gridded precipitation archives and extracting basin-averaged meteorological time series.
 The :doc:`return period calculator guide <usage/return_periods>` explains how to compute USGS Bulletin 17C flood frequency curves, low-outlier thresholds, return-period discharge quantiles, and causal flood-event forecast evaluation metrics.
+The :doc:`Models-as-a-Service (MaaS) flood forecast fetcher guide <usage/maas>` explains how to query, align, and compare operational river forecasts across Google FloodHub, Copernicus GloFAS v4, and GEOGLOWS ECMWF v2.
 Finally, the :doc:`API docs <api/openhydronet>` show in-depth information on all modules, classes, and functions within OpenHydroNet.
 
 You might also be interested in our `team's webpage <https://sites.research.google/gr/floodforecasting/>`_.
@@ -30,6 +31,7 @@ You might also be interested in our `team's webpage <https://sites.research.goog
    usage/gridded_archives
    usage/multimet_extractor
    usage/return_periods
+   usage/maas
    usage/models
    tutorial/tutorial
    usage/config
