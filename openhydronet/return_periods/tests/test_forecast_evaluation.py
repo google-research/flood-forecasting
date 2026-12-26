@@ -813,3 +813,29 @@ def test_filter_pre_onset_sim_events_empty_obs_returns_empty() -> None:
     assert kept.size == 0
     assert kept.dtype == np.intp
     assert n_active == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('use_precomputed', [False, True])
+def test_evaluate_empty_lead_indices_skips_unselected_col_zero(
+    *, use_precomputed: bool
+) -> None:
+    """Empty lead_indices ignores invalid col 0 and emits NaN when unset."""
+    obs_2d = np.ones((len(_DATES_12Y), 2), dtype=np.float64)
+    sim_2d = np.ones((len(_DATES_12Y), 2), dtype=np.float64)
+    obs_2d[0, 0] = -1.0
+    thresholds = dict.fromkeys(RETURN_PERIODS, 5.0) if use_precomputed else None
+    out = evaluate_forecast_return_periods(
+        obs_2d,
+        sim_2d,
+        _DATES_12Y,
+        lead_indices=[],
+        obs_thresholds_gema=thresholds,
+    )
+    assert set(out) == {f'ObsThresh_RP{rp:g}' for rp in RETURN_PERIODS}
+    for rp in RETURN_PERIODS:
+        val = out[f'ObsThresh_RP{rp:g}']
+        if use_precomputed:
+            assert val == 5.0
+        else:
+            assert np.isnan(val)

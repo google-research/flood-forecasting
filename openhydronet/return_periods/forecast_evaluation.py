@@ -684,17 +684,20 @@ def evaluate_forecast_return_periods(  # noqa: PLR0913 - flat explicit public kw
         )
 
     if obs_thresholds_gema is None:
-        ref_lead = next(
-            (
-                idx
-                for idx in resolved_leads
-                if np.any(np.isfinite(obs_arr[:, idx]))
-            ),
-            resolved_leads[0] if resolved_leads else 0,
-        )
-        obs_thresholds_gema = fit_thresholds(
-            obs_arr[:, ref_lead], fitter='gema'
-        )
+        if not resolved_leads:
+            obs_thresholds_gema = dict.fromkeys(RETURN_PERIODS, np.nan)
+        else:
+            ref_lead = next(
+                (
+                    idx
+                    for idx in resolved_leads
+                    if np.any(np.isfinite(obs_arr[:, idx]))
+                ),
+                resolved_leads[0],
+            )
+            obs_thresholds_gema = fit_thresholds(
+                obs_arr[:, ref_lead], fitter='gema'
+            )
     else:
         _validate_threshold_mapping(obs_thresholds_gema, 'obs_thresholds_gema')
 
