@@ -42,7 +42,11 @@ from openhydronet.multimet.utils.gcs import (
     strip_gcs_prefix,
 )
 from openhydronet.utils.file_paths import is_dangerous_root, is_link_or_junction
-from openhydronet.utils.safety import safe_rmtree, validate_public_https_url
+from openhydronet.utils.safety import (
+    assert_not_system_directory,
+    safe_rmtree,
+    validate_public_https_url,
+)
 
 if TYPE_CHECKING:
     import datetime
@@ -247,8 +251,8 @@ def remove_local_store_dir(
     """Remove a local store directory without following a leaf symlink.
 
     Tolerates relative ``..`` segments and symlinked ancestor directories while
-    rejecting empty paths, leaf symlinks or junctions, dangerous roots, and
-    non-directory targets.
+    rejecting empty paths, leaf symlinks or junctions, dangerous roots,
+    protected system directories, and non-directory targets.
     """
     if isinstance(local_path, str) and not local_path.strip():
         raise ValueError(f'{label} must be a non-empty path.')
@@ -258,15 +262,13 @@ def remove_local_store_dir(
     raw_target = Path(raw_str).expanduser()
     if is_link_or_junction(raw_target):
         raise ValueError(f'Refusing to remove symlink {label}: {local_path}')
-    if is_dangerous_root(raw_target):
-        raise ValueError(
-            f'Refusing to remove dangerous root {label}: {raw_target}'
-        )
     resolved = raw_target.resolve()
     if is_dangerous_root(resolved):
         raise ValueError(
             f'Refusing to remove dangerous root {label}: {resolved}'
         )
+    assert_not_system_directory(raw_target, label=label)
+    assert_not_system_directory(resolved, label=label)
     try:
         st = raw_target.lstat()
     except FileNotFoundError:

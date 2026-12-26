@@ -394,6 +394,20 @@ class TestZarrStorageAndResume:
             with pytest.raises(ValueError, match='dangerous root'):
                 storage.remove_local_store_dir(root)
 
+        if sys.platform != 'win32':
+            rmtree_calls: list[object] = []
+            monkeypatch.setattr(storage.shutil, 'rmtree', rmtree_calls.append)
+            for sys_path in (Path('/etc'), Path('/var'), Path('/usr/bin')):
+                with pytest.raises(
+                    ValueError, match=r'system directory|protected directory'
+                ):
+                    storage.remove_local_store_dir(sys_path)
+            sym_etc = tmp_path / 'sym_etc'
+            sym_etc.symlink_to(Path('/etc'), target_is_directory=True)
+            with pytest.raises(ValueError, match='system directory'):
+                storage.remove_local_store_dir(sym_etc / 'sub')
+            assert rmtree_calls == []
+
     def test_non_axis_zero_time_chunk_order(self, tmp_path: Path) -> None:
         """Verify time_chunk_size applies to the time axis even when axis!=0."""
         target = str(tmp_path / 'non_axis0.zarr')
