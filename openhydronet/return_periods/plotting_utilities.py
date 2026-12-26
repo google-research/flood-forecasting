@@ -24,6 +24,7 @@ import pandas as pd
 from numpy.typing import NDArray
 
 from openhydronet.return_periods import (
+    _validation,
     base_fitter,
     empirical_distribution_utilities,
     generalized_expected_moments_algorithm,
@@ -126,17 +127,11 @@ def _plot_frequency_curve(  # noqa: PLR0913 - shared curve plotting helper
     )
     p_min = float(np.min(obs_probs))
     if min_exceedance_prob is not None:
-        min_p = float(min_exceedance_prob)
-        if not np.isfinite(min_p) or not (0.0 < min_p < 1.0):
-            raise ValueError(
-                'min_exceedance_prob must be strictly in (0, 1); '
-                f'got {min_exceedance_prob}.'
+        min_p = float(
+            _validation.validate_unit_interval_probs(
+                float(min_exceedance_prob), 'min_exceedance_prob'
             )
-        if (1.0 - min_p) >= 1.0:
-            raise ValueError(
-                'min_exceedance_prob is too close to 0.0 for float64 '
-                f'precision; got {min_exceedance_prob}.'
-            )
+        )
         p_min = min(p_min, min_p)
     p_max = float(np.max(obs_probs))
 
@@ -363,20 +358,16 @@ def return_periods_plot(
         ValueError: If ``plotting_position_type``, ``max_return_period``, or
             ``ax`` is invalid or exceeds float64 precision.
     """
-    min_aep: float | None = None
-    if max_return_period is not None:
-        max_rp = float(max_return_period)
-        if not np.isfinite(max_rp) or max_rp <= 1.0:
-            raise ValueError(
-                'max_return_period must be finite and > 1.0; '
-                f'got {max_return_period}.'
+    min_aep = (
+        None
+        if max_return_period is None
+        else float(
+            1.0
+            / _validation.validate_return_periods(
+                float(max_return_period), name='max_return_period'
             )
-        min_aep = 1.0 / max_rp
-        if (1.0 - min_aep) >= 1.0:
-            raise ValueError(
-                'max_return_period exceeds float64 precision '
-                f'(1 - 1/T rounds to 1.0); got {max_return_period}.'
-            )
+        )
+    )
     return _plot_frequency_curve(
         fitter,
         as_return_period=True,

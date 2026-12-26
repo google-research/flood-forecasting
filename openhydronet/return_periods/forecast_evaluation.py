@@ -36,7 +36,11 @@ import numpy as np
 import pandas as pd
 from numpy.typing import ArrayLike, NDArray
 
-from openhydronet.return_periods import exceptions, return_period_calculator
+from openhydronet.return_periods import (
+    _validation,
+    exceptions,
+    return_period_calculator,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -59,17 +63,12 @@ _EXPECTED_2D_NDIM: int = 2
 _DEFAULT_MAX_LEADS: int = 7
 
 
-def _require_non_negative_int(value: object, name: str) -> int:
-    """Validate that ``value`` is a non-boolean integer ``>= 0``."""
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, np.integer))
-        or int(value) < 0
-    ):
-        raise ValueError(
-            f'{name} must be a non-negative integer; got {value!r}.'
-        )
-    return int(value)
+def _validate_dates_index(dates: pd.DatetimeIndex) -> None:
+    """Validate that ``dates`` is a ``pd.DatetimeIndex`` without ``NaT``."""
+    if not isinstance(dates, pd.DatetimeIndex):
+        raise TypeError('dates must be a pandas.DatetimeIndex.')
+    if dates.isna().any():
+        raise ValueError('dates cannot contain NaT timestamps.')
 
 
 def _causal_late_window(
@@ -126,18 +125,22 @@ def get_up_crossing_indices(
     return np.flatnonzero(up_cross)
 
 
-def _check_events_in_window(
+def _check_events_in_window(  # noqa: PLR0913 - flat explicit internal kwargs
     event_indices: NDArray[np.intp],
     ref_finite: NDArray[np.bool_],
     ref_hits: NDArray[np.bool_],
     window: tuple[int, int],
     *,
     discard_non_finite: bool,
+    boundary_ambiguous: NDArray[np.bool_] | None = None,
 ) -> NDArray[np.bool_]:
     """Evaluate in ``O(N)`` whether each event matches ``ref_hits``.
 
     Checks whether any finite entry in ``[idx - window_before,
-    idx + window_after]`` satisfies ``ref_hits`` using prefix sums.
+    idx + window_after]`` satisfies ``ref_hits`` using prefix sums. When
+    ``boundary_ambiguous`` is provided, events whose left boundary ``lo`` is
+    flagged (e.g. an observed exceedance at ``lo > 0`` preceded by a non-finite
+    day ``lo - 1`` in onset mode) are marked non-evaluable.
     """
     if event_indices.size == 0 or ref_finite.size == 0:
         return np.empty(0, dtype=bool)
@@ -164,6 +167,8 @@ def _check_events_in_window(
     evaluable = (
         fin_counts == (hi - lo) if discard_non_finite else fin_counts > 0
     )
+    if boundary_ambiguous is not None:
+        evaluable &= ~boundary_ambiguous[lo]
 
     return (p_exc[hi[evaluable]] - p_exc[lo[evaluable]]) > 0
 
@@ -234,14 +239,17 @@ def compute_precision_recall_f1_single_rp(  # noqa: PLR0913 - flat explicit kwar
         obs_thresh: Positive return-period discharge threshold for ``obs``.
         sim_thresh: Positive return-period discharge threshold for ``sim``.
         window_days: Early-warning tolerance in days (``>= 0``). Also sets the
-            late-forecast tolerance when ``late_window_days is None``.
-        late_window_days: Optional late-forecast tolerance in days (``>= 0``)
-            for causal evaluation (defaults to ``window_days`` for symmetric
-            matching).
+            late-forecast tolerance when both ``late_window_days`` and
+            ``lead_day`` are ``None``.
+        late_window_days: Optional late-forecast tolerance in days (``>= 0``).
+            When omitted, defaults to ``min(window_days, max(0, lead_day - 1))``
+            if ``lead_day`` is set (strict causality), or ``window_days``
+            otherwise (symmetric matching).
         lead_day: Optional 1-based forecast lead day (``>= 1``). When set,
             excludes simulated crossings issued during an already-active
-            observed flood and matches remaining crossings strictly against
-            observed up-crossing onsets.
+            observed flood, matches remaining crossings strictly against
+            observed up-crossing onsets, and defaults ``late_window_days`` to
+            the strict causal bound ``min(window_days, lead_day - 1)``.
 
     Returns:
         Tuple ``(precision, recall, f1, n_obs, n_sim)`` where ``n_obs`` and
@@ -258,17 +266,22 @@ def compute_precision_recall_f1_single_rp(  # noqa: PLR0913 - flat explicit kwar
             'obs and sim must be 1D arrays of equal length; got shapes '
             f'{obs_arr.shape} and {sim_arr.shape}.'
         )
-    w_days = _require_non_negative_int(window_days, 'window_days')
-    late_days = (
-        w_days
-        if late_window_days is None
-        else _require_non_negative_int(late_window_days, 'late_window_days')
+    w_days = _validation.require_int(window_days, 'window_days', min_val=0)
+    resolved_lead = (
+        None
+        if lead_day is None
+        else _validation.require_int(lead_day, 'lead_day', min_val=1)
     )
-    resolved_lead: int | None = None
-    if lead_day is not None:
-        resolved_lead = _require_non_negative_int(lead_day, 'lead_day')
-        if resolved_lead < 1:
-            raise ValueError(f'lead_day must be >= 1; got {lead_day!r}.')
+    if late_window_days is None:
+        late_days = (
+            w_days
+            if resolved_lead is None
+            else _causal_late_window(w_days, resolved_lead, causal=True)
+        )
+    else:
+        late_days = _validation.require_int(
+            late_window_days, 'late_window_days', min_val=0
+        )
 
     if (
         not np.isfinite(obs_thresh)
@@ -283,12 +296,17 @@ def compute_precision_recall_f1_single_rp(  # noqa: PLR0913 - flat explicit kwar
     n_active_excluded = 0
     obs_finite = np.isfinite(obs_arr)
     sim_finite = np.isfinite(sim_arr)
+    ambiguous_onset: NDArray[np.bool_] | None = None
     if resolved_lead is not None:
         eval_sim_events, n_active_excluded = _filter_pre_onset_sim_events(
             raw_sim_events, obs_arr, obs_thresh, resolved_lead
         )
         obs_hit_mask = np.zeros(len(obs_arr), dtype=bool)
         obs_hit_mask[raw_obs_events] = True
+        ambiguous_onset = np.zeros(len(obs_arr), dtype=bool)
+        ambiguous_onset[1:] = (
+            obs_finite[1:] & (obs_arr[1:] >= obs_thresh) & (~obs_finite[:-1])
+        )
     else:
         eval_sim_events = raw_sim_events
         obs_hit_mask = obs_finite & (obs_arr >= obs_thresh)
@@ -298,6 +316,7 @@ def compute_precision_recall_f1_single_rp(  # noqa: PLR0913 - flat explicit kwar
         obs_hit_mask,
         window=(late_days, w_days),
         discard_non_finite=True,
+        boundary_ambiguous=ambiguous_onset,
     )
     rec_hits = _check_events_in_window(
         raw_obs_events,
@@ -366,24 +385,13 @@ def compute_series_return_period_thresholds(  # noqa: PLR0913 - flat explicit kw
         InvalidFlowValueError: If ``values`` contains negative or infinite
             flows.
     """
-    if not isinstance(dates, pd.DatetimeIndex):
-        raise TypeError('dates must be a pandas.DatetimeIndex.')
-    if dates.isna().any():
-        raise ValueError('dates cannot contain NaT timestamps.')
+    _validate_dates_index(dates)
     target_rps = (
         list(RETURN_PERIODS)
         if return_periods is None
         else [float(rp) for rp in return_periods]
     )
-    rps_arr = np.asarray(target_rps, dtype=float)
-    if np.any(~np.isfinite(rps_arr)) or np.any(rps_arr <= 1.0):
-        raise ValueError(
-            'All return_periods must be finite and strictly greater than 1.0.'
-        )
-    if np.any((1.0 - 1.0 / rps_arr) >= 1.0):
-        raise ValueError(
-            'Return period exceeds float64 precision (1 - 1/T rounds to 1.0).'
-        )
+    _validation.validate_return_periods(target_rps, name='return_periods')
 
     arr = np.asarray(values, dtype=np.float64)
     if arr.ndim != 1 or len(arr) != len(dates):
@@ -503,10 +511,7 @@ def _validate_eval_inputs(
     windows: Sequence[int] | None,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], list[int], list[int]]:
     """Validate 2D arrays, valid-date index, lead indices, and windows."""
-    if not isinstance(dates, pd.DatetimeIndex):
-        raise TypeError('dates must be a pandas.DatetimeIndex.')
-    if dates.isna().any():
-        raise ValueError('dates cannot contain NaT timestamps.')
+    _validate_dates_index(dates)
     obs_arr = np.asarray(obs_2d, dtype=np.float64)
     sim_arr = np.asarray(sim_2d, dtype=np.float64)
     if (
@@ -527,7 +532,7 @@ def _validate_eval_inputs(
         list(range(min(_DEFAULT_MAX_LEADS, num_leads)))
         if lead_indices is None
         else [
-            _require_non_negative_int(idx, 'lead_indices')
+            _validation.require_int(idx, 'lead_indices', min_val=0)
             for idx in lead_indices
         ]
     )
@@ -539,7 +544,10 @@ def _validate_eval_inputs(
     resolved_windows = (
         [0, PRIMARY_WINDOW_DAYS]
         if windows is None
-        else [_require_non_negative_int(win, 'windows') for win in windows]
+        else [
+            _validation.require_int(win, 'windows', min_val=0)
+            for win in windows
+        ]
     )
     return obs_arr, sim_arr, resolved_leads, resolved_windows
 

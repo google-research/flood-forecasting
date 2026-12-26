@@ -28,7 +28,7 @@ from typing import override
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from openhydronet.return_periods import base_fitter, exceptions
+from openhydronet.return_periods import _validation, base_fitter, exceptions
 
 # Plotting position parameter `a` in p_i = (i - a) / (n + 1 - 2a) from
 # USGS Bulletin 17C Table 5-1 (p. 76).
@@ -111,18 +111,11 @@ def empirical_pdf(
         ValueError: If ``num_bins`` is not an integer in range or ``data`` is
             empty or non-finite.
     """
-    if (
-        isinstance(num_bins, bool)
-        or not isinstance(num_bins, (int, np.integer))
-        or num_bins < 1
-        or num_bins > _MAX_HISTOGRAM_BINS
-    ):
-        raise ValueError(
-            f'num_bins must be an integer in 1..{_MAX_HISTOGRAM_BINS}, '
-            f'got {num_bins!r}.'
-        )
+    bins = _validation.require_int(
+        num_bins, 'num_bins', min_val=1, max_val=_MAX_HISTOGRAM_BINS
+    )
     arr = _validate_finite_1d(data, caller='empirical_pdf')
-    hist, bin_edges = np.histogram(arr, bins=int(num_bins), density=False)
+    hist, bin_edges = np.histogram(arr, bins=bins, density=False)
     return hist.astype(float) / float(np.sum(hist)), bin_edges
 
 

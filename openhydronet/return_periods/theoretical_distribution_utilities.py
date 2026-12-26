@@ -27,7 +27,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy import special as scipy_special
 
-from openhydronet.return_periods import base_fitter, exceptions
+from openhydronet.return_periods import _validation, base_fitter, exceptions
 
 # Minimum absolute skew magnitude to avoid 4 / skew^2 singularity in fitters.
 MIN_ABS_SKEW: float = 1e-4
@@ -53,6 +53,31 @@ _MIN_SKEW_SAMPLE_SIZE: int = 3
 _B17B_MSE_A_SKEW_BREAKPOINT: float = 0.90
 _B17B_MSE_B_SKEW_BREAKPOINT: float = 1.50
 _MAX_B17B_EXPONENT: float = 300.0
+
+
+def _wilson_hilferty_poly(skew: float) -> tuple[float, float, float, float]:
+    """Return Wilson-Hilferty cubic coefficients ``(a0, a1, a2, a3)``."""
+    g = float(skew)
+    g2 = g * g
+    return (
+        -g * (3888.0 - 108.0 * g2 + g2 * g2) / 23328.0,
+        (1.0 - g2 / 36.0) ** 2,
+        (g / 6.0) * (1.0 - g2 / 36.0),
+        g2 / 108.0,
+    )
+
+
+def _wilson_hilferty_z_to_y(
+    z: NDArray[np.float64],
+    skew: float,
+) -> tuple[NDArray[np.float64], NDArray[np.bool_]]:
+    """Map standardized Pearson III ``z`` to Wilson-Hilferty normal ``y``."""
+    u = 0.5 * skew * z
+    inside = u > -1.0
+    safe_u = np.where(inside, u, 0.0)
+    c_m1 = np.where(inside, np.expm1(np.log1p(safe_u) / 3.0), -1.0)
+    y = (6.0 / skew) * (c_m1 + (skew * skew) / 36.0)
+    return y, inside
 
 
 def _validate_moments(
@@ -155,11 +180,7 @@ def pearson3_cdf(
     if abs(skew) < _NORMAL_LIMIT_ABS_SKEW:
         return np.asarray(scipy_special.ndtr(z), dtype=float)
     if abs(skew) < _WH_LIMIT_ABS_SKEW:
-        u = 0.5 * skew * z
-        inside = u > -1.0
-        safe_u = np.where(inside, u, 0.0)
-        c_m1 = np.expm1(np.log1p(safe_u) / 3.0)
-        y = (6.0 / skew) * (c_m1 + (skew * skew) / 36.0)
+        y, inside = _wilson_hilferty_z_to_y(z, skew)
         out_of_support = 0.0 if skew > 0.0 else 1.0
         return np.asarray(
             np.where(inside, scipy_special.ndtr(y), out_of_support),
@@ -195,20 +216,16 @@ def pearson3_invcdf(
         DistributionParameterError: If ``moments`` are non-finite, ``std <= 0``,
             ``skew == 0``, or extreme moments overflow Pearson III parameters.
     """
-    probs = np.asarray(percentiles, dtype=float)
-    if np.any(~np.isfinite(probs)) or np.any(probs <= 0) or np.any(probs >= 1):
-        raise ValueError('All percentiles must be strictly in (0, 1).')
+    probs = _validation.validate_unit_interval_probs(
+        percentiles, 'percentiles', check_complement_precision=False
+    )
 
     mean, std, skew = _validate_moments(moments)
     if abs(skew) < _NORMAL_LIMIT_ABS_SKEW:
         return np.asarray(mean + std * scipy_special.ndtri(probs), dtype=float)
     if abs(skew) < _WH_LIMIT_ABS_SKEW:
         y = scipy_special.ndtri(probs)
-        g2 = skew * skew
-        a0 = -skew * (3888.0 - 108.0 * g2 + g2 * g2) / 23328.0
-        a1 = (1.0 - g2 / 36.0) ** 2
-        a2 = (skew / 6.0) * (1.0 - g2 / 36.0)
-        a3 = g2 / 108.0
+        a0, a1, a2, a3 = _wilson_hilferty_poly(skew)
         k_val = a0 + y * (a1 + y * (a2 + y * a3))
         return np.asarray(mean + std * k_val, dtype=float)
 
