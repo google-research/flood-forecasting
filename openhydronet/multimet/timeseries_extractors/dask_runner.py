@@ -794,7 +794,6 @@ def _resolve_unavailable_bands(
 def _precheck_archive_source(
     prod_enum: Product,
     extractor_kwargs: Mapping[str, Any],
-    extractor: object | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Open archive once on driver to log missing bands and fetch grid."""
     if not (
@@ -805,17 +804,7 @@ def _precheck_archive_source(
     arch_uri = str(extractor_kwargs['data_dir'])
     with open_gridded_archive(arch_uri) as ds_pre:
         resolve_band_sources(ds_pre, get_archive_spec(prod_enum), arch_uri)
-        coords = extract_normalized_archive_coords(ds_pre)
-    if (
-        coords is not None
-        and extractor is not None
-        and (
-            getattr(extractor, 'lats', None) is None
-            or getattr(extractor, 'lons', None) is None
-        )
-    ):
-        extractor.lats, extractor.lons = coords  # type: ignore[attr-defined]
-    return coords
+        return extract_normalized_archive_coords(ds_pre)
 
 
 def extract_product_dask(  # noqa: PLR0913, PLR0917 - public Dask API
@@ -980,7 +969,7 @@ def extract_product_dask(  # noqa: PLR0913, PLR0917 - public Dask API
             batch_size=effective_batch_days,
             batches=batches,
         )
-        _precheck_archive_source(prod_enum, extractor_kwargs, sample_ext)
+        archive_coords = _precheck_archive_source(prod_enum, extractor_kwargs)
         weights_matrix = load_or_build_cached_weights(
             weights_cache,
             prod_name,
@@ -989,6 +978,7 @@ def extract_product_dask(  # noqa: PLR0913, PLR0917 - public Dask API
             use_bounding_box=use_bounding_box,
             num_workers=num_workers,
             build_if_missing=True,
+            archive_coords=archive_coords,
         )
 
     had_active_client = _get_active_global_client() is not None

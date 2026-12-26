@@ -1227,3 +1227,229 @@ def test_remote_hres_archive_invalidates_stale_weights_and_caches_once(
     assert cached_before_dispatch[-1] is True
     saved = ZonalWeightMatrix.load(fresh_cache / 'weights_hres.npz')
     assert abs(float(saved.lats[1] - saved.lats[0])) == pytest.approx(0.1)
+
+
+def test_regional_archive_global_weights_and_readonly_era5_land(
+    tmp_path: Path,
+) -> None:
+    """Regional archives accept boundary drops, reject interior holes."""
+    from dask.distributed import Client  # noqa: PLC0415
+
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        _common,
+        dask_runner,
+    )
+
+    # 1. Regional 0.5-deg CPC archive with basin 90% inside / 10% outside.
+    cpc_lats = np.arange(38.25, 42.0, 0.5, dtype=np.float64)
+    cpc_lons = np.arange(-92.75, -89.5, 0.5, dtype=np.float64)
+    times = pd.date_range('2022-05-01', periods=2, freq='D')
+    cpc_store = tmp_path / 'cpc_regional.zarr'
+    xr.Dataset(
+        data_vars={
+            'cpc_precipitation': (
+                ['time', 'latitude', 'longitude'],
+                np.full(
+                    (len(times), len(cpc_lats), len(cpc_lons)),
+                    12.0,
+                    dtype=np.float32,
+                ),
+            ),
+            'cpc_num_stations': (
+                ['time', 'latitude', 'longitude'],
+                np.full(
+                    (len(times), len(cpc_lats), len(cpc_lons)),
+                    3.0,
+                    dtype=np.float32,
+                ),
+            ),
+        },
+        coords={
+            'time': times.to_numpy(),
+            'latitude': cpc_lats,
+            'longitude': cpc_lons,
+        },
+    ).to_zarr(cpc_store)
+
+    gdf = gpd.GeoDataFrame(
+        {'geometry': [shapely.geometry.box(-90.4, 39.8, -89.4, 40.2)]},
+        index=pd.Index(['b_edge'], name='basin'),
+        crs='EPSG:4326',
+    )
+    cpc_ext = CPCExtractor(source='archive', data_dir=str(cpc_store))
+    global_wm = _common.load_or_build_cached_weights(
+        None,
+        'CPC',
+        gdf,
+        cpc_ext,
+        use_bounding_box=True,
+        build_if_missing=True,
+    )
+    assert global_wm is not None
+    ds_direct = extract_nowcast_from_archive(
+        Product.CPC,
+        str(cpc_store),
+        gdf,
+        start_date='2022-05-01',
+        end_date='2022-05-02',
+        weights_matrix=global_wm,
+    )
+    np.testing.assert_allclose(
+        ds_direct['cpc_missing_fraction'].to_numpy(), 0.10, atol=1e-2
+    )
+    np.testing.assert_allclose(
+        ds_direct['cpc_precipitation'].to_numpy(), 12.0, atol=1e-3
+    )
+
+    serial_stores = extract_multimet_serial(
+        gdf,
+        tmp_path / 'cpc_serial_out',
+        products=['CPC'],
+        start_date='2022-05-01',
+        end_date='2022-05-02',
+        source='archive',
+        archive_stores={'CPC': str(cpc_store)},
+        weights_cache=str(tmp_path / 'cpc_serial_cache'),
+    )
+    with xr.open_zarr(serial_stores['CPC'], consolidated=True) as ds_ser:
+        np.testing.assert_allclose(
+            ds_ser['cpc_missing_fraction'].to_numpy(), 0.10, atol=1e-2
+        )
+
+    # 2. Regional 0.1-deg ERA5_LAND archive with read-only lats/lons property.
+    e5_lats = np.round(np.arange(39.5, 40.51, 0.1, dtype=np.float64), 4)
+    e5_lons = np.round(np.arange(-90.5, -89.79, 0.1, dtype=np.float64), 4)
+    e5_store = tmp_path / 'era5_regional.zarr'
+    xr.Dataset(
+        data_vars={
+            band: (
+                ['time', 'latitude', 'longitude'],
+                np.full(
+                    (len(times), len(e5_lats), len(e5_lons)),
+                    5.0,
+                    dtype=np.float32,
+                ),
+            )
+            for band in PRODUCT_BANDS[Product.ERA5_LAND]
+        },
+        coords={
+            'time': times.to_numpy(),
+            'latitude': e5_lats,
+            'longitude': e5_lons,
+        },
+    ).to_zarr(e5_store)
+    e5_gdf = gpd.GeoDataFrame(
+        {'geometry': [shapely.geometry.box(-90.3, 39.8, -89.9, 40.2)]},
+        index=pd.Index(['b_e5'], name='basin'),
+        crs='EPSG:4326',
+    )
+    e5_serial = extract_multimet_serial(
+        e5_gdf,
+        tmp_path / 'e5_serial_out',
+        products=['ERA5_LAND'],
+        start_date='2022-05-01',
+        end_date='2022-05-02',
+        source='archive',
+        archive_stores={'ERA5_LAND': str(e5_store)},
+        weights_cache=str(tmp_path / 'e5_cache'),
+    )
+    with xr.open_zarr(e5_serial['ERA5_LAND'], consolidated=True) as ds_e5:
+        np.testing.assert_allclose(
+            ds_e5['era5land_missing_fraction'].to_numpy(), 0.0, atol=1e-4
+        )
+
+    with Client(
+        processes=False,
+        n_workers=1,
+        threads_per_worker=1,
+        dashboard_address=None,
+    ) as client:
+        dask_cpc_store = dask_runner.extract_product_dask(
+            'CPC',
+            gdf,
+            tmp_path / 'cpc_dask_out',
+            start_date='2022-05-01',
+            end_date='2022-05-02',
+            source='archive',
+            data_dir=str(cpc_store),
+            weights_cache=str(tmp_path / 'cpc_dask_cache'),
+            client=client,
+        )
+        dask_e5_store = dask_runner.extract_product_dask(
+            'ERA5_LAND',
+            e5_gdf,
+            tmp_path / 'e5_dask_out',
+            start_date='2022-05-01',
+            end_date='2022-05-02',
+            source='archive',
+            data_dir=str(e5_store),
+            weights_cache=str(tmp_path / 'e5_dask_cache'),
+            client=client,
+        )
+    with xr.open_zarr(dask_cpc_store, consolidated=True) as ds_dask:
+        np.testing.assert_allclose(
+            ds_dask['cpc_missing_fraction'].to_numpy(), 0.10, atol=1e-2
+        )
+    with xr.open_zarr(dask_e5_store, consolidated=True) as ds_e5_dask:
+        np.testing.assert_allclose(
+            ds_e5_dask['era5land_missing_fraction'].to_numpy(), 0.0, atol=1e-4
+        )
+
+    # 3. Missing interior longitude still raises ValueError when strict.
+    full_lats = np.array([39.75, 40.0, 40.25], dtype=np.float64)
+    full_lons = np.array(
+        [-90.0, -89.75, -89.5, -89.25, -89.0], dtype=np.float64
+    )
+    hole_lons = np.array([-90.0, -89.75, -89.25, -89.0], dtype=np.float64)
+    hole_gdf = gpd.GeoDataFrame(
+        {'geometry': [shapely.geometry.box(-89.9, 39.8, -89.1, 40.2)]},
+        index=['b_hole'],
+        crs='EPSG:4326',
+    )
+    hole_wm = ZonalWeightMatrix.from_geodataframe(
+        hole_gdf, full_lats, full_lons, cell_res_lat=0.25, cell_res_lon=0.25
+    )
+    with pytest.raises(ValueError, match='interior nonzero weights'):
+        _common.align_or_build_weights(
+            hole_gdf,
+            full_lats,
+            hole_lons,
+            weights_matrix=hole_wm,
+            strict_weights=True,
+        )
+
+    # 4. Antimeridian regional cutout allows basin straddling -178.75.
+    anti_full_lons = np.concatenate(
+        [
+            np.arange(179.0, 180.0, 0.25, dtype=np.float64),
+            np.arange(-180.0, -178.25, 0.25, dtype=np.float64),
+        ]
+    )
+    anti_sub_lons = np.concatenate(
+        [
+            np.arange(179.0, 180.0, 0.25, dtype=np.float64),
+            np.arange(-180.0, -178.75, 0.25, dtype=np.float64),
+        ]
+    )
+    anti_lats = np.array([19.75, 20.0, 20.25], dtype=np.float64)
+    anti_gdf = gpd.GeoDataFrame(
+        {'geometry': [shapely.geometry.box(-179.5, 19.8, -178.5, 20.2)]},
+        index=['b_anti'],
+        crs='EPSG:4326',
+    )
+    anti_wm = ZonalWeightMatrix.from_geodataframe(
+        anti_gdf,
+        anti_lats,
+        anti_full_lons,
+        cell_res_lat=0.25,
+        cell_res_lon=0.25,
+    )
+    anti_cropped = _common.align_or_build_weights(
+        anti_gdf,
+        anti_lats,
+        anti_sub_lons,
+        weights_matrix=anti_wm,
+        strict_weights=True,
+    )
+    assert anti_cropped.grid_shape == (len(anti_lats), len(anti_sub_lons))
+    assert anti_cropped.row_weight_sums[0] < anti_wm.row_weight_sums[0]

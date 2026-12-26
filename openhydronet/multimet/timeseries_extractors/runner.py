@@ -363,20 +363,13 @@ def extract_multimet_serial(  # noqa: PLR0913, PLR0917 - public extraction API
             netrc_path=netrc_path,
             include_ensemble_members=include_ensemble_members,
         ) as extractor:
-            if (
-                weights_cache is not None
+            archive_coords = (
+                precheck_archive_source(prod_enum, str(data_uri))
+                if weights_cache is not None
                 and resolved_source == 'archive'
                 and data_uri
-                and (
-                    getattr(extractor, 'lats', None) is None
-                    or getattr(extractor, 'lons', None) is None
-                )
-            ):
-                archive_coords = precheck_archive_source(
-                    prod_enum, str(data_uri)
-                )
-                if archive_coords is not None:
-                    extractor.lats, extractor.lons = archive_coords  # type: ignore[attr-defined]
+                else None
+            )
             weights_matrix = load_or_build_cached_weights(
                 weights_cache,
                 prod_name,
@@ -385,6 +378,7 @@ def extract_multimet_serial(  # noqa: PLR0913, PLR0917 - public extraction API
                 use_bounding_box=True,
                 num_workers=1,
                 build_if_missing=weights_cache is not None,
+                archive_coords=archive_coords,
             )
             ds = extractor.extract_for_basins(
                 plan.basins_gdf,
