@@ -41,9 +41,6 @@ def mock_scaler():
 
 @pytest.fixture
 def mock_model():
-    class DummyDropout:
-        p = 0.2
-
     class DummyModel:
         pass
 
@@ -51,16 +48,12 @@ def mock_model():
     model.parameters = lambda: iter([torch.zeros(1)])
     cfg = MagicMock()
     cfg.head = 'cmal'
-    cfg.output_dropout = 0.2
-    cfg.mc_dropout = False
     cfg.target_variables = ['streamflow']
-    cfg.use_frequencies = ['1D']
-    cfg.predict_last_n = {'1D': 3}
+    cfg.predict_last_n = 3
     cfg.n_distributions = 3
     cfg.negative_sample_handling = 'none'
     cfg.negative_sample_max_retries = 3
     model.cfg = cfg
-    model.dropout = DummyDropout()
     return model
 
 
@@ -132,7 +125,7 @@ def test_handle_negative_values_invalid_mode():
 
 
 @pytest.mark.unit
-def test_sample_asymmetric_laplacians():
+def test_sample_asymmetric_laplacians(monkeypatch):
     m = torch.tensor([0.0, 1.0])
     b = torch.tensor([1.0, 2.0])
     t = torch.tensor([0.5, 0.5])
@@ -142,21 +135,10 @@ def test_sample_asymmetric_laplacians():
     assert sampled.shape == (2,)
     assert torch.all(torch.isfinite(sampled))
 
-
-@pytest.mark.unit
-def test_sampling_setup_dropout_checks(mock_model):
-    mock_model.cfg.mc_dropout = True
-    mock_model.dropout.p = 0.0  # Invalid for mc_dropout
-    data = {'y': torch.zeros(2, 5, 1)}
-
-    with pytest.raises(
-        RuntimeError, match='requires a dropout rate larger than 0.0'
-    ):
-        samplingutils._SamplingSetup(mock_model, data, head='cmal')
-
-    mock_model.dropout.p = 1.0  # Invalid >= 1.0
-    with pytest.raises(RuntimeError, match='maximal dropout-rate is 1'):
-        samplingutils._SamplingSetup(mock_model, data, head='cmal')
+    # Even if rand_like returns exact 0.0, log(prob / tau) stays finite.
+    monkeypatch.setattr(torch, 'rand_like', torch.zeros_like)
+    sampled_zero = samplingutils._sample_asymmetric_laplacians(ids, m, b, t)
+    assert torch.all(torch.isfinite(sampled_zero))
 
 
 @pytest.mark.unit
@@ -185,9 +167,10 @@ def test_sample_cmal(mock_model, mock_scaler):
 
 
 @pytest.mark.unit
-def test_sample_pointpredictions_dispatch(mock_model, mock_scaler):
-    mock_model.cfg.head = 'unsupported_head'
-    data = {'y_1D': torch.zeros(2, 5, 1)}
+@pytest.mark.parametrize('head', ['regression', 'unsupported_head'])
+def test_sample_pointpredictions_dispatch(mock_model, mock_scaler, head):
+    mock_model.cfg.head = head
+    data = {'y': torch.zeros(2, 5, 1)}
     with pytest.raises(
         NotImplementedError, match='Sampling mode not supported'
     ):
@@ -197,3 +180,82 @@ def test_sample_pointpredictions_dispatch(mock_model, mock_scaler):
             n_samples=5,
             scaler=mock_scaler,
         )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('mode', ['none', 'clip'])
+def test_sample_cmal_negative_sample_handling_none_vs_clip(
+    mock_model, mock_scaler, mode: str
+) -> None:
+    """sample_cmal leaves draws unclipped for 'none' and floors at -2.5 for 'clip'."""
+    data = {'x_d': {'ERA5': torch.zeros(1, 5, 3)}, 'y': torch.zeros(1, 5, 1)}
+    outputs = {
+        'mu': torch.full((1, 3, 3), -10.0),
+        'b': torch.full((1, 3, 3), 1e-4),
+        'tau': torch.full((1, 3, 3), 0.5),
+        'pi': torch.full((1, 3, 3), 1.0 / 3),
+    }
+    mock_model.cfg.head = 'cmal'
+    mock_model.cfg.negative_sample_handling = mode
+    samples = samplingutils.sample_cmal(
+        model=mock_model,
+        data=data,
+        n_samples=20,
+        scaler=mock_scaler,
+        outputs=outputs,
+    )['y_hat']
+    if mode == 'none':
+        assert torch.all(samples < -2.5)
+    else:
+        assert torch.allclose(samples, torch.full_like(samples, -2.5))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+def test_cmal_half_precision_extreme_tau_and_overflow_stay_finite(
+    dtype: torch.dtype,
+) -> None:
+    """Half-precision extreme tau and overflow stay finite in sampling & deterministic CMAL."""
+    m = torch.zeros(4, dtype=dtype)
+    b = torch.ones(4, dtype=dtype)
+    for tau_val in (1e-6, 0.9999):
+        t = torch.full((4,), tau_val, dtype=dtype)
+        out = samplingutils._sample_asymmetric_laplacians(  # noqa: SLF001
+            torch.ones(4, dtype=torch.bool), m, b, t
+        )
+        assert torch.isfinite(out).all()
+
+    mu_d = torch.zeros((1, 2, 2), dtype=dtype)
+    b_d = torch.full((1, 2, 2), 100.0, dtype=dtype)
+    tau_d = torch.tensor([[[1e-4, 1.0 - 1e-4]] * 2], dtype=dtype)
+    pi_d = torch.full((1, 2, 2), 0.5, dtype=dtype)
+    det = samplingutils.cmal_deterministic.generate_predictions(
+        mu_d, b_d, tau_d, pi_d
+    )
+    assert torch.isfinite(det).all()
+
+
+@pytest.mark.unit
+def test_sample_cmal_rejects_zero_predict_last_n_and_handles_zero_pi(
+    mock_model, mock_scaler
+) -> None:
+    """Reject predict_last_n=0 and return NaN on all-zero mixture weight rows."""
+    data = {'x_d': {'ERA5': torch.zeros(1, 3, 3)}, 'y': torch.zeros(1, 3, 1)}
+    outputs = {
+        'mu': torch.zeros(1, 3, 3),
+        'b': torch.ones(1, 3, 3),
+        'tau': torch.full((1, 3, 3), 0.5),
+        'pi': torch.zeros(1, 3, 3),
+    }
+    mock_model.cfg.head = 'cmal'
+    mock_model.cfg.predict_last_n = 0
+    with pytest.raises(ValueError, match=r'predict_last_n must be >= 1'):
+        samplingutils.sample_cmal(
+            mock_model, data, n_samples=4, scaler=mock_scaler, outputs=outputs
+        )
+
+    mock_model.cfg.predict_last_n = 2
+    out = samplingutils.sample_cmal(
+        mock_model, data, n_samples=4, scaler=mock_scaler, outputs=outputs
+    )['y_hat']
+    assert torch.isnan(out).all()

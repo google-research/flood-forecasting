@@ -76,6 +76,7 @@ from openhydronet.model.training import (
     get_optimizer,
     get_regularization_obj,
 )
+from openhydronet.model.utils import autocast_disabled
 from openhydronet.model.utils.assimilationconfig import AssimilationConfig
 
 LOGGER = logging.getLogger(__name__)
@@ -188,14 +189,9 @@ class Assimilation:
         components = self.cfg.assimilation_components
         model.validate_assimilation_components(components)
         device_type = data['y'].device.type
-        if not torch.amp.is_autocast_available(device_type):
-            device_type = 'cpu'
         # Autocast is disabled explicitly: half precision underflows the
         # optimizer epsilon and overflows the loss, see the module docstring.
-        with (
-            torch.autocast(device_type=device_type, enabled=False),
-            _frozen(model),
-        ):
+        with autocast_disabled(device_type), _frozen(model):
             return self._assimilate(model, data, components)
 
     def _assimilate(

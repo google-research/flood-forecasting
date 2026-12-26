@@ -268,5 +268,5 @@ log_n_figures: 3
 cache:
   enabled: False
   byte_limit: 2000000000
-  use_swap_memory:
+use_swap_memory:
   

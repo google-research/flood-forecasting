@@ -1,0 +1,129 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ==============================================================================
+# OpenHydroNet v2 — Local Input Fine-Tuning Example Configuration
+# ==============================================================================
+# WARNING (data-leakage notice): `camels-us-531-basins-list.txt` overlaps
+# 530/531 basins with the pretrained checkpoint's training set, and the
+# `2018-2023` test dates below lie inside its `1982-2023` training window.
+# Do NOT report in-sample skill from these template defaults; replace them with
+# post-30/09/2023 dates or genuinely held-out basins/dates for evaluation.
+#
+# Adds one or more new local weather products (for example, local radar,
+# Daymet, or a regional NWP forecast) to a pre-trained MeanEmbeddingForecastLSTM
+# without overwriting or re-scaling the pre-trained global product embeddings.
+#
+# Only the newly added product embedding networks are trained (you can also
+# uncomment `head` or `static_embedding_fc` to jointly adapt the output).
+# New products are matched automatically by uppercase folder name inside the
+# local Zarr directory (e.g. /path/to/local_dyn/DAYMET/timeseries.zarr).
+#
+# Run with:
+#   openhydronet-run finetune --config-file example-configs/finetune-input-config.yml
+
+base_run_dir: ./pretrained-models/google-floodhub-settings-110-epochs
+
+experiment_name: finetune-input-example
+run_dir: ./runs
+
+# Basin ID lists (one gauge_id per line).
+train_basin_file: ./example-configs/camels-us-531-basins-list.txt
+validation_basin_file: ./example-configs/camels-us-531-basins-list.txt
+test_basin_file: ./example-configs/camels-us-531-basins-list.txt
+
+# Pass both the global MultiMet store and your local Zarr product directory.
+# OpenHydroNet keeps the base scaler for global products and fits scaler stats
+# only for newly added local variables on the fine-tuning training window.
+dynamics_data_dir:
+  - /path/to/multimet_dynamics
+  - /path/to/local_dyn
+targets_data_dir: /path/to/local/streamflow.zarr
+statics_data_dir: /path/to/local/attributes.zarr
+
+# Use masked_mean so the model continues working even on dates or basins where
+# a local or global product is missing.
+nan_handling_method: masked_mean
+
+# Clear inherited `union_mapping` from the base FloodHub config when omitting
+# ERA5_LAND from `dynamics_data_dir` so gap-fill lookups do not require it.
+union_mapping: {}
+
+# Optional local static catchment attributes (grouped so group names match
+# `finetune_modules.local_static_embeddings_fc` on MeanEmbeddingForecastLSTM):
+# local_static_attributes:
+#   local_soil:
+#     - local_soil_depth
+
+# Keep only the pre-trained base products you have (OpenHydroNet drops unused
+# base embeddings cleanly during fine-tuning via allow_new_embeddings=True, and
+# ignores missing dates/basins under masked_mean), and append new local ones.
+hindcast_inputs:
+  hres:
+    - hres_surface_net_solar_radiation
+    - hres_surface_net_thermal_radiation
+    - hres_surface_pressure
+    - hres_temperature_2m
+    - hres_total_precipitation
+  imerg:
+    - imerg_precipitation
+  cpc:
+    - cpc_precipitation
+  daymet:
+    - daymet_prcp
+    - daymet_tmax
+    - daymet_tmin
+
+forecast_inputs:
+  hres:
+    - hres_surface_net_solar_radiation
+    - hres_surface_net_thermal_radiation
+    - hres_surface_pressure
+    - hres_temperature_2m
+    - hres_total_precipitation
+  gefs_reforecast:
+    - gefs_reforecast_apcp_sfc
+    - gefs_reforecast_tmp_2m
+
+# Train only the embedding networks for the newly added local products.
+# Uncomment `static_embedding_fc` or `head` to also adapt them jointly.
+finetune_modules:
+  hindcast_embeddings_fc:
+    - daymet
+  forecast_embeddings_fc:
+    - gefs_reforecast
+  # static_embedding_fc: true
+  # local_static_embeddings_fc: true
+  # head: true
+
+train_start_date: 01/10/2000
+train_end_date: 30/09/2015
+validation_start_date: 01/10/2015
+validation_end_date: 30/09/2018
+test_start_date: 01/10/2018
+test_end_date: 30/09/2023
+
+epochs: 20
+batch_size: 256
+learning_rate_strategy: StepLR
+initial_learning_rate: 0.005
+learning_rate_drop_factor: 0.8
+learning_rate_epochs_drop: 5
+max_updates_per_epoch: -1
+
+validate_every: 1
+validate_n_random_basins: -1
+metrics:
+  - NSE
+  - KGE

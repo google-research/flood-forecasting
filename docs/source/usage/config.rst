@@ -27,15 +27,15 @@ Validation settings
 -------------------
 
 -  ``validate_every``: Integer that specifies in which interval a validation is performed. If empty, no validation is done during training.
--  ``validate_n_random_basins``: Integer specifying how many random basins to use per validation.
--  ``metrics``: List of metrics to calculate. See :py:mod:`openhydronet.model.evaluation.metrics`. Can also be a dictionary mapping target variables to lists of metrics. You can also pass a single metric name (such as ``NSE`` or ``all`` for every metric) or ``[]`` to disable metrics; metric names are case-insensitive except ``all``.
+-  ``validate_n_random_basins``: Integer specifying how many random basins to use per validation. Set to ``-1`` (or omit / ``0``) to evaluate all validation basins.
+-  ``metrics``: List of metrics to calculate. See :py:mod:`openhydronet.model.evaluation.metrics`. Can also be a dictionary mapping target variables to lists of metrics. You can also pass a single metric name (such as ``NSE`` or ``all`` for every metric) or ``[]`` to disable metrics; metric names are case-insensitive except ``all``. When ``predict_last_n > 1``, evaluation CSVs report both un-suffixed pooled metrics (e.g., ``NSE``, pooling all ``predict_last_n`` steps including hindcast/nowcast steps ``time_step <= 0`` when present) and per-step columns (e.g., ``NSE_lead1`` for ``time_step == 1``, ``NSE_hindcast`` for ``time_step == 0``, and ``NSE_hindcast{n}`` for ``time_step == -n``).
 -  ``save_validation_results``: True/False. If True, stores validation results to disk in a Zarr store.
 
 Evaluation settings
 -------------------
 
 -  ``inference_mode``: True/False. If True, saves observed data and model output to disk and does not skip dates with missing observations.
--  ``tester_sample_reduction``: ``mean`` or ``median``. How to reduce multiple samples (e.g., from MC-Dropout or CMAL) during evaluation.
+-  ``tester_sample_reduction``: ``mean`` or ``median``. How to reduce multiple samples during evaluation. For ``head: cmal``, averages or takes the median across the drawn samples; for ``head: cmal_deterministic``, selects index ``0`` (analytical mixture mean) for ``mean`` or index ``5`` (q50 median quantile) for ``median``.
 -  ``assimilate``: True/False (default False). If True, data assimilation is run before each forecast during ``evaluate`` / ``infer``. The command-line flag ``--assimilate`` sets this to True regardless of the config value. Requires ``assimilation_config``.
 -  ``assimilation_config``: Nested block with the data assimilation settings. See `Data assimilation settings`_ below.
 
@@ -53,14 +53,12 @@ General model configuration
 Regression head
 ~~~~~~~~~~~~~~~
 -  ``output_activation``: Activation on the output neuron (``linear``, ``relu``, ``softplus``).
--  ``mc_dropout``: True/False. Whether Monte-Carlo dropout is used during inference.
 
 CMAL head
 ~~~~~~~~~
--  ``n_distributions``: Number of distributions for the CMAL head.
--  ``n_samples``: Number of samples generated per time-step.
--  ``cmal_deterministic``: True/False. Use deterministic 10-point sampling (mean + 9 quantiles) for CMAL.
--  ``negative_sample_handling``: Approach for handling negative sampling. Possible values are `none` for doing nothing, `clip` for clipping the values at zero, and `truncate` for resampling values that were drawn below zero. If the last option is chosen, the additional argument `negative_sample_max_retries` controls how often the values are resampled.
+-  ``n_distributions``: Number of distributions for the CMAL head (used by both ``head: cmal`` and ``head: cmal_deterministic``, where ``cmal_deterministic`` produces 10 deterministic summary points: the mixture mean followed by the 0.1–0.9 quantiles).
+-  ``n_samples``: Number of samples generated per time-step (used by ``head: cmal``).
+-  ``negative_sample_handling``: Approach for handling negative sampling. Possible values are ``none`` for doing nothing, ``clip`` for clipping values at physical zero, and ``truncate`` for resampling values that were drawn below zero (for ``head: cmal_deterministic``, ``truncate`` is a no-op because summary quantiles cannot be resampled; use ``clip`` or ``none``). If ``truncate`` is chosen, ``negative_sample_max_retries`` controls how often values are resampled.
 -  ``negative_sample_max_retries``: Max retries for ``truncate`` sampling.
 
 Forecast Model settings
@@ -147,18 +145,22 @@ Data settings
 
 -  ``dataset``: Dataset class to use (currently only ``multimet`` is supported, but users can add their own).
 -  ``data_dir``: Root directory of the dataset.
--  ``statics_data_dir``, ``dynamics_data_dir``, ``targets_data_dir``: Optional overrides for specific data types.
+-  ``statics_data_dir``, ``dynamics_data_dir``, ``targets_data_dir``: Optional overrides for specific data types. Both ``dynamics_data_dir`` and ``statics_data_dir`` also accept a list of directories to combine global Caravan-MultiMet stores with local attributes or local forcing products:
+
+   -  ``dynamics_data_dir`` lists always prefer local Zarr stores, then local NetCDF product directories, over cloud ``gs://`` fallbacks regardless of list order.
+   -  ``statics_data_dir`` lists merge Zarr stores or flat NetCDF directories strictly in list order (first store wins on overlapping attribute names; legacy Caravan ``attributes/<subdataset>/*.csv`` trees are supported only in single-directory mode).
 -  ``load_as_csv``: True/False. Whether to force loading data from CSVs instead of binary formats (e.g., NetCDF/Zarr).
--  ``dynamic_inputs``: List of dynamic input variables.
+-  ``custom_normalization``: Optional dictionary mapping feature names to ``{centering: <method>, scaling: <method>}`` overrides (default is ``mean`` centering and ``std`` scaling). Accepted methods (case-insensitive) are ``mean``, ``median``, ``min``, ``max``, ``minmax``, ``std``, and ``none``. For example, ``custom_normalization: {const_flag: {scaling: none}}`` prevents zero-variance static indicators from raising a zero-scale error.
 -  ``forecast_inputs``: Dynamic features for the forecast period (used in forecast models). Accepts a flat list or a ``product: [features]`` mapping (required for ``masked_mean`` and ``attention``).
 -  ``hindcast_inputs``: Dynamic features for the hindcast period (used in forecast models). Accepts a flat list or a ``product: [features]`` mapping (required for ``masked_mean`` and ``attention``).
 -  ``target_variables``: List of target variables to predict.
--  ``static_attributes``: List of static attributes to use.
+-  ``static_attributes``: List of global static attributes to use.
+-  ``local_static_attributes``: Optional ``group: [attributes]`` mapping (preferred, so group names match ``finetune_modules`` explicitly) or flat list of local static catchment attributes embedded via zero-initialized residual networks (``local_static_embeddings_fc``) on ``mean_embedding_forecast_lstm``. Supported only by ``mean_embedding_forecast_lstm``.
 -  ``seq_length``: Hindcast sequence length for forecast models.
 -  ``lead_time``: Forecast lead time (integer). See `Temporal alignment of forecasts`_ below.
 -  ``predict_last_n``: Number of time steps (counted backwards) used for loss calculation.
 -  ``timestep_counter``: True/False. Adds a counting integer sequence as input for forecasts.
--  ``nan_handling_method``: Sample-filtering rule for missing dynamic inputs (default ``None``). This setting selects which samples are kept; it does not change model architecture. Static attributes always require all values to be non-``NaN``.
+-  ``nan_handling_method``: Sample-filtering rule for missing dynamic inputs (default ``None``). This setting selects which samples are kept; it does not change model architecture. Global ``static_attributes`` always require all values to be non-``NaN``; ``local_static_attributes`` are ``NaN``-tolerant under ``masked_mean`` or ``attention`` (missing local groups fall back to the pretrained global static embedding).
 
    -  ``None`` (default): Requires every configured dynamic input to be non-``NaN`` on each day. Supported by all models.
    -  ``masked_mean`` or ``attention``: Requires ``hindcast_inputs`` and ``forecast_inputs`` grouped by product (flat lists raise ``ValueError``) and a missing-input-capable model (``mean_embedding_forecast_lstm``; ``handoff_forecast_lstm`` only supports ``None``).
@@ -379,10 +381,14 @@ Finetune settings
 
 Ignored if ``mode != finetune``
 
--  ``finetune_modules``: List of model parts that will be trained
-   during fine-tuning. Only parts listed here will be
-   updated during finetuning. Check the documentation of each model to see a list
-   of available module parts.
+-  ``finetune_modules``: Model parts to train during fine-tuning (all other
+   weights remain frozen). Accepts either a list of top-level ``module_parts``
+   names (e.g., ``[static_embedding_fc, head]``) or a mapping from module name
+   to ``True``/``False`` (or, for ``ModuleDict`` groups such as
+   ``hindcast_embeddings_fc``, ``forecast_embeddings_fc``,
+   ``shared_embeddings_fc``, and ``local_static_embeddings_fc``, a product key
+   or list of product keys to unfreeze selectively). Any newly added product or
+   local static embedding not present in the checkpoint must be unfrozen.
 
 Logger settings
 ---------------

@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # ==============================================================================
-# NeuralHydrology Configuration File: Multi-Meteorological Forecast LSTM
+# OpenHydroNet Configuration File: Multi-Meteorological Forecast LSTM
 # ==============================================================================
 # DESCRIPTION:
 # This configuration runs a test for the full CAMELS-US dataset. It is intended 
@@ -266,7 +266,7 @@ log_n_figures: 5
 cache:
   enabled: False
   byte_limit: 2000000000
-  use_swap_memory:
+use_swap_memory:
 
 # --- Data assimilation settings ----------------------------------------------
 

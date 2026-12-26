@@ -12,16 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import numbers
 from collections import defaultdict
 
-import numpy as np
 import torch
 
 from openhydronet.model.training.regularization import BaseRegularization
+from openhydronet.model.utils import (
+    _validate_predict_last_n,
+    autocast_disabled,
+)
 from openhydronet.model.utils.config import Config
 
-ONE_OVER_2PI_SQUARED = 1.0 / np.sqrt(2.0 * np.pi)
+
+def _upcast_if_half(tensor: torch.Tensor) -> torch.Tensor:
+    """Upcast half-precision tensors to float32 while preserving float64."""
+    if tensor.dtype in (torch.float16, torch.bfloat16):
+        return tensor.float()
+    return tensor
+
+
+def _zero_loss_like(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a differentiable zero scalar even if ``tensor`` contains NaNs."""
+    return tensor.nan_to_num(0.0).sum() * 0.0
 
 
 class BaseLoss(torch.nn.Module):
@@ -35,11 +47,10 @@ class BaseLoss(torch.nn.Module):
         The run configuration.
     prediction_keys : list[str]
         List of keys that will be predicted. During the forward pass, the passed `prediction` dict
-        must contain these keys. Note that the keys listed here should be without frequency identifier.
+        must contain these keys.
     ground_truth_keys : list[str]
         List of ground truth keys that will be needed to compute the loss. During the forward pass, the
-        passed `data` dict must contain these keys. Note that the keys listed here should be without
-        frequency identifier.
+        passed `data` dict must contain these keys.
     additional_data : list[str], optional
         Additional list of keys that will be taken from `data` in the forward pass to compute the loss.
         For instance, this parameter can be used to pass the variances that are needed to compute an NSE.
@@ -65,24 +76,14 @@ class BaseLoss(torch.nn.Module):
         cfg: Config,
         prediction_keys: list[str],
         ground_truth_keys: list[str],
-        additional_data: list[str] = None,
+        additional_data: list[str] | None = None,
         output_size_per_target: int = 1,
         *,
         per_sequence: bool = False,
     ):
         super(BaseLoss, self).__init__()
         self._per_sequence = per_sequence
-        self._predict_last_n = _get_predict_last_n(cfg)
-        # Frequency names of the run (if any) so that a dict override on a
-        # single-frequency run can be validated against them.
-        self._frequency_names = set(cfg.use_frequencies)
-        if isinstance(cfg.predict_last_n, dict):
-            self._frequency_names.update(cfg.predict_last_n)
-        self._frequencies = [
-            f
-            for f in self._predict_last_n.keys()
-            if f not in cfg.no_loss_frequencies
-        ]
+        self._predict_last_n = _validate_predict_last_n(cfg.predict_last_n)
         self._output_size_per_target = output_size_per_target
 
         self._regularization_terms = []
@@ -118,7 +119,7 @@ class BaseLoss(torch.nn.Module):
         self,
         prediction: dict[str, torch.Tensor],
         data: dict[str, torch.Tensor],
-        predict_last_n: int | dict[str, int] | None = None,
+        predict_last_n: int | None = None,
         other_model_data: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Calculate the loss.
@@ -126,22 +127,16 @@ class BaseLoss(torch.nn.Module):
         Parameters
         ----------
         prediction : dict[str, torch.Tensor]
-            Dictionary of predictions for each frequency. If more than one frequency is predicted,
-            the keys must have suffixes ``_{frequency}``. For the required keys, refer to the documentation
+            Dictionary of predictions. For the required keys, refer to the documentation
             of the concrete loss.
         data : dict[str, torch.Tensor]
-            Dictionary of ground truth data for each frequency. If more than one frequency is predicted,
-            the keys must have suffixes ``_{frequency}``. For the required keys, refer to the documentation
+            Dictionary of ground truth data. For the required keys, refer to the documentation
             of the concrete loss.
-        predict_last_n : int | dict[str, int] | None, optional
-            Overrides the config's ``predict_last_n`` for this call only. An
-            int applies to all frequencies; a dict maps frequencies to values
-            (missing frequencies keep the config value). Values must be
-            integers ``>= 1`` (``bool`` is rejected). On single-frequency runs
-            a dict must use the key ``''`` or the run's frequency name. This
-            lets callers outside training (e.g. gradient-based data
-            assimilation) evaluate the loss over a different window. None uses
-            the config value.
+        predict_last_n : int | None, optional
+            Overrides the config's ``predict_last_n`` for this call only. Values
+            must be integers ``>= 1`` (``bool`` is rejected). This lets callers
+            outside training (e.g. gradient-based data assimilation) evaluate
+            the loss over a different window. None uses the config value.
 
             The value is a suffix slice ``[:, -n:, :]`` of the raw prediction
             and target tensors as passed in. In forecast setups the last
@@ -167,47 +162,24 @@ class BaseLoss(torch.nn.Module):
         predict_last_n = self._resolve_predict_last_n(predict_last_n)
 
         losses = []
-        prediction_sub, ground_truth_sub = {}, {}
-        for freq in self._frequencies:
-            if predict_last_n[freq] == 0:
-                continue  # no predictions for this frequency
-            freq_suffix = '' if freq == '' else f'_{freq}'
+        # apply predict_last_n for all outputs at once
+        prediction_sub, ground_truth_sub = self._subset_in_time(
+            {key: prediction[key] for key in self._prediction_keys},
+            {key: data[key] for key in self._ground_truth_keys},
+            predict_last_n,
+        )
 
-            # apply predict_last_n and mask for all outputs of this frequency at once
-            freq_pred, freq_gt = self._subset_in_time(
-                {
-                    key: prediction[f'{key}{freq_suffix}']
-                    for key in self._prediction_keys
-                },
-                {
-                    key: data[f'{key}{freq_suffix}']
-                    for key in self._ground_truth_keys
-                },
-                predict_last_n[freq],
+        for n_target, weight in enumerate(self._target_weights):
+            # subset the model outputs and ground truth corresponding to this particular target
+            target_pred, target_gt = self._subset_target(
+                prediction_sub, ground_truth_sub, n_target
             )
 
-            # remember subsets for multi-frequency component
-            prediction_sub.update(
-                {
-                    f'{key}{freq_suffix}': freq_pred[key]
-                    for key in freq_pred.keys()
-                }
-            )
-            ground_truth_sub.update(
-                {f'{key}{freq_suffix}': freq_gt[key] for key in freq_gt.keys()}
-            )
+            # model hook to subset additional data, which might be different for different losses
+            kwargs_sub = self._subset_additional_data(kwargs, n_target)
 
-            for n_target, weight in enumerate(self._target_weights):
-                # subset the model outputs and ground truth corresponding to this particular target
-                target_pred, target_gt = self._subset_target(
-                    freq_pred, freq_gt, n_target
-                )
-
-                # model hook to subset additional data, which might be different for different losses
-                kwargs_sub = self._subset_additional_data(kwargs, n_target)
-
-                loss = self._get_loss(target_pred, target_gt, **kwargs_sub)
-                losses.append(loss * weight)
+            loss = self._get_loss(target_pred, target_gt, **kwargs_sub)
+            losses.append(loss * weight)
 
         loss = torch.sum(torch.stack(losses))
         total_loss = loss.clone()
@@ -228,61 +200,11 @@ class BaseLoss(torch.nn.Module):
         all_losses['total_loss'] = total_loss
         return total_loss, all_losses
 
-    def _resolve_predict_last_n(
-        self, predict_last_n: int | dict[str, int] | None
-    ) -> dict[str, int]:
-        """Return the per-frequency predict_last_n, applying a call override.
-
-        The config-derived default (``None``) is returned untouched and may
-        contain 0 for frequencies without predictions. Override values are
-        validated: they must be integers (``numbers.Integral`` but not
-        ``bool``) and ``>= 1``.
-        """
+    def _resolve_predict_last_n(self, predict_last_n: int | None) -> int:
+        """Return predict_last_n, applying and validating a call override."""
         if predict_last_n is None:
             return self._predict_last_n
-        if not isinstance(predict_last_n, dict):
-            value = self._validate_predict_last_n_value(predict_last_n)
-            return dict.fromkeys(self._predict_last_n, value)
-        resolved = dict(self._predict_last_n)
-        if list(resolved) == ['']:
-            # single-frequency runs omit the frequency identifier
-            if len(predict_last_n) != 1:
-                raise ValueError(
-                    'predict_last_n override for a single-frequency run must'
-                    f' have exactly one entry, got {predict_last_n!r}.'
-                )
-            ((freq, value),) = predict_last_n.items()
-            if freq != '' and freq not in self._frequency_names:
-                known = sorted(self._frequency_names) or ['']
-                raise ValueError(
-                    f'predict_last_n override for unknown frequency {freq!r}.'
-                    f' Known frequencies: {known}.'
-                )
-            resolved[''] = self._validate_predict_last_n_value(value)
-            return resolved
-        for freq, value in predict_last_n.items():
-            if freq not in resolved:
-                raise ValueError(
-                    f'predict_last_n override for unknown frequency {freq!r}.'
-                    f' Known frequencies: {list(resolved)}.'
-                )
-            resolved[freq] = self._validate_predict_last_n_value(value)
-        return resolved
-
-    @staticmethod
-    def _validate_predict_last_n_value(value: object) -> int:
-        """Return ``value`` as int if it is a non-bool integer ``>= 1``."""
-        if isinstance(value, bool) or not isinstance(value, numbers.Integral):
-            # Repo convention: ValueError also for type problems.
-            raise ValueError(  # noqa: TRY004
-                'predict_last_n override values must be integers, got'
-                f' {value!r} of type {type(value).__name__}.'
-            )
-        if value < 1:
-            raise ValueError(
-                f'predict_last_n override values must be >= 1, got {value}.'
-            )
-        return int(value)
+        return _validate_predict_last_n(predict_last_n)
 
     @staticmethod
     def _subset_in_time(
@@ -385,10 +307,11 @@ class MaskedMSELoss(BaseLoss):
     ):
         mask = ~torch.isnan(ground_truth['y'])
         if not torch.any(mask):
-            return prediction['y_hat'].sum() * 0.0
+            return _zero_loss_like(prediction['y_hat'])
         if self._per_sequence:
             y = _fill_masked(ground_truth['y'], mask)
-            squared_error = (prediction['y_hat'] - y) ** 2
+            y_hat = _fill_masked(prediction['y_hat'], mask)
+            squared_error = (y_hat - y) ** 2
             return 0.5 * _per_sequence_mean(squared_error, mask)
         loss = 0.5 * torch.mean(
             (prediction['y_hat'][mask] - ground_truth['y'][mask]) ** 2
@@ -421,14 +344,9 @@ class MaskedRMSELoss(BaseLoss):
     ):
         mask = ~torch.isnan(ground_truth['y'])
         if not torch.any(mask):
-            return prediction['y_hat'].sum() * 0.0
-        loss = torch.sqrt(
-            0.5
-            * torch.mean(
-                (prediction['y_hat'][mask] - ground_truth['y'][mask]) ** 2
-            )
-        )
-        return loss
+            return _zero_loss_like(prediction['y_hat'])
+        diff = prediction['y_hat'][mask] - ground_truth['y'][mask]
+        return torch.linalg.vector_norm(diff) / (2.0 * diff.numel()) ** 0.5
 
 
 class MaskedNSELoss(BaseLoss):
@@ -482,15 +400,14 @@ class MaskedNSELoss(BaseLoss):
     ):
         mask = ~torch.isnan(ground_truth['y'])
         if not torch.any(mask):
-            return prediction['y_hat'].sum() * 0.0
+            return _zero_loss_like(prediction['y_hat'])
         if self._per_sequence:
             y = _fill_masked(ground_truth['y'], mask)
-            stds = kwargs['per_basin_target_stds'].expand_as(
-                prediction['y_hat']
-            )
+            y_hat = _fill_masked(prediction['y_hat'], mask)
+            stds = kwargs['per_basin_target_stds'].expand_as(y_hat)
             stds = _fill_masked(stds, mask)
             weights = 1 / (stds + self.eps) ** 2
-            scaled_error = weights * (prediction['y_hat'] - y) ** 2
+            scaled_error = weights * (y_hat - y) ** 2
             return _per_sequence_mean(scaled_error, mask)
         y_hat = prediction['y_hat'][mask]
         y = ground_truth['y'][mask]
@@ -534,13 +451,24 @@ class MaskedCMALLoss(BaseLoss):
     cfg : Config
         The run configuration.
     eps : float, optional
-        Small constant for numeric stability.
+        Additive stability epsilon for mixture weights ``log(pi + eps)``.
+        Default ``1e-8``.
+    clamp_eps : float, optional
+        Lower/upper clamping margin applied in FP32 to scale (``b >= clamp_eps``)
+        and asymmetry (``clamp_eps <= tau <= 1 - clamp_eps``) to avoid ``log(0)``
+        and division-by-zero when head outputs saturate under mixed precision.
+        Matches ``CMAL._eps`` (``1e-5``) by default.
     per_sequence : bool, optional
         Per-sequence reduction as described above. Default False.
     """
 
     def __init__(
-        self, cfg: Config, eps: float = 1e-8, *, per_sequence: bool = False
+        self,
+        cfg: Config,
+        eps: float = 1e-8,
+        *,
+        clamp_eps: float = 1e-5,
+        per_sequence: bool = False,
     ):
         super(MaskedCMALLoss, self).__init__(
             cfg,
@@ -549,7 +477,8 @@ class MaskedCMALLoss(BaseLoss):
             output_size_per_target=cfg.n_distributions,
             per_sequence=per_sequence,
         )
-        self.eps = eps  # stability epsilon
+        self.eps = eps  # additive weight stability epsilon for log(pi + eps)
+        self.clamp_eps = clamp_eps  # FP32 clamp margin for b and tau
 
     def _get_loss(
         self,
@@ -557,28 +486,30 @@ class MaskedCMALLoss(BaseLoss):
         ground_truth: dict[str, torch.Tensor],
         **kwargs,
     ):
-        y = ground_truth['y'].squeeze(-1)
-        mask = ~torch.isnan(y)
-        if not torch.any(mask):
-            return prediction['mu'].sum() * 0.0
+        with autocast_disabled(prediction['mu'].device.type):
+            y = ground_truth['y'].squeeze(-1)
+            mask = ~torch.isnan(y)
+            if not torch.any(mask):
+                return _zero_loss_like(_upcast_if_half(prediction['mu']))
 
-        if self._per_sequence:
-            nll = -self._log_likelihood(
-                _fill_masked(y, mask).unsqueeze(-1),
-                prediction['mu'],
-                prediction['b'],
-                prediction['tau'],
-                prediction['pi'],
-            )
-            return _per_sequence_mean(nll, mask)
+            if self._per_sequence:
+                pred_mask = mask.unsqueeze(-1)
+                nll = -self._log_likelihood(
+                    _fill_masked(y, mask).unsqueeze(-1),
+                    _fill_masked(prediction['mu'], pred_mask),
+                    _fill_masked(prediction['b'], pred_mask, 1.0),
+                    _fill_masked(prediction['tau'], pred_mask, 0.5),
+                    _fill_masked(prediction['pi'], pred_mask, 1.0),
+                )
+                return _per_sequence_mean(nll, mask)
 
-        y = y[mask].unsqueeze(-1)
-        m = prediction['mu'][mask]
-        b = prediction['b'][mask]
-        t = prediction['tau'][mask]
-        p = prediction['pi'][mask]
+            y = y[mask].unsqueeze(-1)
+            m = prediction['mu'][mask]
+            b = prediction['b'][mask]
+            t = prediction['tau'][mask]
+            p = prediction['pi'][mask]
 
-        return -torch.mean(self._log_likelihood(y, m, b, t, p))
+            return -torch.mean(self._log_likelihood(y, m, b, t, p))
 
     def _log_likelihood(
         self,
@@ -589,6 +520,16 @@ class MaskedCMALLoss(BaseLoss):
         p: torch.Tensor,
     ) -> torch.Tensor:
         """Log-likelihood of ``y`` under the mixture, mixture dim reduced."""
+        y = _upcast_if_half(y)
+        m = _upcast_if_half(m)
+        b = torch.clamp(_upcast_if_half(b), min=self.clamp_eps)
+        t = torch.clamp(
+            _upcast_if_half(t),
+            min=self.clamp_eps,
+            max=1.0 - self.clamp_eps,
+        )
+        p = _upcast_if_half(p)
+
         error = y - m
         log_like = (
             torch.log(t)
@@ -601,14 +542,16 @@ class MaskedCMALLoss(BaseLoss):
         return torch.logsumexp(log_weights + log_like, dim=-1)
 
 
-def _fill_masked(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """Replace entries where ``mask`` is False by zero.
+def _fill_masked(
+    values: torch.Tensor, mask: torch.Tensor, fill_value: float = 0.0
+) -> torch.Tensor:
+    """Replace entries where ``mask`` is False by ``fill_value``.
 
-    Used to take NaN targets out of the computation *before* any arithmetic:
-    masking a NaN product afterwards would still back-propagate
-    ``0 * NaN = NaN`` into the prediction.
+    Used to take NaN targets or masked predictions out of the computation
+    *before* any arithmetic: masking a NaN product afterwards would still
+    back-propagate ``0 * NaN = NaN`` into the gradient.
     """
-    return torch.where(mask, values, values.new_zeros(()))
+    return torch.where(mask, values, values.new_full((), fill_value))
 
 
 def _per_sequence_mean(
@@ -627,14 +570,3 @@ def _per_sequence_mean(
     masked = torch.where(mask, values, values.new_zeros(()))
     per_sequence = masked.flatten(1).sum(1) / n_valid.clamp(min=1)
     return torch.mean(per_sequence[n_valid > 0])
-
-
-def _get_predict_last_n(cfg: Config) -> dict:
-    predict_last_n = cfg.predict_last_n
-    if isinstance(predict_last_n, int):
-        predict_last_n = {'': predict_last_n}
-    if len(predict_last_n) == 1:
-        predict_last_n = {
-            '': list(predict_last_n.values())[0]
-        }  # if there's only one frequency, we omit its identifier
-    return predict_last_n

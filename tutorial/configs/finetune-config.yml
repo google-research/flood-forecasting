@@ -45,8 +45,9 @@ validation_basin_file: ~/flood-forecasting/tutorial/basin-lists/FINETUNE_BASIN.t
 # affects performance on others (usually negatively).
 test_basin_file: ~/flood-forecasting/tutorial/basin-lists/8-basin-test.txt
 
-# Path to the observation data (streamflow targets).
+# Path to the observation data (streamflow targets) and static attributes.
 targets_data_dir: ~/flood-forecasting/tutorial/Caravan-nc
+statics_data_dir: ~/flood-forecasting/tutorial/Caravan-nc
 
 
 # --- 3. Fine-Tuning Strategy --------------------------------------------------

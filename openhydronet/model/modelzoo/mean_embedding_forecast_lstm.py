@@ -24,11 +24,9 @@ import torch.nn as nn
 from openhydronet.model.modelzoo.basemodel import BaseModel
 from openhydronet.model.modelzoo.fc import FC
 from openhydronet.model.modelzoo.head import get_head
-from openhydronet.model.utils.config import Config, EmbeddingSpec, WeightInitOpt
+from openhydronet.model.utils.config import Config, EmbeddingSpec
 from openhydronet.model.utils.configutils import group_features_list
 from openhydronet.model.utils.lstm_utils import lstm_init
-
-FC_XAVIER = WeightInitOpt.FC_XAVIER
 
 LOGGER = logging.getLogger(__name__)
 
@@ -82,13 +80,14 @@ class MeanEmbeddingForecastLSTM(BaseModel):
 
     References
     ----------
-    .. [#] Gauch, M., et al. "How to deal w\_ missing input data." Hydrology and Earth System Sciences 29.21 (2025): 6221-6235.
+    .. [#] Gauch, M., et al. "How to deal with missing input data." Hydrology and Earth System Sciences 29.21 (2025): 6221-6235.
         https://hess.copernicus.org/articles/29/6221/2025/
     """
 
     # Specify submodules of the model that can later be used for finetuning. Names must match class attributes.
-    module_parts = [
+    module_parts: ClassVar[list[str]] = [
         'static_embedding_fc',
+        'local_static_embeddings_fc',
         'hindcast_embeddings_fc',
         'forecast_embeddings_fc',
         'shared_embeddings_fc',
@@ -96,6 +95,13 @@ class MeanEmbeddingForecastLSTM(BaseModel):
         'forecast_lstm',
         'head',
     ]
+
+    dynamic_embedding_modules: ClassVar[tuple[str, ...]] = (
+        'local_static_embeddings_fc',
+        'hindcast_embeddings_fc',
+        'forecast_embeddings_fc',
+        'shared_embeddings_fc',
+    )
 
     # Embeddings returned by `forward(..., return_embeddings=True)` that may be
     # overridden for data assimilation via the keyword argument
@@ -112,6 +118,8 @@ class MeanEmbeddingForecastLSTM(BaseModel):
         {'masked_mean', 'attention'}
     )
 
+    supports_local_static_attributes: ClassVar[bool] = True
+
     def __init__(self, cfg: Config):
         super(MeanEmbeddingForecastLSTM, self).__init__(cfg=cfg)
 
@@ -125,6 +133,18 @@ class MeanEmbeddingForecastLSTM(BaseModel):
         self.static_embedding_fc = self._create_fc(
             embedding_spec=self.config_data.statics_embedding,
             input_size=len(self.config_data.static_attributes),
+        )
+        # Optional parallel local static attribute embedding networks
+        self.local_static_embeddings_fc = nn.ModuleDict(
+            {
+                name: self._create_local_static_fc(
+                    embedding_spec=self.config_data.statics_embedding,
+                    input_size=len(
+                        self.config_data.local_static_inputs_grouped[name]
+                    ),
+                )
+                for name in self.config_data.local_static_inputs_grouped
+            }
         )
 
         # Preserve config order so initialization is independent of hash seeds.
@@ -202,29 +222,29 @@ class MeanEmbeddingForecastLSTM(BaseModel):
             weight_opts=cfg.weight_init_opts,
         )
 
-    def _create_fc(self, embedding_spec: EmbeddingSpec, input_size: int) -> FC:
-        assert input_size > 0, 'Cannot create embedding layer with input size 0'
+    def _create_local_static_fc(
+        self, embedding_spec: EmbeddingSpec, input_size: int
+    ) -> FC:
+        """Create a local static FC network with a zero-initialized output layer.
 
-        emb_type = embedding_spec.type.lower()
-        assert emb_type == 'fc', f'{emb_type=} not supported'
-
-        hiddens = embedding_spec.hiddens
-        assert len(hiddens) > 0, 'hiddens must have at least one entry'
-
-        activation = embedding_spec.activation
-        assert len(activation) == len(hiddens), (
-            'hiddens and activation layers must match'
+        Zero-initializing the final linear layer ensures that a newly attached
+        local static residual embedding outputs zeros at step 0, preserving the
+        pretrained global static embedding prior identically before fine-tuning
+        updates.
+        """
+        fc = self._create_fc(
+            embedding_spec=embedding_spec, input_size=input_size
         )
-
-        dropout = float(embedding_spec.dropout)
-
-        return FC(
-            input_size=input_size,
-            hidden_sizes=hiddens,
-            activation=activation,
-            dropout=dropout,
-            xavier_init=FC_XAVIER in self.cfg.weight_init_opts,
-        )
+        last_linear = fc.net[-1]
+        if not isinstance(last_linear, nn.Linear):
+            raise TypeError(
+                'Expected final layer of local static FC to be nn.Linear, '
+                f'got {type(last_linear).__name__}.'
+            )
+        nn.init.zeros_(last_linear.weight)
+        if last_linear.bias is not None:
+            nn.init.zeros_(last_linear.bias)
+        return fc
 
     def forward(
         self,
@@ -291,33 +311,9 @@ class MeanEmbeddingForecastLSTM(BaseModel):
             assimilation_slice,
         )
 
-        state = getattr(self, '_preloaded_state', None)
-        h_hind_init = None
-        h_fore_init = None
-        if state is not None:
-            device = static_embedding.device
-            dtype = static_embedding.dtype
-            h_hind_arr = state.get('h_hindcast', state.get('h_hind'))
-            c_hind_arr = state.get('c_hindcast', state.get('c_hind'))
-            h_fore_arr = state.get('h_forecast', state.get('h_fore'))
-            c_fore_arr = state.get('c_forecast', state.get('c_fore'))
-
-            def _to_3d_tensor(arr):
-                t = torch.from_numpy(arr).to(device=device, dtype=dtype)
-                while t.ndim < 3:
-                    t = t.unsqueeze(0)
-                return t
-
-            if h_hind_arr is not None and c_hind_arr is not None:
-                h_hind_init = (
-                    _to_3d_tensor(h_hind_arr),
-                    _to_3d_tensor(c_hind_arr),
-                )
-            if h_fore_arr is not None and c_fore_arr is not None:
-                h_fore_init = (
-                    _to_3d_tensor(h_fore_arr),
-                    _to_3d_tensor(c_fore_arr),
-                )
+        h_hind_init, h_fore_init = self._decode_preloaded_lstm_states(
+            device=static_embedding.device, dtype=static_embedding.dtype
+        )
 
         # Time steps where every group feeding a masked mean is NaN (e.g. the
         # NaN-padded forecast horizon of the hindcast groups) have no valid
@@ -401,15 +397,24 @@ class MeanEmbeddingForecastLSTM(BaseModel):
             *,
             append_nan: bool,
         ) -> list[torch.Tensor]:
-            return [
-                self._calc_dynamic_embedding(
-                    embedding_network=fc,
-                    dynamic_data=features[name],
-                    static_embedding=static_embedding,
-                    append_nan=append_nan,
+            out: list[torch.Tensor] = []
+            for name, fc in networks.items():
+                dyn = features[name]
+                if not append_nan and self.seq_length == 0:
+                    if self.lead_time > 0:
+                        if dyn.shape[1] > self.lead_time:
+                            dyn = dyn[:, -self.lead_time :, :]
+                    else:
+                        dyn = dyn[:, 0:0, :]
+                out.append(
+                    self._calc_dynamic_embedding(
+                        embedding_network=fc,
+                        dynamic_data=dyn,
+                        static_embedding=static_embedding,
+                        append_nan=append_nan,
+                    )
                 )
-                for name, fc in networks.items()
-            ]
+            return out
 
         hindcast = embed(
             self.hindcast_embeddings_fc,
@@ -541,6 +546,48 @@ class MeanEmbeddingForecastLSTM(BaseModel):
         forward_data = ForwardData.from_forward_data(data, self.config_data)
 
         static_embedding = self._calc_static_embedding(forward_data)
+        device = static_embedding.device
+        dtype = static_embedding.dtype
+        batch_size = static_embedding.size(0)
+        h_hind_init, h_fore_init = self._decode_preloaded_lstm_states(
+            device=device, dtype=dtype
+        )
+
+        if self.seq_length == 0:
+            hind_final = h_hind_init or (
+                torch.zeros(
+                    self.hindcast_lstm.num_layers,
+                    batch_size,
+                    self.hindcast_lstm.hidden_size,
+                    device=device,
+                    dtype=dtype,
+                ),
+                torch.zeros(
+                    self.hindcast_lstm.num_layers,
+                    batch_size,
+                    self.hindcast_lstm.hidden_size,
+                    device=device,
+                    dtype=dtype,
+                ),
+            )
+            fore_final = h_fore_init or (
+                torch.zeros(
+                    self.forecast_lstm.num_layers,
+                    batch_size,
+                    self.forecast_lstm.hidden_size,
+                    device=device,
+                    dtype=dtype,
+                ),
+                torch.zeros(
+                    self.forecast_lstm.num_layers,
+                    batch_size,
+                    self.forecast_lstm.hidden_size,
+                    device=device,
+                    dtype=dtype,
+                ),
+            )
+            self._save_lstm_state(hind_final, fore_final, path)
+            return
 
         # Only the observed period feeds the saved state.
         mean_hindcast_embedding, mean_forecast_embedding = (
@@ -548,85 +595,48 @@ class MeanEmbeddingForecastLSTM(BaseModel):
             for e in self._calc_mean_embeddings(forward_data, static_embedding)
         )
 
-        hindcast_state, (h_hind, c_hind) = self._calc_lstm(
+        hindcast_state, hind_final = self._calc_lstm(
             lstm=self.hindcast_lstm,
             masked_mean_embeddings=mean_hindcast_embedding,
             static_embedding=static_embedding,
+            initial_state=h_hind_init,
             return_state=True,
         )
-        forecast_state, (h_fore, c_fore) = self._calc_lstm(
+        _, fore_final = self._calc_lstm(
             lstm=self.forecast_lstm,
             masked_mean_embeddings=mean_forecast_embedding,
             static_embedding=static_embedding,
             other_inputs=hindcast_state,
+            initial_state=h_fore_init,
             return_state=True,
         )
 
-        self._write_state_file(
-            {
-                'h_hindcast': h_hind.detach().cpu().numpy(),
-                'c_hindcast': c_hind.detach().cpu().numpy(),
-                'h_forecast': h_fore.detach().cpu().numpy(),
-                'c_forecast': c_fore.detach().cpu().numpy(),
-            },
-            path,
-        )
+        self._save_lstm_state(hind_final, fore_final, path)
 
     def load_state_from_disk(self, path: str | Path) -> None:
-        """Pre-load a hot start state file from disk into memory.
-
-        Parameters
-        ----------
-        path : str | Path
-            Path to the .npz or .csv state file to load.
-        """
-        self._preloaded_state = self._validate_lstm_hot_start_state(
-            self._read_state_file(path), path
-        )
-
-    def _make_static_embedding_repeated(
-        self, time_length: int, static_embedding: torch.Tensor
-    ) -> torch.Tensor:
-        """Returns the attributes repeated w.r.t the time length."""
-        return static_embedding.unsqueeze(1).repeat(1, time_length, 1)
-
-    def _make_nan_padding(
-        self,
-        batch_size: int,
-        nan_padding_length: int,
-        embedding_size: int,
-        device: str,
-    ) -> torch.Tensor:
-        """Returns a nan-padding tensor."""
-        return torch.full(
-            (batch_size, nan_padding_length, embedding_size),
-            np.nan,
-            device=device,
-        )
+        """Pre-load a hot start state file from disk into memory."""
+        self._load_lstm_state_from_disk(path)
 
     def _append_static_embedding(
         self, embedding: torch.Tensor, static_embedding: torch.Tensor
     ) -> torch.Tensor:
-        """Append static embedding to another embedding tensor."""
-        # Dimension 1 is the time dimension. Duplicate static embedding in all time series.
-        time_length = embedding.shape[1]
-        static_embedding_repeated = self._make_static_embedding_repeated(
-            time_length, static_embedding
+        """Append static embedding to another embedding tensor along dim -1."""
+        static_repeated = static_embedding.unsqueeze(1).repeat(
+            1, embedding.shape[1], 1
         )
-        return torch.cat([embedding, static_embedding_repeated], dim=-1)
+        return torch.cat([embedding, static_repeated], dim=-1)
 
     def _add_nan_padding(self, embedding: torch.Tensor) -> torch.Tensor:
-        """Pad the embedding tensor with nan value to timespan of hindcast and forecast."""
-        # Dimension 0 is the batch size. Note the batch size may change during training.
-        batch_size = embedding.shape[0]
-        # Dimension 1 is the time dimension. Pad nan to the full sequence length plus lead time.
-        nan_padding_length = (
-            self.seq_length + self.lead_time - embedding.shape[1]
-        )
-        # Dimension 2 is the length of embedding vector.
-        embedding_size = embedding.shape[2]
-        nan_padding = self._make_nan_padding(
-            batch_size, nan_padding_length, embedding_size, embedding.device
+        """Pad the embedding tensor with NaNs to seq_length + lead_time."""
+        nan_padding = torch.full(
+            (
+                embedding.shape[0],
+                self.seq_length + self.lead_time - embedding.shape[1],
+                embedding.shape[2],
+            ),
+            np.nan,
+            device=embedding.device,
+            dtype=embedding.dtype,
         )
         return torch.cat([embedding, nan_padding], dim=1)
 
@@ -639,7 +649,19 @@ class MeanEmbeddingForecastLSTM(BaseModel):
     def _calc_static_embedding(
         self, forward_data: 'ForwardData'
     ) -> torch.Tensor:
-        return self.static_embedding_fc(forward_data.static_features)
+        global_emb = self.static_embedding_fc(forward_data.static_features)
+        if not self.local_static_embeddings_fc:
+            return global_emb
+        local_embs: list[torch.Tensor] = []
+        for name, fc in self.local_static_embeddings_fc.items():
+            local_data = forward_data.local_static_features[name]
+            nan_mask = torch.isnan(local_data).any(dim=-1, keepdim=True)
+            local_clean = local_data.masked_fill(nan_mask, 0.0)
+            local_emb = fc(local_clean).masked_fill(nan_mask, float('nan'))
+            local_embs.append(local_emb)
+        local_mean = self._masked_mean(local_embs)
+        local_mean = torch.nan_to_num(local_mean, nan=0.0)
+        return global_emb + local_mean
 
     def _calc_dynamic_embedding(
         self,
@@ -685,6 +707,32 @@ class MeanEmbeddingForecastLSTM(BaseModel):
         initial_state: tuple[torch.Tensor, torch.Tensor] | None = None,
         return_state: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        if masked_mean_embeddings.size(1) == 0:
+            batch_size = masked_mean_embeddings.size(0)
+            device = masked_mean_embeddings.device
+            dtype = masked_mean_embeddings.dtype
+            output = torch.empty(
+                (batch_size, 0, lstm.hidden_size), device=device, dtype=dtype
+            )
+            if return_state:
+                state = (
+                    initial_state
+                    if initial_state is not None
+                    else (
+                        torch.zeros(
+                            (lstm.num_layers, batch_size, lstm.hidden_size),
+                            device=device,
+                            dtype=dtype,
+                        ),
+                        torch.zeros(
+                            (lstm.num_layers, batch_size, lstm.hidden_size),
+                            device=device,
+                            dtype=dtype,
+                        ),
+                    )
+                )
+                return output, state
+            return output
         if other_inputs is not None:
             masked_mean_embeddings = torch.cat(
                 [masked_mean_embeddings, other_inputs], dim=-1
@@ -723,6 +771,9 @@ class ConfigData:
 
         hindcast_inputs_grouped = group_features_list(cfg.hindcast_inputs)
         forecast_inputs_grouped = group_features_list(cfg.forecast_inputs)
+        local_static_inputs_grouped = group_features_list(
+            cfg.local_static_attributes
+        )
         shared_groups = [
             e for e in hindcast_inputs_grouped if e in forecast_inputs_grouped
         ]
@@ -739,6 +790,7 @@ class ConfigData:
             hindcast_embedding=hindcast_embedding,
             forecast_embedding=forecast_embedding,
             static_attributes=tuple(cfg.static_attributes),
+            local_static_inputs_grouped=local_static_inputs_grouped,
             hindcast_inputs_grouped=hindcast_inputs_grouped,
             forecast_inputs_grouped=forecast_inputs_grouped,
             shared_groups=shared_groups,
@@ -752,6 +804,9 @@ class ConfigData:
     hindcast_inputs_grouped: dict[str, list[str]]
     forecast_inputs_grouped: dict[str, list[str]]
     shared_groups: list[str]
+    local_static_inputs_grouped: dict[str, list[str]] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -762,8 +817,27 @@ class ForwardData:
         data: dict[str, torch.Tensor | dict[str, torch.Tensor]],
         config_data: ConfigData,
     ) -> 'ForwardData':
+        local_static_features: dict[str, torch.Tensor] = {}
+        if config_data.local_static_inputs_grouped:
+            raw_local_statics = data.get('x_s_local')
+            if not isinstance(raw_local_statics, dict):
+                msg = (
+                    "Data dictionary is missing 'x_s_local' required by "
+                    'configured local_static_attributes '
+                    f'{list(config_data.local_static_inputs_grouped)}.'
+                )
+                raise KeyError(msg)
+            local_static_features = {
+                name: _concat_tensors_from_dict(
+                    raw_local_statics, keys=features
+                )
+                for name, features in (
+                    config_data.local_static_inputs_grouped.items()
+                )
+            }
         return ForwardData(
             static_features=data['x_s'],
+            local_static_features=local_static_features,
             hindcast_features={
                 name: _concat_tensors_from_dict(
                     data['x_d_hindcast'], keys=features
@@ -781,6 +855,9 @@ class ForwardData:
     static_features: torch.Tensor
     hindcast_features: dict[str, torch.Tensor]
     forecast_features: dict[str, torch.Tensor]
+    local_static_features: dict[str, torch.Tensor] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 def _concat_tensors_from_dict(

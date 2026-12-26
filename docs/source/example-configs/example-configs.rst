@@ -23,7 +23,7 @@ Configuration Files
 
    * - ``floodhub-settings-config.yml``
      - :mod:`~openhydronet.model.modelzoo.mean_embedding_forecast_lstm`
-     - Near-identical replication of the current (2025) production FloodHub model.
+     - Near-identical replication of the 2025 FloodHub generation (former operational model).
 
    * - ``handoff-forecast-lstm-config.yml``
      - :mod:`~openhydronet.model.modelzoo.handoff_forecast_lstm`
@@ -33,9 +33,17 @@ Configuration Files
      - :mod:`~openhydronet.model.modelzoo.mean_embedding_forecast_lstm`
      - Optimized for benchmarking on the CAMELS-US (531 basins) dataset. Used as a core development reference.
 
+   * - ``camels-multimet-mean-embedding-forecast-lstm-assimilation-config.yml``
+     - :mod:`~openhydronet.model.modelzoo.mean_embedding_forecast_lstm`
+     - CAMELS-US benchmark configuration demonstrating evaluation-time gradient-based data assimilation (``assimilation_config``).
+
    * - ``camels-multimet-handoff-forecast-lstm-config.yml``
      - :mod:`~openhydronet.model.modelzoo.handoff_forecast_lstm`
      - Benchmarking configuration for the State Handoff model tailored for the CAMELS-US (531 basins) dataset.
+
+   * - ``template_hot_start_config.yml``
+     - :mod:`~openhydronet.model.modelzoo.handoff_forecast_lstm`
+     - Template configuration for hot-start inference (``seq_length: 0``, ``batch_size: 1``, ``hot_start_path`` / ``save_state``).
 
 
 Operational Models
@@ -44,7 +52,7 @@ Operational Models
 FloodHub 2025 (Mean Embeddings)
 -------------------------------
 
-The ``floodhub-settings-config.yml`` file defines the current operational standard. It utilizes the :mod:`~openhydronet.model.modelzoo.mean_embedding_forecast_lstm` model, which handles multiple meteorological products by averaging their latent representations.
+The ``floodhub-settings-config.yml`` file defines the 2025 FloodHub generation settings (a former operational model). It utilizes the :mod:`~openhydronet.model.modelzoo.mean_embedding_forecast_lstm` model, which handles multiple meteorological products by averaging their latent representations.
 
 FloodHub 2024 (State Handoff)
 -----------------------------

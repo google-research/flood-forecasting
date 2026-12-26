@@ -59,6 +59,7 @@ def test_setup_logging(tmp_path: Path):
     log_file = tmp_path / 'test_run.log'
     root_logger = logging.getLogger()
     original_handlers = list(root_logger.handlers)
+    original_level = root_logger.level
     try:
         for h in original_handlers:
             root_logger.removeHandler(h)
@@ -81,6 +82,7 @@ def test_setup_logging(tmp_path: Path):
             root_logger.removeHandler(h)
         for h in original_handlers:
             root_logger.addHandler(h)
+        root_logger.setLevel(original_level)
 
 
 @pytest.mark.unit

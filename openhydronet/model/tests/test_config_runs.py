@@ -28,10 +28,10 @@ from openhydronet.model.evaluation.evaluate import start_evaluation
 from openhydronet.model.modelzoo.mean_embedding_forecast_lstm import (
     MeanEmbeddingForecastLSTM,
 )
+from openhydronet.model.tests import Fixture
 from openhydronet.model.training.basetrainer import BaseTrainer
 from openhydronet.model.training.train import start_training
 from openhydronet.model.utils.config import Config
-from openhydronet.model.tests import Fixture
 
 
 def test_tutorial_finetune_modules_are_valid(
@@ -63,6 +63,39 @@ def test_tutorial_finetune_modules_are_valid(
     )
 
 
+@pytest.mark.unit
+def test_config_handles_blank_dates_and_hot_start_template(
+    tmp_path: Path,
+) -> None:
+    """Blank YAML dates (including with format specs) and template config load cleanly."""
+    cfg = Config(
+        {
+            'experiment_name': 'nat_test_{test_start_date}_{test_end_date:%Y}',
+            'train_start_date': None,
+            'test_start_date': '',
+            'test_end_date': pd.NaT,
+        }
+    )
+    cfg.dump_config(tmp_path, 'dumped.yml')
+    assert (tmp_path / 'dumped.yml').is_file()
+
+    empty_yml = tmp_path / 'empty.yml'
+    empty_yml.write_text('', encoding='utf-8')
+    assert Config(empty_yml, dev_mode=True).as_dict() == {}
+
+    template_path = (
+        Path(__file__).resolve().parents[3]
+        / 'example-configs'
+        / 'template_hot_start_config.yml'
+    )
+    template_cfg = Config(template_path)
+    assert template_cfg.batch_size == 1
+    assert template_cfg.save_state is False
+    assert template_cfg.save_state_format == 'npz'
+
+
+@pytest.mark.slow
+@pytest.mark.integration
 def test_forecast_daily_regression(
     get_config: Fixture[Callable[[str], dict]],
     forecast_model: Fixture[str],
@@ -171,6 +204,8 @@ def _check_results(config: Config, basin: str, discharge: pd.Series = None):
     assert not pd.isna(results[f'{target}_sim']).any()
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 def test_forecast_short_predict_last_n(
     get_config: Fixture[Callable[[str], dict]],
     forecast_config_updates: Fixture[Callable[[str], dict]],

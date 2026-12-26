@@ -19,7 +19,7 @@ from openhydronet.model.utils.config import Config
 
 
 def start_evaluation(
-    cfg: Config, run_dir: Path, epoch: int = None, period: str = 'test'
+    cfg: Config, run_dir: Path, epoch: int | None = None, period: str = 'test'
 ):
     """Start evaluation of a trained network
 

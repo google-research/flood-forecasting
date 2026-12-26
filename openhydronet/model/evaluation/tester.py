@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Tester classes that run a trained model and score its predictions."""
+
 import contextlib
 import itertools
 import logging
@@ -19,9 +21,9 @@ import random
 import re
 import shutil
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Iterator
+from typing import Any, ClassVar
 
 import numpy as np
 import pandas as pd
@@ -34,40 +36,58 @@ from torch.utils.data import Dataset
 
 from openhydronet.model.datasetzoo import get_dataset
 from openhydronet.model.datasetzoo.multimet import MultimetDataLoader
-from openhydronet.model.datautils.utils import (
-    get_frequency_factor,
-    load_basin_file,
-    sort_frequencies,
-)
-from openhydronet.model.datautils.validate_samples import (
-    normalize_nan_handling_method,
-    validate_model_nan_handling,
-)
+from openhydronet.model.datautils.utils import load_basin_file
 from openhydronet.model.evaluation import plots
 from openhydronet.model.evaluation.assimilation import Assimilation
-from openhydronet.model.evaluation.metrics import (
-    calculate_metrics,
-    resolve_metric_names,
-)
+from openhydronet.model.evaluation.metrics import calculate_metrics
 from openhydronet.model.evaluation.utils import (
     BasinBatchSampler,
     get_samples_indexes,
     metrics_to_dataframe,
+    normalize_metrics_spec,
 )
-from openhydronet.model.modelzoo import get_model, get_model_class
+from openhydronet.model.modelzoo import (
+    get_model,
+    load_model_weights,
+    validate_model_config_compatibility,
+)
 from openhydronet.model.modelzoo.basemodel import BaseModel
 from openhydronet.model.training import get_loss_obj, get_regularization_obj
 from openhydronet.model.training.logger import Logger, do_log_figures
-from openhydronet.model.utils import safe_torch_load
+from openhydronet.model.utils import (
+    move_batch_to_device,
+    resolve_checkpoint,
+    resolve_device,
+)
 from openhydronet.model.utils.config import (
     VALID_STATE_FORMATS,
     Config,
     TesterSamplesReduction,
 )
-from openhydronet.model.utils.errors import AllNaNError
-from openhydronet.model.utils.tqdm import AutoRefreshTqdm as tqdm
+from openhydronet.model.utils.tqdm import AutoRefreshTqdm
+from openhydronet.utils.file_paths import validate_safe_path_segment
+from openhydronet.utils.safety import assert_no_symlink_components
 
 LOGGER = logging.getLogger(__name__)
+
+_CMAL_DET_MEAN_INDEX = 0
+_CMAL_DET_MEDIAN_INDEX = 5
+_BatchDict = dict[str, Any]
+
+
+def _assert_no_symlink(path: Path, *, action: str = 'load') -> Path:
+    """Reject symlinks/junctions or ``..`` traversal along ``path``."""
+    try:
+        return assert_no_symlink_components(
+            path, label='hot-start state path'
+        )
+    except ValueError as exc:
+        verb = (
+            'write hot-start state through'
+            if action == 'write'
+            else 'load hot-start state from'
+        )
+        raise ValueError(f'Refusing to {verb} symlink: {path}') from exc
 
 
 class BaseTester(object):
@@ -87,6 +107,8 @@ class BaseTester(object):
     init_model : bool, optional
         If True, the model weights will be initialized with the checkpoint from the last available epoch in `run_dir`.
     """
+
+    _sim_dims: ClassVar[tuple[str, ...]] = ('date', 'time_step')
 
     def __init__(
         self,
@@ -117,21 +139,26 @@ class BaseTester(object):
             or getattr(self.cfg, 'hot_start_path', None) is not None
         ):
             _ = self.cfg.save_state_format
+        if (
+            getattr(self.cfg, 'save_state', False)
+            and self.period != 'train'
+            and (self.cfg.batch_size != 1 or self.cfg.seq_length == 0)
+        ):
+            LOGGER.warning(
+                'save_state=True is intended for batch_size=1 and '
+                'seq_length > 0 (got batch_size=%s, seq_length=%s).',
+                self.cfg.batch_size,
+                self.cfg.seq_length,
+            )
 
         # determine device
         self._set_device()
 
-        if normalize_nan_handling_method(cfg.nan_handling_method) not in (
-            None,
-            'none',
-        ):
-            validate_model_nan_handling(
-                get_model_class(cfg), cfg.nan_handling_method
-            )
+        validate_model_config_compatibility(cfg)
 
         if self.init_model:
             self.model = get_model(cfg).to(self.device)
-            validate_model_nan_handling(self.model, cfg.nan_handling_method)
+            validate_model_config_compatibility(cfg, self.model)
 
         self._disable_pbar = cfg.verbose == 0
 
@@ -165,29 +192,7 @@ class BaseTester(object):
         self.basins = [e for e in self.basins if e not in exclude_basins]
 
     def _set_device(self):
-        if self.cfg.device is not None:
-            if self.cfg.device.startswith('cuda'):
-                gpu_id = int(self.cfg.device.split(':')[-1])
-                if gpu_id >= torch.cuda.device_count():
-                    raise RuntimeError(
-                        f'This machine does not have GPU #{gpu_id} '
-                    )
-                else:
-                    self.device = torch.device(self.cfg.device)
-            elif self.cfg.device == 'mps':
-                if torch.backends.mps.is_available():
-                    self.device = torch.device('mps')
-                else:
-                    raise RuntimeError('MPS device is not available.')
-            else:
-                self.device = torch.device('cpu')
-        else:
-            if torch.cuda.is_available():
-                self.device = torch.device('cuda:0')
-            elif torch.backends.mps.is_available():
-                self.device = torch.device('mps')
-            else:
-                self.device = torch.device('cpu')
+        self.device = resolve_device(self.cfg.device)
 
     def _load_run_data(self):
         """Load run specific data from run directory"""
@@ -197,27 +202,21 @@ class BaseTester(object):
             getattr(self.cfg, f'{self.period}_basin_file')
         )
 
-    def _get_weight_file(self, epoch: int | None):
-        """Get file path to weight file"""
+    def _get_weight_file(self, epoch: int | None) -> Path:
+        """Return the checkpoint weight file for ``epoch`` (or latest)."""
         if epoch is None:
-            weight_file = sorted(list(self.run_dir.glob('model_epoch*.pt')))[-1]
-        else:
-            weight_file = self.run_dir / f'model_epoch{str(epoch).zfill(3)}.pt'
+            _, weight_file, _ = resolve_checkpoint(
+                self.run_dir, label='run_dir'
+            )
+            return weight_file
+        return self.run_dir / f'model_epoch{str(epoch).zfill(3)}.pt'
 
-        return weight_file
-
-    def _load_weights(self, epoch: int = None):
+    def _load_weights(self, epoch: int | None = None) -> None:
         """Load weights of a certain (or the last) epoch into the model."""
         weight_file = self._get_weight_file(epoch)
 
         LOGGER.info('Using the model weights from %s', weight_file)
-        state_dict = safe_torch_load(weight_file, map_location=self.device)
-        # Drop `_orig_mod.` prefix introduced by torch.compile.
-        state_dict = {
-            k.removeprefix('_orig_mod.'): v for k, v in state_dict.items()
-        }
-        model_to_load = getattr(self.model, '_orig_mod', self.model)
-        model_to_load.load_state_dict(state_dict)
+        load_model_weights(self.model, weight_file, self.device)
 
     def _get_dataset_all(self) -> Dataset:
         """Get dataset for all basins."""
@@ -229,19 +228,74 @@ class BaseTester(object):
             compute_scaler=False,
         )
 
+    @contextlib.contextmanager
+    def _isolated_random_seeds(self) -> Iterator[None]:
+        """Temporarily seed RNGs for deterministic evaluation, then restore."""
+        raw_seed = getattr(self.cfg, 'seed', None)
+        seed = (
+            raw_seed
+            if isinstance(raw_seed, int) and not isinstance(raw_seed, bool)
+            else 42
+        )
+        py_state = random.getstate()
+        np_state = np.random.get_state()
+        torch_state = torch.random.get_rng_state()
+        cuda_active = (
+            torch.cuda.is_available()
+            and (
+                torch.cuda.is_initialized()
+                or getattr(self, 'device', torch.device('cpu')).type == 'cuda'
+            )
+        )
+        cuda_states = torch.cuda.get_rng_state_all() if cuda_active else None
+        mps_active = (
+            hasattr(torch, 'mps')
+            and hasattr(torch.backends, 'mps')
+            and torch.backends.mps.is_available()
+        )
+        mps_state = torch.mps.get_rng_state() if mps_active else None
+        try:
+            random.seed(seed)
+            np.random.seed(seed)
+            if cuda_active or mps_active:
+                torch.manual_seed(seed)
+            else:
+                torch.default_generator.manual_seed(seed)
+            yield
+        finally:
+            random.setstate(py_state)
+            np.random.set_state(np_state)
+            torch.random.set_rng_state(torch_state)
+            if cuda_states is not None:
+                torch.cuda.set_rng_state_all(cuda_states)
+            if mps_state is not None:
+                torch.mps.set_rng_state(mps_state)
+
     def evaluate(
         self,
-        epoch: int = None,
+        epoch: int | None = None,
         save_results: bool = True,
         metrics: str
         | Sequence[str]
         | Mapping[str, str | Sequence[str]]
         | None = None,
-        model: torch.nn.Module = None,
-        experiment_logger: Logger = None,
+        model: torch.nn.Module | None = None,
+        experiment_logger: Logger | None = None,
         data_assimilation: bool | None = None,
-    ) -> dict:
+    ) -> None:
         """Evaluate the model.
+
+        Every metric in ``metrics`` is reported per basin and target variable
+        as an un-suffixed aggregate and, when more than one step is predicted,
+        once more per predicted step. The un-suffixed value (e.g. ``NSE``)
+        pools the observation and simulation pairs of all ``predict_last_n``
+        predicted steps, including the nowcast step (``time_step == 0``), into
+        one series before scoring (the three peak metrics -- ``Peak-Timing``,
+        ``Missed-Peaks``, and ``Peak-MAPE`` -- average their per-step scores
+        instead of splicing peaks across steps). The per-step values carry a
+        step suffix: ``NSE_lead{k}`` for forecast lead ``time_step == k >= 1``,
+        ``NSE_hindcast`` for ``time_step == 0``, and ``NSE_hindcast{n}`` for
+        ``time_step == -n``.
 
         Parameters
         ----------
@@ -267,16 +321,18 @@ class BaseTester(object):
         """
         if metrics is None:
             metrics = self.cfg.metrics
-        if metrics is None:
-            metrics = []
-        if not isinstance(metrics, Mapping):
-            metrics = resolve_metric_names(metrics)
+        metrics = normalize_metrics_spec(
+            [] if metrics is None else metrics,
+            self.cfg.target_variables,
+            allow_empty_mapping=True,
+        )
         if data_assimilation is None:
             data_assimilation = self.cfg.assimilate
         if data_assimilation and self.assimilation is None:
             raise ValueError(
-                'data assimilation requested but no assimilation_config is '
-                'defined in the run config.'
+                'Data assimilation requested but no assimilation_config is '
+                'defined in the run config. Add an assimilation_config block '
+                'to a copy of the config and pass it via --config-file.'
             )
         # DA outputs never overwrite the regular evaluation outputs.
         suffix = '_data_assimilation' if data_assimilation else ''
@@ -290,6 +346,29 @@ class BaseTester(object):
                     'No model was initialized for the evaluation'
                 )
 
+        with self._isolated_random_seeds():
+            self._run_evaluation(
+                model=model,
+                epoch=epoch,
+                save_results=save_results,
+                metrics=metrics,
+                experiment_logger=experiment_logger,
+                data_assimilation=data_assimilation,
+                suffix=suffix,
+            )
+
+    def _run_evaluation(
+        self,
+        *,
+        model: torch.nn.Module,
+        epoch: int | None,
+        save_results: bool,
+        metrics: list[str] | dict[str, list[str]],
+        experiment_logger: Logger | None,
+        data_assimilation: bool,
+        suffix: str,
+    ) -> None:
+        """Execute evaluation inside an isolated RNG context."""
         # during validation, depending on settings, only evaluate on a random subset of basins
         basins = self.basins
         if (
@@ -299,17 +378,16 @@ class BaseTester(object):
         ):
             basins = random.sample(basins, k=self.cfg.validate_n_random_basins)
 
-        # force model to train-mode when doing mc-dropout evaluation
-        if self.cfg.mc_dropout:
-            model.train()
-        else:
-            model.eval()
+        model.eval()
 
+        # The sample index stores each basin as its position in the dataset's
+        # full basin list, not in `self.basins`, which `_calc_exclude_basins`
+        # may have shortened.
         batch_sampler = BasinBatchSampler(
             sample_index=self.dataset._sample_index,
             batch_size=self.cfg.batch_size,
             basins_indexes=get_samples_indexes(
-                self.basins, samples=list(basins)
+                self.dataset._basins, samples=list(basins)
             ),
         )
         loader = MultimetDataLoader(
@@ -331,12 +409,11 @@ class BaseTester(object):
         eval_data_it = self._evaluate(
             model,
             loader,
-            self.dataset.frequencies,
             basins,
             data_assimilation=data_assimilation,
             suffix=suffix,
         )
-        pbar = tqdm(
+        pbar = AutoRefreshTqdm(
             eval_data_it,
             file=sys.stdout,
             disable=self._disable_pbar,
@@ -352,10 +429,9 @@ class BaseTester(object):
         self._ensure_no_previous_results_saved(epoch, suffix=suffix)
 
         metrics_results = {}
+        csv_columns_cache: list[str] | None = None
 
         for basin_data in pbar:
-            results = {}
-
             basin = basin_data['basin']
             y_hat = basin_data['preds']
             y = basin_data['obs']
@@ -368,220 +444,61 @@ class BaseTester(object):
                     **{k: (v, len(loader)) for k, v in all_losses.items()}
                 )
 
-            predict_last_n = self.cfg.predict_last_n
-            seq_length = self.cfg.seq_length
-            # if predict_last_n/seq_length are int, there's only one frequency
-            if isinstance(predict_last_n, int):
-                predict_last_n = {self.dataset.frequencies[0]: predict_last_n}
-            if isinstance(seq_length, int):
-                seq_length = {self.dataset.frequencies[0]: seq_length}
-            lowest_freq = sort_frequencies(self.dataset.frequencies)[0]
+            xr = self._build_basin_xarray(y_hat, y, dates)
+            results = {'xr': xr}
 
-            for freq in self.dataset.frequencies:
-                if predict_last_n[freq] == 0:
-                    continue  # this frequency is not being predicted
-                results.setdefault(freq, {})
+            date_range = pd.date_range(
+                start=dates[0, -1],
+                end=dates[-1, -1],
+                freq='1D',
+            )
 
-                # Create data_vars dictionary for the xarray.Dataset
-                data_vars = self._create_xarray_data_vars(y_hat[freq], y[freq])
-
-                # freq_range are the steps of the current frequency at each lowest-frequency step
-                frequency_factor = int(get_frequency_factor(lowest_freq, freq))
-
-                # Create coords dictionary for the xarray.Dataset. 'date' can be directly infered from the dates
-                # dictionary. We index the sample by the date of the last timestep of the sequence. The 'time_step'
-                # index that specifies the position in the output sequence (relative to the end) can be inferred by
-                # computing the timedelta of the dates. To account for predict_last_n > 1 and multi-freq stuff, we
-                # need to add the frequency factor and remove 1 (to start at zero). If this is a forecast model,
-                # `date` should refer to the issue dates and the `time_step` coordinates should be positive for
-                # positive lead times (negative for any lookback into the hindcast).
-                time_step_coords = (
-                    (
-                        (dates[freq][0, :] - dates[freq][0, -1])
-                        / pd.Timedelta(freq)
-                    ).astype(np.int64)
-                    + frequency_factor
-                    - 1
-                )
-                date_coords = dates[lowest_freq][:, -1]
-                # TODO (future) : As in all of the forecast models (but not `Multimet`), this assumes
-                # that all lead times are present from 1 to `self.dataset.lead_time`.
-                if (
-                    hasattr(self.dataset, 'lead_time')
-                    and self.dataset.lead_time
-                ):
-                    time_step_coords += self.dataset.lead_time
-                    # The last target date is the issue date plus the number of
-                    # forecast steps beyond the (1-indexed) first lead time.
-                    # Deriving the issue date from it, instead of indexing a
-                    # column, also works when predict_last_n < lead_time.
-                    min_lead_time = getattr(self.dataset, 'min_lead_time', 1)
-                    date_coords = dates[lowest_freq][:, -1] - (
-                        self.dataset.lead_time - min_lead_time
-                    ) * pd.Timedelta(lowest_freq)
-                coords = {'date': date_coords, 'time_step': time_step_coords}
-                xr = xarray.Dataset(data_vars=data_vars, coords=coords)
-                xr = xr.reindex(
-                    {
-                        'date': pd.DatetimeIndex(
-                            pd.date_range(
-                                xr['date'].values[0],
-                                xr['date'].values[-1],
-                                freq=lowest_freq,
-                            ),
-                            name='date',
-                        )
-                    }
-                )
-                xr = self.dataset.scaler.unscale(xr)
-                results[freq]['xr'] = xr
-
-                # create datetime range at the current frequency
-                freq_date_range = pd.date_range(
-                    start=dates[lowest_freq][0, -1],
-                    end=dates[freq][-1, -1],
-                    freq=freq,
-                )
-                # remove datetime steps that are not being predicted from the datetime range
-                mask = np.ones(frequency_factor).astype(bool)
-                mask[: -predict_last_n[freq]] = False
-                freq_date_range = freq_date_range[
-                    np.tile(mask, len(xr['date']))
-                ]
-
-                # only warn once per freq
-                if frequency_factor < predict_last_n[freq] and basin == next(
-                    iter(basins)
-                ):
-                    tqdm.write(
-                        f'Metrics for {freq} are calculated over last {frequency_factor} elements only. '
-                        f'Ignoring {predict_last_n[freq] - frequency_factor} predictions per sequence.'
+            if metrics:
+                for target_variable in self.cfg.target_variables:
+                    var_metrics = (
+                        metrics[target_variable]
+                        if isinstance(metrics, Mapping)
+                        else metrics
                     )
-
-                if metrics:
-                    for target_variable in self.cfg.target_variables:
-                        # stack dates and time_steps so we don't just evaluate every 24h when use_frequencies=[1D, 1h]
-                        obs = (
-                            xr.isel(
-                                time_step=slice(
-                                    -predict_last_n[freq],
-                                    -predict_last_n[freq] + 1,
-                                )
-                            )
-                            .stack(datetime=['date', 'time_step'])
-                            .drop_vars({'datetime', 'date', 'time_step'})[
-                                f'{target_variable}_obs'
-                            ]
-                        )
-                        obs['datetime'] = freq_date_range
-                        # check if there are observations for this period
-                        if obs.notnull().any():
-                            sim = (
-                                xr.isel(
-                                    time_step=slice(
-                                        -predict_last_n[freq],
-                                        -predict_last_n[freq] + 1,
-                                    )
-                                )
-                                .stack(datetime=['date', 'time_step'])
-                                .drop_vars({'datetime', 'date', 'time_step'})[
-                                    f'{target_variable}_sim'
-                                ]
-                            )
-                            sim['datetime'] = freq_date_range
-
-                            # clip negative predictions to zero, if variable is listed in config 'clip_target_to_zero'
-                            if target_variable in self.cfg.clip_targets_to_zero:
-                                sim = xarray.where(sim < 0, 0, sim)
-
-                            if 'samples' in sim.dims:
-                                match self.cfg.tester_sample_reduction:
-                                    case TesterSamplesReduction.MEAN:
-                                        sim = sim.mean(dim='samples')
-                                    case TesterSamplesReduction.MEDIAN:
-                                        sim = sim.median(dim='samples')
-                                    case _:
-                                        msg = f'Supported {self.cfg.tester_sample_reduction=}'
-                                        raise KeyError(msg)
-
-                            var_metrics = (
-                                resolve_metric_names(metrics[target_variable])
-                                if isinstance(metrics, Mapping)
-                                else metrics
-                            )
-                            try:
-                                values = calculate_metrics(
-                                    obs,
-                                    sim,
-                                    metrics=var_metrics,
-                                    resolution=freq,
-                                )
-                            except AllNaNError as err:
-                                msg = (
-                                    f'Basin {basin} '
-                                    + (
-                                        f'{target_variable} '
-                                        if len(self.cfg.target_variables) > 1
-                                        else ''
-                                    )
-                                    + (
-                                        f'{freq} '
-                                        if len(self.dataset.frequencies) > 1
-                                        else ''
-                                    )
-                                    + str(err)
-                                )
-                                LOGGER.warning(msg)
-                                values = {
-                                    metric: np.nan for metric in var_metrics
-                                }
-
-                            # add variable identifier to metrics if needed
-                            if len(self.cfg.target_variables) > 1:
-                                values = {
-                                    f'{target_variable}_{key}': val
-                                    for key, val in values.items()
-                                }
-                            # add frequency identifier to metrics if needed
-                            if len(self.dataset.frequencies) > 1:
-                                values = {
-                                    f'{key}_{freq}': val
-                                    for key, val in values.items()
-                                }
-                            if experiment_logger is not None:
-                                experiment_logger.log_step(**values)
-                            results[freq].update(values)
+                    if not var_metrics:
+                        continue
+                    target_results = self._evaluate_target_metrics(
+                        xr=xr,
+                        basin=basin,
+                        target_variable=target_variable,
+                        var_metrics=var_metrics,
+                        date_range=date_range,
+                    )
+                    if experiment_logger is not None:
+                        experiment_logger.log_step(**target_results)
+                    results.update(target_results)
 
             if basin in basins_for_figures:
                 self._create_and_log_figures(
                     basin, results, experiment_logger, epoch or -1, suffix
                 )
 
-            self._save_incremental_results(
+            csv_columns_cache = self._save_incremental_results(
                 basin,
                 results=results,
-                states={},
                 save_results=save_results,
                 epoch=epoch,
                 suffix=suffix,
                 data_assimilation=data_assimilation,
                 metrics=metrics,
+                existing_columns=csv_columns_cache,
             )
 
             if metrics and not experiment_logger:
-                for freq, freq_metrics in results.items():
-                    for name, metric in freq_metrics.items():
-                        if name == 'xr':
-                            continue
-                        metrics_results.setdefault(freq, {}).setdefault(
-                            name, []
-                        ).append(metric)
+                for name, metric in results.items():
+                    if name == 'xr':
+                        continue
+                    metrics_results.setdefault(name, []).append(metric)
 
         if metrics and not experiment_logger:
-            for freq, freq_metrics in metrics_results.items():
-                for name, metric in freq_metrics.items():
-                    median = np.nanmedian(metric)
-                    LOGGER.info('%s %s median=%f', freq, name, median)
+            for name, metric in metrics_results.items():
+                median = np.nanmedian(metric)
+                LOGGER.info('%s median=%f', name, median)
 
         # Consolidate metadata for the output Zarr store if one was created
         if (
@@ -594,46 +511,230 @@ class BaseTester(object):
                 parent_directory / f'{self.period}_results{suffix}.zarr'
             )
             if result_file.exists():
-                try:
-                    zarr.consolidate_metadata(str(result_file))
-                    LOGGER.debug('Consolidated metadata for %s', result_file)
-                except Exception as e:
-                    LOGGER.warning('Could not consolidate metadata for %s: %s', result_file, e)
+                zarr.consolidate_metadata(str(result_file))
+                LOGGER.debug('Consolidated metadata for %s', result_file)
+
+    def _build_basin_xarray(
+        self,
+        y_hat: torch.Tensor | np.ndarray,
+        y: torch.Tensor | np.ndarray,
+        dates: np.ndarray,
+    ) -> xarray.Dataset:
+        """Assemble, daily-reindex, and unscale a basin's evaluation Dataset."""
+        if dates.ndim < 2 or dates.shape[0] == 0 or dates.shape[1] == 0:
+            raise ValueError(
+                'Cannot build evaluation dataset from empty date/target '
+                'windows (seq_length=0 requires lead_time > 0).'
+            )
+        data_vars = self._create_xarray_data_vars(y_hat, y)
+        time_step_coords = (
+            (dates[0, :] - dates[0, -1]) / pd.Timedelta('1D')
+        ).astype(np.int64)
+        date_coords = dates[:, -1]
+        if hasattr(self.dataset, 'lead_time') and self.dataset.lead_time:
+            time_step_coords += self.dataset.lead_time
+            min_lead_time = getattr(self.dataset, 'min_lead_time', 1)
+            date_coords = dates[:, -1] - (
+                self.dataset.lead_time - min_lead_time
+            ) * pd.Timedelta('1D')
+        xr = xarray.Dataset(
+            data_vars=data_vars,
+            coords={'date': date_coords, 'time_step': time_step_coords},
+        )
+        xr = xr.reindex(
+            {
+                'date': pd.DatetimeIndex(
+                    pd.date_range(
+                        xr['date'].to_numpy()[0],
+                        xr['date'].to_numpy()[-1],
+                        freq='1D',
+                    ),
+                    name='date',
+                )
+            }
+        )
+        return self.dataset.scaler.unscale(xr)
+
+    def _prepare_target_series(
+        self,
+        xr: xarray.Dataset,
+        target_variable: str,
+        date_range: pd.DatetimeIndex,
+    ) -> tuple[xarray.DataArray, xarray.DataArray]:
+        """Return `(time_step, datetime)` observed and reduced simulated arrays."""
+        obs_steps = (
+            xr[f'{target_variable}_obs']
+            .rename({'date': 'datetime'})
+            .assign_coords(datetime=date_range)
+        )
+        sim_steps = (
+            xr[f'{target_variable}_sim']
+            .rename({'date': 'datetime'})
+            .assign_coords(datetime=date_range)
+        )
+        if target_variable in self.cfg.clip_targets_to_zero:
+            sim_steps = xarray.where(sim_steps < 0, 0, sim_steps)
+        if 'samples' in sim_steps.dims:
+            is_cmal_det = self.cfg.head.lower() == 'cmal_deterministic'
+            match self.cfg.tester_sample_reduction:
+                case TesterSamplesReduction.MEAN:
+                    sim_steps = (
+                        sim_steps.isel(samples=_CMAL_DET_MEAN_INDEX)
+                        if is_cmal_det
+                        else sim_steps.mean(dim='samples')
+                    )
+                case TesterSamplesReduction.MEDIAN:
+                    sim_steps = (
+                        sim_steps.isel(samples=_CMAL_DET_MEDIAN_INDEX)
+                        if is_cmal_det
+                        else sim_steps.median(dim='samples')
+                    )
+                case _:
+                    raise ValueError(
+                        'Unsupported tester_sample_reduction: '
+                        f'{self.cfg.tester_sample_reduction!r}'
+                    )
+        return (
+            obs_steps.transpose('time_step', 'datetime'),
+            sim_steps.transpose('time_step', 'datetime'),
+        )
+
+    @staticmethod
+    def _has_valid_values(obs: xarray.DataArray, sim: xarray.DataArray) -> bool:
+        """Return True if neither ``obs`` nor ``sim`` is entirely NaN."""
+        has_valid_obs = not bool(np.isnan(obs.to_numpy()).all())
+        has_valid_sim = not bool(np.isnan(sim.to_numpy()).all())
+        return has_valid_obs and has_valid_sim
+
+    @staticmethod
+    def _time_step_suffix(time_step: int) -> str:
+        """Return the metric-name suffix of a ``time_step`` coordinate."""
+        if time_step >= 1:
+            return f'lead{time_step}'
+        if time_step == 0:
+            return 'hindcast'
+        return f'hindcast{abs(time_step)}'
+
+    def _score_series(
+        self,
+        obs: xarray.DataArray,
+        sim: xarray.DataArray,
+        var_metrics: list[str],
+        warning_label: str,
+    ) -> dict[str, float]:
+        """Score ``obs`` vs ``sim``, or warn and return NaN if all-NaN."""
+        if self._has_valid_values(obs, sim):
+            return calculate_metrics(
+                obs, sim, metrics=var_metrics, resolution='1D'
+            )
+        LOGGER.warning(
+            '%s has all-NaN obs or sim; setting metrics to NaN.', warning_label
+        )
+        return dict.fromkeys(var_metrics, np.nan)
+
+    def _evaluate_target_metrics(
+        self,
+        xr: xarray.Dataset,
+        basin: str,
+        target_variable: str,
+        var_metrics: list[str],
+        date_range: pd.DatetimeIndex,
+    ) -> dict[str, float]:
+        """Compute aggregate and per-step metrics for one target variable."""
+        obs_steps, sim_steps = self._prepare_target_series(
+            xr, target_variable, date_range
+        )
+        metric_prefix = (
+            f'{target_variable}_' if len(self.cfg.target_variables) > 1 else ''
+        )
+        time_steps = [int(ts) for ts in obs_steps['time_step'].to_numpy()]
+        step_suffixes = (
+            [self._time_step_suffix(ts) for ts in time_steps]
+            if len(time_steps) > 1
+            else []
+        )
+
+        if not self._has_valid_values(obs_steps, sim_steps):
+            LOGGER.warning(
+                'Basin %s target %s has all-NaN obs or sim; setting metrics '
+                'to NaN.',
+                basin,
+                target_variable,
+            )
+            nan_keys = [f'{metric_prefix}{name}' for name in var_metrics] + [
+                f'{metric_prefix}{name}_{step_suffix}'
+                for step_suffix in step_suffixes
+                for name in var_metrics
+            ]
+            return dict.fromkeys(nan_keys, np.nan)
+
+        obs_all = obs_steps.stack(sample=('time_step', 'datetime'))
+        sim_all = sim_steps.stack(sample=('time_step', 'datetime'))
+        aggregate_values = calculate_metrics(
+            obs_all,
+            sim_all,
+            metrics=var_metrics,
+            resolution='1D',
+        )
+        target_results = {
+            f'{metric_prefix}{name}': value
+            for name, value in aggregate_values.items()
+        }
+        for step_idx, step_suffix in enumerate(step_suffixes):
+            step_values = self._score_series(
+                obs_steps.isel(time_step=step_idx, drop=True),
+                sim_steps.isel(time_step=step_idx, drop=True),
+                var_metrics,
+                f'Target {target_variable} step {step_suffix}',
+            )
+            for metric_name, metric_val in step_values.items():
+                target_results[f'{metric_prefix}{metric_name}_{step_suffix}'] = (
+                    metric_val
+                )
+        return target_results
 
     def _calc_exclude_basins(self) -> Iterator[str]:
+        """Yield basins whose targets are all-NaN over the evaluated period."""
         if not self.cfg.tester_skip_obs_all_nan:
             return
 
-        period_start, period_end = (
-            self.cfg.test_start_date,
-            self.cfg.test_end_date,
-        )
-        if self.period == 'validation':
-            period_start, period_end = (
-                self.cfg.validation_start_date,
-                self.cfg.validation_end_date,
-            )
+        period_start, period_end = self.cfg.get_period_dates(self.period)
 
         if self.cfg.lazy_load:
             LOGGER.warning(
                 'tester_skip_obs_all_nan combined with lazy_load may be slow, '
                 'it goes over all the data.'
             )
-        # TODO(future): this may be optimized to work vectorically via xarray on all
-        # basins at once.
-        for basin in self.basins:
-            basin_ds = self.dataset._dataset.sel(basin=basin)
-            # Calculate all-nan ranges
-            diffs = np.diff(
-                basin_ds.streamflow.isnull(), prepend=[0], append=[0]
-            )
-            (starts,), (ends,) = np.where(diffs == 1), np.where(diffs == -1)
 
-            nan_date_starts = basin_ds.date.data[starts]
-            nan_date_ends = basin_ds.date.data[ends - 1]
-            for start, end in zip(period_start, period_end):
-                if np.any((nan_date_starts <= start) & (nan_date_ends >= end)):
-                    yield basin
+        if not self.basins:
+            return
+
+        observations = (
+            self.dataset._dataset[self.cfg.target_variables]
+            .sel(basin=self.basins)
+            .to_array(dim='__target__')
+        )
+        record_dates = observations.date.to_numpy()
+        if len(record_dates) == 0:
+            return
+
+        in_period = np.zeros(len(record_dates), dtype=bool)
+        for start, end in zip(period_start, period_end, strict=True):
+            in_period |= (record_dates >= np.datetime64(start)) & (
+                record_dates <= np.datetime64(end)
+            )
+        if not in_period.any():
+            return
+
+        window_obs = observations.isel(date=in_period)
+        non_basin_dims = [dim for dim in window_obs.dims if dim != 'basin']
+        excluded_mask = (
+            window_obs.isnull().all(dim=non_basin_dims).to_numpy()
+        )
+
+        for basin, excluded in zip(self.basins, excluded_mask, strict=True):
+            if excluded:
+                yield basin
 
     def _create_and_log_figures(
         self,
@@ -642,42 +743,41 @@ class BaseTester(object):
         experiment_logger: Logger | None,
         epoch: int,
         suffix: str = '',
-    ):
+    ) -> None:
         """Plot obs vs. sim; `suffix` keeps DA figures apart from others."""
+        xr = results['xr']
         for target_var in self.cfg.target_variables:
-            for freq in results:
-                xr = results[freq]['xr']
-                obs = xr[f'{target_var}_obs'].values
-                sim = xr[f'{target_var}_sim'].values
-                # clip negative predictions to zero, if variable is listed in config 'clip_target_to_zero'
-                if target_var in self.cfg.clip_targets_to_zero:
-                    sim = xarray.where(sim < 0, 0, sim)
-                figures = [
-                    self._get_plots(
-                        obs,
-                        sim,
-                        title=f'{target_var} - Basin {basin} - Epoch {epoch} - Frequency {freq}',
-                    )[0],
-                ]
-                # make sure the preamble is a valid file name
-                preamble = re.sub(
-                    r'[^A-Za-z0-9\._\-]+', '', f'{target_var}{suffix}'
+            obs = xr[f'{target_var}_obs'].to_numpy()
+            sim = xr[f'{target_var}_sim'].to_numpy()
+            # clip negative predictions to zero, if variable is listed in config 'clip_target_to_zero'
+            if target_var in self.cfg.clip_targets_to_zero:
+                sim = np.where(sim < 0, 0, sim)
+            figures = [
+                self._get_plots(
+                    obs,
+                    sim,
+                    title=f'{target_var} - Basin {basin} - Epoch {epoch}',
+                )[0],
+            ]
+            # make sure preamble and basin suffix are valid file name segments
+            preamble = re.sub(
+                r'[^A-Za-z0-9\._\-]+', '', f'{target_var}{suffix}'
+            )
+            safe_basin = re.sub(r'[^A-Za-z0-9\._\-]+', '_', str(basin))
+            if experiment_logger:
+                experiment_logger.log_figures(
+                    figures, preamble, self.period, safe_basin
                 )
-                if experiment_logger:
-                    experiment_logger.log_figures(
-                        figures, freq, preamble, self.period, basin
-                    )
-                else:
-                    do_log_figures(
-                        None,
-                        self.cfg.img_log_dir,
-                        epoch,
-                        figures,
-                        freq,
-                        preamble,
-                        self.period,
-                        basin,
-                    )
+            else:
+                do_log_figures(
+                    None,
+                    self.cfg.img_log_dir,
+                    epoch,
+                    figures,
+                    preamble,
+                    self.period,
+                    safe_basin,
+                )
 
     def _ensure_no_previous_results_saved(
         self, epoch: int | None = None, suffix: str = ''
@@ -700,50 +800,64 @@ class BaseTester(object):
         self,
         basin: str,
         *,
-        results: dict,
-        states: dict,
+        results: dict[str, Any],
         save_results: bool,
         epoch: int | None,
         suffix: str = '',
         data_assimilation: bool = False,
         metrics: str
-        | Sequence[str]
-        | Mapping[str, str | Sequence[str]]
+        | Iterable[str]
+        | Mapping[str, str | Iterable[str]]
         | None = None,
-    ):
-        """Store results in various formats to disk.
+        existing_columns: list[str] | None = None,
+    ) -> list[str] | None:
+        """Store per-basin metrics CSV rows and optional Zarr results.
 
-        `suffix` is appended to the file stems (e.g. `_data_assimilation`).
-        `metrics` overrides `self.cfg.metrics` when writing the metrics CSV;
-        pass `None` to fall back to `self.cfg.metrics` or an empty sequence to
-        skip writing the CSV.
+        ``suffix`` is appended to the file stems (e.g. ``_data_assimilation``).
+        ``metrics`` overrides ``self.cfg.metrics`` when writing the metrics
+        CSV; pass ``None`` to fall back to ``self.cfg.metrics`` or an empty
+        sequence to skip writing the CSV.
         The results zarr store is written in inference mode and, whatever the
-        mode, when `data_assimilation` is set: assimilation exists to produce
+        mode, when ``data_assimilation`` is set: assimilation exists to produce
         updated forecasts, so its results are always persisted. The metrics
         csv is unaffected.
-
-        Developer note: We cannot store the time series data (the xarray objects) as netCDF file but have to use
-        pickle as a wrapper. The reason is that netCDF files have special constraints on the characters/symbols that can
-        be used as variable names. However, for convenience we will store metrics, if calculated, in a separate csv-file.
         """
         parent_directory = self._parent_directory_for_results(epoch)
+        columns_out = existing_columns
 
-        # save metrics any time this function is called, as long as they exist
+        # Save metrics any time this function is called, as long as they exist
         active_metrics = self.cfg.metrics if metrics is None else metrics
-        if active_metrics is not None and (
-            not isinstance(active_metrics, Mapping) or active_metrics
-        ):
+        if active_metrics and results:
             df = metrics_to_dataframe(
                 {basin: results}, active_metrics, self.cfg.target_variables
             )
-            # empty when there are no results or no (target, metric) pairs
+            # Empty when there are no results or no (target, metric) pairs
             if not df.empty:
                 metrics_file = (
                     parent_directory / f'{self.period}_metrics{suffix}.csv'
                 )
-                df.to_csv(
-                    metrics_file, mode='a', header=not metrics_file.exists()
-                )
+                if metrics_file.exists():
+                    if columns_out is None:
+                        columns_out = list(
+                            pd.read_csv(
+                                metrics_file, index_col=0, nrows=0
+                            ).columns
+                        )
+                    extra_cols = [
+                        c for c in df.columns if c not in columns_out
+                    ]
+                    if extra_cols:
+                        LOGGER.warning(
+                            'Dropping unexpected metric column(s) %s for '
+                            'basin %s to match existing CSV header.',
+                            extra_cols,
+                            basin,
+                        )
+                    df = df.reindex(columns=columns_out)
+                    df.to_csv(metrics_file, mode='a', header=False)
+                else:
+                    columns_out = list(df.columns)
+                    df.to_csv(metrics_file, mode='w', header=True)
 
         # store all results in a zarr store
         if (
@@ -756,11 +870,7 @@ class BaseTester(object):
                 parent_directory / f'{self.period}_results{suffix}.zarr'
             )
 
-            dss = (
-                freq_results['xr'].assign_coords(freq=freq)
-                for freq, freq_results in results.items()
-            )
-            ds = xarray.concat(dss, dim='freq').expand_dims(basin=[basin])
+            ds = results['xr'].expand_dims(basin=[basin])
             ds = _ensure_unicode_or_bytes_are_strings(ds)
 
             if result_file.exists():
@@ -768,21 +878,44 @@ class BaseTester(object):
             else:
                 ds.to_zarr(result_file, mode='w', consolidated=False)
 
-    def _parent_directory_for_results(self, epoch: int | None = None):
-        # determine parent directory name and create if needed
+        return columns_out
+
+    def _parent_directory_for_results(self, epoch: int | None = None) -> Path:
+        """Create and return the output directory for evaluation results."""
         weight_file = self._get_weight_file(epoch=epoch)
         parent_directory = self.run_dir / self.period / weight_file.stem
         parent_directory.mkdir(parents=True, exist_ok=True)
         return parent_directory
 
     @staticmethod
+    def _mean_losses(losses: list[dict[str, float]]) -> dict[str, float]:
+        """Average every loss term over the batches of one basin."""
+        if len(losses) == 0:
+            return {'loss': np.nan}
+        mean_losses = {}
+        for loss_name in losses[0]:
+            loss_values = [loss[loss_name] for loss in losses]
+            mean_losses[loss_name] = (
+                np.nanmean(loss_values)
+                if not np.all(np.isnan(loss_values))
+                else np.nan
+            )
+        return mean_losses
+
+    @staticmethod
     def _index_state_dir(state_dir: Path) -> dict[str, list[Path]]:
-        """Map file stems in ``state_dir`` to state files with valid formats."""
+        """Map file stems in ``state_dir`` to non-symlink state files."""
+        resolved_dir = _assert_no_symlink(state_dir, action='load')
         valid_exts = frozenset(VALID_STATE_FORMATS)
         index: dict[str, list[Path]] = {}
         for entry in state_dir.iterdir():
             ext = entry.suffix.lstrip('.').lower()
-            if ext in valid_exts and entry.is_file():
+            if (
+                ext in valid_exts
+                and not entry.is_symlink()
+                and entry.is_file()
+                and entry.resolve().parent == resolved_dir
+            ):
                 index.setdefault(entry.stem, []).append(entry)
         return index
 
@@ -794,8 +927,12 @@ class BaseTester(object):
         state_index: dict[str, list[Path]] | None = None,
     ) -> Path | None:
         """Resolve the hot-start state file path for ``basin`` if present."""
+        resolved_dir = _assert_no_symlink(state_path, action='load')
         if not state_path.is_dir():
             return state_path if state_path.is_file() else None
+        validate_safe_path_segment(
+            basin, label='basin ID for hot-start state path'
+        )
         preferred_ext = self.cfg.save_state_format
         extensions = (
             preferred_ext,
@@ -809,8 +946,12 @@ class BaseTester(object):
         )
         prefixed_stem = f'state_{basin}'
         matches = [
-            *dir_index.get(prefixed_stem, ()),
-            *dir_index.get(basin, ()),
+            path
+            for path in (
+                *dir_index.get(prefixed_stem, ()),
+                *dir_index.get(basin, ()),
+            )
+            if not path.is_symlink() and path.resolve().parent == resolved_dir
         ]
         if not matches:
             return None
@@ -833,22 +974,53 @@ class BaseTester(object):
             )
         return matches[0]
 
+    def _save_basin_hot_start_state(
+        self,
+        model: BaseModel,
+        last_data: _BatchDict,
+        basin: str,
+        suffix: str,
+    ) -> None:
+        """Persist hot-start state for ``basin`` under ``hot_start_states``."""
+        validate_safe_path_segment(
+            basin, label='basin ID for hot-start state path'
+        )
+        save_dir = self.run_dir / 'hot_start_states'
+        resolved_save_dir = _assert_no_symlink(save_dir, action='write')
+        if not resolved_save_dir.is_relative_to(self.run_dir.resolve()):
+            raise ValueError(
+                'Refusing to write hot-start state through symlink '
+                f'or outside run_dir: {save_dir}'
+            )
+        save_dir.mkdir(parents=True, exist_ok=True)
+        # `save_state` runs an unassimilated forward pass; the suffix keeps a
+        # DA run from overwriting the regular state.
+        state_ext = self.cfg.save_state_format
+        state_save_path = save_dir / f'state_{basin}{suffix}.{state_ext}'
+        resolved_file = _assert_no_symlink(state_save_path, action='write')
+        if resolved_file.parent != resolved_save_dir:
+            raise ValueError(
+                'Refusing to write hot-start state through symlink '
+                f'or outside target directory: {state_save_path}'
+            )
+        model.save_state(last_data, state_save_path)
+
     def _evaluate(
         self,
         model: BaseModel,
         loader: MultimetDataLoader,
-        frequencies: list[str],
-        basins: set[str] = set(),
+        basins: set[str] | list[str] | None = None,
+        *,
         data_assimilation: bool = False,
         suffix: str = '',
-    ):
+    ) -> Iterator[dict[str, Any]]:
+        """Yield predictions, observations, dates, and losses per basin."""
+        basins_set = set(basins) if basins is not None else set()
         predict_last_n = self.cfg.predict_last_n
-        if isinstance(predict_last_n, int):
-            predict_last_n = {
-                frequencies[0]: predict_last_n
-            }  # if predict_last_n is int, there's only one frequency
 
         hot_start_path = getattr(self.cfg, 'hot_start_path', None)
+        if hot_start_path is not None:
+            _assert_no_symlink(hot_start_path, action='load')
         hot_start_index = (
             self._index_state_dir(hot_start_path)
             if hot_start_path is not None and hot_start_path.is_dir()
@@ -867,7 +1039,7 @@ class BaseTester(object):
             )
             for basin_index, samples in basin_samples:
                 basin = loader.dataset._basins[basin_index]
-                if basin not in basins:
+                if basin not in basins_set:
                     continue
 
                 model.reset_state()
@@ -879,58 +1051,37 @@ class BaseTester(object):
                     if basin_state is not None:
                         model.load_state_from_disk(basin_state)
 
-                preds = {}
-                obs = {}
-                dates = {}
+                preds = None
+                obs = None
+                dates = None
                 losses = []
-                mean_losses = {}
                 last_data = None
 
-                for data in samples:
-                    last_data = data
-                    for key in data:
-                        if key.startswith('x_d'):
-                            data[key] = {
-                                k: v.to(self.device)
-                                for k, v in data[key].items()
-                            }
-                        elif not key.startswith('date'):
-                            data[key] = data[key].to(self.device)
+                for batch in samples:
+                    last_data = batch
+                    move_batch_to_device(batch, self.device)
 
                     with autocast(
                         self.device.type, enabled=(self.device.type == 'cuda')
                     ):
-                        data = model.pre_model_hook(data, is_train=False)
+                        data = model.pre_model_hook(batch, is_train=False)
                         predictions, loss = self._get_predictions_and_loss(
                             model, data, data_assimilation=data_assimilation
                         )
 
-                    for freq in frequencies:
-                        if predict_last_n[freq] == 0:
-                            continue  # no predictions for this frequency
-                        freq_key = '' if len(frequencies) == 1 else f'_{freq}'
-                        y_hat_sub, y_sub = self._subset_targets(
-                            model,
-                            data,
-                            predictions,
-                            predict_last_n[freq],
-                            freq_key,
-                        )
-                        # Date subsetting is universal across all models and thus happens here.
-                        date_sub = data[f'date{freq_key}'][
-                            :, -predict_last_n[freq] :
-                        ]
+                    y_hat_sub = predictions['y_hat'][:, -predict_last_n:, :]
+                    y_sub = data['y'][:, -predict_last_n:, :]
+                    # Date subsetting is universal across all models.
+                    date_sub = data['date'][:, -predict_last_n:]
 
-                        if freq not in preds:
-                            preds[freq] = y_hat_sub
-                            obs[freq] = y_sub
-                            dates[freq] = date_sub
-                        else:
-                            preds[freq] = torch.cat((preds[freq], y_hat_sub), 0)
-                            obs[freq] = torch.cat((obs[freq], y_sub), 0)
-                            dates[freq] = np.concatenate(
-                                (dates[freq], date_sub), axis=0
-                            )
+                    if preds is None:
+                        preds = y_hat_sub
+                        obs = y_sub
+                        dates = date_sub
+                    else:
+                        preds = torch.cat((preds, y_hat_sub), 0)
+                        obs = torch.cat((obs, y_sub), 0)
+                        dates = np.concatenate((dates, date_sub), axis=0)
 
                     losses.append(loss)
 
@@ -940,35 +1091,17 @@ class BaseTester(object):
                     and last_data is not None
                     and self.period != 'train'
                 ):
-                    save_dir = self.run_dir / 'hot_start_states'
-                    save_dir.mkdir(parents=True, exist_ok=True)
-                    # `save_state` runs an unassimilated forward pass; the
-                    # suffix keeps a DA run from overwriting the regular state.
-                    state_ext = self.cfg.save_state_format
-                    state_save_path = (
-                        save_dir / f'state_{basin}{suffix}.{state_ext}'
+                    self._save_basin_hot_start_state(
+                        model, last_data, basin, suffix
                     )
-                    model.save_state(last_data, state_save_path)
-
-                # set to NaN explicitly if all losses are NaN to avoid RuntimeWarning
-                if len(losses) == 0:
-                    mean_losses['loss'] = np.nan
-                else:
-                    for loss_name in losses[0].keys():
-                        loss_values = [loss[loss_name] for loss in losses]
-                        mean_losses[loss_name] = (
-                            np.nanmean(loss_values)
-                            if not np.all(np.isnan(loss_values))
-                            else np.nan
-                        )
 
                 res = {
                     'basin': basin,
-                    'preds': _values_to_cpu(preds),
-                    'obs': _values_to_cpu(obs),
+                    'preds': preds.to('cpu', non_blocking=True),
+                    'obs': obs.to('cpu', non_blocking=True),
                     'dates': dates,
                     'losses': losses,
-                    'mean_losses': mean_losses,
+                    'mean_losses': self._mean_losses(losses),
                 }
                 # Await the non-blocking GPU -> CPU copies above. Without an
                 # explicit device, `synchronize` only waits on the *current*
@@ -981,9 +1114,10 @@ class BaseTester(object):
     def _get_predictions_and_loss(
         self,
         model: BaseModel,
-        data: dict[str, torch.Tensor],
+        data: _BatchDict,
+        *,
         data_assimilation: bool = False,
-    ) -> tuple[torch.Tensor, float]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
         predictions = (
             self.assimilation.assimilate(model, data)
             if data_assimilation
@@ -994,20 +1128,20 @@ class BaseTester(object):
             _, all_losses = self.loss_obj(predictions, data)
         return predictions, {k: v.item() for k, v in all_losses.items()}
 
-    def _subset_targets(
+    def _create_xarray_data_vars(
         self,
-        model: BaseModel,
-        data: dict[str, torch.Tensor],
-        predictions: np.ndarray,
-        predict_last_n: int,
-        freq: str,
-    ):
-        raise NotImplementedError
+        y_hat: torch.Tensor | np.ndarray,
+        y: torch.Tensor | np.ndarray,
+    ) -> dict[str, tuple[tuple[str, ...], torch.Tensor | np.ndarray]]:
+        data = {}
+        for i, var in enumerate(self.cfg.target_variables):
+            data[f'{var}_obs'] = (('date', 'time_step'), y[:, :, i])
+            data[f'{var}_sim'] = (self._sim_dims, y_hat[:, :, i])
+        return data
 
-    def _create_xarray_data_vars(self, y_hat: np.ndarray, y: np.ndarray):
-        raise NotImplementedError
-
-    def _get_plots(self, qobs: np.ndarray, qsim: np.ndarray, title: str):
+    def _get_plots(
+        self, qobs: np.ndarray, qsim: np.ndarray, title: str
+    ) -> tuple[Any, Any]:
         raise NotImplementedError
 
 
@@ -1028,35 +1162,9 @@ class RegressionTester(BaseTester):
         If True, the model weights will be initialized with the checkpoint from the last available epoch in `run_dir`.
     """
 
-    def __init__(
-        self,
-        cfg: Config,
-        run_dir: Path,
-        period: str = 'test',
-        init_model: bool = True,
-    ):
-        super(RegressionTester, self).__init__(cfg, run_dir, period, init_model)
-
-    def _subset_targets(
-        self,
-        model: BaseModel,
-        data: dict[str, torch.Tensor],
-        predictions: np.ndarray,
-        predict_last_n: np.ndarray,
-        freq: str,
-    ):
-        y_hat_sub = predictions[f'y_hat{freq}'][:, -predict_last_n:, :]
-        y_sub = data[f'y{freq}'][:, -predict_last_n:, :]
-        return y_hat_sub, y_sub
-
-    def _create_xarray_data_vars(self, y_hat: np.ndarray, y: np.ndarray):
-        data = {}
-        for i, var in enumerate(self.cfg.target_variables):
-            data[f'{var}_obs'] = (('date', 'time_step'), y[:, :, i])
-            data[f'{var}_sim'] = (('date', 'time_step'), y_hat[:, :, i])
-        return data
-
-    def _get_plots(self, qobs: np.ndarray, qsim: np.ndarray, title: str):
+    def _get_plots(
+        self, qobs: np.ndarray, qsim: np.ndarray, title: str
+    ) -> tuple[Any, Any]:
         return plots.regression_plot(qobs, qsim, title)
 
 
@@ -1077,23 +1185,15 @@ class UncertaintyTester(BaseTester):
         If True, the model weights will be initialized with the checkpoint from the last available epoch in `run_dir`.
     """
 
-    def __init__(
-        self,
-        cfg: Config,
-        run_dir: Path,
-        period: str = 'test',
-        init_model: bool = True,
-    ):
-        super(UncertaintyTester, self).__init__(
-            cfg, run_dir, period, init_model
-        )
+    _sim_dims: ClassVar[tuple[str, ...]] = ('date', 'time_step', 'samples')
 
     def _get_predictions_and_loss(
         self,
         model: BaseModel,
-        data: dict[str, torch.Tensor],
+        data: _BatchDict,
+        *,
         data_assimilation: bool = False,
-    ) -> tuple[torch.Tensor, float]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
         # With DA, the samples are drawn from the assimilated head outputs.
         outputs, losses = super()._get_predictions_and_loss(
             model, data, data_assimilation=data_assimilation
@@ -1103,43 +1203,19 @@ class UncertaintyTester(BaseTester):
             predictions = model.sample(
                 data, self.cfg.n_samples, outputs=outputs
             )
-        model.eval()
         return predictions, losses
 
-    def _subset_targets(
-        self,
-        model: BaseModel,
-        data: dict[str, torch.Tensor],
-        predictions: np.ndarray,
-        predict_last_n: int,
-        freq: str = None,
-    ):
-        y_hat_sub = predictions[f'y_hat{freq}'][:, -predict_last_n:, :]
-        y_sub = data[f'y{freq}'][:, -predict_last_n:, :]
-        return y_hat_sub, y_sub
-
-    def _create_xarray_data_vars(self, y_hat: np.ndarray, y: np.ndarray):
-        data = {}
-        for i, var in enumerate(self.cfg.target_variables):
-            data[f'{var}_obs'] = (('date', 'time_step'), y[:, :, i])
-            data[f'{var}_sim'] = (
-                ('date', 'time_step', 'samples'),
-                y_hat[:, :, i, :],
-            )
-        return data
-
-    def _get_plots(self, qobs: np.ndarray, qsim: np.ndarray, title: str):
+    def _get_plots(
+        self, qobs: np.ndarray, qsim: np.ndarray, title: str
+    ) -> tuple[Any, Any]:
         return plots.uncertainty_plot(qobs, qsim, title)
 
 
-def _ensure_unicode_or_bytes_are_strings(ds: xarray.Dataset):
+def _ensure_unicode_or_bytes_are_strings(ds: xarray.Dataset) -> xarray.Dataset:
+    """Cast Unicode/byte string coordinates to object dtype for Zarr v2."""
     updates = {
         name: coord.astype('O')
         for name, coord in ds.coords.items()
         if coord.dtype.kind in ('U', 'S')
     }
     return ds.assign_coords(updates)
-
-
-def _values_to_cpu(x: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    return {k: v.to('cpu', non_blocking=True) for k, v in x.items()}

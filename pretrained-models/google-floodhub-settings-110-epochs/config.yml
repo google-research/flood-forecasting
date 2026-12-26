@@ -177,7 +177,7 @@ static_attributes:
 - wet_pc_s09
 - wet_pc_sg1
 - wet_pc_sg2
-statics_data_dir: ~/Caravan-nc
+statics_data_dir: ~/data/Caravan-zarr
 statics_embedding:
   type: fc
   hiddens:
@@ -192,7 +192,7 @@ statics_embedding:
 target_noise_std: 0.005
 target_variables:
 - streamflow
-targets_data_dir: ~/Caravan-nc
+targets_data_dir: ~/data/Caravan-zarr
 test_basin_file: 
   ~/flood-forecasting/example-configs/multimet-basins-list-without-chirps.txt
 test_end_date: 30/09/2023

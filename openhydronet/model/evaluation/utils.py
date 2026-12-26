@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Helpers for tabulating evaluation results and batching samples by basin."""
+
 import itertools
-import math
-from collections import defaultdict
 from collections.abc import Iterable, Mapping
 
 import numpy as np
@@ -23,6 +23,32 @@ from torch.utils.data import BatchSampler, SequentialSampler
 
 from openhydronet.model.datasetzoo.multimet import SampleIndexer
 from openhydronet.model.evaluation.metrics import resolve_metric_names
+
+
+def normalize_metrics_spec(
+    metrics: str | Iterable[str] | Mapping[str, str | Iterable[str]],
+    targets: Iterable[str],
+    *,
+    allow_empty_mapping: bool = False,
+) -> list[str] | dict[str, list[str]]:
+    """Validate and canonicalize a metric spec (list or per-target mapping)."""
+    if isinstance(metrics, Mapping):
+        if not metrics and allow_empty_mapping:
+            return {}
+        resolved: dict[str, list[str]] = {}
+        missing_targets: list[str] = []
+        for target in targets:
+            if target not in metrics:
+                missing_targets.append(target)
+            else:
+                resolved[target] = resolve_metric_names(metrics[target])
+        if missing_targets:
+            raise KeyError(
+                'Metrics mapping is missing target variable(s): '
+                f'{missing_targets}'
+            )
+        return resolved
+    return resolve_metric_names(metrics)
 
 
 def metrics_to_dataframe(
@@ -35,20 +61,21 @@ def metrics_to_dataframe(
     Parameters
     ----------
     results : dict
-        Dictionary, containing the results of the model evaluation as returned by the `Tester.evaluate()`.
+        Per-basin evaluation results dictionary mapping basin ID to metric
+        values (and optionally an ``'xr'`` Dataset).
     metrics : str | Iterable[str] | Mapping[str, str | Iterable[str]]
-        Metric name (e.g. ``'NSE'`` or ``'all'``) or iterable of metric names
-        (without frequency suffix), applied to every target, or a mapping from
-        target to such a spec, in which case each target only gets the metrics
-        listed for it. Metric names are validated, matched case-insensitively,
-        and normalized to their canonical names.
+        Metric name (e.g. ``'NSE'`` or ``'all'``) or iterable of metric names,
+        applied to every target, or a mapping from target to such a spec, in
+        which case each target only gets the metrics listed for it. Metric names
+        are validated, matched case-insensitively, and normalized to their
+        canonical names.
     targets : Iterable[str]
         Iterable of target variable names.
 
     Returns
     -------
-    A basin indexed DataFrame with one column per metric. In case of multi-frequency runs, the metric names contain
-    the corresponding frequency as a suffix.
+    A basin indexed DataFrame with one column per metric (including per-step
+    metric columns such as ``NSE_lead1`` or ``NSE_hindcast`` when present).
 
     Raises
     ------
@@ -60,31 +87,38 @@ def metrics_to_dataframe(
     KeyError
         If ``metrics`` is a mapping without an entry for one of ``targets``.
     """
-    if isinstance(metrics, Mapping):
+    targets_list = list(targets)
+    normalized = normalize_metrics_spec(metrics, targets_list)
+    if isinstance(normalized, dict):
         pairs = [
             (target, metric)
-            for target in targets
-            for metric in resolve_metric_names(metrics[target])
+            for target in targets_list
+            for metric in normalized[target]
         ]
     else:
-        pairs = list(itertools.product(targets, resolve_metric_names(metrics)))
-    metrics_dict = defaultdict(dict)
-    for basin, basin_data in results.items():
-        for freq, freq_results in basin_data.items():
-            for target, metric in pairs:
-                metric_key = metric
-                if len(targets) > 1:
-                    metric_key = f'{target}_{metric}'
-                if len(basin_data) > 1:
-                    # For multi-frequency runs, metrics include a frequency suffix.
-                    metric_key = f'{metric_key}_{freq}'
-                if metric_key in freq_results.keys():
-                    metrics_dict[basin][metric_key] = freq_results[metric_key]
-                else:
-                    # in case the current period has no valid samples, the result dict has no metric-key
-                    metrics_dict[basin][metric_key] = np.nan
-
-    df = pd.DataFrame.from_dict(metrics_dict, orient='index')
+        pairs = list(itertools.product(targets_list, normalized))
+    requested_keys = [
+        f'{target}_{metric}' if len(targets_list) > 1 else metric
+        for target, metric in pairs
+    ]
+    requested_prefixes = tuple(f'{key}_' for key in requested_keys)
+    requested_set = set(requested_keys)
+    extra_keys = list(
+        dict.fromkeys(
+            k
+            for basin_data in results.values()
+            for k in basin_data
+            if k != 'xr'
+            and k not in requested_set
+            and k.startswith(requested_prefixes)
+        )
+    )
+    all_keys = requested_keys + extra_keys
+    rows = {
+        basin: {k: basin_data.get(k, np.nan) for k in all_keys}
+        for basin, basin_data in results.items()
+    }
+    df = pd.DataFrame.from_dict(rows, orient='index')
     df.index.name = 'basin'
 
     return df
@@ -100,7 +134,7 @@ class BasinBatchSampler(BatchSampler):
         self,
         sample_index: SampleIndexer,
         batch_size: int,
-        basins_indexes: np.typing.NDArray[np.integer],
+        basins_indexes: np.typing.NDArray[np.integer] | None = None,
     ):
         super().__init__(
             SequentialSampler(range(len(sample_index))),
@@ -111,10 +145,15 @@ class BasinBatchSampler(BatchSampler):
 
         col = sample_index.get_column('basin')
 
-        if len(basins_indexes):  # Binary search the already sorted indexes
+        # Binary search the already sorted indexes
+        if basins_indexes is not None and len(basins_indexes):
             starts = np.searchsorted(col, basins_indexes, side='left')
             ends = np.searchsorted(col, basins_indexes, side='right')
             self._starts, self._counts = starts, ends - starts
+        elif basins_indexes is not None:
+            # Explicit empty basin selection yields zero batches.
+            self._starts = np.array([], dtype=np.intp)
+            self._counts = np.array([], dtype=np.intp)
         else:  # Find boundary changes eg for all [0,0,0,1,2,2,2,2,3,3]
             changes = np.flatnonzero(col[:-1] != col[1:]) + 1
             bounds = np.concatenate(([0], changes, [len(col)]))

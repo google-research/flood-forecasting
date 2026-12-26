@@ -250,7 +250,7 @@ def calculate_metrics_for_run(
 
     Args:
         sim_data: Simulated streamflow (dims: basin, time_step, date).
-        obs_data: Observed streamflow (dims: basin, date).
+        obs_data: Observed streamflow (dims: basin, time_step, date).
 
     Returns:
         A pandas DataFrame with MultiIndex ['basin_id', 'lead_time'].
@@ -259,9 +259,13 @@ def calculate_metrics_for_run(
     common_gauges = list(set(sim_data['basin'].values) & set(obs_data['basin'].values))
     metrics_list = metrics.get_available_metrics()
 
+    def _select_gauge(da: xr.DataArray, gauge: str) -> xr.DataArray:
+        sel = {'basin': gauge, 'freq': '1D'} if 'freq' in da.dims else {'basin': gauge}
+        return da.sel(**sel).load()
+
     for gauge_id in tqdm(common_gauges, desc="Processing Gauges"):
-        sim_gauge = sim_data.sel(basin=gauge_id, freq='1D').load()
-        obs_gauge = obs_data.sel(basin=gauge_id, freq='1D').load()
+        sim_gauge = _select_gauge(sim_data, gauge_id)
+        obs_gauge = _select_gauge(obs_data, gauge_id)
 
         lead_times = sim_gauge['time_step'].values
 

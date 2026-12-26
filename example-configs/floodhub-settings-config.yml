@@ -15,18 +15,13 @@
 # ==============================================================================
 # OpenHydroNet Configuration File
 # ==============================================================================
-# This YAML file defines all parameters for a training run for the Mean Embedding
-# Forecast LSTM, which as of 2025 is the operational river forecast model
-# powering the Google FloodHub. This file represents something that is very close
-# to replicating the training settings for the operational model. There are some
-# minor differences, due to small differences in the way this open source pipeline
-# is set up compared to the operational pipeline (which is an entirely different
-# codebase), with this current codebase focusing on usability and efficiency.
-# This config file will get you relatively close if you train on the whole
-# MultiMet Caravan dataset.
-
+# This YAML file defines all parameters for training the Mean Embedding
+# Forecast LSTM on the full MultiMet Caravan dataset. It replicates the 2025
+# generation of Google FloodHub (a former operational model that has since been
+# superseded by a newer model release).
+#
 # The model is described in this paper:
-#   Gauch, M., et al. "How to deal w\_ missing input data." 
+#   Gauch, M., et al. "How to deal with missing input data."
 #   Hydrology and Earth System Sciences 29.21 (2025): 6221-6235.
 #   https://hess.copernicus.org/articles/29/6221/2025/
 
@@ -65,10 +60,12 @@ train_basin_file: ~/flood-forecasting/example-configs/multimet-basins-list-witho
 validation_basin_file: ~/flood-forecasting/example-configs/multimet-basins-list-without-chirps.txt
 test_basin_file: ~/flood-forecasting/example-configs/multimet-basins-list-without-chirps.txt
 
-# Directory containing the target data (streamflow observations).
-targets_data_dir: Caravan-nc
-# Directory containing static catchment attributes (e.g., area, elevation).
-statics_data_dir: Caravan-nc
+# Directory containing the target data (streamflow.zarr, created by
+# `openhydronet-run convert-caravan`).
+targets_data_dir: ~/data/Caravan-zarr
+# Directory containing static catchment attributes (attributes.zarr, created by
+# `openhydronet-run convert-caravan`).
+statics_data_dir: ~/data/Caravan-zarr
 # Directory containing dynamic meteorological forcing data (rain, temp, etc.).
 # 'gs://' indicates data is streamed directly from Google Cloud Storage.
 dynamics_data_dir: gs://caravan-multimet/v1.1
@@ -304,7 +301,7 @@ forecast_embedding:
 # Choose which GPU to run the code with. On most systems you can see the
 # available GPUs using `nvidia-smi`. The most common naming scheme for GPUs
 # is `cuda:0`, 'cuda:1`, etc.
-# Set this arguement to `cpu` for training on a CPU
+# Set this argument to `cpu` for training on a CPU
 device: cuda:0
 
 # The optimization algorithm. Adam is a standard, robust choice.
@@ -325,10 +322,10 @@ max_updates_per_epoch: 2000
 
 # -- Learning Rate Scheduler --
 # Adjusts the learning rate during training to improve convergence.
-learning_rate_strategy: ReduceLROnPlateau # Lowers LR when validation loss stops improving.
+learning_rate_strategy: ReduceLROnPlateau # Lowers LR when training loss stops improving.
 initial_learning_rate: 0.0005             # Starting step size for weight updates.
-learning_rate_drop_factor: 0.5            # Multiply LR by this when dropping (unused).
-learning_rate_epochs_drop: 200            # Effectively infinite (since larger than # epochs)
+learning_rate_drop_factor: 0.5            # Multiply LR by this factor when dropping (inactive here since patience > epochs).
+learning_rate_epochs_drop: 200            # Patience epochs (effectively inactive since larger than # epochs).
 
 # -- Regularization & Stability --
 # Prevents exploding gradients which can destabilize training.

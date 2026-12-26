@@ -14,10 +14,14 @@
 
 import gc
 import logging
+import random
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import Any
 
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 import pytest
 import torch
 import torch._dynamo
@@ -26,47 +30,272 @@ import xarray as xr
 from openhydronet.model.modelzoo.mean_embedding_forecast_lstm import (
     MeanEmbeddingForecastLSTM,
 )
-from openhydronet.model.utils.config import Config
-from openhydronet.model.utils.configutils import group_features_list
 from openhydronet.model.tests import Fixture
 from openhydronet.model.tests.test_hot_start import get_base_cfg
+from openhydronet.model.utils.config import Config
+from openhydronet.model.utils.configutils import group_features_list
 
 torch._dynamo.config.suppress_errors = True
+torch._dynamo.config.disable = True
 
 
-def _cleanup_all_open_resources():
-    """Closes all logging handlers, open matplotlib figures, and forces GC."""
+@pytest.fixture(autouse=True)
+def seed_everything() -> None:
+    """Seed Python, NumPy, and PyTorch RNGs before each test."""
+    random.seed(42)
+    np.random.seed(42)
+    torch.manual_seed(42)
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Move imported modules/types to the permanent GC generation.
+
+    ``Multimet.__init__`` calls ``memory.release()`` (``gc.collect()``) four
+    times per dataset initialization. Freezing permanent import-time objects
+    avoids rescanning hundreds of thousands of library objects on every call
+    while still collecting all objects allocated during tests.
+    """
+    del session
+    gc.collect()
+    gc.freeze()
+
+
+def _cleanup_all_open_resources() -> None:
+    """Close all logging FileHandlers, open matplotlib figures, and Zarr caches."""
     for handler in list(logging.root.handlers):
         if isinstance(handler, logging.FileHandler):
             handler.close()
             logging.root.removeHandler(handler)
     for logger in list(logging.Logger.manager.loggerDict.values()):
-        if isinstance(logger, logging.Logger):
+        if isinstance(logger, logging.Logger) and logger.handlers:
             for handler in list(logger.handlers):
                 if isinstance(handler, logging.FileHandler):
                     handler.close()
                     logger.removeHandler(handler)
-    plt.close('all')
+    if plt.get_fignums():
+        plt.close('all')
     try:
         from openhydronet.model.datasetzoo.multimet import _open_zarr
 
         _open_zarr.cache_clear()
     except Exception:
         pass
-    gc.collect()
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_teardown(item, nextitem):
     """Run resource cleanup before any fixtures are torn down."""
+    del item, nextitem
     _cleanup_all_open_resources()
 
 
-@pytest.fixture(autouse=True)
-def cleanup_resources_after_test():
-    """Closes all logging handlers, open matplotlib figures, and forces GC."""
-    yield
-    _cleanup_all_open_resources()
+_SYNTHETIC_DATES: dict[str, str] = {
+    'train_start_date': '15/01/2020',
+    'train_end_date': '24/01/2020',
+    'validation_start_date': '25/01/2020',
+    'validation_end_date': '03/02/2020',
+    'test_start_date': '04/02/2020',
+    'test_end_date': '13/02/2020',
+}
+
+
+def _build_synthetic_multimet_dataset(root: Path, basins: list[str]) -> Path:
+    """Write a deterministic synthetic Caravan-Multimet Zarr dataset to disk."""
+    root.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(42)
+
+    dates = pd.date_range('2020-01-01', '2020-02-29', freq='D')
+    lead_times = pd.to_timedelta(np.arange(1, 8), unit='D')
+    n_basins = len(basins)
+    n_dates = len(dates)
+    n_leads = len(lead_times)
+
+    day_idx = np.arange(n_dates, dtype=np.float32)[None, :]
+    basin_idx = np.arange(n_basins, dtype=np.float32)[:, None]
+    lead_idx = np.arange(1, n_leads + 1, dtype=np.float32)[None, None, :]
+
+    # Static attributes (float32)
+    area = np.array(
+        [100.0 * (i + 1) for i in range(n_basins)], dtype=np.float32
+    )
+    p_mean = np.array(
+        [2.5 + 0.5 * i for i in range(n_basins)], dtype=np.float32
+    )
+    ds_statics = xr.Dataset(
+        {
+            'area': (('basin',), area),
+            'p_mean': (('basin',), p_mean),
+        },
+        coords={'basin': basins},
+    )
+    ds_statics.to_zarr(root / 'attributes.zarr', mode='w')
+
+    # 2D Hindcast product: ERA5_LAND
+    era5_precip = (
+        2.0
+        + 0.3 * basin_idx
+        + np.sin(2.0 * np.pi * (day_idx + 3.0 * basin_idx) / 14.0)
+        + 0.1 * rng.standard_normal((n_basins, n_dates)).astype(np.float32)
+    ).astype(np.float32)
+    ds_era5 = xr.Dataset(
+        {
+            'era5land_total_precipitation': (('basin', 'date'), era5_precip),
+        },
+        coords={'basin': basins, 'date': dates},
+    )
+    (root / 'ERA5_LAND').mkdir(parents=True, exist_ok=True)
+    ds_era5.to_zarr(root / 'ERA5_LAND' / 'timeseries.zarr', mode='w')
+
+    # 3D Forecast product: GRAPHCAST
+    graphcast_precip = (
+        2.0
+        + 0.25 * basin_idx[:, :, None]
+        + 0.05 * lead_idx
+        + np.cos(
+            2.0
+            * np.pi
+            * (day_idx[:, :, None] + lead_idx + 2.0 * basin_idx[:, :, None])
+            / 14.0
+        )
+        + 0.1
+        * rng.standard_normal((n_basins, n_dates, n_leads)).astype(np.float32)
+    ).astype(np.float32)
+    ds_graphcast = xr.Dataset(
+        {
+            'graphcast_total_precipitation': (
+                ('basin', 'date', 'lead_time'),
+                graphcast_precip,
+            ),
+        },
+        coords={'basin': basins, 'date': dates, 'lead_time': lead_times},
+    )
+    (root / 'GRAPHCAST').mkdir(parents=True, exist_ok=True)
+    ds_graphcast.to_zarr(root / 'GRAPHCAST' / 'timeseries.zarr', mode='w')
+
+    # 2D Target timeseries: streamflow
+    streamflow = (
+        1.0
+        + 0.4 * basin_idx
+        + 0.5 * era5_precip
+        + 0.25 * np.roll(era5_precip, 1, axis=1)
+        + 0.05 * rng.standard_normal((n_basins, n_dates)).astype(np.float32)
+    ).astype(np.float32)
+    ds_targets = xr.Dataset(
+        {
+            'streamflow': (('basin', 'date'), streamflow),
+        },
+        coords={'basin': basins, 'date': dates},
+    )
+    ds_targets.to_zarr(root / 'streamflow.zarr', mode='w')
+
+    basin_file = root / 'basins.txt'
+    basin_file.write_text('\n'.join(basins) + '\n', encoding='utf-8')
+    return root
+
+
+@pytest.fixture(scope='session')
+def five_basin_dataset(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Session-scoped 5-basin synthetic Multimet dataset (`basin_01`..`basin_05`)."""
+    root = tmp_path_factory.mktemp('five_basin_dataset')
+    basins = [f'basin_0{i}' for i in range(1, 6)]
+    return _build_synthetic_multimet_dataset(root, basins)
+
+
+@pytest.fixture
+def make_minimal_config(
+    tmp_path: Path, five_basin_dataset: Path
+) -> Callable[..., Config]:
+    """Factory fixture returning a real Config instance with sensible defaults."""
+    counter = 0
+
+    def _make_config(
+        overrides: dict[str, Any] | None = None, **kwargs: Any
+    ) -> Config:
+        nonlocal counter
+        counter += 1
+        run_dir = tmp_path / f'run_{counter}'
+        img_log_dir = run_dir / 'img_log'
+        run_dir.mkdir(parents=True, exist_ok=True)
+        img_log_dir.mkdir(parents=True, exist_ok=True)
+        basin_file = five_basin_dataset / 'basins.txt'
+
+        embedding = {
+            'type': 'fc',
+            'hiddens': [8],
+            'activation': ['tanh'],
+            'dropout': 0.0,
+        }
+        base_dict: dict[str, Any] = {
+            'experiment_name': 'test_experiment',
+            'run_dir': run_dir,
+            'base_run_dir': run_dir,
+            'img_log_dir': img_log_dir,
+            'dataset': 'multimet',
+            'data_dir': five_basin_dataset,
+            'train_basin_file': basin_file,
+            'validation_basin_file': basin_file,
+            'test_basin_file': basin_file,
+            **_SYNTHETIC_DATES,
+            'model': 'mean_embedding_forecast_lstm',
+            'head': 'regression',
+            'output_activation': 'linear',
+            'output_dropout': 0.0,
+            'hidden_size': 8,
+            'seq_length': 10,
+            'lead_time': 2,
+            'forecast_overlap': 10,
+            'predict_last_n': 2,
+            'timestep_counter': False,
+            'static_attributes': ['area', 'p_mean'],
+            'hindcast_inputs': [
+                'era5land_total_precipitation',
+                'graphcast_total_precipitation',
+            ],
+            'forecast_inputs': ['graphcast_total_precipitation'],
+            'target_variables': ['streamflow'],
+            'statics_embedding': embedding.copy(),
+            'hindcast_embedding': embedding.copy(),
+            'forecast_embedding': embedding.copy(),
+            'dynamics_embedding': embedding.copy(),
+            'state_handoff_network': embedding.copy(),
+            'optimizer': 'Adam',
+            'loss': 'MSE',
+            'initial_learning_rate': 0.001,
+            'batch_size': 16,
+            'epochs': 1,
+            'n_distributions': 3,
+            'n_samples': 5,
+            'negative_sample_handling': 'none',
+            'negative_sample_max_retries': 1,
+            'device': 'cpu',
+            'seed': 42,
+            'compile': False,
+            'num_workers': 0,
+            'verbose': 0,
+            'log_interval': 1,
+            'log_tensorboard': False,
+            'log_n_figures': 0,
+            'save_git_diff': False,
+            'save_weights_every': 1,
+            'save_validation_results': False,
+            'validate_every': 0,
+            'validate_n_random_basins': 0,
+            'metrics': ['NSE', 'KGE'],
+            'cache': {'enabled': False},
+        }
+        if overrides:
+            base_dict.update(overrides)
+        if kwargs:
+            base_dict.update(kwargs)
+        return Config(base_dict)
+
+    return _make_config
+
+
+@pytest.fixture
+def minimal_config(make_minimal_config: Callable[..., Config]) -> Config:
+    """Return a real Config instance initialized from a minimal valid dictionary."""
+    return make_minimal_config()
 
 
 def pytest_addoption(parser):
@@ -75,8 +304,8 @@ def pytest_addoption(parser):
         action='store_true',
         default=False,
         help=(
-            'Skips some tests for faster execution. Out of single-timescale '
-            'models/forcings, only test cudalstm on daymet.'
+            'Skips some tests for faster execution (e.g. runs only '
+            'handoff_forecast_lstm in parametrized model tests).'
         ),
     )
 
@@ -97,6 +326,7 @@ def get_config(tmp_path: Fixture[Path]) -> Fixture[Callable[[str], dict]]:
     Fixture[Callable[[str], dict]]
         Function that returns a run configuration.
     """
+    repo_root = Path(__file__).resolve().parents[3]
 
     def _get_config(name):
         config_file = (
@@ -105,6 +335,11 @@ def get_config(tmp_path: Fixture[Path]) -> Fixture[Callable[[str], dict]]:
         if not config_file.is_file():
             raise ValueError(f'Test config file not found at {config_file}.')
         config = Config(config_file)
+        for key, val in list(config.as_dict().items()):
+            if isinstance(val, Path) and not val.is_absolute():
+                resolved = (repo_root / val).resolve()
+                if resolved.exists():
+                    config.as_dict()[key] = resolved
         config.run_dir = tmp_path
         return config
 
@@ -141,12 +376,12 @@ def forecast_config_updates() -> Fixture[Callable[[str], dict]]:
     params=['handoff_forecast_lstm', 'mean_embedding_forecast_lstm']
 )
 def forecast_model(request) -> str:
-    """Fixture that provides single-timescale forecast models.
+    """Fixture that provides registered forecast model names.
 
     Returns
     -------
     str
-        Name of the single-timescale model.
+        Name of the forecast model.
     """
     if (
         request.config.getoption('--smoke-test')
@@ -159,59 +394,6 @@ def forecast_model(request) -> str:
 @pytest.fixture(params=[True, False])
 def lazy_load(request) -> bool:
     return request.param
-
-
-@pytest.fixture(
-    params=[
-        ('daymet', ['prcp(mm/day)', 'tmax(C)']),
-        ('nldas', ['PRCP(mm/day)', 'Tmax(C)']),
-        ('maurer', ['PRCP(mm/day)', 'Tmax(C)']),
-        ('maurer_extended', ['prcp(mm/day)', 'tmax(C)']),
-        (
-            ['daymet', 'nldas'],
-            [
-                'prcp(mm/day)_daymet',
-                'tmax(C)_daymet',
-                'PRCP(mm/day)_nldas',
-                'Tmax(C)_nldas',
-            ],
-        ),
-    ],
-    ids=lambda param: str(param[0]),
-)
-def single_timescale_forcings(request) -> dict[str, str | list[str]]:
-    """Fixture that provides daily forcings.
-
-    Returns
-    -------
-    dict[str, str | list[str]]
-        Dict ``{'forcings': <name>, 'variables': <list of variables>}``.
-    """
-    if (
-        request.config.getoption('--smoke-test')
-        and 'daymet' not in request.param[0]
-    ):
-        pytest.skip('--smoke-test skips this test.')
-    return {'forcings': request.param[0], 'variables': request.param[1]}
-
-
-@pytest.fixture(
-    params=[('camels_us', ['QObs(mm/d)'])], ids=lambda param: param[0]
-)
-def daily_dataset(request) -> dict[str, list[str]]:
-    """Fixture that provides daily datasets.
-
-    Returns
-    -------
-    dict[str, list[str]]
-        Dict ``{'dataset: <name>, 'target': <list of target variables>}``.
-    """
-    if (
-        request.config.getoption('--smoke-test')
-        and request.param[0] != 'camels_us'
-    ):
-        pytest.skip('--smoke-test skips this test.')
-    return {'dataset': request.param[0], 'target': request.param[1]}
 
 
 @pytest.fixture
@@ -276,7 +458,7 @@ def tiny_mean_embedding_model(
         xr.Dataset(
             {'streamflow': ('parameter', [0.0, 1.0, 0.0, 1.0])},
             coords={'parameter': ['center', 'scale', 'mean', 'std']},
-        ).to_netcdf(tmp_path / 'scaler.nc', engine='scipy')
+        ).to_zarr(tmp_path / 'scaler.zarr', mode='w')
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(0)
             model = MeanEmbeddingForecastLSTM(cfg)

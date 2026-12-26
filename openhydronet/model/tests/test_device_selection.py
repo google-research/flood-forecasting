@@ -131,3 +131,22 @@ def test_explicit_mps_selection_is_unchanged(
     else:
         with pytest.raises(RuntimeError, match='MPS device is not available'):
             consumer._set_device()
+
+
+@pytest.mark.unit
+def test_bare_cuda_maps_to_zero_and_invalid_devices_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """resolve_device maps 'cuda' -> 'cuda:0' and rejects malformed/unknown."""
+    from openhydronet.model.utils import resolve_device
+
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: 1)
+    assert resolve_device('cuda') == torch.device('cuda:0')
+
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: 0)
+    with pytest.raises(RuntimeError, match='does not have GPU #0'):
+        resolve_device('cuda')
+
+    for bad in ('cuda:', 'cuda:-1', 'cuda:abc', 'cuda:0:1', 'cuda0', 'tpu', ''):
+        with pytest.raises(ValueError, match=r'Invalid CUDA|Unknown device'):
+            resolve_device(bad)
