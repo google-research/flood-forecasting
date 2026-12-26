@@ -60,7 +60,10 @@ DEFAULT_BBOX_BUFFER_DEGREES: Final[float] = 0.5
 _COORD_MATCH_ATOL = 1e-4
 _SUBSET_MATCH_ATOL = 1e-3
 _STEP_EPS = 1e-9
+_WEIGHT_EPS = 1e-12
+_COVERAGE_TOL = 1e-6
 _MIN_SPACING_COORDS = 2
+_FULL_CIRCLE_GAP_FACTOR = 1.5
 _HALF_CIRCLE_DEG = 180.0
 _FULL_CIRCLE_DEG = 360.0
 
@@ -310,6 +313,109 @@ def narrow_dataset_to_weights[T: (xr.Dataset, xr.DataArray)](
     return obj
 
 
+def _lon_interior_mask(
+    lons: np.ndarray,
+    sub_lons: np.ndarray,
+    *,
+    step: float | None,
+    atol: float,
+) -> np.ndarray:
+    """Return True for ``lons`` inside the circular span of ``sub_lons``."""
+    if sub_lons.size == 0:
+        return np.zeros(lons.shape, dtype=bool)
+    wrapped_sub = np.sort(sub_lons % _FULL_CIRCLE_DEG)
+    gaps = np.empty(wrapped_sub.size, dtype=np.float64)
+    if wrapped_sub.size > 1:
+        gaps[:-1] = np.diff(wrapped_sub)
+    gaps[-1] = _FULL_CIRCLE_DEG - (wrapped_sub[-1] - wrapped_sub[0])
+    max_idx = int(np.argmax(gaps))
+    max_gap = float(gaps[max_idx])
+    if step is not None and max_gap <= max(
+        _FULL_CIRCLE_GAP_FACTOR * step, atol
+    ):
+        return np.ones(lons.shape, dtype=bool)
+    # The single largest circular gap is the exterior of a regional domain.
+    gap_start = float(wrapped_sub[max_idx])
+    offset = (lons % _FULL_CIRCLE_DEG - gap_start) % _FULL_CIRCLE_DEG
+    return ~((offset > atol) & (offset < max_gap - atol))
+
+
+def _assert_no_interior_dropped_weights(
+    weights_matrix: ZonalWeightMatrix,
+    cropped: ZonalWeightMatrix,
+    sub_lats: np.ndarray,
+    sub_lons: np.ndarray,
+    *,
+    atol: float = _COORD_MATCH_ATOL,
+) -> None:
+    """Raise ``ValueError`` if cropping dropped an interior nonzero cell."""
+    if np.allclose(
+        cropped.row_weight_sums,
+        weights_matrix.row_weight_sums,
+        rtol=_COVERAGE_TOL,
+        atol=_WEIGHT_EPS,
+    ):
+        return
+    if sub_lats.size == 0 or sub_lons.size == 0:
+        return
+    n_lons = len(weights_matrix.lons)
+    if n_lons == 0:
+        return
+    lat_kept = match_coord_mask(
+        weights_matrix.lats, sub_lats, circular=False, atol=atol
+    )
+    lon_kept = match_coord_mask(
+        weights_matrix.lons, sub_lons, circular=True, atol=atol
+    )
+    lat_interior = (weights_matrix.lats >= float(sub_lats.min()) - atol) & (
+        weights_matrix.lats <= float(sub_lats.max()) + atol
+    )
+    lon_step = infer_coord_step(sub_lons, circular=True)
+    if lon_step is None:
+        lon_step = infer_coord_step(weights_matrix.lons, circular=True)
+    lon_interior = _lon_interior_mask(
+        weights_matrix.lons, sub_lons, step=lon_step, atol=atol
+    )
+    coo = weights_matrix.matrix.tocoo()
+    nz = coo.data > _WEIGHT_EPS
+    if not np.any(nz):
+        return
+    rows = coo.row[nz]
+    cols = coo.col[nz]
+    lat_i = cols // n_lons
+    lon_i = cols % n_lons
+    dropped_interior = (
+        (~lat_kept[lat_i] | ~lon_kept[lon_i])
+        & lat_interior[lat_i]
+        & lon_interior[lon_i]
+    )
+    if np.any(dropped_interior):
+        n_lost = int(np.unique(rows[dropped_interior]).size)
+        raise ValueError(
+            'Cropping ZonalWeightMatrix dropped interior nonzero weights for '
+            f'{n_lost}/{weights_matrix.num_basins} basin(s); check for '
+            'missing interior grid cells or a grid mismatch.'
+        )
+
+
+def _crop_and_validate_weights(
+    weights_matrix: ZonalWeightMatrix,
+    sub_lats: np.ndarray,
+    sub_lons: np.ndarray,
+    *,
+    strict_weights: bool,
+) -> ZonalWeightMatrix:
+    """Crop ``weights_matrix`` and, when strict, reject dropped interiors."""
+    cropped = weights_matrix.crop_to_coords(
+        sub_lats, sub_lons, allow_dropped_weights=True
+    )
+    if strict_weights:
+        _assert_no_interior_dropped_weights(
+            weights_matrix, cropped, sub_lats, sub_lons
+        )
+    return cropped
+
+
 def align_or_build_weights(  # noqa: PLR0913 - explicit alignment & build options
     basins_gdf: gpd.GeoDataFrame,
     sub_lats: np.ndarray,
@@ -371,10 +477,11 @@ def align_or_build_weights(  # noqa: PLR0913 - explicit alignment & build option
             ):
                 return weights_matrix
             try:
-                return weights_matrix.crop_to_coords(
+                return _crop_and_validate_weights(
+                    weights_matrix,
                     sub_lats_arr,
                     sub_lons_arr,
-                    allow_dropped_weights=not strict_weights,
+                    strict_weights=strict_weights,
                 )
             except ValueError as exc:
                 if strict_weights or _has_missing_geometries(basins_gdf):
@@ -476,19 +583,23 @@ def resolve_weights_cache_path(
     )
 
 
-def validate_cached_weights(
+def validate_cached_weights(  # noqa: PLR0913 - explicit archive coords
     weights_matrix: ZonalWeightMatrix | None,
     basins_gdf: gpd.GeoDataFrame,
     extractor: object,
     prod_name: str,
     *,
     use_bounding_box: bool = True,
+    archive_coords: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> ZonalWeightMatrix | None:
     """Return ``weights_matrix`` if valid for ``basins_gdf`` and extractor."""
     if weights_matrix is None:
         return None
-    ext_lats = getattr(extractor, 'lats', None)
-    ext_lons = getattr(extractor, 'lons', None)
+    if archive_coords is not None:
+        ext_lats, ext_lons = archive_coords
+    else:
+        ext_lats = getattr(extractor, 'lats', None)
+        ext_lons = getattr(extractor, 'lons', None)
     if ext_lats is None or ext_lons is None:
         if [str(b) for b in weights_matrix.basin_ids] == [
             str(b) for b in basins_gdf.index
@@ -521,6 +632,7 @@ def load_or_build_cached_weights(  # noqa: PLR0913 - explicit weight options
     use_bounding_box: bool = True,
     num_workers: int | None = 1,
     build_if_missing: bool = True,
+    archive_coords: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> ZonalWeightMatrix | None:
     """Load, validate, or optionally build and persist zonal weights."""
     prod_weights_path = resolve_weights_cache_path(weights_cache, prod_name)
@@ -532,6 +644,7 @@ def load_or_build_cached_weights(  # noqa: PLR0913 - explicit weight options
             extractor,
             prod_name,
             use_bounding_box=use_bounding_box,
+            archive_coords=archive_coords,
         )
         if validated is not None:
             logger.info(
@@ -542,8 +655,11 @@ def load_or_build_cached_weights(  # noqa: PLR0913 - explicit weight options
     if not build_if_missing:
         return None
 
-    ext_lats = getattr(extractor, 'lats', None)
-    ext_lons = getattr(extractor, 'lons', None)
+    if archive_coords is not None:
+        ext_lats, ext_lons = archive_coords
+    else:
+        ext_lats = getattr(extractor, 'lats', None)
+        ext_lons = getattr(extractor, 'lons', None)
     if ext_lats is None or ext_lons is None:
         return None
 

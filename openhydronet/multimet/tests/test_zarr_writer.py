@@ -1275,6 +1275,8 @@ def test_rollback_cleanup_failures_preserve_original_error(
     rep_calls = {'n': 0}
 
     def _scripted_replace(self: Path, dst: Path) -> Path:
+        if self.name not in ('basin', 'basin_old'):
+            return orig_replace(self, dst)
         rep_calls['n'] += 1
         if rep_calls['n'] == 1:
             return orig_replace(self, dst)
@@ -1282,10 +1284,107 @@ def test_rollback_cleanup_failures_preserve_original_error(
             raise RuntimeError('original replace failure')
         raise OSError('restore replace failure')
 
-    monkeypatch.setattr(Path, 'replace', _scripted_replace)
-    monkeypatch.setattr(zw, 'remove_store_path', _fail_remove)
     coord_ds = xr.Dataset(coords={'basin': np.array(['b1'], dtype='<U10')})
-    with pytest.raises(RuntimeError, match='original replace failure'):
-        basin_writer._rewrite_local_basin_coord(  # noqa: SLF001
-            Product.CPC, str(sp), coord_ds, 'suf'
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, 'replace', _scripted_replace)
+        with pytest.raises(RuntimeError, match='original replace failure'):
+            basin_writer._rewrite_local_basin_coord(  # noqa: SLF001
+                Product.CPC, str(sp), coord_ds, 'suf'
+            )
+    assert rep_calls['n'] == 3
+    backup_dir = (
+        basin_store / f'.tmp_coord_{Product.CPC.value}_suf' / 'basin_old'
+    )
+    assert backup_dir.is_dir()
+    assert not (sp / 'basin').exists()
+
+
+def test_local_basin_coord_cleanup_failure_preserves_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Post-restore cleanup failure never masks the original replace error."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        zarr_writer as zw,
+    )
+
+    basin_store = tmp_path / 'basin_out'
+    basin_writer = MultiMetZarrWriter(basin_store)
+    sp = Path(
+        basin_writer.write_or_append(
+            _make_cpc_ds(['b1'], pd.date_range('2020-01-01', periods=1), 1.0),
+            Product.CPC,
+            overwrite=True,
         )
+    )
+    coord_ds = xr.Dataset(coords={'basin': np.array(['b1'], dtype='<U10')})
+    orig_replace = Path.replace
+    rep_calls = {'n': 0}
+
+    def _fail_swap_only(self: Path, dst: Path) -> Path:
+        if self.name not in ('basin', 'basin_old'):
+            return orig_replace(self, dst)
+        rep_calls['n'] += 1
+        if rep_calls['n'] == 2:
+            raise RuntimeError('original replace failure')
+        return orig_replace(self, dst)
+
+    def _fail_remove(_path: object) -> None:
+        raise ValueError('cleanup failure')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, 'replace', _fail_swap_only)
+        mp.setattr(zw, 'remove_store_path', _fail_remove)
+        with pytest.raises(RuntimeError, match='original replace failure'):
+            basin_writer._rewrite_local_basin_coord(  # noqa: SLF001
+                Product.CPC, str(sp), coord_ds, 'suf2'
+            )
+    assert rep_calls['n'] == 3
+    assert (sp / 'basin').is_dir()
+
+
+def test_remote_basin_coord_rollback_exists_failure_preserves_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transient fs.exists error during rollback keeps original write error."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        zarr_writer as zw,
+    )
+
+    basin_writer = MultiMetZarrWriter(tmp_path / 'remote_out')
+    coord_ds = xr.Dataset(coords={'basin': np.array(['b1'], dtype='<U10')})
+
+    class _FlakyRemoteFS:
+        def __init__(self) -> None:
+            self.exists_calls = 0
+
+        def exists(self, _path: str) -> bool:
+            self.exists_calls += 1
+            if self.exists_calls == 1:
+                return True
+            raise OSError('transient fs.exists failure')
+
+        def copy(
+            self, _src: str, _dst: str, *, recursive: bool = False
+        ) -> None:
+            del recursive
+
+        def rm(self, _path: str, *, recursive: bool = False) -> None:
+            del recursive
+
+    flaky_fs = _FlakyRemoteFS()
+
+    def _fail_to_zarr(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError('original remote write failure')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            zw.fsspec.core,
+            'url_to_fs',
+            lambda _url: (flaky_fs, 'bucket/cpc.zarr'),
+        )
+        mp.setattr(zw, '_safe_to_zarr', _fail_to_zarr)
+        with pytest.raises(RuntimeError, match='original remote write failure'):
+            basin_writer._rewrite_remote_basin_coord(  # noqa: SLF001
+                'gs://bucket/cpc.zarr', coord_ds, 'rsuf'
+            )
+    assert flaky_fs.exists_calls == 2

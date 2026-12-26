@@ -1362,12 +1362,13 @@ class MultiMetZarrWriter:
                 fs.rm(basin_path, recursive=True)
             _safe_to_zarr(coord_ds, store_path, mode='a', consolidated=True)
         except BaseException:
-            if backed_up and fs.exists(backup_path):
+            if backed_up:
                 try:
-                    if fs.exists(basin_path):
-                        fs.rm(basin_path, recursive=True)
-                    fs.copy(backup_path, basin_path, recursive=True)
-                    fs.rm(backup_path, recursive=True)
+                    if fs.exists(backup_path):
+                        if fs.exists(basin_path):
+                            fs.rm(basin_path, recursive=True)
+                        fs.copy(backup_path, basin_path, recursive=True)
+                        fs.rm(backup_path, recursive=True)
                 except Exception:
                     logger.warning(
                         'Failed to restore remote backup basin coordinate %s '
@@ -1400,6 +1401,7 @@ class MultiMetZarrWriter:
                 moved_old = True
             (tmp_coord_store / 'basin').replace(target_basin_dir)
         except BaseException:
+            restore_failed = False
             if (
                 moved_old
                 and backup_basin_dir.exists()
@@ -1408,6 +1410,7 @@ class MultiMetZarrWriter:
                 try:
                     backup_basin_dir.replace(target_basin_dir)
                 except OSError:
+                    restore_failed = True
                     logger.warning(
                         'Failed to restore backup basin coordinate %s to %s '
                         'during rollback.',
@@ -1415,15 +1418,24 @@ class MultiMetZarrWriter:
                         target_basin_dir,
                         exc_info=True,
                     )
-            try:
-                remove_store_path(tmp_coord_store)
-            except Exception:
+            if restore_failed or (
+                backup_basin_dir.exists() and not target_basin_dir.exists()
+            ):
                 logger.warning(
-                    'Failed to clean up temporary basin coordinate store %s '
-                    'during rollback.',
-                    tmp_coord_store,
-                    exc_info=True,
+                    'Preserving backup basin coordinate %s after failed '
+                    'rollback.',
+                    backup_basin_dir,
                 )
+            else:
+                try:
+                    remove_store_path(tmp_coord_store)
+                except Exception:
+                    logger.warning(
+                        'Failed to clean up temporary basin coordinate store '
+                        '%s during rollback.',
+                        tmp_coord_store,
+                        exc_info=True,
+                    )
             raise
         remove_store_path(tmp_coord_store)
         self.consolidate_metadata(product)
