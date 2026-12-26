@@ -330,7 +330,8 @@ def _build_hydrography_for_cli(
         cat_flag = '--merit-catchments-dir (or --merit-rivers-dir)'
         label = 'MERIT-Hydro'
     else:
-        riv_path, riv_flag = args.hydrorivers_shp, '--hydrorivers-shp'
+        riv_path = args.hydrorivers_shp
+        riv_flag = '--riveratlas-path (or --hydrorivers-shp)'
         riv_factory = RiverNetwork.from_hydrorivers
         cat_path, cat_flag = args.hydrobasins_dir, '--hydrobasins-dir'
         label = 'HydroSHEDS'

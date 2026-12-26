@@ -16,15 +16,18 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest import mock
 
 import geopandas as gpd
+import numpy as np
 import pytest
 from shapely.geometry import LineString
 
 from frontend import config as frontend_config
+from frontend import delineator as frontend_delineator
 from frontend.maas_pyramids import (
+    build_all_pyramids,
     build_floodhub_pyramid,
     find_hydrorivers_shp,
 )
@@ -38,10 +41,12 @@ def _write_riveratlas(
     dest: Path,
     *,
     hyriv_id: int,
-    lon0: float,
-    lat0: float,
+    coords: tuple[float, float] = (-88.0, 40.0),
+    upland_skm: float = 25000.0,
+    layer: str | None = None,
 ) -> None:
     """Write a synthetic RiverATLAS v1.0 file with HydroRIVERS schema."""
+    lon0, lat0 = coords
     gdf = gpd.GeoDataFrame(
         {
             'HYRIV_ID': [hyriv_id],
@@ -50,7 +55,7 @@ def _write_riveratlas(
             'LENGTH_KM': [20.0],
             'DIST_DN_KM': [50.0],
             'CATCH_SKM': [100.0],
-            'UPLAND_SKM': [25000.0],
+            'UPLAND_SKM': [upland_skm],
             'DIS_AV_CMS': [120.0],
             'ORD_STRA': [8],
             'ORD_CLAS': [1],
@@ -60,20 +65,25 @@ def _write_riveratlas(
         crs='EPSG:4326',
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
-    driver = 'GPKG' if dest.suffix.lower() == '.gpkg' else None
-    gdf.to_file(dest, driver=driver)
+    suffix = dest.suffix.lower()
+    if suffix in ('.parquet', '.geoparquet'):
+        gdf.to_parquet(dest)
+    elif suffix == '.gdb':
+        gdf.to_file(dest, driver='OpenFileGDB', layer=layer or 'RiverATLAS_v10')
+    elif suffix == '.gpkg':
+        gdf.to_file(dest, driver='GPKG', layer=layer)
+    else:
+        gdf.to_file(dest)
 
 
-@pytest.mark.unit
-def test_config_prefers_riveratlas_over_hydrorivers(tmp_path: Path) -> None:
-    """Verify resolve_hydrography_paths discovers RiverATLAS v1.0 first."""
-    river_networks = tmp_path / 'river_networks'
-    ra_gpkg = river_networks / 'riveratlas' / 'RiverATLAS_v10.gpkg'
-    hr_shp = river_networks / 'hydrorivers' / 'HydroRIVERS_v10.shp'
-    _write_riveratlas(ra_gpkg, hyriv_id=1001, lon0=-88.0, lat0=40.0)
-    _write_riveratlas(hr_shp, hyriv_id=1002, lon0=-88.0, lat0=40.0)
-
-    with (
+def _patch_config_roots(
+    tmp_path: Path,
+    *,
+    river_networks: Path,
+    default_hr: Path,
+) -> tuple[Any, ...]:
+    """Return a context manager stack isolating config hydrography roots."""
+    return (
         mock.patch.object(
             frontend_config, 'RIVER_NETWORKS_DIR', river_networks
         ),
@@ -95,12 +105,134 @@ def test_config_prefers_riveratlas_over_hydrorivers(tmp_path: Path) -> None:
         mock.patch.object(
             frontend_config,
             'OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH',
-            tmp_path / 'empty_hr.shp',
+            default_hr,
         ),
-    ):
+    )
+
+
+@pytest.mark.unit
+def test_config_prefers_riveratlas_over_hydrorivers(tmp_path: Path) -> None:
+    """Verify resolve_hydrography_paths discovers RiverATLAS v1.0 first."""
+    river_networks = tmp_path / 'river_networks'
+    ra_gpkg = river_networks / 'riveratlas' / 'RiverATLAS_v10.gpkg'
+    hr_shp = river_networks / 'hydrorivers' / 'HydroRIVERS_v10.shp'
+    _write_riveratlas(ra_gpkg, hyriv_id=1001, coords=(-88.0, 40.0))
+    _write_riveratlas(hr_shp, hyriv_id=1002, coords=(-88.0, 40.0))
+
+    default_hr = tmp_path / 'empty_hr.shp'
+    p1, p2, p3, p4, p5 = _patch_config_roots(
+        tmp_path, river_networks=river_networks, default_hr=default_hr
+    )
+    with p1, p2, p3, p4, p5:
         paths = frontend_config.resolve_hydrography_paths()
         assert paths['hydrorivers_shp'] == ra_gpkg
         assert paths['riveratlas_path'] == ra_gpkg
+
+
+@pytest.mark.unit
+def test_config_empty_riveratlas_dir_does_not_shadow_default_or_hydrorivers(
+    tmp_path: Path,
+) -> None:
+    """Verify an empty `riveratlas/` dir never shadows fallback/HydroRIVERS."""
+    river_networks = tmp_path / 'river_networks'
+    (river_networks / 'riveratlas').mkdir(parents=True)
+    default_hr = tmp_path / 'default_cache' / 'HydroRIVERS_v10.shp'
+
+    p1, p2, p3, p4, p5 = _patch_config_roots(
+        tmp_path, river_networks=river_networks, default_hr=default_hr
+    )
+    with p1, p2, p3, p4, p5:
+        # Without HydroRIVERS_v10.shp, falls back to default cache path.
+        paths_empty = frontend_config.resolve_hydrography_paths()
+        assert paths_empty['hydrorivers_shp'] == default_hr
+
+        # With HydroRIVERS_v10.shp present, discovers HydroRIVERS_v10.shp.
+        hr_shp = river_networks / 'hydrorivers' / 'HydroRIVERS_v10.shp'
+        _write_riveratlas(hr_shp, hyriv_id=1003, coords=(-88.0, 40.0))
+        paths_hr = frontend_config.resolve_hydrography_paths()
+        assert paths_hr['hydrorivers_shp'] == hr_shp
+
+
+@pytest.mark.unit
+def test_find_hydrorivers_shp_prefers_regional_riveratlas_over_hydrorivers(
+    tmp_path: Path,
+) -> None:
+    """Regional `riveratlas/RiverATLAS_v10_*.shp` beats `HydroRIVERS_v10`."""
+    root = tmp_path / 'shared_root'
+    ra_dir = root / 'riveratlas'
+    _write_riveratlas(
+        ra_dir / 'RiverATLAS_v10_na.shp', hyriv_id=71001, coords=(-90.0, 38.0)
+    )
+    _write_riveratlas(
+        root / 'hydrorivers' / 'HydroRIVERS_v10.shp',
+        hyriv_id=71002,
+        coords=(-90.0, 38.0),
+    )
+    assert find_hydrorivers_shp((root,)) == ra_dir
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    'filename',
+    [
+        'RiverATLAS_v10.gdb',
+        'RiverATLAS_v10.parquet',
+        'RiverATLAS_v10.geoparquet',
+    ],
+)
+def test_gdb_and_parquet_across_config_pyramids_and_delineator(
+    tmp_path: Path,
+    filename: str,
+) -> None:
+    """Verify `.gdb`/`.parquet`/`.geoparquet` work end-to-end."""
+    river_networks = tmp_path / 'river_networks'
+    ra_path = river_networks / 'riveratlas' / filename
+    _write_riveratlas(ra_path, hyriv_id=72001, coords=(-88.0, 40.0))
+    default_hr = tmp_path / 'default_hr.shp'
+
+    p1, p2, p3, p4, p5 = _patch_config_roots(
+        tmp_path, river_networks=river_networks, default_hr=default_hr
+    )
+    with p1, p2, p3, p4, p5:
+        paths = frontend_config.resolve_hydrography_paths()
+        assert paths['hydrorivers_shp'] == ra_path
+
+        found = find_hydrorivers_shp((river_networks,))
+        assert found == ra_path
+
+        pyr = build_floodhub_pyramid(ra_path)
+        assert len(pyr['levels'][-1]['offsets']) - 1 == 1
+
+        # Verify frontend.delineator.get_river_network('hydroatlas') works.
+        with mock.patch.dict(
+            frontend_delineator._RIVER_NETWORKS,  # noqa: SLF001
+            {},
+            clear=True,
+        ):
+            net = frontend_delineator.get_river_network('hydroatlas')
+            assert net is not None
+            reaches = net.query_reaches()
+            assert [r.reach_id for r in reaches] == [72001]
+
+
+@pytest.mark.unit
+def test_empty_gdb_rejected_by_config_and_pyramids(tmp_path: Path) -> None:
+    """Verify an empty `.gdb` directory is ignored/rejected."""
+    river_networks = tmp_path / 'river_networks'
+    empty_gdb = river_networks / 'riveratlas' / 'RiverATLAS_v10.gdb'
+    empty_gdb.mkdir(parents=True)
+    default_hr = tmp_path / 'default_hr.shp'
+
+    p1, p2, p3, p4, p5 = _patch_config_roots(
+        tmp_path, river_networks=river_networks, default_hr=default_hr
+    )
+    with p1, p2, p3, p4, p5:
+        paths = frontend_config.resolve_hydrography_paths()
+        assert paths['hydrorivers_shp'] == default_hr
+
+    assert find_hydrorivers_shp((river_networks,)) is None
+    with pytest.raises(FileNotFoundError, match='gdbtable'):
+        build_floodhub_pyramid(empty_gdb)
 
 
 @pytest.mark.unit
@@ -110,7 +242,7 @@ def test_find_and_build_floodhub_pyramid_from_riveratlas_gpkg_and_dir(
     """Verify MaaS discovery & pyramids support RiverATLAS .gpkg & dirs."""
     gpkg_root = tmp_path / 'gpkg_case'
     gpkg_path = gpkg_root / 'riveratlas' / 'RiverATLAS_v10.gpkg'
-    _write_riveratlas(gpkg_path, hyriv_id=7100001, lon0=-88.5, lat0=40.0)
+    _write_riveratlas(gpkg_path, hyriv_id=7100001, coords=(-88.5, 40.0))
 
     found = find_hydrorivers_shp((gpkg_root,))
     assert found == gpkg_path
@@ -124,14 +256,12 @@ def test_find_and_build_floodhub_pyramid_from_riveratlas_gpkg_and_dir(
     _write_riveratlas(
         reg_dir / 'RiverATLAS_v10_na.shp',
         hyriv_id=7100002,
-        lon0=-90.0,
-        lat0=38.0,
+        coords=(-90.0, 38.0),
     )
     _write_riveratlas(
         reg_dir / 'RiverATLAS_v10_eu.shp',
         hyriv_id=2100003,
-        lon0=10.0,
-        lat0=48.0,
+        coords=(10.0, 48.0),
     )
     found_dir = find_hydrorivers_shp((reg_root,))
     assert found_dir == reg_dir
@@ -155,19 +285,148 @@ def test_find_and_build_floodhub_pyramid_from_riveratlas_gpkg_and_dir(
 
 
 @pytest.mark.unit
-def test_find_hydrorivers_shp_rejects_riveratlas_symlink(
+def test_build_floodhub_pyramid_duplicates_nulls_empty_and_multilayer_gdb(
     tmp_path: Path,
 ) -> None:
-    """Verify symlinked RiverATLAS directory/file is rejected."""
-    real_dir = tmp_path / 'real_ra'
+    """Verify dedup, nullable ints, 0-row filter, and multi-layer `.gdb`."""
+    # Duplicate HYRIV_ID across regional files is deduplicated.
+    dup_dir = tmp_path / 'dup_reg'
     _write_riveratlas(
-        real_dir / 'RiverATLAS_v10_na.shp',
-        hyriv_id=7100009,
-        lon0=-85.0,
-        lat0=39.0,
+        dup_dir / 'RiverATLAS_v10_na.shp', hyriv_id=80001, coords=(-90.0, 38.0)
     )
-    search_root = tmp_path / 'search'
+    _write_riveratlas(
+        dup_dir / 'RiverATLAS_v10_eu.shp', hyriv_id=80001, coords=(-90.0, 38.0)
+    )
+    pyr_dup = build_floodhub_pyramid(dup_dir)
+    assert len(pyr_dup['levels'][-1]['offsets']) - 1 == 1
+
+    # Nullable ints in Parquet: NaN HYRIV_ID dropped, other NaNs filled with 0.
+    null_pq = tmp_path / 'RiverATLAS_v10.parquet'
+    gdf_nulls = gpd.GeoDataFrame(
+        {
+            'HYRIV_ID': [81001.0, np.nan],
+            'NEXT_DOWN': [np.nan, 0.0],
+            'UPLAND_SKM': [25000.0, 25000.0],
+            'ORD_STRA': [np.nan, 7.0],
+            'HYBAS_L12': [np.nan, 123.0],
+        },
+        geometry=[
+            LineString([(-88.0, 40.0), (-87.5, 40.2)]),
+            LineString([(-89.0, 41.0), (-88.5, 41.2)]),
+        ],
+        crs='EPSG:4326',
+    )
+    gdf_nulls.to_parquet(null_pq)
+    pyr_null = build_floodhub_pyramid(null_pq)
+    assert len(pyr_null['levels'][-1]['offsets']) - 1 == 1
+
+    # 0 rows passing UPLAND_SKM >= 50 produces an empty pyramid cleanly.
+    small_gpkg = tmp_path / 'small.gpkg'
+    _write_riveratlas(
+        small_gpkg, hyriv_id=82001, coords=(-88.0, 40.0), upland_skm=10.0
+    )
+    pyr_empty = build_floodhub_pyramid(small_gpkg)
+    assert len(pyr_empty['levels'][-1]['offsets']) - 1 == 0
+
+    # Multi-layer .gdb combines all river layers and ignores metadata layers.
+    multi_gdb = tmp_path / 'multi_fh.gdb'
+    gpd.GeoDataFrame(
+        {'META': ['v10']},
+        geometry=[LineString([(0.0, 0.0), (1.0, 1.0)])],
+        crs='EPSG:4326',
+    ).to_file(multi_gdb, driver='OpenFileGDB', layer='00_meta')
+    _write_riveratlas(
+        multi_gdb,
+        hyriv_id=83001,
+        coords=(-88.0, 40.0),
+        layer='RiverATLAS_v10_na',
+    )
+    _write_riveratlas(
+        multi_gdb,
+        hyriv_id=83002,
+        coords=(10.0, 48.0),
+        layer='RiverATLAS_v10_eu',
+    )
+    pyr_gdb = build_floodhub_pyramid(multi_gdb)
+    assert len(pyr_gdb['levels'][-1]['offsets']) - 1 == 2
+
+
+@pytest.mark.unit
+def test_build_all_pyramids_floodhub_and_missing_source_error(
+    tmp_path: Path,
+) -> None:
+    """Verify `build_all_pyramids(..., models=('floodhub',))` and errors."""
+    empty_rn = tmp_path / 'empty_rn'
+    empty_rn.mkdir()
+    with pytest.raises(FileNotFoundError, match='RiverATLAS_v10'):
+        build_all_pyramids(empty_rn, models=('floodhub',))
+
+    rn_dir = tmp_path / 'rn_with_ra'
+    _write_riveratlas(
+        rn_dir / 'riveratlas' / 'RiverATLAS_v10.gpkg',
+        hyriv_id=84001,
+        coords=(-88.0, 40.0),
+    )
+    out_dir = tmp_path / 'out_all'
+    counts = build_all_pyramids(
+        rn_dir, output_dir=out_dir, models=('floodhub',)
+    )
+    assert 'floodhub' in counts
+    assert counts['floodhub'][-1] == 1
+
+
+@pytest.mark.unit
+def test_find_hydrorivers_shp_and_run_build_reject_symlinks(
+    tmp_path: Path,
+) -> None:
+    """Verify symlinked dirs, child `.shp`, and `.gdb` children are rejected."""
+    real_dir = tmp_path / 'real_ra'
+    real_shp = real_dir / 'RiverATLAS_v10_na.shp'
+    _write_riveratlas(real_shp, hyriv_id=7100009, coords=(-85.0, 39.0))
+
+    # Symlinked riveratlas directory.
+    search_root = tmp_path / 'search_dir_link'
     search_root.mkdir()
     (search_root / 'riveratlas').symlink_to(real_dir)
     with pytest.raises(ValueError, match='symlink'):
         find_hydrorivers_shp((search_root,))
+
+    # Symlinked child .shp inside a real riveratlas/ directory.
+    child_link_root = tmp_path / 'search_child_link'
+    ra_sub = child_link_root / 'riveratlas'
+    ra_sub.mkdir(parents=True)
+    (ra_sub / 'RiverATLAS_v10_na.shp').symlink_to(real_shp)
+    with pytest.raises(ValueError, match='symlink'):
+        find_hydrorivers_shp((child_link_root,))
+    with pytest.raises(ValueError, match='symlink'):
+        build_river_pyramids.run_build(
+            output_dir=tmp_path / 'out_link_child',
+            hydrorivers_shp=ra_sub,
+        )
+
+    # Symlinked file inside a .gdb directory.
+    gdb_root = tmp_path / 'search_gdb_link'
+    gdb_dir = gdb_root / 'riveratlas' / 'RiverATLAS_v10.gdb'
+    _write_riveratlas(gdb_dir, hyriv_id=7100010, coords=(-85.0, 39.0))
+    decoy = tmp_path / 'decoy.txt'
+    decoy.write_text('decoy', encoding='utf-8')
+    (gdb_dir / 'sneaky_link.gdbtable').symlink_to(decoy)
+    with pytest.raises(ValueError, match='symlink'):
+        find_hydrorivers_shp((gdb_root,))
+    with pytest.raises(ValueError, match='symlink'):
+        build_river_pyramids.run_build(
+            output_dir=tmp_path / 'out_link_gdb',
+            hydrorivers_shp=gdb_dir,
+        )
+
+
+@pytest.mark.unit
+def test_frontend_safety_reexports_all_public_symbols() -> None:
+    """Verify frontend._safety remains a backward-compatible re-export."""
+    import importlib  # noqa: PLC0415
+
+    from openhydronet.utils import safety  # noqa: PLC0415
+
+    frontend_safety = importlib.import_module('frontend._safety')
+    for name in safety.__all__:
+        assert getattr(frontend_safety, name) is getattr(safety, name)

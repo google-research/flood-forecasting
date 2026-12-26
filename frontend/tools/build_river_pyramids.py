@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 from frontend._common import atomic_write_text
 from frontend.maas_pyramids import (
     build_all_pyramids,
+    resolve_riveratlas_vector_files,
     validate_shapefile_sidecars,
 )
 from frontend.river_indexer import reach_to_ui_feature
@@ -175,8 +176,7 @@ def _validate_merit_rivers_dir(path: Path) -> Path:
 def _validate_river_source(path: Path, *, label: str) -> Path:
     """Validate a RiverATLAS / HydroRIVERS file, `.gdb`, or shapefile dir."""
     resolved = assert_no_symlink_components(path, label=label)
-    if not resolved.exists():
-        raise FileNotFoundError(f'{label} does not exist: {resolved}')
+    resolve_riveratlas_vector_files(resolved)
     return resolved
 
 
@@ -200,7 +200,9 @@ def run_build(
         river_networks_dir: Optional directory containing MaaS source networks.
         models: Sequence of MaaS models to build when `river_networks_dir` is
             provided (`'glofas'`, `'geoglows'`, `'floodhub'`).
-        hydrorivers_shp: Optional path to `HydroRIVERS_v10.shp`.
+        hydrorivers_shp: Optional path to CC-BY-4.0 RiverATLAS v1.0
+            (`.gpkg`/`.geoparquet`/`.parquet`/`.gdb`/`.shp` or directory) or
+            `HydroRIVERS_v10.shp` (`--riveratlas-path` / `--hydrorivers-shp`).
         merit_rivers_dir: Optional directory of MERIT-Basins river shapefiles.
 
     Returns:
@@ -219,7 +221,7 @@ def run_build(
     ):
         raise ValueError(
             'At least one source flag is required: --river-networks-dir, '
-            '--hydrorivers-shp, or --merit-rivers-dir.'
+            '--riveratlas-path (or --hydrorivers-shp), or --merit-rivers-dir.'
         )
 
     resolved_out = validate_safe_directory(output_dir, label='output_dir')
@@ -229,7 +231,9 @@ def run_build(
         else None
     )
     resolved_hr = (
-        _validate_river_source(hydrorivers_shp, label='hydrorivers_shp')
+        _validate_river_source(
+            hydrorivers_shp, label='--riveratlas-path / --hydrorivers-shp'
+        )
         if hydrorivers_shp is not None
         else None
     )

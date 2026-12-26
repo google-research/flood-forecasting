@@ -30,8 +30,17 @@ import shapely.affinity
 from shapely.geometry import Point
 
 from openhydronet.multimet.catchment_delineation._hydrography_io import (
+    HYDRORIVERS_FILENAME,
+    PARQUET_VECTOR_SUFFIXES,
+    RIVERATLAS_FILENAMES,
+    RIVERATLAS_PREFERRED_NAMES,
+    RIVERATLAS_REGIONAL_GLOBS,
+    SUPPORTED_VECTOR_FILE_SUFFIXES,
+    VectorSource,
     discover_partitions,
     is_null_value,
+    is_readable_vector_source,
+    list_river_layers,
     merit_partition_for_comid,
     merit_partitions_for_level1,
     read_hydrorivers,
@@ -161,24 +170,31 @@ class RiverNetwork:
         dataset: str,
         *,
         hydrorivers_shp: Path | None = None,
+        hydrorivers_sources: tuple[VectorSource, ...] | None = None,
         merit_partitions: tuple[Partition, ...] | None = None,
     ) -> None:
         """Initialize the river network with dataset backing files."""
         self.dataset = dataset
         self._hydrorivers_shp = hydrorivers_shp
+        self._hydrorivers_sources = hydrorivers_sources
         self._merit_partitions = merit_partitions
 
     @classmethod
     def from_hydrorivers(cls, shp_path: str | Path) -> RiverNetwork:
         """Construct a RiverNetwork backed by RiverATLAS v1.0 or HydroRIVERS.
 
-        Accepts a single vector file (`.shp`, `.gpkg`, `.geoparquet`), an ESRI
-        `.gdb` directory (`RiverATLAS_v10.gdb`), or a directory of regional
-        `RiverATLAS_v10_*.shp` / `HydroRIVERS_v10_*.shp` shapefiles.
+        Accepts a single vector file (`.shp`, `.gpkg`, `.geoparquet`,
+        `.parquet`), an ESRI `.gdb` directory (`RiverATLAS_v10.gdb`), or a
+        directory of regional `RiverATLAS_v10_*.shp` / `HydroRIVERS_v10_*.shp`
+        shapefiles.
         """
         resolved = Path(shp_path).expanduser().resolve()
-        resolve_hydrorivers_sources(resolved)
-        return cls('hydroatlas', hydrorivers_shp=resolved)
+        sources = tuple(resolve_hydrorivers_sources(resolved))
+        return cls(
+            'hydroatlas',
+            hydrorivers_shp=resolved,
+            hydrorivers_sources=sources,
+        )
 
     @classmethod
     def from_riveratlas(cls, riveratlas_path: str | Path) -> RiverNetwork:
@@ -213,7 +229,11 @@ class RiverNetwork:
         if self.dataset == 'hydroatlas':
             reader, source, missing_msg = (
                 read_hydrorivers,
-                self._hydrorivers_shp,
+                (
+                    self._hydrorivers_sources
+                    if self._hydrorivers_sources is not None
+                    else self._hydrorivers_shp
+                ),
                 'HydroRIVERS shapefile path is not set.',
             )
         elif self.dataset == 'merit-hydro':
@@ -778,3 +798,26 @@ class MeritBasinsLayer(BaseUnitCatchmentLayer):
                 f'{unit_id}.'
             )
         return units
+
+
+__all__ = [
+    'HYDRORIVERS_FILENAME',
+    'PARQUET_VECTOR_SUFFIXES',
+    'RIVERATLAS_FILENAMES',
+    'RIVERATLAS_PREFERRED_NAMES',
+    'RIVERATLAS_REGIONAL_GLOBS',
+    'SUPPORTED_VECTOR_FILE_SUFFIXES',
+    'BaseUnitCatchmentLayer',
+    'HydroBasinsLayer',
+    'MeritBasinsLayer',
+    'Partition',
+    'Reach',
+    'ReachSnap',
+    'RiverNetwork',
+    'RiverSnapError',
+    'UnitCatchment',
+    'UnitCatchmentLayer',
+    'VectorSource',
+    'is_readable_vector_source',
+    'list_river_layers',
+]
