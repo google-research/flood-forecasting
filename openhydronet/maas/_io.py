@@ -32,21 +32,7 @@ from openhydronet.utils.file_paths import is_zarr_dir
 from openhydronet.utils.locks import NETCDF_LOCK
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
-
-
-OS_SYSTEM_SYMLINKS: frozenset[str] = frozenset(
-    {'/tmp', '/var', '/var/tmp', '/etc'}  # noqa: S108
-)
-
-
-def assert_no_symlink_in_path(path: str | Path, *, label: str = 'path') -> Path:
-    """Expand `path` without resolving symlinks and reject any symlink hop."""
-    raw = Path(path).expanduser().absolute()
-    for candidate in (raw, *raw.parents):
-        if str(candidate) not in OS_SYSTEM_SYMLINKS and candidate.is_symlink():
-            raise ValueError(f'Refusing symlinked {label}: {candidate}')
-    return raw
+    from collections.abc import Callable, Iterator, Sequence
 
 
 @contextlib.contextmanager
@@ -219,10 +205,41 @@ def open_archive_dataset(archive_path: str | Path) -> Iterator[xr.Dataset]:
         yield ds
 
 
+def finalize_archive_series(  # noqa: PLR0913
+    sub: xr.DataArray,
+    archive_path: Path,
+    *,
+    time_dims: tuple[str, ...] = ('time',),
+    axes: Sequence[tuple[str, int | None, str]] = (),
+    include_time: bool,
+    label: str,
+) -> list[dict[str, Any]]:
+    """Validate time axis, slice optional axes, and build discharge records."""
+    dims = tuple(str(d) for d in sub.dims)
+    time_dim = next((d for d in time_dims if d in dims), None)
+    if time_dim is None:
+        expected = ' or '.join(f'`{d}`' for d in time_dims)
+        raise ValueError(
+            f'{label} in {archive_path} has no {expected} dimension; '
+            f'found dims {dims}.'
+        )
+    for dim_name, index, param_name in axes:
+        sub = select_archive_axis(sub, dim_name, index, param_name=param_name)
+    if (remaining := tuple(str(d) for d in sub.dims)) != (time_dim,):
+        raise ValueError(
+            f'Unexpected dimensions {remaining} on {label} in '
+            f'{archive_path}; expected exactly ({time_dim!r},).'
+        )
+    return records_from_archive_arrays(
+        sub[time_dim].to_numpy(),
+        np.asarray(sub.to_numpy(), dtype=float),
+        include_time=include_time,
+    )
+
+
 __all__ = [
-    'OS_SYSTEM_SYMLINKS',
     'MtimeFileCache',
-    'assert_no_symlink_in_path',
+    'finalize_archive_series',
     'format_archive_timestamp',
     'open_archive_dataset',
     'open_npz_archive',

@@ -193,9 +193,25 @@ class TestDailySeriesAndSQLiteCache:
             Path('/cache.sqlite'),
             Path.home() / 'cache.sqlite',
             Path(tempfile.gettempdir()) / 'cache.sqlite',
+            Path('/etc/sub/cache.sqlite'),
+            Path('/usr/bin/sub/cache.sqlite'),
+            tmp_path / 'sub' / '..' / 'cache.sqlite',
         ):
             with pytest.raises(ValueError, match='db_path'):
                 SQLiteCache(bad_db)
+
+        # max_entries prunes oldest rows atomically and rejects invalid bounds.
+        capped = SQLiteCache(tmp_path / 'capped_dir' / 'cache.sqlite')
+        with pytest.raises(ValueError, match='max_entries'):
+            capped.put('k0', {'v': 0}, max_entries=0)
+        with pytest.raises(ValueError, match='max_entries'):
+            capped.put('k0', {'v': 0}, max_entries=True)
+        for i in range(4):
+            capped.put(f'k{i}', {'v': i}, max_entries=2)
+        assert capped.get('k0', max_age_s=60.0) is None
+        assert capped.get('k1', max_age_s=60.0) is None
+        assert capped.get('k2', max_age_s=60.0) == {'v': 2}
+        assert capped.get('k3', max_age_s=60.0) == {'v': 3}
 
         if hasattr(os, 'mkfifo'):
             fifo_db = tmp_path / 'fifo_dir' / 'cache.sqlite'
@@ -690,6 +706,14 @@ class TestMaaSDataFetcher:
         ):
             fetcher.fetch_forecasts(probe_lat, probe_lon, models=['floodhub'])
         assert recorded == [(probe_lat, probe_lon)]
+
+    def test_resolve_reaches_rejects_invalid_gauge_id(
+        self, maas_config: MaaSConfig
+    ) -> None:
+        """Verify resolve_reaches rejects `.`, `..`, & >128-char gauge IDs."""
+        for bad_gid in ('.', '..', 'a' * 129, '../x'):
+            with pytest.raises(ValueError, match='gauge_id'):
+                resolve_reaches(maas_config, 38.625, -90.180, gauge_id=bad_gid)
 
     def test_resolve_reaches_explicit_river_id_gauge_strip_and_corrupt_npz(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1607,9 +1631,17 @@ class TestMaaSCLI:
             )
 
     def test_cli_key_file_and_output_reject_symlinks(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Verify symlink --floodhub-api-key-file and --output are rejected."""
+        """Verify symlink/junction bans and `~` expansion on key & output."""
+        fake_home = tmp_path / 'home'
+        fake_home.mkdir()
+        monkeypatch.setenv('HOME', str(fake_home))
+        monkeypatch.setenv('USERPROFILE', str(fake_home))
+        home_key = fake_home / 'fh.key'
+        home_key.write_text('home-secret-key\n', encoding='utf-8')
+        assert cli._load_floodhub_api_key(Path('~/fh.key')) == 'home-secret-key'  # noqa: SLF001
+
         key_file = tmp_path / 'fh.key'
         key_file.write_text('file-secret-key\n', encoding='utf-8')
         sym_key = tmp_path / 'sym.key'
@@ -1626,6 +1658,47 @@ class TestMaaSCLI:
             )
             == 2
         )
+
+        # Ancestor symlink on key file and `~` expansion on --output.
+        real_key_dir = tmp_path / 'real_key_dir'
+        real_key_dir.mkdir()
+        nested_key = real_key_dir / 'k.key'
+        nested_key.write_text('nested-secret\n', encoding='utf-8')
+        sym_key_dir = tmp_path / 'sym_key_dir'
+        safe_symlink(sym_key_dir, real_key_dir)
+        assert (
+            cli.main(
+                _cli_argv(
+                    tmp_path,
+                    '--models',
+                    'glofas',
+                    '--floodhub-api-key-file',
+                    str(sym_key_dir / 'k.key'),
+                )
+            )
+            == 2
+        )
+        expected_out = (fake_home / 'expanded' / 'out.json').resolve()
+        assert cli._validate_output_path(Path('~/expanded/out.json')) == (  # noqa: SLF001
+            expected_out
+        )
+        monkeypatch.chdir(tmp_path)
+        with mock.patch(
+            'requests.Session.get',
+            side_effect=lambda *_a, **_kw: mock_response(
+                200, json_payload=build_glofas_forecast_payload()
+            ),
+        ):
+            assert (
+                cli.main(
+                    _cli_argv(
+                        tmp_path, '--models', 'glofas', '--output', '~/out.json'
+                    )
+                )
+                == 0
+            )
+        assert (fake_home / 'out.json').is_file()
+        assert not (tmp_path / '~').exists()
 
         target = tmp_path / 'victim.json'
         target.write_text('untouched', encoding='utf-8')

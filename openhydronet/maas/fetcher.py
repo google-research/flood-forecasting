@@ -29,7 +29,6 @@ import math
 import os
 import re
 import sqlite3
-import stat
 import threading
 import time
 import zipfile
@@ -46,24 +45,24 @@ import numpy as np
 import pandas as pd
 import requests
 
-from openhydronet.maas._io import assert_no_symlink_in_path
 from openhydronet.maas.config import (
     CANONICAL_RETURN_PERIODS,
     DEFAULT_RETURN_PERIOD_METHOD,
     GLOFAS_RES_DEG,
-    MAX_LAT,
-    MAX_LON,
-    MIN_LAT,
-    MIN_LON,
     OFFICIAL_GEOGLOWS_RP_YEARS,
     MaaSConfig,
     haversine_km,
     normalize_requested_models,
     parse_finite_float,
+    parse_iso_utc,
+    utc_calendar_day,
+    validate_lat_lon,
+    validate_positive_int,
 )
 from openhydronet.maas.floodhub import (
     FloodHubClient,
     normalize_floodhub_severity,
+    validate_gauge_id,
 )
 from openhydronet.maas.geoglows import (
     GeoGLOWSClient,
@@ -96,18 +95,19 @@ from openhydronet.maas.thresholds import (
     thresholds_from_return_periods,
 )
 from openhydronet.return_periods import ReturnPeriodError
-from openhydronet.utils.file_paths import is_dangerous_root
 from openhydronet.utils.http import sanitize_secret_text
+from openhydronet.utils.safety import (
+    assert_safe_sqlite_path,
+    validate_safe_directory,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
-_ISO_DATE_LEN: int = 10
 _MIN_VALID_YEAR: int = 1
 _MAX_VALID_YEAR: int = 9999
-_ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 _TABLE_NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 _SQLITE_TIMEOUT_S: float = 5.0
 _SQLITE_BUSY_TIMEOUT_MS: int = int(_SQLITE_TIMEOUT_S * 1000)
@@ -164,31 +164,6 @@ class _DispatchResult:
     gg_fc: dict[str, Any] | None
     gg_rp: dict[str, Any] | None
     eff_river_id: int | None
-
-
-def _validate_lat_lon(lat: object, lon: object) -> tuple[float, float]:
-    """Validate that `(lat, lon)` are finite WGS84 coordinates."""
-    if isinstance(lat, bool) or isinstance(lon, bool):
-        raise TypeError('`lat` and `lon` must be finite numbers, not bool.')
-    if not isinstance(lat, Real) or not isinstance(lon, Real):
-        raise TypeError('`lat` and `lon` must be finite real numbers.')
-    flat, flon = float(lat), float(lon)
-    if not (math.isfinite(flat) and math.isfinite(flon)):
-        raise ValueError(f'`lat` and `lon` must be finite: ({lat!r}, {lon!r}).')
-    if not (MIN_LAT <= flat <= MAX_LAT):
-        raise ValueError(f'`lat` must be in [{MIN_LAT}, {MAX_LAT}], got {flat}')
-    if not (MIN_LON <= flon <= MAX_LON):
-        raise ValueError(f'`lon` must be in [{MIN_LON}, {MAX_LON}], got {flon}')
-    return flat, flon
-
-
-def _validate_positive_int(value: object, *, label: str) -> int:
-    """Validate that `value` is a strictly positive integer (not a bool)."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f'`{label}` must be a positive integer.')
-    if value < 1:
-        raise ValueError(f'`{label}` must be >= 1, got {value}.')
-    return value
 
 
 def _validate_river_id(river_id: int | str | None) -> int | None:
@@ -297,30 +272,16 @@ class SQLiteCache:
             or table_name.lower().startswith('sqlite_')
         ):
             raise ValueError(f'Invalid SQLite table name: {table_name!r}')
-        path = Path(raw).expanduser().absolute()
-        if is_dangerous_root(path.parent) or is_dangerous_root(path):
-            raise ValueError(f'Unsafe SQLiteCache `db_path`: {path!r}.')
-        self.db_path = path
+        raw_path = Path(raw).expanduser()
+        validate_safe_directory(
+            raw_path.parent, label='SQLiteCache db_path parent'
+        )
+        self.db_path = assert_safe_sqlite_path(
+            raw_path, label='SQLiteCache db_path'
+        )
         self.table_name = table_name
         self._lock = threading.Lock()
         self._initialized = False
-        self._assert_no_symlinks()
-
-    def _assert_no_symlinks(self) -> None:
-        """Reject symlinked ancestors/files and non-regular SQLite paths."""
-        assert_no_symlink_in_path(self.db_path)
-        for cand in (
-            self.db_path,
-            *(Path(f'{self.db_path}-{s}') for s in ('wal', 'shm', 'journal')),
-        ):
-            try:
-                st = cand.lstat()
-            except FileNotFoundError:
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                raise ValueError(f'Refusing symlinked cache path: {cand}')
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError(f'Refusing non-regular cache path: {cand}')
 
     def _connect(
         self, *, readonly: bool = False, immutable: bool = False
@@ -360,7 +321,7 @@ class SQLiteCache:
                 return conn.execute(sql, (cache_key,)).fetchone()
 
     def _ensure_initialized_locked(self) -> None:
-        self._assert_no_symlinks()
+        assert_safe_sqlite_path(self.db_path, label='SQLiteCache db_path')
         if self._initialized and self.db_path.exists():
             return
         existed = self.db_path.parent.exists()
@@ -370,7 +331,7 @@ class SQLiteCache:
         if not existed:
             with contextlib.suppress(OSError):
                 self.db_path.parent.chmod(_CACHE_DIR_MODE)
-        self._assert_no_symlinks()
+        assert_safe_sqlite_path(self.db_path, label='SQLiteCache db_path')
         with closing(self._connect()) as conn:
             with contextlib.suppress(sqlite3.DatabaseError):
                 conn.execute('PRAGMA journal_mode=WAL')
@@ -384,7 +345,7 @@ class SQLiteCache:
     def get(self, cache_key: str, max_age_s: float) -> dict[str, Any] | None:
         """Read a cached JSON payload without creating or modifying the DB."""
         with self._lock:
-            self._assert_no_symlinks()
+            assert_safe_sqlite_path(self.db_path, label='SQLiteCache db_path')
             if (
                 not math.isfinite(max_age_s)
                 or max_age_s < 0
@@ -406,8 +367,19 @@ class SQLiteCache:
                 return payload
         return None
 
-    def put(self, cache_key: str, payload: Mapping[str, Any]) -> None:
-        """Persist a strict RFC-8259 JSON payload (`allow_nan=False`)."""
+    def put(
+        self,
+        cache_key: str,
+        payload: Mapping[str, Any],
+        *,
+        max_entries: int | None = None,
+    ) -> None:
+        """Persist strict RFC-8259 JSON, optionally pruning oldest rows."""
+        limit = (
+            validate_positive_int(max_entries, label='max_entries')
+            if max_entries is not None
+            else None
+        )
         serialized = json.dumps(dict(payload), allow_nan=False)
         now_ts = time.time()
         sql = (
@@ -416,11 +388,19 @@ class SQLiteCache:
         )
         with self._lock:
             for attempt in range(2):
-                self._assert_no_symlinks()
                 self._ensure_initialized_locked()
                 try:
                     with closing(self._connect()) as conn:
                         conn.execute(sql, (cache_key, serialized, now_ts))
+                        if limit is not None:
+                            conn.execute(
+                                f'DELETE FROM "{self.table_name}" '  # noqa: S608
+                                'WHERE cache_key IN (SELECT cache_key '
+                                f'FROM "{self.table_name}" '
+                                'ORDER BY created_at DESC, rowid DESC '
+                                'LIMIT -1 OFFSET ?)',
+                                (limit,),
+                            )
                         conn.commit()
                 except sqlite3.OperationalError:
                     if attempt == 1:
@@ -475,23 +455,12 @@ def _record_day(record: Mapping[str, Any]) -> str:
         raise TypeError(
             f'Forecast record `time` must be an ISO-8601 string: {raw_time!r}'
         )
-    text = raw_time.strip()
-    if not _ISO_DATE_RE.match(text[:_ISO_DATE_LEN]) or (
-        len(text) > _ISO_DATE_LEN and text[_ISO_DATE_LEN] not in ('T', 't', ' ')
-    ):
+    dt = parse_iso_utc(raw_time, strict=True)
+    if dt is None:
         raise ValueError(
             f'Forecast record `time` is not an ISO-8601 timestamp: {raw_time!r}'
         )
-    try:
-        dt = datetime.fromisoformat(
-            text[:-1] + '+00:00' if text[-1] in ('Z', 'z') else text
-        )
-        utc_dt = dt.astimezone(UTC) if dt.tzinfo is not None else dt
-    except OverflowError as exc:
-        raise ValueError(
-            f'Forecast record `time` is out of UTC datetime range: {raw_time!r}'
-        ) from exc
-    return utc_dt.strftime('%Y-%m-%d')
+    return dt.strftime('%Y-%m-%d')
 
 
 def _record_value(record: Mapping[str, Any], key: str) -> float | None:
@@ -571,42 +540,14 @@ def _parse_iso_date(raw: object, *, label: str) -> pd.Timestamp | None:
     """Parse an optional ISO-8601 date/`date`/`datetime` to UTC midnight."""
     if raw is None:
         return None
-    if isinstance(raw, datetime):
-        if pd.isna(raw):
-            raise ValueError(f'Invalid `{label}`: {raw!r}.')
-        try:
-            dt = raw.astimezone(UTC) if raw.tzinfo is not None else raw
-        except OverflowError as exc:
-            raise ValueError(f'Invalid `{label}`: {raw!r}.') from exc
-        return pd.Timestamp(dt.date())
-    if isinstance(raw, date):
-        return pd.Timestamp(raw)
-    if isinstance(raw, str):
-        text = raw.strip()
-        if (
-            not text
-            or not _ISO_DATE_RE.match(text[:_ISO_DATE_LEN])
-            or (
-                len(text) > _ISO_DATE_LEN
-                and text[_ISO_DATE_LEN] not in ('T', 't', ' ')
-            )
-        ):
-            raise ValueError(
-                f'Invalid `{label}` {raw!r}; expected ISO-8601 YYYY-MM-DD.'
-            )
-        try:
-            dt = datetime.fromisoformat(
-                text[:-1] + '+00:00' if text[-1] in ('Z', 'z') else text
-            )
-            d = (dt.astimezone(UTC) if dt.tzinfo is not None else dt).date()
-        except OverflowError as exc:
-            raise ValueError(
-                f'Invalid `{label}` {raw!r}; out of UTC datetime range.'
-            ) from exc
-        return pd.Timestamp(d)
-    raise ValueError(
-        f'Invalid `{label}` {raw!r}; expected ISO string, date, or datetime.'
-    )
+    if (
+        not isinstance(raw, (str, date))
+        or (day := utc_calendar_day(raw, strict=True)) is None
+    ):
+        raise ValueError(
+            f'Invalid `{label}` {raw!r}; expected ISO-8601 YYYY-MM-DD.'
+        )
+    return pd.Timestamp(date(*day))
 
 
 def _resolve_date_bounds(
@@ -619,13 +560,13 @@ def _resolve_date_bounds(
     if end_date is not None:
         end_ts = _parse_iso_date(end_date, label='end_date')
     elif end_year is not None:
-        if isinstance(end_year, bool) or not isinstance(end_year, int):
-            raise ValueError(
-                f'`end_year` must be an integer, got {end_year!r}.'
-            )
-        if not (_MIN_VALID_YEAR <= end_year <= _MAX_VALID_YEAR):
-            raise ValueError(f'Invalid `end_year`: {end_year!r}.')
-        end_ts = pd.Timestamp(date(end_year, 12, 31))
+        year = validate_positive_int(
+            end_year,
+            label='end_year',
+            min_val=_MIN_VALID_YEAR,
+            max_val=_MAX_VALID_YEAR,
+        )
+        end_ts = pd.Timestamp(date(year, 12, 31))
     else:
         end_ts = None
     if start_ts is not None and end_ts is not None and start_ts > end_ts:
@@ -687,6 +628,21 @@ def _to_discharge_series(
     )
 
 
+def _records_to_sliced_series(
+    records: Sequence[Mapping[str, Any]],
+    start_ts: pd.Timestamp | None,
+    end_ts: pd.Timestamp | None,
+) -> pd.Series:
+    """Convert `{time, discharge}` archive records into a sliced Series."""
+    return _slice_date_range(
+        _to_discharge_series(
+            [r['time'] for r in records], [r.get('discharge') for r in records]
+        ),
+        start_ts,
+        end_ts,
+    )
+
+
 def _find_asset(
     roots: Sequence[Path], subdirs: Sequence[str], filename: str
 ) -> Path | None:
@@ -714,11 +670,7 @@ def _load_opt_snap(
 
 def _clean_gauge_id(gauge_id: str | None) -> str | None:
     """Validate and strip an optional FloodHub `gauge_id`."""
-    if gauge_id is None:
-        return None
-    if not isinstance(gauge_id, str):
-        raise TypeError('`gauge_id` must be a string or None.')
-    return gauge_id.strip() or None
+    return validate_gauge_id(gauge_id, allow_none=True)
 
 
 def _make_geoglows_snapper(
@@ -971,7 +923,7 @@ class MaaSDataFetcher:
     ) -> dict[str, Any]:
         """Resolve and snap `(lat, lon)` across FloodHub, GloFAS, & GEOGLOWS."""
         self._ensure_open()
-        flat, flon = _validate_lat_lon(lat, lon)
+        flat, flon = validate_lat_lon(lat, lon)
         explicit_linkno = _validate_river_id(river_id)
         cleaned_gid = _clean_gauge_id(gauge_id)
         cleaned_reach_id = (
@@ -1121,9 +1073,9 @@ class MaaSDataFetcher:
     ) -> list[dict[str, Any]]:
         """Fetch FloodHub gauges in `(min_lat, min_lon, max_lat, max_lon)`."""
         self._ensure_open()
-        limit = _validate_positive_int(page_size, label='page_size')
-        min_lat, min_lon = _validate_lat_lon(bbox[0], bbox[1])
-        max_lat, max_lon = _validate_lat_lon(bbox[2], bbox[3])
+        limit = validate_positive_int(page_size, label='page_size')
+        min_lat, min_lon = validate_lat_lon(bbox[0], bbox[1])
+        max_lat, max_lon = validate_lat_lon(bbox[2], bbox[3])
         if self.config.use_cache:
             cached = self.floodhub.query_cached_gauges_bbox(
                 min_lat=min_lat,
@@ -1198,7 +1150,7 @@ class MaaSDataFetcher:
                 raise ValueError(
                     "`fetch_historical` for 'glofas' requires `lat` and `lon`."
                 )
-            flat, flon = _validate_lat_lon(lat, lon)
+            flat, flon = validate_lat_lon(lat, lon)
             if zarr_path is not None:
                 recs = extract_glofas_zarr_series(
                     Path(zarr_path),
@@ -1207,11 +1159,7 @@ class MaaSDataFetcher:
                     step_index=step_index,
                     member_index=member_index,
                 )
-                series = _to_discharge_series(
-                    [r['time'] for r in recs],
-                    [r.get('discharge') for r in recs],
-                )
-                return _slice_date_range(series, start_ts, end_ts)
+                return _records_to_sliced_series(recs, start_ts, end_ts)
             clat, clon = glofas_cell_center(flat, flon)
             gl_start = (
                 start_ts.strftime('%Y-%m-%d')
@@ -1238,10 +1186,7 @@ class MaaSDataFetcher:
             recs = extract_geoglows_zarr_series(
                 Path(zarr_path), rid, ensemble_index=ensemble_index
             )
-            series = _to_discharge_series(
-                [r['time'] for r in recs], [r.get('discharge') for r in recs]
-            )
-            return _slice_date_range(series, start_ts, end_ts)
+            return _records_to_sliced_series(recs, start_ts, end_ts)
         timeout = max(self.config.http_timeout_s, _RETROSPECTIVE_MIN_TIMEOUT_S)
         payload = self.geoglows.fetch_retrospective_payload(
             rid, timeout_s=timeout
@@ -1338,7 +1283,7 @@ class MaaSDataFetcher:
                 raise ValueError(
                     "`fetch_return_periods` for 'glofas' requires `lat` & `lon`"
                 )
-            clat, clon = glofas_cell_center(*_validate_lat_lon(lat, lon))
+            clat, clon = glofas_cell_center(*validate_lat_lon(lat, lon))
             return self._fetch_glofas_rp(
                 clat, clon, mkey, norm_rps, use_cache=eff_cache
             )
@@ -1702,12 +1647,12 @@ class MaaSDataFetcher:
         """Fetch and align multi-model forecasts, reaches, & return periods."""
         self._ensure_open()
         t0 = time.monotonic()
-        flat, flon = _validate_lat_lon(lat, lon)
+        flat, flon = validate_lat_lon(lat, lon)
         explicit_linkno = _validate_river_id(river_id)
         req_models = normalize_requested_models(models)
         ref_key = normalize_glofas_reference(glofas_reference)
         gl_ref = describe_glofas_reference(ref_key)
-        eff_days = _validate_positive_int(forecast_days, label='forecast_days')
+        eff_days = validate_positive_int(forecast_days, label='forecast_days')
         rp_mkey = normalize_return_period_method(rp_method)
         norm_rps = normalize_return_periods(return_periods)
         eff_cache = (
@@ -1794,43 +1739,7 @@ def resolve_reaches(  # noqa: PLR0913
 ) -> dict[str, Any]:
     """Resolve and snap `(lat, lon)` across all three model river networks.
 
-    Uses optional local snap indices (`glofas_network_v1.npz`,
-    `floodhub_network_v1.npz`, `geoglows_network_v1.npz`) when present under
-    `config.river_networks_dir` or `config.cache_dir`.
-
-    Args:
-        config: Explicit `MaaSConfig` specifying directories, optional
-            credentials, and HTTP timeout settings.
-        lat: Probe latitude in WGS84 decimal degrees (`[-90, 90]`).
-        lon: Probe longitude in WGS84 decimal degrees (`[-180, 180]`).
-        upstream_area_km2: Optional target upstream drainage area in km² used
-            to constrain cross-network snapping so mainstem probes avoid
-            snapping onto small tributaries. When omitted or non-positive,
-            inferred from local snap indices when available.
-        network: Optional anchor network name (`'floodhub'`, `'glofas'`, or
-            `'geoglows'`) indicating which network `(lat, lon)` belongs to
-            during cross-network snapping (defaults to FloodHub anchoring).
-        gauge_id: Optional explicit Google FloodHub gauge ID (whitespace is
-            stripped; blank strings are treated as `None`).
-        river_id: Optional explicit 9-digit GEOGLOWS v2 TDX-Hydro `LINKNO`
-            reach ID. Overrides spatial GEOGLOWS snapping; reach metadata is
-            populated only if `river_id` is present in the local GEOGLOWS snap
-            index (otherwise coordinate/area fields are `None`).
-        reach_id: Optional explicit HydroRIVERS `HYRIV_ID` reach ID (for
-            example `'HYRIV_41000001'`), distinct from GEOGLOWS `river_id`.
-        fallback_to_api: If `True` and no GEOGLOWS `river_id` was supplied or
-            snapped locally, query GEOGLOWS `/getriverid` over HTTPS.
-
-    Returns:
-        Dictionary with `'probe'`, `'floodhub'`, `'glofas'`, and `'geoglows'`
-        entries containing resolved IDs, coordinates, upstream drainage areas,
-        and snap metadata (`None` where unavailable).
-
-    Raises:
-        TypeError: If `config` is not a `MaaSConfig`, or coordinates/`gauge_id`
-            have invalid types.
-        ValueError: If `(lat, lon)` are non-finite or out of WGS84 bounds, or
-            `river_id` is not a valid 9-digit GEOGLOWS `LINKNO`.
+    Convenience wrapper around `MaaSDataFetcher.resolve_reaches`.
     """
     with MaaSDataFetcher(config) as f:
         return f.resolve_reaches(
@@ -1854,32 +1763,7 @@ def fetch_gauges(
 ) -> list[dict[str, Any]]:
     """Fetch FloodHub gauges inside `(min_lat, min_lon, max_lat, max_lon)`.
 
-    Queries the local cached catalog (`floodhub_gauges_v1.npz`) first when
-    `config.use_cache` is `True`, falling back to the live FloodHub REST API
-    when `config.floodhub_api_key` is configured.
-
-    Args:
-        config: Explicit `MaaSConfig` specifying cache directory, optional
-            `floodhub_api_key`, and HTTP timeout settings.
-        bbox: Bounding box tuple `(min_lat, min_lon, max_lat, max_lon)` in
-            WGS84 decimal degrees.
-        include_non_verified: Whether to include gauges whose FloodHub
-            `qualityVerified` flag is `False`.
-        page_size: Maximum number of gauge records to return (positive integer;
-            also used as the live API page size).
-
-    Returns:
-        List of normalized FloodHub gauge dictionaries with canonical severity
-        labels (`'NO_FLOODING'`, `'WARNING'`, `'DANGER'`, `'EXTREME_DANGER'`,
-        or `'UNKNOWN'`). Returns an empty list `[]` (and logs a warning) when
-        neither a cached local catalog nor `config.floodhub_api_key` is
-        available.
-
-    Raises:
-        TypeError: If `config` is not a `MaaSConfig`, coordinates are not real
-            numbers, or `page_size` is not an integer.
-        ValueError: If bounding box coordinates are non-finite/out of bounds or
-            `page_size < 1`.
+    Convenience wrapper around `MaaSDataFetcher.fetch_gauges`.
     """
     with MaaSDataFetcher(config) as f:
         return f.fetch_gauges(
@@ -1905,51 +1789,7 @@ def fetch_historical(  # noqa: PLR0913
 ) -> pd.Series:
     """Fetch a tz-naive UTC daily historical discharge `pd.Series` in m³/s.
 
-    Negative sentinel values are converted to `NaN`, sub-daily timestamps are
-    aggregated to UTC daily means, and the resulting series is sorted and
-    sliced inclusively to `[start_date, end_date]` across all providers and
-    local archives.
-
-    Args:
-        config: Explicit `MaaSConfig` specifying cache/network directories and
-            HTTP timeout settings.
-        provider: Historical data provider: `'glofas'` or `'geoglows'`.
-        lat: Target latitude in WGS84 decimal degrees (required for
-            `'glofas'`).
-        lon: Target longitude in WGS84 decimal degrees (required for
-            `'glofas'`).
-        reach_id: Provider reach ID alias accepted for `'geoglows'` (9-digit
-            `LINKNO`; must not conflict with `river_id`).
-        river_id: GEOGLOWS v2 9-digit `LINKNO` reach ID (required via
-            `river_id` or `reach_id` for `'geoglows'`).
-        start_date: Inclusive start date (`'YYYY-MM-DD'`, `date`, or
-            `datetime`); `None` leaves the start unbounded (GloFAS REST
-            defaults to `'1984-01-01'`).
-        end_date: Optional inclusive end date (`'YYYY-MM-DD'`, `date`, or
-            `datetime`); takes precedence over `end_year`.
-        end_year: Optional inclusive calendar year (`YYYY-12-31`) used when
-            `end_date` is omitted.
-        zarr_path: Optional local Zarr or NetCDF archive path read instead of
-            querying remote REST endpoints.
-        step_index: Optional lead-time index for local GloFAS archives with a
-            `step` dimension.
-        member_index: Optional ensemble-member index for local GloFAS archives
-            with a `number` dimension.
-        ensemble_index: Optional ensemble index for local GEOGLOWS archives
-            with an `ensemble` dimension.
-
-    Returns:
-        Sorted, tz-naive UTC daily `pandas.Series` (`name='discharge_m3s'`,
-        `dtype=float64`) in `m³/s`. Returns an empty `float64` Series when no
-        timesteps fall inside the requested date window.
-
-    Raises:
-        TypeError: If `config` is not a `MaaSConfig` or `provider` is not a
-            string.
-        ValueError: If `provider` is unsupported, required location/ID
-            arguments are missing or invalid, `reach_id` conflicts with
-            `river_id`, or dates are invalid / `start_date > end_date`.
-        FileNotFoundError: If `zarr_path` does not exist.
+    Convenience wrapper around `MaaSDataFetcher.fetch_historical`.
     """
     with MaaSDataFetcher(config) as f:
         return f.fetch_historical(
@@ -1983,38 +1823,7 @@ def fetch_return_periods(  # noqa: PLR0913
 ) -> dict[str, Any] | None:
     """Compute or fetch return-period discharge thresholds in m³/s.
 
-    Args:
-        config: Explicit `MaaSConfig` specifying cache directory and HTTP
-            timeout settings.
-        provider: Target provider: `'glofas'` or `'geoglows'`.
-        lat: Target latitude in WGS84 decimal degrees (required for `'glofas'`
-            unless `historical_series` is supplied).
-        lon: Target longitude in WGS84 decimal degrees (required for `'glofas'`
-            unless `historical_series` is supplied).
-        reach_id: Provider reach ID alias accepted for `'geoglows'` (9-digit
-            `LINKNO`; must not conflict with `river_id`).
-        river_id: GEOGLOWS v2 9-digit `LINKNO` reach ID (required via
-            `river_id` or `reach_id` for `'geoglows'` unless
-            `historical_series` is supplied).
-        method: Return-period estimator: `'gema'` (default, USGS Bulletin 17C
-            EMA + MGBT), `'weibull'`, or `'gumbel'` (alias `'ev1'`).
-        return_periods: Positive recurrence intervals in years (default
-            `(2, 5, 10, 20, 50, 100)`).
-        historical_series: Optional pre-fetched discharge `pd.Series` or
-            numeric sequence to fit locally without network calls.
-        use_cache: Optional override for `config.use_cache` controlling SQLite
-            return-period caching.
-
-    Returns:
-        Dictionary containing `return_period_<T>` discharge thresholds in
-        `m³/s` and fitting metadata, or `None` when the upstream record has
-        insufficient complete annual maxima or is unavailable.
-
-    Raises:
-        TypeError: If `config` is not a `MaaSConfig` or `provider` is not a
-            string.
-        ValueError: If `provider`, `method`, `return_periods`, coordinates, or
-            `river_id`/`reach_id` are invalid or conflicting.
+    Convenience wrapper around `MaaSDataFetcher.fetch_return_periods`.
     """
     with MaaSDataFetcher(config) as f:
         return f.fetch_return_periods(
@@ -2049,50 +1858,7 @@ def fetch_forecasts(  # noqa: PLR0913
 ) -> dict[str, Any]:
     """Fetch and align multi-model discharge forecasts, reaches, and RPs.
 
-    Executes requested provider calls concurrently, isolates per-provider
-    network and payload errors, and aligns `m³/s` discharge forecasts onto a
-    single UTC calendar-date timeline.
-
-    Args:
-        config: Explicit `MaaSConfig` specifying cache/network directories,
-            optional `floodhub_api_key`, and HTTP timeout settings.
-        lat: Target latitude in WGS84 decimal degrees (`[-90, 90]`).
-        lon: Target longitude in WGS84 decimal degrees (`[-180, 180]`).
-        models: Optional sequence of provider names (`'floodhub'`, `'glofas'`,
-            `'geoglows'`, or canonical aliases); defaults to all three.
-        gauge_id: Optional explicit Google FloodHub gauge ID (skips spatial
-            gauge discovery when set).
-        river_id: Optional explicit 9-digit GEOGLOWS v2 TDX-Hydro `LINKNO`
-            reach ID (skips spatial reach snapping and `/getriverid` lookup).
-        reach_id: Optional explicit HydroRIVERS `HYRIV_ID` reach ID (for
-            example `'HYRIV_41000001'`), distinct from GEOGLOWS `river_id`.
-        upstream_area_km2: Optional target upstream drainage area in km² for
-            area-aware cross-network snapping when local snap indices exist.
-        network: Optional anchor network (`'floodhub'`, `'glofas'`, or
-            `'geoglows'`) for cross-network reach resolution.
-        glofas_reference: Native GloFAS summary curve driving aligned daily
-            outputs: `'control'` (default), `'median'`, or `'mean'`.
-        forecast_days: Positive integer number of GloFAS forecast days to
-            request (default `15`).
-        rp_method: Return-period estimator (`'gema'`, `'weibull'`, or
-            `'gumbel'`).
-        return_periods: Positive recurrence intervals in years (default
-            `(2, 5, 10, 20, 50, 100)`).
-        use_cache: Optional override for `config.use_cache`.
-
-    Returns:
-        Unified multi-model bundle dictionary with keys `'location'`,
-        `'reaches'`, `'models'`, `'return_periods'`, `'thresholds'`,
-        `'glofas_reference'`, `'daily'`, `'peaks'`, `'aligned_dates'`,
-        `'aligned_series'`, `'dataframe'`, and `'meta'`. Failed or
-        unconfigured providers appear with `status='unavailable'` in
-        `models[provider]`, and `return_periods[provider]` is `None` when
-        thresholds cannot be estimated.
-
-    Raises:
-        TypeError: If `config` or argument types are invalid.
-        ValueError: If coordinates, `models`, `river_id`, `glofas_reference`,
-            `forecast_days`, `rp_method`, or `return_periods` are invalid.
+    Convenience wrapper around `MaaSDataFetcher.fetch_forecasts`.
     """
     with MaaSDataFetcher(config) as f:
         return f.fetch_forecasts(

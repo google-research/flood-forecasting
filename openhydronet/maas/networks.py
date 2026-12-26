@@ -88,7 +88,7 @@ _GEOGLOWS_LOOKUP_CACHE: MtimeFileCache[tuple[np.ndarray, np.ndarray]] = (
 _GPKG_REPROJECTOR_CACHE: MtimeFileCache[_Reprojector] = MtimeFileCache()
 
 
-def _normalize_lon(lon: float) -> float:
+def normalize_lon(lon: float) -> float:
     """Normalize longitude into `[-180.0, 180.0]`."""
     flon = float(lon)
     if MIN_LON <= flon <= MAX_LON:
@@ -102,12 +102,12 @@ def _wrap_dlon(lon_arr: np.ndarray, lon: float | np.ndarray) -> np.ndarray:
     return ((lon_arr - lon + MAX_LON) % _FULL_CIRCLE_DEG) - MAX_LON
 
 
-def _index_of(sorted_keys: np.ndarray, keys: np.ndarray) -> np.ndarray:
+def index_of_sorted(sorted_keys: np.ndarray, keys: np.ndarray) -> np.ndarray:
     """Return index of each key in ascending `sorted_keys`, or `-1`."""
-    if not len(sorted_keys):
+    if not len(sorted_keys) or not len(keys):
         return np.full(len(keys), -1, dtype=np.int64)
     pos = np.minimum(np.searchsorted(sorted_keys, keys), len(sorted_keys) - 1)
-    return np.where(sorted_keys[pos] == keys, pos, -1)
+    return np.where(sorted_keys[pos] == keys, pos, -1).astype(np.int64)
 
 
 def _ensure_sorted_pair(
@@ -203,7 +203,7 @@ def glofas_cell_center(
         )
     return (
         _bin_center(min(max(flat, MIN_LAT), MAX_LAT), MIN_LAT, MAX_LAT, fres),
-        _bin_center(_normalize_lon(flon), MIN_LON, MAX_LON, fres),
+        _bin_center(normalize_lon(flon), MIN_LON, MAX_LON, fres),
     )
 
 
@@ -256,7 +256,7 @@ def _prep_snap_query(
         eff_target = target
     elif clean is not None:
         eff_target = math.sqrt(max(clean[0], 1.0) * max(clean[1], 1.0))
-    return clat, _normalize_lon(flon), kx, eff_target, clean
+    return clat, normalize_lon(flon), kx, eff_target, clean
 
 
 def _select_compatible_candidate(  # noqa: PLR0913, PLR0917
@@ -329,7 +329,7 @@ def _origin_to_seg_dist(
     return np.hypot(x1 + t * dx, y1 + t * dy)
 
 
-def _deduplicate_floodhub_by_hybas(
+def deduplicate_floodhub_by_hybas(
     net: Mapping[str, Any], idx: np.ndarray
 ) -> np.ndarray:
     """Keep the reach with maximum finite `reach_area` per `reach_hybas_l12`."""
@@ -439,7 +439,7 @@ def snap_glofas_cell_from_network(  # noqa: PLR0913, PLR0917
             % eff_nlon
         )
         rr, cc = np.repeat(rows, len(cols)), np.tile(cols, len(rows))
-        pos = _index_of(cell_lin, rr * eff_nlon + cc)
+        pos = index_of_sorted(cell_lin, rr * eff_nlon + cc)
         if not (hit := pos >= 0).any():
             continue
         rr_h, cc_h = rr[hit], cc[hit]
@@ -482,7 +482,7 @@ def snap_floodhub_reach_from_network(  # noqa: PLR0913, PLR0917
         mask = net['reach_hybas_l12'][idx] > 0
         if has_fc is not None:
             mask &= has_fc[idx].astype(bool)
-        return _deduplicate_floodhub_by_hybas(net, idx[mask])
+        return deduplicate_floodhub_by_hybas(net, idx[mask])
 
     found = _search_lat_sorted_candidates(
         net,
@@ -676,7 +676,7 @@ def snap_geoglows_reach_from_gpkg(  # noqa: PLR0913, PLR0917
         if loaded is None:
             continue
         links, geoms = loaded
-        pos = _index_of(keys, links)
+        pos = index_of_sorted(keys, links)
         ok = (pos >= 0) & np.fromiter(
             (g is not None and not g.is_empty for g in geoms), bool, len(geoms)
         )
@@ -707,6 +707,25 @@ def _extract_floodhub_reach_id(
     return str(raw).strip() or None if raw else None
 
 
+def _anchor_or_snap(  # noqa: PLR0913, PLR0917
+    anchor: dict[str, Any] | None,
+    snap_fn: Callable[..., dict[str, Any] | None],
+    lat: float,
+    lon: float,
+    area: float,
+    rng: tuple[float, float] | None,
+    **snap_kwargs: float,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Return `(resolved_reach, snapped)` preferring an exact anchor."""
+    if anchor is not None and (rng is None or rng[0] >= rng[1]):
+        return anchor, False
+    kw: dict[str, Any] = (
+        {**snap_kwargs, 'area_range': rng} if rng is not None else snap_kwargs
+    )
+    snapped = snap_fn(lat, lon, area, **kw)
+    return (snapped, True) if snapped is not None else (anchor, False)
+
+
 def resolve_cross_network_reaches(  # noqa: PLR0913
     lat: float,
     lon: float,
@@ -719,12 +738,15 @@ def resolve_cross_network_reaches(  # noqa: PLR0913
     river_id: object = None,
     gauge_id: str | None = None,
     reach_id: str | None = None,
+    area_min_km2: float | None = None,
+    snap_glofas_fn: Callable[..., dict[str, Any] | None] | None = None,
     snap_geoglows_fn: Callable[..., dict[str, Any] | None] | None = None,
+    snap_floodhub_fn: Callable[..., dict[str, Any] | None] | None = None,
 ) -> dict[str, Any] | None:
     """Resolve and snap a river coordinate across all three model networks.
 
-    Accepts pre-loaded snap index mappings and an optional GEOGLOWS snapper
-    override. Returns `None` when `upstream_area_km2` is missing/non-positive
+    Accepts pre-loaded snap index mappings and optional per-network snapper
+    overrides. Returns `None` when `upstream_area_km2` is missing/non-positive
     or coordinates are non-finite.
     """
     area = parse_finite_float(upstream_area_km2)
@@ -732,16 +754,22 @@ def resolve_cross_network_reaches(  # noqa: PLR0913
     if area is None or area <= 0.0 or flat is None or flon is None:
         return None
     clat = min(max(flat, MIN_LAT), MAX_LAT)
-    norm_lon = _normalize_lon(flon)
+    norm_lon = normalize_lon(flon)
     norm_net = network.strip().lower() if isinstance(network, str) else None
     gid = gauge_id.strip() if isinstance(gauge_id, str) else ''
+    amin = (
+        parse_finite_float(area_min_km2)
+        if area_min_km2 not in (None, '')
+        else None
+    )
+    rng = (amin, area) if amin is not None and 0.0 < amin <= area else None
     snappers: dict[str, Callable[..., dict[str, Any] | None]] = {
-        'glofas': functools.partial(snap_glofas_cell_from_network, glofas_net),
+        'glofas': snap_glofas_fn
+        or functools.partial(snap_glofas_cell_from_network, glofas_net),
         'geoglows': snap_geoglows_fn
         or functools.partial(snap_geoglows_reach_from_network, geoglows_net),
-        'floodhub': functools.partial(
-            snap_floodhub_reach_from_network, floodhub_net
-        ),
+        'floodhub': snap_floodhub_fn
+        or functools.partial(snap_floodhub_reach_from_network, floodhub_net),
     }
 
     out: dict[str, Any] = {'network': norm_net, 'target_area_km2': area}
@@ -756,36 +784,64 @@ def resolve_cross_network_reaches(  # noqa: PLR0913
 
     if anchor_key == 'geoglows':
         linkno = as_linkno(river_id)
-        out['geoglows'] = (
-            {'river_id': linkno, **base_coord}
-            if linkno is not None
-            else snappers['geoglows'](clat, norm_lon, area)
+        anchor = (
+            {'river_id': linkno, **base_coord} if linkno is not None else None
+        )
+        out['geoglows'], snapped_anchor = _anchor_or_snap(
+            anchor, snappers['geoglows'], clat, norm_lon, area, rng
         )
     elif anchor_key == 'glofas':
-        gl = snappers['glofas'](
-            clat, norm_lon, area, radius_cells=_DEFAULT_GLOFAS_RADIUS_CELLS
-        )
-        out['glofas'] = gl
+        gl_kw: dict[str, Any] = {'radius_cells': _DEFAULT_GLOFAS_RADIUS_CELLS}
+        if rng is not None:
+            gl_kw['area_range'] = rng
+        gl = snappers['glofas'](clat, norm_lon, area, **gl_kw)
+        out['glofas'], snapped_anchor = gl, gl is not None
         if gl:
-            anchor_lat, anchor_lon = float(gl['lat']), float(gl['lon'])
-    elif gid:
-        out['floodhub'] = {
-            'gauge_id': gid,
-            'reach_id': _extract_floodhub_reach_id(reach_id, river_id),
-            **base_coord,
-        }
+            gl_lat = parse_finite_float(gl.get('lat'))
+            gl_lon = parse_finite_float(gl.get('lon'))
+            anchor_lat = (
+                gl_lat
+                if gl_lat is not None and MIN_LAT <= gl_lat <= MAX_LAT
+                else anchor_lat
+            )
+            anchor_lon = (
+                normalize_lon(gl_lon) if gl_lon is not None else anchor_lon
+            )
     else:
-        out['floodhub'] = snappers['floodhub'](
-            clat, norm_lon, area, radius_deg=_DEFAULT_FLOODHUB_RADIUS_DEG
+        fh_anchor = (
+            {
+                'gauge_id': gid,
+                'reach_id': _extract_floodhub_reach_id(reach_id, river_id),
+                **base_coord,
+            }
+            if gid
+            else None
+        )
+        out['floodhub'], snapped_anchor = _anchor_or_snap(
+            fh_anchor,
+            snappers['floodhub'],
+            clat,
+            norm_lon,
+            area,
+            rng,
+            radius_deg=_DEFAULT_FLOODHUB_RADIUS_DEG,
         )
 
+    refined = False
     if out[anchor_key] and out[anchor_key].get('upstream_area_km2') is not None:
         out['target_area_km2'] = out[anchor_key]['upstream_area_km2']
+        refined = snapped_anchor
     target_area = out['target_area_km2']
-
+    cross_rng: dict[str, Any] = (
+        {'area_range': rng}
+        if rng is not None and anchor_key == 'floodhub' and not refined
+        else {}
+    )
     for key, kw in _CROSS_SNAP_KWARGS:
         if key != anchor_key:
-            out[key] = snappers[key](anchor_lat, anchor_lon, target_area, **kw)
+            out[key] = snappers[key](
+                anchor_lat, anchor_lon, target_area, **cross_rng, **kw
+            )
     return out
 
 
@@ -795,10 +851,13 @@ __all__ = [
     'RANGE_SLACK',
     'as_linkno',
     'clear_snap_index_cache',
+    'deduplicate_floodhub_by_hybas',
     'glofas_cell_center',
+    'index_of_sorted',
     'is_geoglows_river_id',
     'load_geoglows_lookup',
     'load_snap_index',
+    'normalize_lon',
     'resolve_cross_network_reaches',
     'snap_floodhub_reach_from_network',
     'snap_geoglows_reach_from_gpkg',

@@ -20,6 +20,7 @@ import bz2
 import gzip
 import io
 import json
+import logging
 import lzma
 import math
 import pickle
@@ -45,15 +46,19 @@ import xarray as xr
 from requests.adapters import BaseAdapter
 
 import openhydronet.maas as maas_pkg
-from openhydronet.maas._io import assert_no_symlink_in_path
 from openhydronet.maas.config import (
     CFS_TO_CMS,
     FEET_TO_METERS,
     PROVIDERS,
     MaaSConfig,
+    ensure_utc,
     normalize_requested_models,
     parse_finite_float,
     parse_int,
+    parse_iso_utc,
+    utc_calendar_day,
+    validate_lat_lon,
+    validate_positive_int,
 )
 from openhydronet.maas.floodhub import (
     FH_SEVERITY_RANK,
@@ -69,6 +74,7 @@ from openhydronet.maas.floodhub import (
     normalize_floodhub_trend,
     parse_floodhub_forecast_response,
     parse_floodhub_gauges_response,
+    validate_gauge_id,
 )
 from openhydronet.maas.geoglows import (
     _MAX_ZMETADATA_BYTES,
@@ -98,6 +104,7 @@ from openhydronet.maas.tests.conftest import (
     write_floodhub_catalog_npz,
 )
 from openhydronet.maas.thresholds import thresholds_from_return_periods
+from openhydronet.utils.safety import assert_no_symlink_components
 
 _RIVER_ID = 720010511
 _BOMB_LIMIT_BYTES = 2 * 1024 * 1024
@@ -195,11 +202,43 @@ class TestConfigAndParsers:
                     http_timeout_s=bad_timeout,  # type: ignore[arg-type]
                 )
 
-        for bad_root in (Path('/'), Path.home(), Path(tempfile.gettempdir())):
+        for bad_root in (
+            Path('/'),
+            Path.home(),
+            Path(tempfile.gettempdir()),
+            Path('/etc/sub'),
+            Path('/usr/bin/sub'),
+        ):
             with pytest.raises(ValueError, match='cache_dir'):
                 MaaSConfig(
                     cache_dir=bad_root, river_networks_dir=tmp_path / 'nets'
                 )
+        for bad_net in (Path('/etc/sub'), Path('/usr/bin/sub')):
+            with pytest.raises(ValueError, match='river_networks_dir'):
+                MaaSConfig(
+                    cache_dir=tmp_path / 'cache', river_networks_dir=bad_net
+                )
+
+        # Shared config validators and UTC date helpers.
+        assert validate_lat_lon(38.5, -90.2) == (38.5, -90.2)
+        for bad_b in (True, np.bool_(0)):
+            with pytest.raises(TypeError, match='bool'):
+                validate_lat_lon(bad_b, 0.0)
+            with pytest.raises(ValueError, match='max_pages'):
+                validate_positive_int(bad_b, label='max_pages')
+        assert validate_positive_int(5, min_val=1, max_val=10) == 5
+        with pytest.raises(ValueError, match='<= 10'):
+            validate_positive_int(11, max_val=10)
+        assert ensure_utc(datetime(2026, 4, 1, 12, 0)).tzinfo is UTC  # noqa: DTZ001
+        assert parse_iso_utc('2026-04-01T23:00:00-05:00') == datetime(
+            2026, 4, 2, 4, 0, tzinfo=UTC
+        )
+        assert parse_iso_utc('20260401', strict=True) is None
+        assert utc_calendar_day(np.datetime64('2026-04-01T12:00:00')) == (
+            2026,
+            4,
+            1,
+        )
 
     def test_finite_float_int_parsers_and_model_aliases(self) -> None:
         """Verify scalar parsers and strict model-name normalization."""
@@ -639,11 +678,24 @@ class TestFloodHubProvider:
         assert 'X-Goog-Api-Key' not in stream_resp.request.headers
         assert 'X-Goog-Api-Key' not in stream_hop.headers
 
-        for bad_gid in ('', '  ', '../evil', 'a/b', 'gid&key=1', 'a?b=c'):
+        for bad_gid in (
+            '',
+            '  ',
+            '.',
+            '..',
+            '../evil',
+            'a/b',
+            'gid&key=1',
+            'a?b=c',
+            'a' * 129,
+        ):
             with pytest.raises(ValueError, match='gauge_id'):
                 client.fetch_forecast(bad_gid)
             with pytest.raises(ValueError, match='gauge_id'):
                 client.fetch_flood_status(bad_gid)
+        assert validate_gauge_id('a' * 128) == 'a' * 128
+        assert validate_gauge_id(None, allow_none=True) is None
+        assert validate_gauge_id('   ', allow_none=True) is None
 
     def test_floodhub_catalog_verified_prefilter_enrichment_and_bbox(
         self, tmp_path: Path
@@ -976,6 +1028,7 @@ class TestFloodHubProvider:
             )
 
         # OS system symlink exemption allows /tmp even when symlinked.
+        expected_tmp = Path('/tmp/maas_safe/catalog.npz').resolve()  # noqa: S108
         with mock.patch.object(
             Path,
             'is_symlink',
@@ -983,8 +1036,8 @@ class TestFloodHubProvider:
             side_effect=lambda p: str(p) == '/tmp',  # noqa: S108
         ):
             assert (
-                assert_no_symlink_in_path('/tmp/maas_safe/catalog.npz')  # noqa: S108
-                == Path('/tmp/maas_safe/catalog.npz')  # noqa: S108
+                assert_no_symlink_components('/tmp/maas_safe/catalog.npz')  # noqa: S108
+                == expected_tmp
             )
 
     def test_floodhub_catalog_rejects_leaf_and_grandparent_symlinks(
@@ -1004,7 +1057,9 @@ class TestFloodHubProvider:
         safe_symlink(sym_gp, real_root)
         gp_target = sym_gp / 'nested' / 'catalog.npz'
         with pytest.raises(ValueError, match='symlink'):
-            assert_no_symlink_in_path(gp_target, label='FloodHub catalog path')
+            assert_no_symlink_components(
+                gp_target, label='FloodHub catalog path'
+            )
         with pytest.raises(ValueError, match='symlink'):
             _download_and_save_global_catalog(
                 gp_target, api_key='catalog-secret'
@@ -1690,3 +1745,36 @@ class TestGeoGLOWSProvider:
         ]
         assert cf_records[0]['discharge'] == pytest.approx(410.0)
         assert math.isnan(cf_records[1]['discharge'])
+
+    def test_corrupt_rp_cache_falls_back_to_rest_and_stat_race(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Verify corrupt RP NPZ falls back to REST and stat race skips it."""
+        corrupt_dir = tmp_path / 'corrupt_rp_cache' / 'geoglows_v2'
+        corrupt_dir.mkdir(parents=True)
+        (corrupt_dir / 'geoglows_return_periods_v1.npz').write_bytes(b'corrupt')
+        fb_sess = mock.MagicMock()
+        fb_sess.get.return_value = mock_response(
+            200,
+            json_payload={
+                'return_period_2': 110.0,
+                'return_period_5': 220.0,
+                'return_period_10': 330.0,
+            },
+        )
+        with caplog.at_level(logging.WARNING, logger='openhydronet.maas'):
+            fb_rp = GeoGLOWSClient(
+                session=fb_sess, cache_dir=tmp_path / 'corrupt_rp_cache'
+            ).fetch_return_periods(_RIVER_ID)
+        assert fb_rp is not None
+        assert fb_rp['return_period_2'] == pytest.approx(110.0)
+        assert 'Ignoring corrupt local GEOGLOWS return-period cache' in (
+            caplog.text
+        )
+
+        race_dir = tmp_path / 'race_cache'
+        race_dir.mkdir()
+        (race_dir / 'as_dir').mkdir()
+        assert _resolve_geoglows_cache_file(race_dir, 'as_dir') is None
+        with mock.patch.object(Path, 'stat', side_effect=OSError('vanished')):
+            assert _resolve_geoglows_cache_file(race_dir, 'gone.npz') is None

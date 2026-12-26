@@ -20,15 +20,17 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
+from datetime import UTC, date, datetime
+from numbers import Real
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from openhydronet.utils import http as _http
-from openhydronet.utils.file_paths import is_dangerous_root
+from openhydronet.utils.safety import validate_safe_directory
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
 FLOODHUB_BASE_URL: str = 'https://floodforecasting.googleapis.com/v1'
 GEOGLOWS_BASE_URL: str = 'https://geoglows.ecmwf.int/api/v2'
@@ -77,6 +79,7 @@ _PRINTABLE_ASCII_MIN: int = 0x21
 _PRINTABLE_ASCII_MAX: int = 0x7E
 _FLOAT_RE = re.compile(r'^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$')
 _INT_RE = re.compile(r'^[+-]?\d+$')
+_ISO_DATE_PREFIX_RE = re.compile(r'^\d{4}-\d{2}-\d{2}(?:$|[Tt ])')
 
 
 def validate_api_key(api_key: str, *, label: str = 'floodhub_api_key') -> str:
@@ -99,10 +102,8 @@ def validate_api_key(api_key: str, *, label: str = 'floodhub_api_key') -> str:
     return cleaned
 
 
-def _validate_directory(
-    value: object, *, label: str, reject_dangerous_root: bool = False
-) -> Path:
-    """Validate and expand a required directory path."""
+def _validate_directory(value: object, *, label: str) -> Path:
+    """Validate, expand, and resolve a required non-system directory path."""
     if value is None:
         raise ValueError(f'MaaSConfig requires a non-empty `{label}`.')
     if not isinstance(value, (str, os.PathLike)):
@@ -113,13 +114,7 @@ def _validate_directory(
     raw = os.fspath(value)
     if not isinstance(raw, str) or not raw.strip() or '\x00' in raw:
         raise ValueError(f'MaaSConfig requires a non-empty `{label}`.')
-    path = Path(raw).expanduser()
-    if reject_dangerous_root and is_dangerous_root(path):
-        raise ValueError(
-            f'MaaSConfig `{label}` must not point to a root, home, temp, '
-            f'or working directory: {path!r}.'
-        )
-    return path
+    return validate_safe_directory(raw, label=label)
 
 
 @dataclass(frozen=True)
@@ -148,9 +143,7 @@ class MaaSConfig:
             )
         raw_key = validate_api_key(self.floodhub_api_key)
         updates = {
-            'cache_dir': _validate_directory(
-                self.cache_dir, label='cache_dir', reject_dangerous_root=True
-            ),
+            'cache_dir': _validate_directory(self.cache_dir, label='cache_dir'),
             'river_networks_dir': _validate_directory(
                 self.river_networks_dir, label='river_networks_dir'
             ),
@@ -186,6 +179,100 @@ def _unwrap_scalar(val: object) -> object:
         return None
     item_fn = getattr(val, 'item', None)
     return item_fn() if callable(item_fn) else None
+
+
+def _is_bool_scalar(value: object) -> bool:
+    """Return True for Python `bool` or 0-d boolean scalars (`np.bool_`)."""
+    return isinstance(_unwrap_scalar(value), bool)
+
+
+def validate_lat_lon(lat: object, lon: object) -> tuple[float, float]:
+    """Validate that `(lat, lon)` are finite WGS84 coordinates."""
+    if _is_bool_scalar(lat) or _is_bool_scalar(lon):
+        raise TypeError('`lat` and `lon` must be finite numbers, not bool.')
+    if not isinstance(lat, Real) or not isinstance(lon, Real):
+        raise TypeError('`lat` and `lon` must be finite real numbers.')
+    try:
+        flat, flon = float(lat), float(lon)
+    except OverflowError as exc:
+        raise ValueError(
+            f'`lat` and `lon` must be finite: ({lat!r}, {lon!r}).'
+        ) from exc
+    if not (math.isfinite(flat) and math.isfinite(flon)):
+        raise ValueError(f'`lat` and `lon` must be finite: ({lat!r}, {lon!r}).')
+    if not (MIN_LAT <= flat <= MAX_LAT):
+        raise ValueError(f'`lat` must be in [{MIN_LAT}, {MAX_LAT}], got {flat}')
+    if not (MIN_LON <= flon <= MAX_LON):
+        raise ValueError(f'`lon` must be in [{MIN_LON}, {MAX_LON}], got {flon}')
+    return flat, flon
+
+
+def validate_positive_int(
+    val: object,
+    *,
+    label: str = 'value',
+    min_val: int = 1,
+    max_val: int | None = None,
+) -> int:
+    """Validate that `val` is a non-bool integer within `[min_val, max_val]`."""
+    if _is_bool_scalar(val) or not isinstance(val, int) or val < min_val:
+        raise ValueError(
+            f'`{label}` must be an integer >= {min_val}, got {val!r}.'
+        )
+    if max_val is not None and val > max_val:
+        raise ValueError(
+            f'`{label}` must be an integer <= {max_val}, got {val!r}.'
+        )
+    return val
+
+
+def ensure_utc(dt: datetime | None = None) -> datetime:
+    """Return a UTC-aware `datetime`, defaulting to `datetime.now(UTC)`."""
+    if dt is None:
+        return datetime.now(UTC)
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def parse_iso_utc(raw: object, *, strict: bool = False) -> datetime | None:
+    """Parse an ISO-8601 string into a UTC-aware `datetime`, or `None`.
+
+    When `strict=True`, requires a hyphenated `YYYY-MM-DD` prefix (optionally
+    followed by `T`, `t`, or space and a time component).
+    """
+    if not isinstance(raw, str) or not (text := raw.strip()):
+        return None
+    if strict and not _ISO_DATE_PREFIX_RE.match(text):
+        return None
+    if text[-1] in ('Z', 'z'):
+        text = f'{text[:-1]}+00:00'
+    try:
+        return ensure_utc(datetime.fromisoformat(text))
+    except (ValueError, OverflowError):
+        return None
+
+
+def utc_calendar_day(
+    raw: object, *, strict: bool = False
+) -> tuple[int, int, int] | None:
+    """Parse a date, timestamp, `np.datetime64`, or ISO string to `(Y,M,D)`."""
+    if type(raw).__name__ == 'datetime64' and type(raw).__module__ == 'numpy':
+        import numpy as np  # noqa: PLC0415
+
+        raw = None if np.isnat(raw) else str(np.datetime_as_string(raw, 'D'))
+    if isinstance(raw, str):
+        dt = parse_iso_utc(raw, strict=strict)
+        return (dt.year, dt.month, dt.day) if dt is not None else None
+    if isinstance(raw, date):
+        if not isinstance(raw.year, int):
+            return None
+        if not isinstance(raw, datetime):
+            return raw.year, raw.month, raw.day
+        try:
+            utc_dt = ensure_utc(raw)
+        except OverflowError:
+            return None
+        return utc_dt.year, utc_dt.month, utc_dt.day
+    return None
 
 
 def parse_finite_float(val: object) -> float | None:
@@ -306,10 +393,15 @@ __all__ = [
     'OFFICIAL_GEOGLOWS_RP_YEARS',
     'PROVIDERS',
     'MaaSConfig',
+    'ensure_utc',
     'haversine_km',
     'normalize_requested_models',
     'parse_finite_float',
     'parse_int',
+    'parse_iso_utc',
     'rounded_at',
+    'utc_calendar_day',
     'validate_api_key',
+    'validate_lat_lon',
+    'validate_positive_int',
 ]

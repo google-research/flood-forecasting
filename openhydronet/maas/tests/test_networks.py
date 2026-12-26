@@ -30,10 +30,13 @@ from shapely.geometry import LineString, MultiLineString
 
 from openhydronet.maas.networks import (
     as_linkno,
+    deduplicate_floodhub_by_hybas,
     glofas_cell_center,
+    index_of_sorted,
     is_geoglows_river_id,
     load_geoglows_lookup,
     load_snap_index,
+    normalize_lon,
     resolve_cross_network_reaches,
     snap_floodhub_reach_from_network,
     snap_geoglows_reach_from_gpkg,
@@ -647,3 +650,56 @@ class TestReachSnappingAndCrossNetworkResolution:
             )
             assert res['geoglows']['river_id'] == _LINKNO
             assert res['floodhub'] is not None
+
+        # Exported helpers and optional area_min_km2 / snapper overrides.
+        assert normalize_lon(190.0) == pytest.approx(-170.0)
+        assert normalize_lon(180.0) == pytest.approx(180.0)
+        np.testing.assert_array_equal(
+            index_of_sorted(np.array([5, 10, 20]), np.array([1, 10, 99])),
+            np.array([-1, 1, -1], dtype=np.int64),
+        )
+        np.testing.assert_array_equal(
+            index_of_sorted(np.array([5, 10]), np.array([], dtype=np.int64)),
+            np.array([], dtype=np.int64),
+        )
+        kept = deduplicate_floodhub_by_hybas(
+            {
+                'reach_hybas_l12': np.array([1, 1, 2]),
+                'reach_area': np.array([10.0, 50.0, 20.0]),
+            },
+            np.array([0, 1, 2]),
+        )
+        assert kept.tolist() == [1, 2]
+
+        calls: dict[str, dict[str, object]] = {}
+
+        def _fake_gl(
+            lat: float, lon: float, area: float, **kw: object
+        ) -> dict[str, object]:
+            calls['gl'] = {'area': area, **kw}
+            return {'lat': lat, 'lon': lon, 'upstream_area_km2': area}
+
+        def _fake_fh(
+            lat: float, lon: float, area: float, **kw: object
+        ) -> dict[str, object]:
+            calls['fh'] = {'area': area, **kw}
+            return {
+                'gauge_id': 'hybas_99',
+                'lat': lat,
+                'lon': lon,
+                'upstream_area_km2': 1500.0,
+            }
+
+        custom = resolve_cross_network_reaches(
+            38.6,
+            -90.2,
+            2000.0,
+            network='floodhub',
+            area_min_km2=1000.0,
+            snap_glofas_fn=_fake_gl,
+            snap_floodhub_fn=_fake_fh,
+        )
+        assert custom is not None
+        assert calls['fh']['area_range'] == (1000.0, 2000.0)
+        assert custom['target_area_km2'] == pytest.approx(1500.0)
+        assert 'area_range' not in calls['gl']

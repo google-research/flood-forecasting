@@ -26,7 +26,6 @@ import itertools
 import math
 import numbers
 from collections.abc import Iterable, Mapping
-from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -36,6 +35,8 @@ from openhydronet.maas.config import (
     CANONICAL_RETURN_PERIODS,
     DEFAULT_RETURN_PERIOD_METHOD,
     parse_finite_float,
+    utc_calendar_day,
+    validate_positive_int,
 )
 from openhydronet.return_periods import (
     DistributionParameterError,
@@ -73,15 +74,6 @@ _MIN_EV1_POINTS: int = 2
 _MIN_KNOWN_RP_YRS: float = 2.0
 _EV1_EXTREME_U: float = 30.0
 _EV1_MIN_DENOM: float = 1e-12
-
-
-def _require_min_int(value: object, name: str, minimum: int) -> int:
-    """Validate that ``value`` is a non-boolean integer >= ``minimum``."""
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise ValueError(
-            f'{name} must be an integer >= {minimum}, got {value!r}.'
-        )
-    return value
 
 
 def _validate_return_period_value(period: object, *, name: str) -> float:
@@ -347,28 +339,6 @@ def gumbel_frequency_factor(return_period_yrs: float) -> float:
     )
 
 
-def _utc_calendar_day(raw: object) -> tuple[int, int, int] | None:
-    """Parse a date, timestamp, or ISO-8601 string into UTC `(Y, M, D)`."""
-    if isinstance(raw, np.datetime64):
-        raw = None if np.isnat(raw) else str(np.datetime_as_string(raw, 'D'))
-    dt: datetime | None = None
-    if isinstance(raw, str):
-        if cleaned := raw.strip():
-            with contextlib.suppress(ValueError):
-                dt = datetime.fromisoformat(cleaned)
-    elif isinstance(raw, date) and not pd.isna(raw):
-        if not isinstance(raw, datetime):
-            return int(raw.year), int(raw.month), int(raw.day)
-        dt = raw
-    if dt is None:
-        return None
-    try:
-        utc_dt = dt.astimezone(UTC) if dt.tzinfo is not None else dt
-    except OverflowError:
-        return None
-    return int(utc_dt.year), int(utc_dt.month), int(utc_dt.day)
-
-
 def _scan_annual_maxima(
     times: Iterable[object],
     values: Iterable[object],
@@ -376,7 +346,7 @@ def _scan_annual_maxima(
     min_valid_days: int = 300,
 ) -> tuple[list[float], float, int]:
     """Single-pass scan returning `(annual_maxima, valid_sum, valid_count)`."""
-    _require_min_int(min_valid_days, 'min_valid_days', 1)
+    validate_positive_int(min_valid_days, label='min_valid_days')
     days_by_year: dict[int, set[tuple[int, int, int]]] = {}
     max_by_year: dict[int, float] = {}
     valid_sum, valid_count = 0.0, 0
@@ -384,7 +354,7 @@ def _scan_annual_maxima(
         fv = parse_finite_float(raw_v)
         if fv is None or fv < 0.0:
             continue
-        day = _utc_calendar_day(raw_t)
+        day = utc_calendar_day(raw_t)
         if day is None:
             continue
         valid_sum += fv
@@ -418,7 +388,7 @@ def compute_gumbel_return_periods(
     min_years: int = _MIN_GUMBEL_YEARS,
 ) -> dict[str, float] | None:
     """Fit EV1 by moments to annual maxima; returns `return_period_T` (m³/s)."""
-    _require_min_int(min_years, 'min_years', _MIN_STD_YEARS)
+    validate_positive_int(min_years, label='min_years', min_val=_MIN_STD_YEARS)
     norm_rps = normalize_return_periods(return_periods)
     k_factors = [
         (format_rp_key(t), gumbel_frequency_factor(t)) for t in norm_rps
@@ -668,7 +638,9 @@ def fit_return_periods(
     method_key = normalize_return_period_method(method)
     norm_rps = normalize_return_periods(return_periods)
     eff_min = (
-        _require_min_int(min_years, 'min_years', _MIN_STD_YEARS)
+        validate_positive_int(
+            min_years, label='min_years', min_val=_MIN_STD_YEARS
+        )
         if min_years is not None
         else None
     )
@@ -717,7 +689,7 @@ def summarize_reanalysis_return_periods(  # noqa: PLR0913
 ) -> dict[str, Any] | None:
     """Extract annual maxima from reanalysis records and fit return levels."""
     method_key = normalize_return_period_method(method)
-    _require_min_int(min_years, 'min_years', _MIN_STD_YEARS)
+    validate_positive_int(min_years, label='min_years', min_val=_MIN_STD_YEARS)
     norm_rps = normalize_return_periods(return_periods)
     maxima, valid_sum, valid_count = _scan_annual_maxima(
         times, values, min_valid_days=min_valid_days
