@@ -1453,3 +1453,53 @@ def test_regional_archive_global_weights_and_readonly_era5_land(
     )
     assert anti_cropped.grid_shape == (len(anti_lats), len(anti_sub_lons))
     assert anti_cropped.row_weight_sums[0] < anti_wm.row_weight_sums[0]
+
+
+@pytest.mark.unit
+def test_singleton_archive_coords_and_full_globe_lon_holes(
+    tmp_path: Path,
+) -> None:
+    """1x1 archive keeps extractor step; full-globe/tied lon holes fail."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        _common,
+    )
+
+    # 1x1 CPC cutout inherits 0.5-deg cell resolution from extractor.
+    cpc_ext = CPCExtractor(source='archive', data_dir=str(tmp_path))
+    one_gdf = gpd.GeoDataFrame(
+        {'geometry': [shapely.geometry.box(-90.45, 40.05, -90.05, 40.45)]},
+        index=['b_one'],
+        crs='EPSG:4326',
+    )
+    wm_one = _common.load_or_build_cached_weights(
+        None,
+        'CPC',
+        one_gdf,
+        cpc_ext,
+        archive_coords=(np.array([40.25]), np.array([-90.25])),
+    )
+    assert wm_one is not None
+    assert wm_one.grid_shape == (1, 1)
+    np.testing.assert_allclose(wm_one.row_weight_sums, [1.0])
+
+    # Full-globe single missing column (10.0) and tied gaps raise ValueError.
+    globe_lats = np.array([0.0, 1.0], dtype=np.float64)
+    globe_lons = np.arange(-180.0, 180.0, 1.0, dtype=np.float64)
+    globe_gdf = gpd.GeoDataFrame(
+        {'geometry': [shapely.geometry.box(9.6, 0.1, 10.4, 0.9)]},
+        index=['b_globe'],
+        crs='EPSG:4326',
+    )
+    globe_wm = ZonalWeightMatrix.from_geodataframe(
+        globe_gdf, globe_lats, globe_lons, cell_res_lat=1.0, cell_res_lon=1.0
+    )
+    for dropped in ([10.0], [10.0, 20.0], [10.0, 11.0, 20.0, 21.0]):
+        sub_lons = globe_lons[~np.isin(globe_lons, dropped)]
+        with pytest.raises(ValueError, match='interior nonzero weights'):
+            _common.align_or_build_weights(
+                globe_gdf,
+                globe_lats,
+                sub_lons,
+                weights_matrix=globe_wm,
+                strict_weights=True,
+            )
