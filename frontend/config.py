@@ -15,10 +15,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import os
 import sys
-import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -33,7 +31,8 @@ from openhydronet.multimet.utils.public_uri_hints import (
     PUBLIC_ERA5_LAND_ZARR_URI,
     PUBLIC_HYDROATLAS_URI,
 )
-from openhydronet.utils.file_paths import get_cache_root, is_dangerous_root
+from openhydronet.utils.file_paths import get_cache_root
+from openhydronet.utils.safety import validate_safe_directory
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -51,7 +50,6 @@ GITHUB_REPO_URL = 'https://github.com/google-research/flood-forecasting'
 GITHUB_FLOODHUB_CONFIG_URL = (
     f'{GITHUB_REPO_URL}/blob/main/example-configs/floodhub-settings-config.yml'
 )
-DEFAULT_LOCAL_SERVER_URL = 'http://localhost:8080'
 FLOODHUB_BASE_URL = 'https://floodforecasting.googleapis.com/v1'
 GLOFAS_BASE_URL = 'https://flood-api.open-meteo.com/v1/flood'
 GLOFAS_OWS_URL = 'https://globalfloods-ows.ecmwf.int/glofas-ows/ows.py'
@@ -120,7 +118,6 @@ OPENHYDRONET_WEATHER_PREWARM_FRAMES_ENV = 'OPENHYDRONET_WEATHER_PREWARM_FRAMES'
 # ---------------------------------------------------------------------------
 OPENHYDRONET_CACHE_ROOT = get_cache_root()
 OPENHYDRONET_DATA_CACHE_DIR = OPENHYDRONET_CACHE_ROOT / 'data'
-OPENHYDRONET_PROFILES_CACHE_DIR = OPENHYDRONET_CACHE_ROOT / 'profiles'
 OPENHYDRONET_WEATHER_CACHE_DIR = OPENHYDRONET_CACHE_ROOT / 'weather'
 OPENHYDRONET_HYDROATLAS_CACHE_DIR = OPENHYDRONET_DATA_CACHE_DIR / 'hydroatlas'
 OPENHYDRONET_ERA5_CLIMATE_CACHE_DIR = (
@@ -222,70 +219,21 @@ if _proj_dir and Path(_proj_dir).is_dir():
     os.environ.setdefault('PROJ_LIB', _proj_dir)
 
 
-def _expand_paths(raw_paths: Iterable[str]) -> frozenset[Path]:
-    """Return both raw and resolved ``Path`` entries, suppressing OSError."""
-    expanded: set[Path] = set()
-    for raw in raw_paths:
-        candidate = Path(raw)
-        expanded.add(candidate)
-        with contextlib.suppress(OSError):
-            expanded.add(candidate.resolve())
-    return frozenset(expanded)
-
-
-def _build_sys_subtrees() -> frozenset[Path]:
-    """Build raw and resolved protected system directory subtrees."""
-    raw_paths: list[str] = [
-        '/bin',
-        '/boot',
-        '/dev',
-        '/etc',
-        '/lib',
-        '/lib64',
-        '/proc',
-        '/sbin',
-        '/sys',
-        '/usr/bin',
-        '/usr/sbin',
-        '/usr/lib',
-        '/usr/lib64',
-    ]
-    if sys.platform == 'win32':
-        for env_name in ('SYSTEMROOT', 'SystemRoot', 'WINDIR'):
-            win_root = os.environ.get(env_name, '').strip()
-            if win_root:
-                raw_paths.append(win_root)
-    return _expand_paths(raw_paths)
-
-
-_SYS_SUBTREES = _build_sys_subtrees()
-_UNSAFE_EXACT_DIRS = _expand_paths(('/', '/home', '/root', '/usr', '/var'))
-
-
 def _validate_safe_directory(path: Path) -> None:
-    """Reject filesystem roots, temp root, and protected system paths."""
-    if is_dangerous_root(path):
-        raise ValueError(
-            f'Refusing to create data directory at unsafe root: {path}'
-        )
-    resolved = path.resolve()
-    if (
-        is_dangerous_root(resolved)
-        or resolved == resolved.parent
-        or resolved in _UNSAFE_EXACT_DIRS
-        or resolved == Path(tempfile.gettempdir()).resolve()
-    ):
-        raise ValueError(
-            f'Refusing to create data directory at unsafe root: {resolved}'
-        )
-    if any(
-        candidate.is_relative_to(root)
-        for candidate in (path, resolved)
-        for root in _SYS_SUBTREES
-    ):
-        raise ValueError(
-            f'Refusing to create data directory under system path: {resolved}'
-        )
+    """Reject filesystem roots, temp root, symlinks, and system paths."""
+    try:
+        validate_safe_directory(path, label='data directory')
+    except ValueError as exc:
+        msg = str(exc)
+        if 'system directory' in msg:
+            raise ValueError(
+                f'Refusing to create data directory under system path: {path}'
+            ) from exc
+        if 'dangerous root' in msg or 'protected directory' in msg:
+            raise ValueError(
+                f'Refusing to create data directory at unsafe root: {path}'
+            ) from exc
+        raise
 
 
 def ensure_data_dirs(directories: Iterable[Path] | None = None) -> None:
@@ -507,7 +455,6 @@ __all__ = [
     'DEFAULT_GCS_HYDROATLAS_URI',
     'DEFAULT_GCS_IMERG_ARCHIVE_URI',
     'DEFAULT_HYDRO_DATASET',
-    'DEFAULT_LOCAL_SERVER_URL',
     'DEM_DIR',
     'DEM_TILE_LOCATIONS',
     'FLOODHUB_API_KEY_FILE',
@@ -540,7 +487,6 @@ __all__ = [
     'OPENHYDRONET_MERIT_BASINS_CACHE_DIR',
     'OPENHYDRONET_MERIT_DEM_CACHE_DIR',
     'OPENHYDRONET_MERIT_DIR_CACHE_DIR',
-    'OPENHYDRONET_PROFILES_CACHE_DIR',
     'OPENHYDRONET_PROFILES_DIR_ENV',
     'OPENHYDRONET_WEATHER_CACHE_DIR',
     'OPENHYDRONET_WEATHER_DATA_DIR_ENV',

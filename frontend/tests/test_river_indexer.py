@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import numpy as np
 import pytest
 from shapely.geometry import LineString
 
@@ -115,6 +116,7 @@ class RiverIndexerTest(unittest.TestCase):
             (0.0, -91.0, 10.0, 10.0),
             (0.0, 0.0, 10.0, 91.0),
             (True, 0.0, 10.0, 10.0),
+            (np.bool_(1), 0.0, 10.0, 10.0),
             (200.0, 0.0, 100.0, 10.0),
         ):
             with pytest.raises(
@@ -332,6 +334,8 @@ class RiverIndexerTest(unittest.TestCase):
                 '{not valid json',
                 json.dumps({'type': 'Feature', 'features': []}),
                 json.dumps({'type': 'FeatureCollection', 'features': 'bad'}),
+                '{"type": "FeatureCollection", "features": [{"x": NaN}]}',
+                '{"type": "FeatureCollection", "features": [{"x": Infinity}]}',
             ):
                 reset_river_indexer_caches()
                 z2_path.write_text(bad_payload, encoding='utf-8')
@@ -369,7 +373,7 @@ class RiverIndexerTest(unittest.TestCase):
                     'geometry': {'type': 'MultiLineString', 'coordinates': 123},
                     'properties': {'reach_id': 'BAD_MLS', 'stream_order': 8},
                 },
-                # Non-finite and int16-overflowing stream_order values.
+                # Non-numeric and int16-overflowing stream_order values.
                 {
                     'type': 'Feature',
                     'geometry': {
@@ -378,7 +382,7 @@ class RiverIndexerTest(unittest.TestCase):
                     },
                     'properties': {
                         'reach_id': 'INF_ORD',
-                        'stream_order': float('inf'),
+                        'stream_order': 'inf',
                     },
                 },
                 {
@@ -441,24 +445,45 @@ class RiverIndexerTest(unittest.TestCase):
             )
 
             opened_files: list[str] = []
-            orig_open = Path.open
+            orig_read = _river_indexer.read_json_nofollow
 
-            def _spy_open(
-                path_self: Path,
-                mode: str = 'r',
-                *,
-                encoding: str | None = None,
-            ) -> Any:  # noqa: ANN401
-                opened_files.append(path_self.name)
-                return orig_open(path_self, mode, encoding=encoding)
+            def _spy_read(path: Path, **kwargs: Any) -> Any:  # noqa: ANN401
+                opened_files.append(Path(path).name)
+                return orig_read(path, **kwargs)
 
-            with mock.patch.object(Path, 'open', _spy_open):
+            with mock.patch.object(
+                _river_indexer, 'read_json_nofollow', _spy_read
+            ):
                 fc = get_river_indexer('hydroatlas').get_rivers_in_bbox(
                     -10.0, -10.0, 10.0, 10.0, zoom=2
                 )
 
             assert len(fc['features']) == 1
             assert opened_files == ['global_rivers_fast_z2.geojson']
+
+    def test_symlinked_pyramid_geojson_is_rejected(self) -> None:
+        """Verify symlinked pyramid GeoJSON files are refused without read."""
+        with ExitStack() as stack:
+            root = self._enter_isolated_dirs(stack)
+            outside = root / 'outside_secret.geojson'
+            _write_fc(
+                outside,
+                [
+                    _make_feature(
+                        'SECRET', [[0.0, 0.0], [1.0, 1.0]], stream_order=9
+                    )
+                ],
+            )
+            link = root / 'global_pyramids' / 'global_rivers_fast_z2.geojson'
+            link.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                link.symlink_to(outside)
+            except OSError as exc:
+                self.skipTest(f'Symlinks unsupported: {exc}')
+            fc = HydroRiverNetwork('hydroatlas').get_rivers_in_bbox(
+                -10.0, -10.0, 10.0, 10.0, zoom=2
+            )
+            assert fc['features'] == []
 
     def test_concurrent_reads_and_resets_are_atomic(self) -> None:
         """Verify concurrent z4 reads and cache resets never race."""

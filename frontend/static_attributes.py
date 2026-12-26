@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import shapely.geometry
 
+from frontend._common import sanitize_for_json
 from frontend.config import (
     BASIN_ATLAS_GDB_NAME,
     DEFAULT_GCS_ERA5_CLIMATE_URI,
@@ -39,6 +40,7 @@ from frontend.config import (
     SHARED_HYDROATLAS_DIR,
     format_gcs_uri_config_hint,
 )
+from openhydronet.maas.config import parse_finite_float
 from openhydronet.multimet.static_extractor import (
     ATTRIBUTE_CATEGORIES,
     ATTRIBUTE_REGISTRY,
@@ -70,7 +72,6 @@ MAX_MAP_FEATURES: int = 2500
 _FINEST_HYDROATLAS_LEVEL: int = 12
 _NODATA_SENTINEL: float = -900.0
 _WETLAND_NO_CLASS: int = 13
-_MAX_JSON_DEPTH: int = 32
 _BBOX_LEN: int = 4
 _MAX_LON: float = 180.0
 _MAX_LAT: float = 90.0
@@ -312,72 +313,9 @@ def zoom_to_hydroatlas_level(zoom: float, available: Sequence[int]) -> int:
     return min(available) if available else _FINEST_HYDROATLAS_LEVEL
 
 
-def _sanitize_value(obj: object, depth: int, max_depth: int) -> object:
-    """Recursively sanitize a value with an explicit nesting-depth guard."""
-    if depth > max_depth:
-        raise ValueError(
-            f'sanitize_for_json exceeded maximum recursion depth ({max_depth}).'
-        )
-    out: object = obj
-    if isinstance(obj, (bool, np.bool_)):
-        out = bool(obj)
-    elif isinstance(obj, (int, np.integer)):
-        out = int(obj)
-    elif isinstance(obj, (float, np.floating)):
-        fv = float(obj)
-        out = fv if math.isfinite(fv) else None
-    elif isinstance(obj, np.ndarray):
-        out = (
-            _sanitize_value(obj.item(), depth + 1, max_depth)
-            if obj.ndim == 0
-            else [
-                _sanitize_value(item, depth + 1, max_depth)
-                for item in obj.tolist()
-            ]
-        )
-    elif isinstance(obj, Mapping):
-        out = {
-            str(k): _sanitize_value(v, depth + 1, max_depth)
-            for k, v in obj.items()
-        }
-    elif isinstance(obj, (list, tuple)):
-        out = [_sanitize_value(item, depth + 1, max_depth) for item in obj]
-    return out
-
-
-def sanitize_for_json(
-    obj: object,
-    *,
-    max_depth: int = _MAX_JSON_DEPTH,
-) -> object:
-    """Recursively convert `NaN`/`Inf` floats and NumPy objects for JSON.
-
-    Args:
-        obj: Arbitrary nested Python/NumPy value.
-        max_depth: Maximum nesting depth before raising `ValueError`.
-
-    Returns:
-        JSON-serializable value with `NaN` and `Inf` converted to `None`.
-    """
-    if max_depth < 0:
-        raise ValueError(f'max_depth must be non-negative, got {max_depth}.')
-    return _sanitize_value(obj, 0, max_depth)
-
-
 def _first_present[T](*values: T | None) -> T | None:
     """Return the first value that is not `None`."""
     return next((val for val in values if val is not None), None)
-
-
-def _coerce_finite_float(raw_val: object) -> float | None:
-    """Return a finite Python `float` for `raw_val`, or `None` if invalid."""
-    if raw_val is None or isinstance(raw_val, (bool, np.bool_)):
-        return None
-    try:
-        fv = float(raw_val)
-    except (TypeError, ValueError):
-        return None
-    return fv if math.isfinite(fv) else None
 
 
 def card_payload_from_cache_entry(
@@ -423,7 +361,7 @@ def card_payload_from_cache_entry(
         raise ValueError(
             f'Cache entry for {catchment_id!r} is missing area_km2.'
         )
-    area_km2 = _coerce_finite_float(raw_area)
+    area_km2 = parse_finite_float(raw_area)
     if area_km2 is None or area_km2 <= 0.0:
         raise ValueError(
             f'Cache entry for {catchment_id!r} has invalid '
@@ -454,7 +392,7 @@ def card_payload_from_cache_entry(
         summary.get('area_fraction_used_for_aggregation'),
         attrs.get('area_fraction_used_for_aggregation'),
     )
-    area_fraction = _coerce_finite_float(raw_fraction)
+    area_fraction = parse_finite_float(raw_fraction)
     if area_fraction is None:
         raise ValueError(
             f'Cache entry for {catchment_id!r} is missing '
@@ -478,7 +416,7 @@ def _format_card_value(
     defn: AttributeDefinition,
 ) -> float | int:
     """Format a physical-unit attribute value for card display."""
-    fv = _coerce_finite_float(val)
+    fv = parse_finite_float(val)
     if fv is None:
         return math.nan
     unit = defn.physical_unit
@@ -619,7 +557,7 @@ def _clean_map_attribute_value(
     raw_val: object,
 ) -> float | int | None:
     """Mask HydroATLAS nodata sentinels before scaling to physical units."""
-    fval = _coerce_finite_float(raw_val)
+    fval = parse_finite_float(raw_val)
     if fval is None:
         return None
     masked = _mask_hydroatlas_sentinel(attribute, defn, fval)
@@ -751,8 +689,8 @@ def build_map_layer_geojson(
             if simplify_tol > 0
             else geom
         )
-        sub_area = round(_coerce_finite_float(row.get('SUB_AREA')) or 0.0, 2)
-        up_area = round(_coerce_finite_float(row.get('UP_AREA')) or 0.0, 2)
+        sub_area = round(parse_finite_float(row.get('SUB_AREA')) or 0.0, 2)
+        up_area = round(parse_finite_float(row.get('UP_AREA')) or 0.0, 2)
         scaled_val = (
             _clean_map_attribute_value(attribute, defn, row.get(attribute))
             if attribute in row

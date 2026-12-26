@@ -239,8 +239,30 @@ class JobManager:
         )
         for old_id, _ in finished[:excess]:
             self._jobs.pop(old_id, None)
-            self._futures.pop(old_id, None)
-            self._cancel_events.pop(old_id, None)
+
+    def _finish_job_locked(
+        self,
+        job_id: str,
+        *,
+        status: str,
+        error: str | None = None,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        """Apply a terminal state under ``self._lock`` and prune handles."""
+        job = self._jobs.get(job_id)
+        if job is not None:
+            is_cancelled = job.get('status') == 'cancelled'
+            if status == 'cancelled' or not is_cancelled:
+                job['status'] = status
+                if status == 'completed':
+                    job['result'] = result
+                else:
+                    job['error'] = error
+            if status != 'completed' or not is_cancelled:
+                job['completed_at'] = (
+                    job.get('completed_at') or datetime.now(UTC).isoformat()
+                )
+        self._cleanup_finished_locked(job_id)
 
     def _mark_job_started(
         self, job_id: str
@@ -255,46 +277,15 @@ class JobManager:
             if job.get('status') == 'cancelled' or (
                 cancel_ev is not None and cancel_ev.is_set()
             ):
-                job['status'] = 'cancelled'
-                job['error'] = job.get('error') or _CANCELLED_ERROR_MSG
-                job['completed_at'] = (
-                    job.get('completed_at') or datetime.now(UTC).isoformat()
+                self._finish_job_locked(
+                    job_id,
+                    status='cancelled',
+                    error=job.get('error') or _CANCELLED_ERROR_MSG,
                 )
-                self._cleanup_finished_locked(job_id)
                 return False, cancel_ev
             job['status'] = 'running'
             job['started_at'] = datetime.now(UTC).isoformat()
             return True, cancel_ev
-
-    def _record_failure(self, job_id: str, *, status: str, error: str) -> None:
-        """Record a terminal cancelled/failed state and clean up handles."""
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job is not None:
-                if status == 'cancelled' or job.get('status') != 'cancelled':
-                    job['status'] = status
-                    job['error'] = error
-                job['completed_at'] = (
-                    job.get('completed_at') or datetime.now(UTC).isoformat()
-                )
-            self._cleanup_finished_locked(job_id)
-
-    def _record_completion(
-        self,
-        job_id: str,
-        result_copy: dict[str, Any],
-    ) -> None:
-        """Mark job completed under lock and prune transient handles."""
-        completed_at = datetime.now(UTC).isoformat()
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None or job.get('status') == 'cancelled':
-                self._cleanup_finished_locked(job_id)
-                return
-            job['status'] = 'completed'
-            job['completed_at'] = completed_at
-            job['result'] = result_copy
-            self._cleanup_finished_locked(job_id)
 
     def _execute_job(
         self,
@@ -309,19 +300,25 @@ class JobManager:
             return
         _JOB_THREAD_LOCAL.cancel_event = cancel_ev
         try:
-            result = task_fn(*args, **kwargs)
-            result_copy = copy.deepcopy(result)
+            result_copy = copy.deepcopy(task_fn(*args, **kwargs))
         except JobCancelledError as exc:
-            self._record_failure(job_id, status='cancelled', error=str(exc))
+            with self._lock:
+                self._finish_job_locked(
+                    job_id, status='cancelled', error=str(exc)
+                )
             return
         except Exception as exc:
             logger.exception('Background job %s failed', job_id)
-            self._record_failure(job_id, status='failed', error=str(exc))
+            with self._lock:
+                self._finish_job_locked(job_id, status='failed', error=str(exc))
             return
         finally:
             _JOB_THREAD_LOCAL.cancel_event = None
 
-        self._record_completion(job_id, result_copy)
+        with self._lock:
+            self._finish_job_locked(
+                job_id, status='completed', result=result_copy
+            )
 
     def _cancel_job_locked(
         self, job_id: str, now_iso: str

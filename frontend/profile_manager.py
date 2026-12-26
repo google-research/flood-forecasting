@@ -37,11 +37,11 @@ import copy
 import fnmatch
 import json
 import logging
-import math
 import os
 import re
-import shutil
 import threading
+import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -50,6 +50,19 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from frontend._common import (
+    atomic_swap_zarr_dir,
+    atomic_write_json,
+    atomic_write_text,
+    decode_coord,
+    finite_float,
+    has_control_chars,
+    lru_set,
+    probe_local_zarr,
+    read_text_nofollow,
+    walk_dir_bytes,
+    zarr_path_lock,
+)
 from frontend.config import (
     FLOOD_FORECASTING_REPO_DIR,
     OPENHYDRONET_PROFILES_DIR_ENV,
@@ -63,12 +76,17 @@ from openhydronet.utils.file_paths import (
     TIMESERIES_ZARR_NAME,
     atomic_write_path,
     is_dangerous_root,
-    is_zarr_dir,
     validate_safe_path_segment,
+)
+from openhydronet.utils.safety import (
+    is_link_or_junction,
+)
+from openhydronet.utils.safety import (
+    safe_rmtree as _safe_rmtree,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AbstractSet, Mapping, Sequence
+    from collections.abc import AbstractSet, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -140,14 +158,20 @@ _METADATA_JSON_KEYS = frozenset(
 )
 _NON_FINITE_STRINGS = frozenset({'nan', 'inf', '-inf', '+inf'})
 _ZARR_FORMAT_V2 = 2
-_ZARR_FORMAT_V3 = 3
 _DEFAULT_TIME_CHUNK = 365
 _MIN_KEY_COLS = 5
 _MAX_KEY_COLS = 6
 _TWO_BASINS = 2
 MAX_WATERSHED_NAME_LEN: int = 120
-_ASCII_PRINTABLE_MIN: int = 32
-_ASCII_DEL: int = 127
+_STORE_KINDS = ('historical', 'targets', 'forecast', 'assimilation')
+_TOTAL_ALIASES = (
+    ('polygon_count', 'watersheds_count'),
+    ('attribute_basin_count', 'attributes_basins_count'),
+    ('attribute_variable_count', 'attributes_variables_count'),
+    ('historical_store_count', 'historical_stores_count'),
+    ('user_models_count', 'models_count'),
+    ('models_runs_count', 'models_count'),
+)
 _ZARR_IO_ERRORS = (OSError, KeyError, ValueError)
 _CSV_IO_ERRORS = (
     OSError,
@@ -175,44 +199,6 @@ def invalidate_zarr_inspect_cache(prefix: Path | None = None) -> None:
             _ZARR_INSPECT_CACHE.pop(key, None)
 
 
-def _abspath_no_resolve(path: Path) -> Path:
-    """Return an absolute ``Path`` without dereferencing symlinks."""
-    return Path(os.path.abspath(path))  # noqa: PTH100
-
-
-def _safe_rmtree(target: Path, *, root: Path) -> None:
-    """Recursively delete ``target`` strictly under ``root`` without links."""
-    if target.is_symlink() or '..' in target.parts:
-        raise ValueError(f'Refusing to delete unsafe target: {target}')
-    if root.is_symlink():
-        raise ValueError(f'Refusing to delete under symlink root: {root}')
-    resolved_root = root.resolve()
-    stop_roots = {resolved_root, _abspath_no_resolve(root)}
-    cur = _abspath_no_resolve(target)
-    reached_root = False
-    while True:
-        if cur in stop_roots:
-            reached_root = True
-            break
-        if cur.is_symlink():
-            raise ValueError(f'Refusing to traverse symlink ancestor: {cur}')
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    if not reached_root:
-        raise ValueError(f'Target {target} escapes root {root}')
-    resolved_target = target.resolve()
-    if (
-        not resolved_target.is_relative_to(resolved_root)
-        or resolved_target == resolved_root
-        or is_dangerous_root(resolved_target)
-    ):
-        raise ValueError(f'Target {target} must be strictly inside {root}')
-    if target.exists():
-        shutil.rmtree(target)
-
-
 def _safe_child(
     parent: Path, name: str, *, label: str = 'name', validate: bool = True
 ) -> Path:
@@ -221,7 +207,7 @@ def _safe_child(
         validate_safe_path_segment(name, label=label) if validate else name
     )
     child = parent / segment
-    if child.is_symlink():
+    if is_link_or_junction(child):
         raise ValueError(f'Symlink not permitted for {label}: {child}')
     res_parent, res_child = parent.resolve(), child.resolve()
     if res_child == res_parent or res_child.parent != res_parent:
@@ -238,44 +224,63 @@ def _ensure_safe_subdir(base: Path, rel_path: str) -> Path:
     return cur
 
 
-def _atomic_write_text(dest: Path, content: str) -> None:
-    """Atomically write UTF-8 text to ``dest``, rejecting symlinks."""
-    if dest.is_symlink():
-        raise ValueError(f'Refusing to write through symlink: {dest}')
-    with atomic_write_path(dest) as tmp_path:
-        tmp_path.write_text(content, encoding='utf-8')
+def _read_optional_json(path: Path, label: str) -> Any:  # noqa: ANN401
+    """Read optional non-empty JSON without following symlinks/junctions."""
+    try:
+        text = read_text_nofollow(path, missing_ok=True, label=label)
+    except (OSError, ValueError) as exc:
+        logger.warning('Failed to read %s %s: %s', label, path, exc)
+        return None
+    if not text or not text.strip():
+        return None
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        logger.warning('Corrupt %s %s: %s', label, path, exc)
+        return None
 
 
-def _sanitize_json_value(value: object) -> object:
-    """Recursively replace non-finite floats with ``None`` for RFC 8259."""
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, np.floating):
-        fval = float(value)
-        return fval if math.isfinite(fval) else None
-    if isinstance(value, np.integer):
-        return int(value)
-    if isinstance(value, dict):
-        return {k: _sanitize_json_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_json_value(v) for v in value]
+def _validate_optional_str(value: object, name: str) -> str | None:
+    """Validate that ``value`` is ``None`` or a ``str`` (else ValueError)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f'{name} must be a string or None.')  # noqa: TRY004
     return value
 
 
-def _atomic_write_json(dest: Path, payload: object) -> None:
-    """Atomically write ``payload`` as strict RFC 8259 indented JSON."""
-    sanitized = _sanitize_json_value(payload)
-    _atomic_write_text(dest, json.dumps(sanitized, indent=2, allow_nan=False))
+def _merge_settings(info: dict[str, Any], settings: Mapping[str, Any]) -> None:
+    """Validate and merge ``settings`` into ``info['settings']``."""
+    if not isinstance(settings, Mapping):
+        raise ValueError('settings must be a mapping.')  # noqa: TRY004
+    for key in ('email', 'display_name'):
+        if key in settings:
+            _validate_optional_str(settings[key], key)
+    cur = info.get('settings')
+    info['settings'] = {**(cur if isinstance(cur, dict) else {}), **settings}
+
+
+def _model_identity(
+    model_dir: Path, meta: Mapping[str, Any], *, is_global: bool
+) -> tuple[str, str]:
+    """Return ``(slug, canonical_model_id)`` for a model directory."""
+    slug = model_dir.name
+    raw_id = str(meta.get('model_id') or meta.get('id') or '').strip()
+    if is_global:
+        return slug, raw_id or slug
+    return slug, raw_id or (
+        slug if slug.startswith('user_') else f'user_{slug}'
+    )
 
 
 def find_zarr_dirs(base_d: Path) -> list[Path]:
     """Return sorted ``*.zarr`` directories under ``base_d`` without links."""
-    if base_d.is_symlink() or not base_d.exists():
+    if is_link_or_junction(base_d) or not base_d.exists():
         return []
     found: list[Path] = []
     for root, dirs, _files in os.walk(base_d, followlinks=False):
         root_path = Path(root)
-        real_dirs = [d for d in dirs if not (root_path / d).is_symlink()]
+        real_dirs = [d for d in dirs if not is_link_or_junction(root_path / d)]
         found.extend(root_path / d for d in real_dirs if d.endswith('.zarr'))
         dirs[:] = [d for d in real_dirs if not d.endswith('.zarr')]
     return sorted(found)
@@ -287,7 +292,7 @@ def _max_meta_mtime_ns(directory: Path, names: tuple[str, ...]) -> int:
     for name in names:
         mpath = directory / name
         with contextlib.suppress(OSError):
-            if not mpath.is_symlink() and mpath.is_file():
+            if not is_link_or_junction(mpath) and mpath.is_file():
                 latest = max(latest, mpath.stat().st_mtime_ns)
     return latest
 
@@ -296,7 +301,7 @@ def zarr_cache_signature(zarr_path: Path) -> tuple[str, int, int, int]:
     """Build a TOCTOU-safe mtime signature for a Zarr v2 or v3 store."""
     try:
         resolved = str(zarr_path.resolve())
-        if zarr_path.is_symlink() or not zarr_path.is_dir():
+        if is_link_or_junction(zarr_path) or not zarr_path.is_dir():
             return (resolved, 0, 0, 0)
         zarr_mtime = zarr_path.stat().st_mtime_ns
         meta_mtime = _max_meta_mtime_ns(
@@ -305,7 +310,7 @@ def zarr_cache_signature(zarr_path: Path) -> tuple[str, int, int, int]:
         child_mtime = 0
         for entry in zarr_path.iterdir():
             with contextlib.suppress(OSError):
-                if entry.is_symlink():
+                if is_link_or_junction(entry):
                     continue
                 child_mtime = max(child_mtime, entry.stat().st_mtime_ns)
                 if entry.is_dir():
@@ -321,29 +326,6 @@ def zarr_cache_signature(zarr_path: Path) -> tuple[str, int, int, int]:
     return (resolved, zarr_mtime, meta_mtime, child_mtime)
 
 
-def _walk_file_bytes(
-    root_dir: Path, skip_dirs: AbstractSet[str] | None = None
-) -> int:
-    """Sum non-symlink file sizes under ``root_dir`` excluding ``skip_dirs``."""
-    if root_dir.is_symlink() or not root_dir.is_dir():
-        return 0
-    total = 0
-    for root, dirs, files in os.walk(root_dir, followlinks=False):
-        root_path = Path(root)
-        dirs[:] = [
-            d
-            for d in dirs
-            if not (root_path / d).is_symlink()
-            and (skip_dirs is None or str(root_path / d) not in skip_dirs)
-        ]
-        for fname in files:
-            fpath = root_path / fname
-            with contextlib.suppress(OSError):
-                if not fpath.is_symlink() and fpath.is_file():
-                    total += fpath.stat().st_size
-    return total
-
-
 def is_valid_watershed_name(name: object) -> bool:
     """Return True if ``name`` is a 1-120 char string without control chars."""
     if not isinstance(name, str):
@@ -352,9 +334,7 @@ def is_valid_watershed_name(name: object) -> bool:
     return (
         bool(clean)
         and len(clean) <= MAX_WATERSHED_NAME_LEN
-        and not any(
-            ord(c) < _ASCII_PRINTABLE_MIN or ord(c) == _ASCII_DEL for c in clean
-        )
+        and not has_control_chars(clean)
     )
 
 
@@ -465,20 +445,6 @@ def _partition_basin_ids(
     )
 
 
-def _detect_zarr_format(zarr_path: Path) -> tuple[int, bool]:
-    """Return ``(zarr_format, open_consolidated)`` for ``zarr_path``."""
-    if (zarr_path / 'zarr.json').is_file():
-        return _ZARR_FORMAT_V3, False
-    return _ZARR_FORMAT_V2, (zarr_path / '.zmetadata').is_file()
-
-
-def _decode_coord(val: object) -> str:
-    """Decode a Zarr coordinate element (bytes, str, or scalar) into str."""
-    if isinstance(val, (bytes, bytearray, np.bytes_)):
-        return bytes(val).decode('utf-8', errors='replace')
-    return str(val)
-
-
 def _extract_existing_chunks(ds: xr.Dataset) -> dict[str, int]:
     """Extract positive per-dimension chunk sizes from dataset variables."""
     existing_chunks: dict[str, int] = {}
@@ -497,10 +463,10 @@ def _count_profile_archives(entry: Path) -> int:
     archives: set[str] = set()
     for sub in ('historical', 'forecast', 'archives'):
         sub_dir = entry / sub
-        if sub_dir.is_symlink() or not sub_dir.is_dir():
+        if is_link_or_junction(sub_dir) or not sub_dir.is_dir():
             continue
         for archive in sub_dir.glob('*.zarr'):
-            if not archive.is_symlink():
+            if not is_link_or_junction(archive):
                 archives.add(archive.name)
     return len(archives)
 
@@ -526,23 +492,12 @@ def _compute_prune_chunks(
     return chunks
 
 
-def _finite_float(val: object) -> float | None:
-    """Convert ``val`` to a finite float, or None if missing/non-finite."""
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        num = float(val)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    return num if math.isfinite(num) else None
-
-
 def _sanitize_preview_cell(val: object) -> float | str | None:
     """Return a JSON-safe finite scalar for an attribute preview cell."""
     if not pd.notna(val):
         return None
     if isinstance(val, (int, float, np.number)) and not isinstance(val, bool):
-        fval = _finite_float(val)
+        fval = finite_float(val)
         return round(fval, 2) if fval is not None else None
     sval = str(val).strip()
     return None if sval.lower() in _NON_FINITE_STRINGS else sval
@@ -626,7 +581,7 @@ def _extract_time_meta(ds: xr.Dataset) -> tuple[int, str | None, str | None]:
         start_val, end_val = valid.min(), valid.max()
     except TypeError:
         start_val, end_val = valid[0], valid[-1]
-    return n_steps, _decode_coord(start_val)[:10], _decode_coord(end_val)[:10]
+    return n_steps, decode_coord(start_val)[:10], decode_coord(end_val)[:10]
 
 
 def _format_store_summary(
@@ -650,7 +605,7 @@ def _format_store_summary(
     return f'{src} ({dates}, {n_vars} vars)'
 
 
-def _scan_files_meta(
+def scan_profile_files(
     dirs: tuple[Path, ...],
     p_dir: Path,
     patterns: tuple[str, ...],
@@ -662,7 +617,7 @@ def _scan_files_meta(
     results: list[tuple[Path, int, dict[str, Any]]] = []
     seen: set[str] = set()
     for base_d in dirs:
-        if base_d.is_symlink() or not base_d.is_dir():
+        if is_link_or_junction(base_d) or not base_d.is_dir():
             continue
         for root, dirnames, filenames in os.walk(base_d, followlinks=False):
             dirpath = Path(root)
@@ -671,7 +626,7 @@ def _scan_files_meta(
                     d
                     for d in dirnames
                     if not d.endswith('.zarr')
-                    and not (dirpath / d).is_symlink()
+                    and not is_link_or_junction(dirpath / d)
                 )
             else:
                 dirnames[:] = []
@@ -680,7 +635,11 @@ def _scan_files_meta(
                     continue
                 fpath = dirpath / fname
                 key = str(fpath)
-                if fpath.is_symlink() or not fpath.is_file() or key in seen:
+                if (
+                    is_link_or_junction(fpath)
+                    or not fpath.is_file()
+                    or key in seen
+                ):
                     continue
                 seen.add(key)
                 try:
@@ -711,7 +670,7 @@ def _list_files_meta(
     """Return compact file metadata dicts under ``base_dir``."""
     return [
         {k: m[k] for k in ('filename', 'rel_path', 'size_kb')}
-        for _, _, m in _scan_files_meta(
+        for _, _, m in scan_profile_files(
             (base_dir,), p_dir, (pattern,), recursive=recursive
         )
     ]
@@ -761,10 +720,10 @@ def _prune_json_file(
     is_return_periods: bool = False,
 ) -> None:
     """Prune basin entries from ``jf`` while preserving metadata siblings."""
-    if jf.is_symlink() or not jf.is_file():
+    if is_link_or_junction(jf) or not jf.is_file():
         return
     try:
-        raw_text = jf.read_text(encoding='utf-8').strip()
+        raw_text = (read_text_nofollow(jf, label='JSON file') or '').strip()
         if not raw_text:
             return
         obj, _ = json.JSONDecoder().raw_decode(raw_text)
@@ -779,7 +738,7 @@ def _prune_json_file(
     if action == 'unlink':
         jf.unlink(missing_ok=True)
     elif action == 'write' and payload is not None:
-        _atomic_write_json(jf, payload)
+        atomic_write_json(jf, payload)
 
 
 def _prune_csv_file(
@@ -791,7 +750,7 @@ def _prune_csv_file(
     fallback_filename: bool = False,
 ) -> None:
     """Prune rows for removed basins from ``cf``, preserving leading zeros."""
-    if cf.is_symlink() or not cf.is_file():
+    if is_link_or_junction(cf) or not cf.is_file():
         return
     if not keep_basin_ids:
         cf.unlink(missing_ok=True)
@@ -835,7 +794,7 @@ def _build_catchment_entry(
         (
             v
             for k in ('area_km2', 'SUB_AREA', 'UP_AREA')
-            if (v := _finite_float(props.get(k))) is not None
+            if (v := finite_float(props.get(k))) is not None
         ),
         0.0,
     )
@@ -862,8 +821,8 @@ def _build_catchment_entry(
                 else 'Uploaded GeoJSON'
             ),
             'stream_order': props.get('stream_order'),
-            'outlet_lat': _finite_float(outlet.get('latitude')),
-            'outlet_lon': _finite_float(outlet.get('longitude')),
+            'outlet_lat': finite_float(outlet.get('latitude')),
+            'outlet_lon': finite_float(outlet.get('longitude')),
             'reach_id': outlet.get('reach_id'),
             'geometry_type': (feat.get('geometry') or {}).get(
                 'type', 'Polygon'
@@ -918,7 +877,7 @@ def _sync_pretrained_model_links(global_dir: Path) -> None:
     """Link repo pretrained model directories into ``global_dir`` safely."""
     for entry in sorted(REPO_PRETRAINED_MODELS_DIR.iterdir()):
         if (
-            entry.is_symlink()
+            is_link_or_junction(entry)
             or not entry.is_dir()
             or entry.name.startswith('.')
             or not (entry / 'config.yml').is_file()
@@ -932,7 +891,7 @@ def _sync_pretrained_model_links(global_dir: Path) -> None:
             )
             continue
         link = global_dir / safe_name
-        if link.is_symlink():
+        if is_link_or_junction(link):
             if link.exists():
                 continue
             try:
@@ -964,12 +923,10 @@ def _write_and_swap_zarr(
     existing_chunks: Mapping[str, int],
     zarr_format: int,
 ) -> None:
-    """Write ``ds_filtered`` to a staging store and 3-way swap safely."""
-    tmp_z = z_path.with_name(f'.{z_path.name}.tmp_prune')
-    bak_z = z_path.with_name(f'.{z_path.name}.bak_prune')
-    for stale in (tmp_z, bak_z):
-        if stale.is_symlink() or stale.exists():
-            _safe_rmtree(stale, root=p_dir)
+    """Write ``ds_filtered`` to a UUID staging store and swap atomically."""
+    tmp_z = z_path.with_name(
+        f'.{z_path.name}.tmp_prune.{uuid.uuid4().hex[:12]}'
+    )
     for var in list(ds_filtered.variables.values()):
         var.encoding.clear()
     chunks = _compute_prune_chunks(ds_filtered, existing_chunks)
@@ -982,18 +939,15 @@ def _write_and_swap_zarr(
             zarr_format=zarr_format,
             consolidated=(zarr_format == _ZARR_FORMAT_V2),
         )
-        z_path.replace(bak_z)
-        try:
-            tmp_z.replace(z_path)
-        except OSError:
-            if not z_path.exists() and bak_z.exists():
-                bak_z.replace(z_path)
-            raise
-        _safe_rmtree(bak_z, root=p_dir)
+        atomic_swap_zarr_dir(
+            tmp_z,
+            z_path,
+            on_swapped=lambda: invalidate_zarr_inspect_cache(z_path),
+        )
     except _ZARR_IO_ERRORS as exc:
         logger.warning('Failed to prune Zarr store %s: %s', z_path, exc)
     finally:
-        if tmp_z.is_symlink() or tmp_z.exists():
+        if is_link_or_junction(tmp_z) or tmp_z.exists():
             _safe_rmtree(tmp_z, root=p_dir)
 
 
@@ -1005,7 +959,7 @@ def _populate_zarr_ds_meta(
     b_key = next((k for k in _BASIN_COORD_KEYS if k in ds.coords), None)
     if b_key is not None:
         meta['basins'] = list(
-            dict.fromkeys(_decode_coord(b) for b in ds.coords[b_key].to_numpy())
+            dict.fromkeys(decode_coord(b) for b in ds.coords[b_key].to_numpy())
         )
     meta['total_basins'] = len(meta['basins'])
     n_steps, start_date, end_date = _extract_time_meta(ds)
@@ -1046,14 +1000,9 @@ def _populate_zarr_ds_meta(
 
 def _read_model_meta_file(model_dir: Path) -> dict[str, Any]:
     """Read optional ``model_meta.json`` from ``model_dir``."""
-    meta_path = model_dir.resolve() / 'model_meta.json'
-    if meta_path.is_symlink() or not meta_path.is_file():
-        return {}
-    try:
-        loaded = json.loads(meta_path.read_text(encoding='utf-8'))
-    except (OSError, ValueError) as exc:
-        logger.warning('Failed to read model metadata %s: %s', meta_path, exc)
-        return {}
+    loaded = _read_optional_json(
+        model_dir.resolve() / 'model_meta.json', 'model metadata'
+    )
     return loaded if isinstance(loaded, dict) else {}
 
 
@@ -1065,11 +1014,13 @@ def _find_checkpoint_names(model_dir: Path) -> list[str]:
     checkpoints: list[str] = []
     for root, dirnames, filenames in os.walk(resolved, followlinks=False):
         dirpath = Path(root)
-        dirnames[:] = [d for d in dirnames if not (dirpath / d).is_symlink()]
+        dirnames[:] = [
+            d for d in dirnames if not is_link_or_junction(dirpath / d)
+        ]
         for fname in filenames:
             if fname.endswith('.pt'):
                 fpath = dirpath / fname
-                if not fpath.is_symlink() and fpath.is_file():
+                if not is_link_or_junction(fpath) and fpath.is_file():
                     checkpoints.append(fname)
     return sorted(checkpoints)
 
@@ -1086,8 +1037,8 @@ def _is_populated_model_dir(model_dir: Path) -> bool:
     cfg = resolved / 'config.yml'
     meta = resolved / 'model_meta.json'
     return (
-        (not cfg.is_symlink() and cfg.is_file())
-        or (not meta.is_symlink() and meta.is_file())
+        (not is_link_or_junction(cfg) and cfg.is_file())
+        or (not is_link_or_junction(meta) and meta.is_file())
         or bool(_find_checkpoint_names(resolved))
     )
 
@@ -1101,33 +1052,27 @@ def _inspect_model_dir_summary(
 ) -> dict[str, Any]:
     """Inspect a user or global model directory and return summary info."""
     meta_map = _read_model_meta_file(model_dir) if meta is None else meta
-    slug = model_dir.name
-    raw_id = str(meta_map.get('model_id') or meta_map.get('id') or '').strip()
-    model_id = (
-        (raw_id or slug)
-        if is_global
-        else (raw_id or (slug if slug.startswith('user_') else f'user_{slug}'))
-    )
+    slug, model_id = _model_identity(model_dir, meta_map, is_global=is_global)
     meta_name = str(meta_map.get('name') or '').strip()
     meta_label = str(meta_map.get('label') or '').strip()
-    name = meta_name or slug
-    default_label = slug if is_global else f'User Model: {slug}'
     resolved = model_dir.resolve()
     cfg = resolved / 'config.yml'
     return {
         'model_id': model_id,
         'run_id': slug,
-        'name': name,
-        'label': meta_label or meta_name or default_label,
+        'name': meta_name or slug,
+        'label': meta_label
+        or meta_name
+        or (slug if is_global else f'User Model: {slug}'),
         'rel_path': (
             str(model_dir.relative_to(base_dir))
             if model_dir.is_relative_to(base_dir)
             else slug
         ),
         'path': str(model_dir),
-        'size_mb': round(_walk_file_bytes(resolved) / (1024.0 * 1024.0), 3),
+        'size_mb': round(walk_dir_bytes(resolved) / (1024.0 * 1024.0), 3),
         'checkpoints': _find_checkpoint_names(resolved),
-        'has_config': not cfg.is_symlink() and cfg.is_file(),
+        'has_config': not is_link_or_junction(cfg) and cfg.is_file(),
         'is_user_model': not is_global,
         'is_global_model': is_global,
         'source_basin_id': meta_map.get('source_basin_id'),
@@ -1135,6 +1080,24 @@ def _inspect_model_dir_summary(
         'source_epoch': meta_map.get('source_epoch'),
         'saved_at': meta_map.get('saved_at'),
     }
+
+
+def _compute_store_totals(
+    p_dir: Path,
+    stores: Mapping[str, Sequence[Mapping[str, Any]]],
+    seen_zarrs: AbstractSet[str],
+    active_set: AbstractSet[str],
+) -> tuple[dict[str, int], int]:
+    """Compute per-category active basin counts and total profile byte size."""
+    b_counts: dict[str, int] = {}
+    total_bytes = walk_dir_bytes(p_dir, skip_dirs=seen_zarrs)
+    for kind, slist in stores.items():
+        matched: set[str] = set()
+        for st in slist:
+            total_bytes += int(st.get('size_bytes', 0))
+            matched.update(b for b in st.get('basins', ()) if b in active_set)
+        b_counts[kind] = len(matched)
+    return b_counts, total_bytes
 
 
 class ProfileManager:
@@ -1167,9 +1130,8 @@ class ProfileManager:
     ) -> None:
         """Initialize the profile manager rooted at ``profiles_dir``."""
         resolved_profiles = Path(profiles_dir or PROFILES_DIR)
-        if (
-            is_dangerous_root(resolved_profiles)
-            or resolved_profiles.is_symlink()
+        if is_dangerous_root(resolved_profiles) or is_link_or_junction(
+            resolved_profiles
         ):
             raise ValueError(f'Invalid profiles_dir: {resolved_profiles}')
         self.profiles_dir = resolved_profiles
@@ -1177,9 +1139,8 @@ class ProfileManager:
 
         if global_models_dir is not None:
             resolved_global = Path(global_models_dir)
-            if (
-                is_dangerous_root(resolved_global)
-                or resolved_global.is_symlink()
+            if is_dangerous_root(resolved_global) or is_link_or_junction(
+                resolved_global
             ):
                 raise ValueError(
                     f'Invalid global_models_dir: {resolved_global}'
@@ -1246,9 +1207,9 @@ class ProfileManager:
             p_dir = self.profiles_dir / user
             meta = p_dir / 'profile.json'
             return (
-                not p_dir.is_symlink()
+                not is_link_or_junction(p_dir)
                 and p_dir.is_dir()
-                and not meta.is_symlink()
+                and not is_link_or_junction(meta)
                 and meta.is_file()
             )
 
@@ -1259,7 +1220,7 @@ class ProfileManager:
         display_name: str | None = None,
     ) -> dict[str, Any]:
         """Create a new user account and make it the active profile."""
-        if not (username or '').strip():
+        if not isinstance(username, str) or not username.strip():
             raise ValueError('Please enter a username.')
         if username.strip().lower() == 'guest':
             raise ValueError(
@@ -1284,7 +1245,7 @@ class ProfileManager:
 
     def delete_account(self, username: str) -> str:
         """Permanently delete a user account and all of its stored files."""
-        if not (username or '').strip():
+        if not isinstance(username, str) or not username.strip():
             raise ValueError('Please choose an account to remove.')
         clean_user = _sanitize_username(username)
         if clean_user == 'guest':
@@ -1304,14 +1265,17 @@ class ProfileManager:
         logger.info("Deleted account '%s'", clean_user)
         return clean_user
 
-    def get_profile_dir(self, username: str | None = None) -> Path:
-        """Return and provision the filesystem directory for a profile."""
+    def get_profile_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
+        """Return the filesystem directory for a profile (optionally create)."""
         with self._lock:
             user = self._resolve_username(username)
             p_dir = _safe_child(self.profiles_dir, user, label='username')
-            p_dir.mkdir(parents=True, exist_ok=True)
-            for rel in _PROFILE_SUBDIRS:
-                _ensure_safe_subdir(p_dir, rel)
+            if create:
+                p_dir.mkdir(parents=True, exist_ok=True)
+                for rel in _PROFILE_SUBDIRS:
+                    _ensure_safe_subdir(p_dir, rel)
             return p_dir
 
     # --- Legacy & 13-Category Directory Accessors ---
@@ -1332,13 +1296,8 @@ class ProfileManager:
         """Return the forecast weather directory for a profile."""
         return self._sub(username, 'forecast')
 
-    def get_realtime_dir(self, username: str | None = None) -> Path:
-        """Return legacy ``forecast/`` dir (use ``get_realtime_dir_v2``)."""
-        return self.get_forecast_dir(username)
-
-    def get_archives_dir(self, username: str | None = None) -> Path:
-        """Return legacy ``historical/`` archives directory alias."""
-        return self.get_historical_dir(username)
+    get_realtime_dir = get_forecast_dir
+    get_archives_dir = get_historical_dir
 
     def get_catchments_dir(self, username: str | None = None) -> Path:
         """Return the catchments directory for a profile."""
@@ -1432,9 +1391,7 @@ class ProfileManager:
         """Return the user's models directory in their account."""
         return self._sub(username, 'models')
 
-    def get_user_models_dir(self, username: str | None = None) -> Path:
-        """Return the user's account models folder (``profiles/<u>/models``)."""
-        return self.get_models_dir(username)
+    get_user_models_dir = get_models_dir
 
     def get_user_model_dir(
         self, model_slug: str, username: str | None = None
@@ -1472,7 +1429,7 @@ class ProfileManager:
         """
         with self._lock:
             gdir = self.global_models_dir
-            if gdir.is_symlink() or is_dangerous_root(gdir):
+            if is_link_or_junction(gdir) or is_dangerous_root(gdir):
                 raise ValueError(f'Invalid global models dir: {gdir}')
             gdir.mkdir(parents=True, exist_ok=True)
             if self._uses_repo_pretrained_models(gdir):
@@ -1483,9 +1440,7 @@ class ProfileManager:
         """Return ``models/hot_start`` for LSTM states."""
         return self._sub(username, 'models/hot_start')
 
-    def get_model_states_dir(self, username: str | None = None) -> Path:
-        """Return ``models/hot_start`` (alias)."""
-        return self.get_hot_start_dir(username)
+    get_model_states_dir = get_hot_start_dir
 
     def get_model_runs_dir(self, username: str | None = None) -> Path:
         """Return ``models/runs`` for OpenHydroNet run folders."""
@@ -1515,23 +1470,12 @@ class ProfileManager:
         with self._lock:
             user = self._resolve_username(username)
             meta_file = self.get_profile_dir(user) / 'profile.json'
-            if (
-                not meta_file.is_symlink()
-                and meta_file.is_file()
-                and meta_file.stat().st_size > 0
-            ):
-                try:
-                    data = json.loads(meta_file.read_text(encoding='utf-8'))
-                except (OSError, ValueError) as exc:
-                    logger.warning(
-                        'Corrupt profile metadata in %s: %s', meta_file, exc
-                    )
-                else:
-                    if isinstance(data, dict):
-                        data.update(username=user, is_guest=(user == 'guest'))
-                        if user == 'guest':
-                            data.update(display_name='Guest User', email='')
-                        return data
+            data = _read_optional_json(meta_file, 'profile metadata')
+            if isinstance(data, dict):
+                data.update(username=user, is_guest=(user == 'guest'))
+                if user == 'guest':
+                    data.update(display_name='Guest User', email='')
+                return data
 
             now = datetime.now(UTC).isoformat()
             return {
@@ -1560,6 +1504,8 @@ class ProfileManager:
     ) -> dict[str, Any]:
         """Log in to a user profile and set it as active."""
         clean_user = _sanitize_username(username)
+        clean_email = _validate_optional_str(email, 'email')
+        clean_display = _validate_optional_str(display_name, 'display_name')
         with self._lock:
             if not create_if_missing and not self.account_exists(clean_user):
                 raise LookupError(f"No account named '{clean_user}'.")
@@ -1572,17 +1518,13 @@ class ProfileManager:
             if clean_user == 'guest':
                 info.update(display_name='Guest User', email='')
             else:
-                if email:
-                    info['email'] = email.strip()
-                if display_name:
-                    info['display_name'] = display_name.strip()
-            if settings:
-                cur_settings = info.get('settings')
-                cur_settings = (
-                    cur_settings if isinstance(cur_settings, dict) else {}
-                )
-                info['settings'] = {**cur_settings, **settings}
-            _atomic_write_json(p_dir / 'profile.json', info)
+                if clean_email:
+                    info['email'] = clean_email.strip()
+                if clean_display:
+                    info['display_name'] = clean_display.strip()
+            if settings is not None:
+                _merge_settings(info, settings)
+            atomic_write_json(p_dir / 'profile.json', info)
             self._active_username = clean_user
         logger.info("Active profile set to '%s'", clean_user)
         return info
@@ -1601,7 +1543,7 @@ class ProfileManager:
             self.get_profile_dir('guest')
             profiles: list[dict[str, Any]] = []
             for entry in self.profiles_dir.iterdir():
-                if entry.is_symlink() or not entry.is_dir():
+                if is_link_or_junction(entry) or not entry.is_dir():
                     continue
                 try:
                     if _sanitize_username(entry.name) != entry.name:
@@ -1610,7 +1552,7 @@ class ProfileManager:
                     continue
                 meta = entry / 'profile.json'
                 if entry.name != 'guest' and (
-                    meta.is_symlink() or not meta.is_file()
+                    is_link_or_junction(meta) or not meta.is_file()
                 ):
                     continue
                 try:
@@ -1639,8 +1581,8 @@ class ProfileManager:
             user = self._resolve_username(username)
             ws_file = self.get_polygons_dir(user) / 'watersheds.json'
             root_ws = self.get_profile_dir(user) / 'watersheds.json'
-            if not root_ws.is_symlink() and root_ws.exists():
-                if not ws_file.exists() and not ws_file.is_symlink():
+            if not is_link_or_junction(root_ws) and root_ws.exists():
+                if not ws_file.exists() and not is_link_or_junction(ws_file):
                     root_ws.replace(ws_file)
                 else:
                     root_ws.unlink(missing_ok=True)
@@ -1648,20 +1590,11 @@ class ProfileManager:
                 ws_file,
                 self.get_catchments_dir(user) / 'watersheds.geojson',
             ):
-                if (
-                    cand.is_symlink()
-                    or not cand.is_file()
-                    or cand.stat().st_size == 0
-                ):
-                    continue
-                try:
-                    data = json.loads(cand.read_text(encoding='utf-8'))
-                except (OSError, ValueError) as exc:
-                    logger.warning('Corrupt watershed file %s: %s', cand, exc)
-                    continue
-                normalized = _normalize_loaded_features(data)
-                if normalized is not None:
-                    return normalized
+                data = _read_optional_json(cand, 'watershed file')
+                if isinstance(data, (dict, list)):
+                    normalized = _normalize_loaded_features(data)
+                    if normalized is not None:
+                        return normalized
             return []
 
     def _write_catchment_artifacts(
@@ -1676,7 +1609,7 @@ class ProfileManager:
         """Write ``catchments/`` shapes/splits and optionally prune basins."""
         shapes_dir = self.get_catchment_shapes_dir(user)
         lists_dir = self.get_basin_lists_dir(user)
-        _atomic_write_json(
+        atomic_write_json(
             self.get_catchments_dir(user) / 'watersheds.geojson',
             envelope,
         )
@@ -1693,7 +1626,7 @@ class ProfileManager:
                 validate=False,
             )
             expected.add(sfile.name)
-            _atomic_write_json(
+            atomic_write_json(
                 sfile,
                 {
                     **feat,
@@ -1704,7 +1637,10 @@ class ProfileManager:
                 },
             )
         for existing in shapes_dir.glob('*.geojson'):
-            if not existing.is_symlink() and existing.name not in expected:
+            if (
+                not is_link_or_junction(existing)
+                and existing.name not in expected
+            ):
                 existing.unlink(missing_ok=True)
         train_ids, val_ids, test_ids = _partition_basin_ids(basin_ids)
         for name, ids in (
@@ -1714,7 +1650,7 @@ class ProfileManager:
             ('val_basins.txt', val_ids),
             ('test_basins.txt', test_ids),
         ):
-            _atomic_write_text(
+            atomic_write_text(
                 lists_dir / name, ('\n'.join(ids) + '\n') if ids else ''
             )
         if prune:
@@ -1756,7 +1692,7 @@ class ProfileManager:
             self.get_attributes_dir(user),
             self.get_statics_dir(user),
         ):
-            if attr_base.is_symlink() or not attr_base.exists():
+            if is_link_or_junction(attr_base) or not attr_base.exists():
                 continue
             for jf in list(attr_base.rglob('*.json')):
                 if not any(
@@ -1780,11 +1716,11 @@ class ProfileManager:
             self.get_da_states_dir(user),
             self.get_hot_start_dir(user),
         ):
-            if aux_dir.is_symlink() or not aux_dir.exists():
+            if is_link_or_junction(aux_dir) or not aux_dir.exists():
                 continue
             for item in list(aux_dir.rglob('*')):
                 if (
-                    not item.is_symlink()
+                    not is_link_or_junction(item)
                     and item.is_file()
                     and (
                         not keep_basin_ids
@@ -1795,10 +1731,10 @@ class ProfileManager:
                 ):
                     item.unlink(missing_ok=True)
         fc_dir = self.get_forecasts_dir(user)
-        if not fc_dir.is_symlink() and fc_dir.exists():
+        if not is_link_or_junction(fc_dir) and fc_dir.exists():
             for sub in list(fc_dir.iterdir()):
                 if (
-                    not sub.is_symlink()
+                    not is_link_or_junction(sub)
                     and sub.is_dir()
                     and not sub.name.endswith('.zarr')
                     and sub.name not in keep_basin_ids
@@ -1813,7 +1749,7 @@ class ProfileManager:
             self.get_targets_dir(user) / 'uploads',
             self.get_assimilation_dir(user) / 'uploads',
         ):
-            if up_dir.is_symlink() or not up_dir.exists():
+            if is_link_or_junction(up_dir) or not up_dir.exists():
                 continue
             for uf in list(up_dir.glob('*.csv')):
                 _prune_csv_file(
@@ -1828,42 +1764,49 @@ class ProfileManager:
         self, z_path: Path, p_dir: Path, keep_basin_ids: AbstractSet[str]
     ) -> None:
         """Prune removed basins from one Zarr store preserving format/chunks."""
-        if z_path.is_symlink():
+        if is_link_or_junction(z_path):
             return
-        if not keep_basin_ids:
-            _safe_rmtree(z_path, root=p_dir)
-            return
-        zarr_format, open_consolidated = _detect_zarr_format(z_path)
-        try:
-            with xr.open_zarr(
-                z_path, consolidated=open_consolidated, decode_timedelta=False
-            ) as ds:
-                b_key = next(
-                    (k for k in _BASIN_COORD_KEYS if k in ds.coords), None
+        with zarr_path_lock(z_path):
+            if not keep_basin_ids:
+                _safe_rmtree(z_path, root=p_dir)
+                return
+            exists, fmt, open_consolidated = probe_local_zarr(z_path)
+            if not exists:
+                return
+            try:
+                with xr.open_zarr(
+                    z_path,
+                    consolidated=open_consolidated,
+                    decode_timedelta=False,
+                ) as ds:
+                    b_key = next(
+                        (k for k in _BASIN_COORD_KEYS if k in ds.coords), None
+                    )
+                    if b_key is None:
+                        return
+                    basins = [
+                        decode_coord(b) for b in ds.coords[b_key].to_numpy()
+                    ]
+                    mask = np.array([b in keep_basin_ids for b in basins], bool)
+                    if mask.all():
+                        return
+                    existing_chunks = _extract_existing_chunks(ds)
+                    ds_filtered = (
+                        ds.isel({b_key: mask}).load() if mask.any() else None
+                    )
+            except _ZARR_IO_ERRORS as exc:
+                logger.warning('Failed to read Zarr store %s: %s', z_path, exc)
+                return
+            if ds_filtered is None:
+                _safe_rmtree(z_path, root=p_dir)
+            else:
+                _write_and_swap_zarr(
+                    ds_filtered,
+                    z_path,
+                    p_dir=p_dir,
+                    existing_chunks=existing_chunks,
+                    zarr_format=fmt or _ZARR_FORMAT_V2,
                 )
-                if b_key is None:
-                    return
-                basins = [_decode_coord(b) for b in ds.coords[b_key].to_numpy()]
-                mask = np.array([b in keep_basin_ids for b in basins], bool)
-                if mask.all():
-                    return
-                existing_chunks = _extract_existing_chunks(ds)
-                ds_filtered = (
-                    ds.isel({b_key: mask}).load() if mask.any() else None
-                )
-        except _ZARR_IO_ERRORS as exc:
-            logger.warning('Failed to read Zarr store %s: %s', z_path, exc)
-            return
-        if ds_filtered is None:
-            _safe_rmtree(z_path, root=p_dir)
-            return
-        _write_and_swap_zarr(
-            ds_filtered,
-            z_path,
-            p_dir=p_dir,
-            existing_chunks=existing_chunks,
-            zarr_format=zarr_format,
-        )
 
     def prune_basin_data(
         self,
@@ -1928,9 +1871,9 @@ class ProfileManager:
             )
             envelope = _build_feature_collection(deduped)
             root_ws = self.get_profile_dir(user) / 'watersheds.json'
-            if not root_ws.is_symlink() and root_ws.exists():
+            if not is_link_or_junction(root_ws) and root_ws.exists():
                 root_ws.unlink(missing_ok=True)
-            _atomic_write_json(
+            atomic_write_json(
                 self.get_polygons_dir(user) / 'watersheds.json', envelope
             )
             self._write_catchment_artifacts(
@@ -1973,14 +1916,8 @@ class ProfileManager:
         with self._lock:
             user = self._resolve_username(username)
             info = self.get_profile_info(user)
-            cur_settings = info.get('settings')
-            cur_settings = (
-                cur_settings if isinstance(cur_settings, dict) else {}
-            )
-            info['settings'] = {**cur_settings, **settings}
-            _atomic_write_json(
-                self.get_profile_dir(user) / 'profile.json', info
-            )
+            _merge_settings(info, settings)
+            atomic_write_json(self.get_profile_dir(user) / 'profile.json', info)
             return info
 
     # --- Zarr Inspection & Account Inventory ---
@@ -2003,17 +1940,16 @@ class ProfileManager:
             with _ZARR_INSPECT_LOCK:
                 entry = _ZARR_INSPECT_CACHE.get(resolved_key)
                 if entry is not None and entry[0] == cache_sig:
-                    cached = copy.deepcopy(entry[1])
-                    cached.update(
-                        rel_path=rel_path,
-                        path=str(zarr_path),
-                        category=default_category,
-                    )
-                    return cached
+                    return {
+                        **copy.deepcopy(entry[1]),
+                        'rel_path': rel_path,
+                        'path': str(zarr_path),
+                        'category': default_category,
+                    }
 
         mtime_iso = ''
         with contextlib.suppress(OSError):
-            if zarr_path.exists():
+            if not is_link_or_junction(zarr_path) and zarr_path.exists():
                 mtime_iso = datetime.fromtimestamp(
                     zarr_path.stat().st_mtime, tz=UTC
                 ).isoformat()
@@ -2021,13 +1957,12 @@ class ProfileManager:
             zarr_path,
             rel_path,
             default_category,
-            _walk_file_bytes(zarr_path),
+            walk_dir_bytes(zarr_path),
             mtime_iso,
         )
-        if zarr_path.is_symlink() or not is_zarr_dir(zarr_path):
+        exists, _, open_consolidated = probe_local_zarr(zarr_path)
+        if not exists:
             return meta
-
-        _, open_consolidated = _detect_zarr_format(zarr_path)
         try:
             with xr.open_zarr(
                 zarr_path,
@@ -2043,14 +1978,11 @@ class ProfileManager:
 
         if cache_sig[1] > 0:
             with _ZARR_INSPECT_LOCK:
-                if (
-                    resolved_key not in _ZARR_INSPECT_CACHE
-                    and len(_ZARR_INSPECT_CACHE) >= _MAX_ZARR_INSPECT_CACHE
-                ):
-                    _ZARR_INSPECT_CACHE.pop(next(iter(_ZARR_INSPECT_CACHE)))
-                _ZARR_INSPECT_CACHE[resolved_key] = (
-                    cache_sig,
-                    copy.deepcopy(meta),
+                lru_set(
+                    _ZARR_INSPECT_CACHE,
+                    resolved_key,
+                    (cache_sig, copy.deepcopy(meta)),
+                    _MAX_ZARR_INSPECT_CACHE,
                 )
         return meta
 
@@ -2064,7 +1996,7 @@ class ProfileManager:
             _build_catchment_entry(cid, feat)
             for feat, cid in zip(deduped, order, strict=True)
         ]
-        scanned = _scan_files_meta(
+        scanned = scan_profile_files(
             (self.get_polygons_dir(user), self.get_catchments_dir(user)),
             p_dir,
             ('*.json', '*.geojson', '*.shp', '*.gpkg', '*.npz', '*.txt'),
@@ -2080,7 +2012,7 @@ class ProfileManager:
         self, csv_file: Path
     ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
         """Extract basin IDs, variable names, and finite highlights from CSV."""
-        if csv_file.is_symlink():
+        if is_link_or_junction(csv_file):
             return [], [], []
         try:
             df, id_col = _read_csv_preserving_ids(
@@ -2122,7 +2054,7 @@ class ProfileManager:
     def _summarize_attributes(self, user: str, p_dir: Path) -> dict[str, Any]:
         """Collect static attribute files, basins, variables, and previews."""
         attr_files, attr_basins, attr_vars, previews = [], [], [], []
-        for af, sz, entry in _scan_files_meta(
+        for af, sz, entry in scan_profile_files(
             (self.get_attributes_dir(user), self.get_statics_dir(user)),
             p_dir,
             ('*.csv', '*.json', '*.parquet', '*.nc'),
@@ -2138,7 +2070,7 @@ class ProfileManager:
                     self._parse_attributes_csv_preview(af)
                 )
         statics_zarr = self.get_statics_zarr_path(user)
-        if statics_zarr.exists() and not statics_zarr.is_symlink():
+        if statics_zarr.exists() and not is_link_or_junction(statics_zarr):
             z_info = self.inspect_zarr_store(
                 statics_zarr, p_dir, 'static_attributes'
             )
@@ -2236,17 +2168,13 @@ class ProfileManager:
             if not root_dir.is_dir():
                 continue
             for c_dir in sorted(root_dir.iterdir()):
-                if c_dir.is_symlink() or not _is_populated_model_dir(c_dir):
+                if is_link_or_junction(c_dir) or not _is_populated_model_dir(
+                    c_dir
+                ):
                     continue
                 meta = _read_model_meta_file(c_dir)
-                slug = c_dir.name.strip().lower()
-                raw_id = str(
-                    meta.get('model_id') or meta.get('id') or ''
-                ).strip()
-                mid = raw_id.lower() or (
-                    slug if slug.startswith('user_') else f'user_{slug}'
-                )
-                keys = {slug, mid}
+                slug, model_id = _model_identity(c_dir, meta, is_global=False)
+                keys = {slug.strip().lower(), model_id.lower()}
                 if not ((keys & global_keys) or (keys & seen)):
                     seen.update(keys)
                     entries.append((c_dir, meta))
@@ -2283,14 +2211,21 @@ class ProfileManager:
         previews = {p['basin_id']: p for p in attr_sum['basin_previews']}
         raw_rp_by_id = rp_data.get('results_by_id')
         rp_by_id = raw_rp_by_id if isinstance(raw_rp_by_id, dict) else {}
+        stores_by_basin: dict[str, dict[str, list[Mapping[str, Any]]]] = {
+            k: {} for k in stores_by_kind
+        }
+        for kind, slist in stores_by_kind.items():
+            idx = stores_by_basin[kind]
+            for store in slist:
+                for sbid in store.get('basins', ()):
+                    idx.setdefault(sbid, []).append(store)
         rows: list[dict[str, Any]] = []
         for p_info in catchments:
             bid = p_info['catchment_id']
             a_info = previews.get(bid)
             has_attr = bid in attr_basins
             matched = {
-                k: [s for s in v if bid in s.get('basins', ())]
-                for k, v in stores_by_kind.items()
+                k: idx.get(bid, ()) for k, idx in stores_by_basin.items()
             }
             ts = matched['targets']
             targ_str = (
@@ -2332,23 +2267,16 @@ class ProfileManager:
 
     def _read_return_periods_safe(self, user: str) -> dict[str, Any]:
         """Read ``return_periods.json``, returning ``{}`` on corruption."""
-        rp_file = self.get_return_periods_path(user)
-        if rp_file.is_symlink() or not rp_file.is_file():
-            return {}
-        try:
-            if rp_file.stat().st_size == 0:
-                return {}
-            loaded = json.loads(rp_file.read_text(encoding='utf-8'))
-        except (OSError, ValueError) as exc:
-            logger.warning('Corrupt return periods JSON %s: %s', rp_file, exc)
-            return {}
+        loaded = _read_optional_json(
+            self.get_return_periods_path(user), 'return periods JSON'
+        )
         return loaded if isinstance(loaded, dict) else {}
 
     def _inspect_single_zarr(
         self, path: Path, p_dir: Path, cat: str, seen: set[str]
     ) -> list[dict[str, Any]]:
         """Inspect a single Zarr store if present and not yet seen."""
-        if path.is_symlink() or not path.exists() or str(path) in seen:
+        if is_link_or_junction(path) or not path.exists() or str(path) in seen:
             return []
         seen.add(str(path))
         return [self.inspect_zarr_store(path, p_dir, default_category=cat)]
@@ -2431,54 +2359,44 @@ class ProfileManager:
                 self.get_hot_start_dir(user), p_dir, '*', recursive=True
             )
             global_models = self.list_global_models()
-            b_counts: dict[str, int] = {}
-            total_bytes = _walk_file_bytes(p_dir, skip_dirs=seen_zarrs)
-            for kind, slist in stores.items():
-                matched_basins: set[str] = set()
-                for st in slist:
-                    total_bytes += int(st.get('size_bytes', 0))
-                    for bid in st.get('basins', ()):
-                        if bid in active_set:
-                            matched_basins.add(bid)
-                b_counts[kind] = len(matched_basins)
-            safe_area = round(_finite_float(raw_area) or 0.0, 2)
+            b_counts, total_bytes = _compute_store_totals(
+                p_dir, stores, seen_zarrs, active_set
+            )
+            safe_area = round(finite_float(raw_area) or 0.0, 2)
             n_poly, n_vars, n_models = (
                 len(catchments),
                 len(attr_sum['variable_names']),
                 len(user_models),
             )
+            totals: dict[str, int | float] = {
+                'watersheds_count': n_poly,
+                'total_area_km2': safe_area,
+                'attributes_basins_count': len(attr_basins),
+                'attributes_variables_count': n_vars,
+                'attributes_files_count': len(attr_sum['files']),
+                **{
+                    f'{kind}_{metric}_count': val
+                    for kind in _STORE_KINDS
+                    for metric, val in (
+                        ('stores', len(stores[kind])),
+                        ('basins', b_counts[kind]),
+                    )
+                },
+                'models_count': n_models,
+                'global_models_count': len(global_models),
+                'hot_start_count': len(hot_starts),
+                'total_size_bytes': total_bytes,
+                'total_size_mb': round(total_bytes / (1024.0 * 1024.0), 3),
+            }
+            for alias, canonical in _TOTAL_ALIASES:
+                totals[alias] = totals[canonical]
             return {
                 'username': user,
                 'is_guest': bool(profile_info.get('is_guest', user == 'guest')),
                 'profile': profile_info,
                 'profile_dir': str(p_dir),
                 'available_profiles': self.list_profiles(),
-                'totals': {
-                    'watersheds_count': n_poly,
-                    'polygon_count': n_poly,
-                    'total_area_km2': safe_area,
-                    'attributes_basins_count': len(attr_basins),
-                    'attribute_basin_count': len(attr_basins),
-                    'attributes_variables_count': n_vars,
-                    'attribute_variable_count': n_vars,
-                    'attributes_files_count': len(attr_sum['files']),
-                    'historical_stores_count': len(stores['historical']),
-                    'historical_store_count': len(stores['historical']),
-                    'historical_basins_count': b_counts['historical'],
-                    'targets_stores_count': len(stores['targets']),
-                    'targets_basins_count': b_counts['targets'],
-                    'forecast_stores_count': len(stores['forecast']),
-                    'forecast_basins_count': b_counts['forecast'],
-                    'assimilation_stores_count': len(stores['assimilation']),
-                    'assimilation_basins_count': b_counts['assimilation'],
-                    'models_count': n_models,
-                    'user_models_count': n_models,
-                    'global_models_count': len(global_models),
-                    'models_runs_count': n_models,
-                    'hot_start_count': len(hot_starts),
-                    'total_size_bytes': total_bytes,
-                    'total_size_mb': round(total_bytes / (1024.0 * 1024.0), 3),
-                },
+                'totals': totals,
                 'basin_coverage': self._build_basin_coverage_matrix(
                     catchments, attr_sum, stores, rp_data
                 ),

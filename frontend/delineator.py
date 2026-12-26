@@ -44,6 +44,7 @@ from frontend.config import (
     resolve_hydro_dataset_id,
     resolve_hydrography_paths,
 )
+from openhydronet.maas.networks import normalize_lon
 from openhydronet.multimet.catchment_delineation import (
     CatchmentAreaMismatchError,
     CatchmentCoverageError,
@@ -60,6 +61,7 @@ from openhydronet.multimet.catchment_delineation import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from openhydronet.multimet.catchment_delineation.hydrography import Reach
@@ -85,7 +87,6 @@ _M_PER_KM: float = 1000.0
 _COORD_ID_SCALE: int = 1000
 _SNAP_WINDOW_CELLS: int = 4
 _MAX_LAT_DEG: float = 90.0
-_MAX_LON_DEG: float = 180.0
 
 _REGISTRY_LOCK = threading.Lock()
 _DEM_DELINEATORS: dict[str, DemDelineator] = {}
@@ -206,12 +207,7 @@ def _validate_coordinates(lat: float, lon: float) -> tuple[float, float]:
         )
     if not (-_MAX_LAT_DEG <= lat_f <= _MAX_LAT_DEG):
         raise ValueError(f'Latitude must be in [-90, 90]; got {lat_f}.')
-    if lon_f < -_MAX_LON_DEG or lon_f > _MAX_LON_DEG:
-        raw_lon = lon_f
-        lon_f = ((lon_f + _MAX_LON_DEG) % 360.0) - _MAX_LON_DEG
-        if lon_f == -_MAX_LON_DEG and raw_lon > 0.0:
-            lon_f = _MAX_LON_DEG
-    return lat_f, lon_f
+    return lat_f, normalize_lon(lon_f)
 
 
 def _format_coord_key(lat: float, lon: float) -> str:
@@ -332,85 +328,57 @@ def get_dem_delineator(dem_id: str = DEFAULT_DEM_ID) -> DemDelineator:
     return delineator
 
 
-def get_river_network(dataset_id: str) -> RiverNetwork | None:
-    """Lazily initialize and cache ``RiverNetwork`` for ``dataset_id``.
-
-    Args:
-        dataset_id: Canonical dataset ID or DEM alias.
-
-    Returns:
-        Cached :class:`RiverNetwork`, or ``None`` if local shapefiles are not
-        available yet.
-
-    Raises:
-        ValueError: If ``dataset_id`` is unknown.
-    """
+def _get_hydro_singleton[T](
+    dataset_id: str,
+    cache: dict[str, T],
+    path_keys: tuple[str, str],
+    builders: tuple[Callable[[Path], T], Callable[[Path], T]],
+    label: str,
+) -> T | None:
+    """Lazily initialize and cache a per-dataset hydrography loader."""
     resolved_id = normalize_dataset_id(dataset_id)
     with _REGISTRY_LOCK:
-        if (cached := _RIVER_NETWORKS.get(resolved_id)) is not None:
+        if (cached := cache.get(resolved_id)) is not None:
             return cached
-        paths = resolve_hydrography_paths()
-        target_path = (
-            paths['merit_rivers_dir']
-            if resolved_id == 'merit-hydro'
-            else paths['hydrorivers_shp']
-        )
+        idx = 0 if resolved_id == 'merit-hydro' else 1
+        target = resolve_hydrography_paths()[path_keys[idx]]
         try:
-            net = (
-                RiverNetwork.from_merit_basins(target_path)
-                if resolved_id == 'merit-hydro'
-                else RiverNetwork.from_hydrorivers(target_path)
-            )
+            instance = builders[idx](target)
         except FileNotFoundError:
             logger.debug(
-                'No local river network data found for %s at %s',
+                'No local %s data found for %s at %s',
+                label,
                 resolved_id,
-                target_path,
+                target,
             )
             return None
-        _RIVER_NETWORKS[resolved_id] = net
-        return net
+        cache[resolved_id] = instance
+        return instance
+
+
+def get_river_network(dataset_id: str) -> RiverNetwork | None:
+    """Lazily initialize and cache ``RiverNetwork`` for ``dataset_id``."""
+    return _get_hydro_singleton(
+        dataset_id,
+        _RIVER_NETWORKS,
+        ('merit_rivers_dir', 'hydrorivers_shp'),
+        (RiverNetwork.from_merit_basins, RiverNetwork.from_hydrorivers),
+        'river network',
+    )
 
 
 def get_vector_delineator(dataset_id: str) -> UnitCatchmentDelineator | None:
-    """Lazily initialize and cache ``UnitCatchmentDelineator``.
-
-    Args:
-        dataset_id: Canonical dataset ID or DEM alias.
-
-    Returns:
-        Cached :class:`UnitCatchmentDelineator`, or ``None`` if local
-        unit-catchment shapefiles are not available yet.
-
-    Raises:
-        ValueError: If ``dataset_id`` is unknown.
-    """
-    resolved_id = normalize_dataset_id(dataset_id)
-    with _REGISTRY_LOCK:
-        if (cached := _VECTOR_DELINEATORS.get(resolved_id)) is not None:
-            return cached
-        paths = resolve_hydrography_paths()
-        target_dir = (
-            paths['merit_catchments_dir']
-            if resolved_id == 'merit-hydro'
-            else paths['hydrobasins_dir']
-        )
-        try:
-            layer: MeritBasinsLayer | HydroBasinsLayer = (
-                MeritBasinsLayer(target_dir)
-                if resolved_id == 'merit-hydro'
-                else HydroBasinsLayer(target_dir)
-            )
-        except FileNotFoundError:
-            logger.debug(
-                'No local vector unit-catchment data found for %s at %s',
-                resolved_id,
-                target_dir,
-            )
-            return None
-        delin = UnitCatchmentDelineator(layer)
-        _VECTOR_DELINEATORS[resolved_id] = delin
-        return delin
+    """Lazily initialize and cache ``UnitCatchmentDelineator``."""
+    return _get_hydro_singleton(
+        dataset_id,
+        _VECTOR_DELINEATORS,
+        ('merit_catchments_dir', 'hydrobasins_dir'),
+        (
+            lambda p: UnitCatchmentDelineator(MeritBasinsLayer(p)),
+            lambda p: UnitCatchmentDelineator(HydroBasinsLayer(p)),
+        ),
+        'vector unit-catchment',
+    )
 
 
 def _discover_merit_shapefiles(merit_dir: Path, prefix: str) -> list[Path]:
@@ -583,6 +551,41 @@ class HydroDelineator:
             'reach_attributes': reach_attrs,
         }
 
+    def _snap_validated(
+        self, lat_f: float, lon_f: float, radius_km: float, max_snap_m: float
+    ) -> tuple[float, float, float, dict[str, Any]]:
+        """Snap already-validated coordinates to the nearest reach."""
+        if radius_km > 0.0:
+            network = get_river_network(self.dataset_id)
+            if network is not None:
+                snap = network.try_snap_to_reach(
+                    lat_f,
+                    lon_f,
+                    search_radius_km=radius_km,
+                    max_distance_m=max_snap_m,
+                )
+                if snap is not None:
+                    return (
+                        snap.lat,
+                        snap.lon,
+                        snap.distance_m,
+                        _format_reach_attrs_for_ui(snap),
+                    )
+        return (
+            lat_f,
+            lon_f,
+            0.0,
+            {
+                'reach_id': f'POINT_{_format_coord_key(lat_f, lon_f)}',
+                'dataset': self.dataset_id,
+                'river_name': (
+                    f'Selected Location ({_format_coord_label(lat_f, lon_f)})'
+                ),
+                'stream_order': None,
+                'upstream_area_km2': None,
+            },
+        )
+
     def snap_to_river(
         self, lat: float, lon: float, snap_radius_km: float | None = None
     ) -> tuple[float, float, float, dict[str, Any]]:
@@ -606,38 +609,7 @@ class HydroDelineator:
         """
         lat_f, lon_f = _validate_coordinates(lat, lon)
         radius_km, max_snap_m = self._resolve_snap_params(snap_radius_km)
-
-        if radius_km > 0.0:
-            network = get_river_network(self.dataset_id)
-            if network is not None:
-                snap = network.try_snap_to_reach(
-                    lat_f,
-                    lon_f,
-                    search_radius_km=radius_km,
-                    max_distance_m=max_snap_m,
-                )
-                if snap is not None:
-                    return (
-                        snap.lat,
-                        snap.lon,
-                        snap.distance_m,
-                        _format_reach_attrs_for_ui(snap),
-                    )
-
-        return (
-            lat_f,
-            lon_f,
-            0.0,
-            {
-                'reach_id': f'POINT_{_format_coord_key(lat_f, lon_f)}',
-                'dataset': self.dataset_id,
-                'river_name': (
-                    f'Selected Location ({_format_coord_label(lat_f, lon_f)})'
-                ),
-                'stream_order': None,
-                'upstream_area_km2': None,
-            },
-        )
+        return self._snap_validated(lat_f, lon_f, radius_km, max_snap_m)
 
     def delineate_catchment(
         self,
@@ -678,8 +650,8 @@ class HydroDelineator:
             )
         lat_f, lon_f = _validate_coordinates(lat, lon)
         radius_km, max_snap_m = self._resolve_snap_params(snap_radius_km)
-        snapped_lat, snapped_lon, snap_dist_m, reach_attrs = self.snap_to_river(
-            lat_f, lon_f, snap_radius_km
+        snapped_lat, snapped_lon, snap_dist_m, reach_attrs = (
+            self._snap_validated(lat_f, lon_f, radius_km, max_snap_m)
         )
         raw_order = reach_attrs.get('stream_order')
         ctx = _SnapContext(

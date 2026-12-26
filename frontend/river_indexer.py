@@ -22,9 +22,7 @@ slippy-map views (``zoom <= 4``) and delegates regional/local spatial queries
 from __future__ import annotations
 
 import itertools
-import json
 import logging
-import math
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +32,14 @@ import numpy as np
 from shapely.geometry import mapping
 
 import frontend.config as _frontend_config
+from frontend._common import read_json_nofollow
+from frontend._geo_utils import (
+    bbox_overlap_mask,
+    check_bbox_span,
+    is_strict_int,
+    normalize_bboxes,
+    validate_zoom,
+)
 from frontend.delineator import (
     format_reach_properties,
     get_river_network,
@@ -52,14 +58,9 @@ _REGIONAL_RIVER_AREA_KM2: float = 5000.0
 _Z2_MAX_ZOOM: int = 2
 _GLOBAL_MAX_ZOOM: int = 3
 _CONTINENTAL_ZOOM: int = 4
-_HIGH_ZOOM_SPAN_GUARD_MIN_ZOOM: int = 8
-_MAX_ZOOM: int = 22
-_MIN_HIGH_ZOOM_SPAN_DEG: float = 2.0
-_MAX_LAT_DEG: float = 90.0
-_MAX_LON_DEG: float = 180.0
-_FULL_LON_SPAN_DEG: float = 360.0
 _MIN_COORD_DIMS: int = 2
 _MAX_INT16: int = 32767
+_MAX_PYRAMID_JSON_BYTES: int = 512 * 1024 * 1024
 _Z4_RESOLUTION_LABEL = 'Simplified z4 overview pyramid (0.008 deg tolerance)'
 _ZOOM_ORDER_THRESHOLDS: tuple[tuple[int, int], ...] = (
     (5, 5),
@@ -219,9 +220,13 @@ def _build_pyramid_index(
 def _load_pyramid_features(path: Path) -> tuple[dict[str, Any], ...] | None:
     """Safely load and validate a GeoJSON FeatureCollection from ``path``."""
     try:
-        with path.open('r', encoding='utf-8') as f:
-            payload = json.load(f)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        payload = read_json_nofollow(
+            path,
+            max_bytes=_MAX_PYRAMID_JSON_BYTES,
+            reject_non_finite=True,
+            label='river pyramid GeoJSON',
+        )
+    except (OSError, ValueError) as exc:
         logger.warning('Failed to load river pyramid %s: %s', path, exc)
         return None
     if (
@@ -285,76 +290,6 @@ _STATE = _RiverIndexerState()
 def reset_river_indexer_caches() -> None:
     """Clear in-memory pyramid caches and cached ``HydroRiverNetwork`` items."""
     _STATE.reset()
-
-
-def _normalize_bboxes(
-    min_lon: float, min_lat: float, max_lon: float, max_lat: float
-) -> tuple[tuple[float, float, float, float], ...]:
-    """Validate bbox and split across ±180° for antimeridian/unwrapped spans."""
-    coords = (min_lon, min_lat, max_lon, max_lat)
-    if any(isinstance(v, bool) for v in coords):
-        raise ValueError('Bounding box coordinates must be numeric, not bool.')
-    try:
-        lon0, lat0, lon1, lat1 = (float(v) for v in coords)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f'Invalid bounding box: {coords!r}.') from exc
-    if not all(math.isfinite(v) for v in (lon0, lat0, lon1, lat1)):
-        raise ValueError(f'Bounding box must be finite; got {coords!r}.')
-    if lat0 < -_MAX_LAT_DEG or lat1 > _MAX_LAT_DEG or lat0 > lat1:
-        raise ValueError(
-            f'Invalid latitude bounds [{lat0}, {lat1}]; expected [-90, 90].'
-        )
-    if lon0 > lon1:
-        if -_MAX_LON_DEG <= lon0 <= _MAX_LON_DEG and (
-            -_MAX_LON_DEG <= lon1 <= _MAX_LON_DEG
-        ):
-            return (
-                (lon0, lat0, _MAX_LON_DEG, lat1),
-                (-_MAX_LON_DEG, lat0, lon1, lat1),
-            )
-        raise ValueError(f'Invalid longitude bounds [{lon0}, {lon1}].')
-    if (lon1 - lon0) >= _FULL_LON_SPAN_DEG:
-        return ((-_MAX_LON_DEG, lat0, _MAX_LON_DEG, lat1),)
-
-    w_min = ((lon0 + _MAX_LON_DEG) % _FULL_LON_SPAN_DEG) - _MAX_LON_DEG
-    w_max = ((lon1 + _MAX_LON_DEG) % _FULL_LON_SPAN_DEG) - _MAX_LON_DEG
-    if w_max == -_MAX_LON_DEG and lon1 > lon0:
-        w_max = _MAX_LON_DEG
-    if w_min > w_max:
-        return (
-            (w_min, lat0, _MAX_LON_DEG, lat1),
-            (-_MAX_LON_DEG, lat0, w_max, lat1),
-        )
-    return ((w_min, lat0, w_max, lat1),)
-
-
-def _check_bbox_span(
-    sub_bboxes: tuple[tuple[float, float, float, float], ...],
-    zoom: int,
-    effective_order: int,
-) -> None:
-    """Reject overly wide bboxes for low stream orders or high zoom levels."""
-    caps: list[float] = []
-    if (order_cap := _ORDER_MAX_SPAN_DEG.get(effective_order)) is not None:
-        caps.append(order_cap)
-    if zoom >= _HIGH_ZOOM_SPAN_GUARD_MIN_ZOOM:
-        caps.append(
-            max(
-                _MIN_HIGH_ZOOM_SPAN_DEG,
-                _FULL_LON_SPAN_DEG / float(1 << (zoom - _CONTINENTAL_ZOOM)),
-            )
-        )
-    if not caps:
-        return
-    max_span = min(caps)
-    lon_span = sum(b[2] - b[0] for b in sub_bboxes)
-    lat_span = sub_bboxes[0][3] - sub_bboxes[0][1]
-    if lon_span > max_span or lat_span > max_span:
-        raise ValueError(
-            f'Bounding box span ({lon_span:.2f}° x {lat_span:.2f}°) exceeds '
-            f'maximum {max_span:.2f}° allowed at zoom {zoom} '
-            f'(min_stream_order={effective_order}).'
-        )
 
 
 def reach_to_ui_feature(reach: Reach) -> dict[str, Any]:
@@ -494,16 +429,9 @@ class HydroRiverNetwork:
         snap = _STATE.get_pyramid(self.dataset_id, 'z4', indexed=True)
         if snap is None or snap.boxes is None or snap.orders is None:
             return None
-        boxes = snap.boxes
-        in_view = np.zeros(len(snap.features), dtype=bool)
-        for min_lon, min_lat, max_lon, max_lat in sub_bboxes:
-            in_view |= (
-                (boxes[:, 2] >= min_lon)
-                & (boxes[:, 0] <= max_lon)
-                & (boxes[:, 3] >= min_lat)
-                & (boxes[:, 1] <= max_lat)
-            )
-        in_view &= snap.orders >= min_order
+        in_view = bbox_overlap_mask(snap.boxes, sub_bboxes) & (
+            snap.orders >= min_order
+        )
         return [snap.features[i] for i in np.flatnonzero(in_view)]
 
     def _try_coarse_or_cached(
@@ -592,25 +520,16 @@ class HydroRiverNetwork:
                 are invalid, or if the bbox span exceeds the safe limit for the
                 effective stream order / zoom level.
         """
-        if (
-            isinstance(zoom, bool)
-            or not isinstance(zoom, int)
-            or not (0 <= zoom <= _MAX_ZOOM)
-        ):
-            raise ValueError(
-                f'zoom must be an int in [0, {_MAX_ZOOM}]; got {zoom!r}.'
-            )
+        validate_zoom(zoom)
         if min_stream_order is not None and (
-            isinstance(min_stream_order, bool)
-            or not isinstance(min_stream_order, int)
-            or min_stream_order < 1
+            not is_strict_int(min_stream_order) or min_stream_order < 1
         ):
             raise ValueError(
                 'min_stream_order must be an int >= 1 or None; '
                 f'got {min_stream_order!r}.'
             )
 
-        sub_bboxes = _normalize_bboxes(min_lon, min_lat, max_lon, max_lat)
+        sub_bboxes = normalize_bboxes(min_lon, min_lat, max_lon, max_lat)
         cached_res = self._try_coarse_or_cached(
             sub_bboxes, zoom, min_stream_order, prefer_cache=prefer_cache
         )
@@ -618,7 +537,12 @@ class HydroRiverNetwork:
             return cached_res
 
         effective_order = self._resolve_effective_order(zoom, min_stream_order)
-        _check_bbox_span(sub_bboxes, zoom, effective_order)
+        check_bbox_span(
+            sub_bboxes,
+            zoom,
+            extra_max_span=_ORDER_MAX_SPAN_DEG.get(effective_order),
+            context=f'min_stream_order={effective_order}',
+        )
 
         if (network := get_river_network(self.dataset_id)) is not None:
             by_id: dict[int, Reach] = {}

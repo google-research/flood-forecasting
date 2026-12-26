@@ -808,8 +808,8 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
 
         assert calls['count'] == 1
         assert v2_path.is_dir()
-        assert not v2_path.with_name(f'.{v2_path.name}.tmp_prune').exists()
-        assert not v2_path.with_name(f'.{v2_path.name}.bak_prune').exists()
+        assert not any(v2_path.parent.glob(f'.{v2_path.name}.tmp_prune*'))
+        assert not any(v2_path.parent.glob(f'.{v2_path.name}.bak*'))
         with xr.open_zarr(
             v2_path, consolidated=True, decode_timedelta=False
         ) as rolled_back:

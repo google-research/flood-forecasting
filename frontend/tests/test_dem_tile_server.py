@@ -303,6 +303,37 @@ class DemTileServerTest(unittest.TestCase):
             )
             assert elev_override[0] == pytest.approx(1234.0)
 
+    def test_symlinked_overview_npy_is_rejected(self) -> None:
+        """Verify symlinked local and override overview ``.npy`` are skipped."""
+        secret = self._root / 'outside_dem.npy'
+        np.save(secret, np.full((16, 16), 999.0, dtype=np.float32))
+        local_link = self._tiles_dir.parent / 'hyd_glo_dem_30s.npy'
+        override_link = self._root / 'override_link_30s.npy'
+        try:
+            local_link.symlink_to(secret)
+            override_link.symlink_to(secret)
+        except OSError as exc:
+            self.skipTest(f'Symlinks unsupported: {exc}')
+
+        with (
+            mock.patch.object(
+                _dem_tile_server, 'GLOBAL_DEM_30S_NPY', override_link
+            ),
+            mock.patch.object(
+                _dem_tile_server,
+                'GlobalElevationGrid',
+                wraps=_dem_tile_server.GlobalElevationGrid,
+            ) as spy_grid,
+        ):
+            server = self._stack.enter_context(
+                DemTileServer(tiles_dir=self._tiles_dir)
+            )
+            elev = server.sample_elevation(
+                np.array([83.99]), np.array([-179.99]), zoom=2
+            )
+        spy_grid.assert_not_called()
+        assert np.isnan(elev[0])
+
     def test_empty_dem_dir_does_not_shadow_populated_cache(self) -> None:
         """Verify empty DEM_DIR falls back to populated CACHE_DIR."""
         empty_dem_tiles = (

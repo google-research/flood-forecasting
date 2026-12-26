@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import functools
 import io
+import logging
 import math
 import threading
 from collections import OrderedDict
@@ -42,11 +43,15 @@ from typing import Self
 import numpy as np
 from PIL import Image
 
+from frontend._geo_utils import is_strict_int, validate_tile_coords
 from frontend.config import CACHE_DIR, DEM_DIR
 from openhydronet.multimet.catchment_delineation.elevation import (
     ElevationTiles,
     GlobalElevationGrid,
 )
+from openhydronet.utils.safety import is_link_or_junction, validate_regular_file
+
+logger = logging.getLogger(__name__)
 
 # Optional monkeypatchable overview overrides (kept for downstream test hooks).
 GLOBAL_DEM_30S_NPY: Path | None = None
@@ -59,7 +64,6 @@ GLOBAL_RIGHT_LON: float = 180.0
 RES_30S_DEG: float = 1.0 / 120.0
 RES_15S_DEG: float = 1.0 / 240.0
 
-_MAX_ZOOM: int = 22
 _COARSE_OVERVIEW_MAX_ZOOM: int = 6
 _MEDIUM_OVERVIEW_MAX_ZOOM: int = 9
 _TILE_SIZE_PX: int = 256
@@ -96,26 +100,6 @@ _OVERVIEW_SPECS: dict[str, tuple[str, float]] = {
     '30s': ('hyd_glo_dem_30s.npy', RES_30S_DEG),
     '15s': ('hyd_glo_dem_15s.npy', RES_15S_DEG),
 }
-
-
-def _is_strict_int(value: object) -> bool:
-    """Return True iff ``value`` is an ``int`` and not a ``bool``."""
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _validate_tile_coords(z: int, x: int, y: int) -> int:
-    """Validate Web Mercator tile coordinates and return ``2**z``."""
-    for name, val in (('z', z), ('x', x), ('y', y)):
-        if not _is_strict_int(val):
-            raise ValueError(f'Tile coordinate {name} must be int; got {val!r}')
-    if not (0 <= z <= _MAX_ZOOM):
-        raise ValueError(f'Tile zoom z must be in [0, {_MAX_ZOOM}]; got {z}')
-    n_tiles = 1 << z
-    if not (0 <= x < n_tiles) or not (0 <= y < n_tiles):
-        raise ValueError(
-            f'Tile ({z}, {x}, {y}) out of range for z={z} (0..{n_tiles - 1})'
-        )
-    return n_tiles
 
 
 def _latlon_bounds_unchecked(
@@ -233,7 +217,7 @@ def tile_to_latlon_bounds(
     Raises:
         ValueError: If ``(z, x, y)`` are not valid integer tile coordinates.
     """
-    n_tiles = float(_validate_tile_coords(z, x, y))
+    n_tiles = float(validate_tile_coords(z, x, y))
     return _latlon_bounds_unchecked(n_tiles, x, y)
 
 
@@ -264,7 +248,7 @@ class DemTileServer:
         Raises:
             ValueError: If ``max_cache_size`` is negative or not an ``int``.
         """
-        if not _is_strict_int(max_cache_size) or max_cache_size < 0:
+        if not is_strict_int(max_cache_size) or max_cache_size < 0:
             raise ValueError(
                 f'max_cache_size must be a non-negative int; '
                 f'got {max_cache_size!r}'
@@ -358,15 +342,23 @@ class DemTileServer:
             )
         )
         for cand in candidates:
-            if cand.is_file():
-                return GlobalElevationGrid(
-                    cand,
-                    res_deg=res_deg,
-                    top_lat=GLOBAL_TOP_LAT,
-                    bottom_lat=GLOBAL_BOTTOM_LAT,
-                    left_lon=GLOBAL_LEFT_LON,
-                    right_lon=GLOBAL_RIGHT_LON,
+            if not cand.exists() and not is_link_or_junction(cand):
+                continue
+            try:
+                safe_path = validate_regular_file(
+                    cand, label='DEM overview grid'
                 )
+            except (OSError, ValueError) as exc:
+                logger.warning('Skipping unsafe DEM overview %s: %s', cand, exc)
+                continue
+            return GlobalElevationGrid(
+                safe_path,
+                res_deg=res_deg,
+                top_lat=GLOBAL_TOP_LAT,
+                bottom_lat=GLOBAL_BOTTOM_LAT,
+                left_lon=GLOBAL_LEFT_LON,
+                right_lon=GLOBAL_RIGHT_LON,
+            )
         return None
 
     def _get_overview(self, key: str) -> GlobalElevationGrid | None:
@@ -470,7 +462,7 @@ class DemTileServer:
             ValueError: If ``(z, x, y)`` are not valid integer tile
                 coordinates.
         """
-        n_tiles = float(_validate_tile_coords(z, x, y))
+        n_tiles = float(validate_tile_coords(z, x, y))
         cache_key = (z, x, y)
 
         if self.max_cache_size > 0:

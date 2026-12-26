@@ -403,7 +403,7 @@ class ProfileManagerTest(unittest.TestCase):
         alias = self.profiles_root / 'alias_link'
         self._make_symlink(alias, sibling, target_is_directory=True)
 
-        with pytest.raises(ValueError, match=r'symlink ancestor'):
+        with pytest.raises(ValueError, match=r'traverse a symlink'):
             _safe_rmtree(alias / 'sub', root=self.profiles_root)
         assert sibling.is_dir()
         assert sentinel.read_text(encoding='utf-8') == 'do_not_delete'
@@ -736,6 +736,49 @@ class ProfileManagerTest(unittest.TestCase):
                 assert instances[0].profiles_dir == isolated
             finally:
                 profile_manager.reset_profile_manager()
+
+    def test_account_exists_and_non_creating_profile_dir(self) -> None:
+        """Verify ``account_exists`` and ``create=False`` do not mkdir."""
+        assert self.pm.account_exists('guest')
+        assert not self.pm.account_exists('ghost_user')
+        ghost_dir = self.pm.get_profile_dir('ghost_user', create=False)
+        assert ghost_dir == self.profiles_root / 'ghost_user'
+        assert not ghost_dir.exists()
+        assert not self.pm.account_exists('ghost_user')
+
+    def test_non_string_email_and_display_name_raise_value_error(self) -> None:
+        """Verify non-string profile metadata raises ValueError cleanly."""
+        self.pm.create_account('typed_user')
+        for bad_val in (123, ['a'], {'k': 'v'}, True):
+            with pytest.raises(ValueError, match='email'):
+                self.pm.login_profile('typed_user', email=bad_val)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match='display_name'):
+                self.pm.login_profile('typed_user', display_name=bad_val)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match='email'):
+                self.pm.create_account('new_typed', email=bad_val)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match='display_name'):
+                self.pm.save_settings({'display_name': bad_val}, 'typed_user')
+
+    def test_junction_rejected_like_symlink(self) -> None:
+        """Verify simulated NTFS junctions are rejected everywhere."""
+        junction_dir = self.profiles_root / 'junction_user'
+        junction_dir.mkdir(parents=True, exist_ok=True)
+        (junction_dir / 'profile.json').write_text('{}', encoding='utf-8')
+        real_check = profile_manager.is_link_or_junction
+
+        def _fake_check(path: Path | str) -> bool:
+            return Path(path) == junction_dir or real_check(path)
+
+        with mock.patch.object(
+            profile_manager, 'is_link_or_junction', side_effect=_fake_check
+        ):
+            assert not self.pm.account_exists('junction_user')
+            with pytest.raises(ValueError, match='Symlink not permitted'):
+                self.pm.get_profile_dir('junction_user', create=False)
+            assert all(
+                p['username'] != 'junction_user'
+                for p in self.pm.list_profiles()
+            )
 
 
 if __name__ == '__main__':
