@@ -20,7 +20,7 @@ import datetime
 import numpy as np
 import pandas as pd
 
-from openhydronet.return_periods import exceptions
+from openhydronet.return_periods import _validation, exceptions
 
 _DAYS_PER_STANDARD_YEAR = 365
 _DAYS_PER_LEAP_YEAR = 366
@@ -36,13 +36,6 @@ _UNIT_TO_NS: dict[str, int] = {
     'us': 1_000,
     'ns': 1,
 }
-
-
-def _require_int(value: object, name: str) -> int:
-    """Validate that ``value`` is a non-boolean integer."""
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise TypeError(f'{name} must be an integer, got {value!r}.')
-    return int(value)
 
 
 def validate_hydrograph_series(
@@ -67,30 +60,18 @@ def validate_hydrograph_series(
         InvalidFlowValueError: If any non-NaN flow value is negative or
             infinite.
     """
-    if not isinstance(hydrograph_series, pd.Series):
-        raise TypeError(
-            'hydrograph_series must be a pandas.Series indexed by a '
-            f'pandas.DatetimeIndex; got {type(hydrograph_series).__name__}.'
-        )
-    if not isinstance(hydrograph_series.index, pd.DatetimeIndex):
+    series = _validation.validate_real_numeric_series(
+        hydrograph_series, 'hydrograph_series'
+    )
+    if not isinstance(series.index, pd.DatetimeIndex):
         raise TypeError(
             'hydrograph_series must be indexed by a pandas.DatetimeIndex.'
         )
-    if hydrograph_series.index.isna().any():
+    if series.index.isna().any():
         raise ValueError(
             'hydrograph_series index cannot contain NaT timestamps.'
         )
-    dtype = hydrograph_series.dtype
-    if (
-        pd.api.types.is_datetime64_any_dtype(dtype)
-        or pd.api.types.is_timedelta64_dtype(dtype)
-        or pd.api.types.is_complex_dtype(dtype)
-    ):
-        raise TypeError(
-            'hydrograph_series values must be real numeric flows; '
-            f'got dtype {dtype}.'
-        )
-    valid = hydrograph_series.dropna().astype(float)
+    valid = series.dropna().astype(float)
     valid_vals = valid.to_numpy(dtype=float)
     if np.any(~np.isfinite(valid_vals)) or np.any(valid_vals < 0.0):
         raise exceptions.InvalidFlowValueError(
@@ -137,20 +118,20 @@ def extract_annual_maximums_with_dates(
             infinite values.
     """
     valid = validate_hydrograph_series(hydrograph_series)
-    max_missing = _require_int(
-        max_missing_days_in_year, 'max_missing_days_in_year'
+    max_missing = _validation.require_int(
+        max_missing_days_in_year,
+        'max_missing_days_in_year',
+        min_val=0,
+        max_val=_DAYS_PER_STANDARD_YEAR - 1,
+        type_error=TypeError,
     )
-    start_month = _require_int(water_year_start_month, 'water_year_start_month')
-    if not (0 <= max_missing < _DAYS_PER_STANDARD_YEAR):
-        raise ValueError(
-            'max_missing_days_in_year must be in '
-            f'0..{_DAYS_PER_STANDARD_YEAR - 1}, got {max_missing}.'
-        )
-    if not (1 <= start_month <= _MONTHS_PER_YEAR):
-        raise ValueError(
-            f'water_year_start_month must be in 1..{_MONTHS_PER_YEAR}, got '
-            f'{start_month}.'
-        )
+    start_month = _validation.require_int(
+        water_year_start_month,
+        'water_year_start_month',
+        min_val=1,
+        max_val=_MONTHS_PER_YEAR,
+        type_error=TypeError,
+    )
 
     dt_index = pd.DatetimeIndex(valid.index)
     if start_month == 1:
@@ -410,9 +391,9 @@ def extract_n_highest_peaks(
             infinite values.
     """
     valid = validate_hydrograph_series(hydrograph_series)
-    n_peaks = _require_int(num_peaks, 'num_peaks')
-    if n_peaks < 1:
-        raise ValueError(f'num_peaks must be >= 1, got {n_peaks}.')
+    n_peaks = _validation.require_int(
+        num_peaks, 'num_peaks', min_val=1, type_error=TypeError
+    )
     sep_ns = _validate_peak_separation(min_peak_separation)
     return _extract_separated_peaks(
         valid,

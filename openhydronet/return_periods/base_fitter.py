@@ -27,7 +27,7 @@ from collections.abc import Callable
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from openhydronet.return_periods import exceptions
+from openhydronet.return_periods import _validation, exceptions
 
 # Minimum number of positive observations required to fit a 3-parameter
 # distribution reliably.
@@ -183,21 +183,9 @@ class BaseFitter(abc.ABC):
         exceedance_probabilities: ArrayLike,
     ) -> NDArray[np.float64]:
         """Validate that exceedance probabilities lie strictly in ``(0, 1)``."""
-        probs = np.asarray(exceedance_probabilities, dtype=float)
-        if (
-            np.any(~np.isfinite(probs))
-            or np.any(probs <= 0)
-            or np.any(probs >= 1)
-        ):
-            raise ValueError(
-                'All exceedance probabilities must be strictly in (0, 1).'
-            )
-        if np.any((1.0 - probs) >= 1.0):
-            raise ValueError(
-                'Exceedance probability is too close to 0.0 for float64 '
-                'precision (1 - p rounds to 1.0).'
-            )
-        return probs
+        return _validation.validate_unit_interval_probs(
+            exceedance_probabilities, 'exceedance probabilities'
+        )
 
     def _clip_probabilities(
         self,

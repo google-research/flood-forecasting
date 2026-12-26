@@ -29,6 +29,7 @@ import numpy as np
 import pandas as pd
 
 from openhydronet.return_periods import (
+    _validation,
     base_fitter,
     empirical_distribution_utilities,
     exceptions,
@@ -107,38 +108,18 @@ def _resolve_fitter(
     )
 
 
-def _validate_peaks_series(peaks_series: pd.Series) -> pd.Series:
-    """Validate caller-supplied ``peaks_series`` and return a defensive copy."""
-    if not isinstance(peaks_series, pd.Series):
-        raise TypeError(
-            'peaks_series must be a pandas.Series (got '
-            f'{type(peaks_series).__name__}); wrap sequences or arrays with '
-            'pd.Series(peaks).'
-        )
-    peaks_dtype = peaks_series.dtype
-    if (
-        pd.api.types.is_datetime64_any_dtype(peaks_dtype)
-        or pd.api.types.is_timedelta64_dtype(peaks_dtype)
-        or pd.api.types.is_complex_dtype(peaks_dtype)
-    ):
-        raise TypeError(
-            'peaks_series values must be real numeric flows; '
-            f'got dtype {peaks_dtype}.'
-        )
-    return peaks_series.copy()
-
-
-def _build_fitter(  # noqa: PLR0913 - typed fitter construction helper
+def _validate_fitter_options(
     fitter_cls: type[base_fitter.BaseFitter],
     fitter_name: str,
-    peak_values: NDArray[np.float64],
     *,
-    log_transform: bool,
     use_multiple_grubbs_beck: bool,
     regional_skew: float | None,
     regional_skew_mse: float | None,
-) -> base_fitter.BaseFitter:
-    """Validate fitter-specific options and instantiate ``fitter_cls``."""
+) -> tuple[bool, bool]:
+    """Validate fitter options and return ``(is_gema, is_lp3)`` flags."""
+    theoretical_distribution_utilities.validate_regional_skew(
+        regional_skew, regional_skew_mse
+    )
     is_gema = issubclass(
         fitter_cls, generalized_expected_moments_algorithm.GEMAFitter
     )
@@ -156,22 +137,7 @@ def _build_fitter(  # noqa: PLR0913 - typed fitter construction helper
             'use_multiple_grubbs_beck=False is only supported for '
             f"'gema', not {fitter_name!r}."
         )
-    if is_gema:
-        return fitter_cls(
-            data=peak_values,
-            log_transform=log_transform,
-            use_multiple_grubbs_beck=use_multiple_grubbs_beck,
-            regional_skew=regional_skew,
-            regional_skew_mse=regional_skew_mse,
-        )
-    if is_lp3:
-        return fitter_cls(
-            data=peak_values,
-            log_transform=log_transform,
-            regional_skew=regional_skew,
-            regional_skew_mse=regional_skew_mse,
-        )
-    return fitter_cls(data=peak_values, log_transform=log_transform)
+    return is_gema, is_lp3
 
 
 class ReturnPeriodCalculator:
@@ -238,27 +204,13 @@ class ReturnPeriodCalculator:
                 degenerate.
         """
         fitter_cls, fitter_name = _resolve_fitter(fitter)
-        theoretical_distribution_utilities.validate_regional_skew(
-            regional_skew, regional_skew_mse
-        )
-
-        is_gema = issubclass(
-            fitter_cls, generalized_expected_moments_algorithm.GEMAFitter
-        )
-        is_lp3 = issubclass(
+        is_gema, is_lp3 = _validate_fitter_options(
             fitter_cls,
-            theoretical_distribution_utilities.SimpleLogPearson3Fitter,
+            fitter_name,
+            use_multiple_grubbs_beck=use_multiple_grubbs_beck,
+            regional_skew=regional_skew,
+            regional_skew_mse=regional_skew_mse,
         )
-        if regional_skew is not None and not (is_gema or is_lp3):
-            raise ValueError(
-                'regional_skew and regional_skew_mse are only supported for '
-                f"'gema' and 'simple_lp3' fitters, not {fitter_name!r}."
-            )
-        if not use_multiple_grubbs_beck and not is_gema:
-            raise ValueError(
-                'use_multiple_grubbs_beck=False is only supported for '
-                f"'gema', not {fitter_name!r}."
-            )
 
         if hydrograph_series is not None:
             extract_peaks_utilities.validate_hydrograph_series(
@@ -270,7 +222,9 @@ class ReturnPeriodCalculator:
 
         self._peak_dates: pd.Series | None = None
         if peaks_series is not None:
-            self._peaks_series = _validate_peaks_series(peaks_series)
+            self._peaks_series = _validation.validate_real_numeric_series(
+                peaks_series, 'peaks_series'
+            ).copy()
         elif self._hydrograph_series is not None:
             self._peaks_series, self._peak_dates = (
                 extract_peaks_utilities.extract_annual_maximums_with_dates(
@@ -289,15 +243,26 @@ class ReturnPeriodCalculator:
                 'peaks_series cannot contain duplicate indices.'
             )
 
-        self._fitter: base_fitter.BaseFitter = _build_fitter(
-            fitter_cls,
-            fitter_name,
-            self._peaks_series.to_numpy(dtype=float),
-            log_transform=log_transform,
-            use_multiple_grubbs_beck=use_multiple_grubbs_beck,
-            regional_skew=regional_skew,
-            regional_skew_mse=regional_skew_mse,
-        )
+        peak_values = self._peaks_series.to_numpy(dtype=float)
+        if is_gema:
+            self._fitter: base_fitter.BaseFitter = fitter_cls(
+                data=peak_values,
+                log_transform=log_transform,
+                use_multiple_grubbs_beck=use_multiple_grubbs_beck,
+                regional_skew=regional_skew,
+                regional_skew_mse=regional_skew_mse,
+            )
+        elif is_lp3:
+            self._fitter = fitter_cls(
+                data=peak_values,
+                log_transform=log_transform,
+                regional_skew=regional_skew,
+                regional_skew_mse=regional_skew_mse,
+            )
+        else:
+            self._fitter = fitter_cls(
+                data=peak_values, log_transform=log_transform
+            )
         self._fitter_name: str = fitter_name
 
     @property
@@ -382,24 +347,11 @@ class ReturnPeriodCalculator:
             DistributionParameterError: If the untransformed quantile overflows
                 float64 range.
         """
-        pcts = np.asarray(percentiles, dtype=float)
-        if (
-            np.any(~np.isfinite(pcts))
-            or np.any(pcts <= 0.0)
-            or np.any(pcts >= 1.0)
-        ):
-            raise ValueError(
-                'All percentiles (non-exceedance probabilities) must be '
-                'strictly in (0, 1) (e.g. 0.90 instead of 90).'
-            )
-        exceedance = 1.0 - pcts
-        if np.any(exceedance >= 1.0):
-            raise ValueError(
-                'Percentile is too close to 0.0 for float64 precision '
-                '(1 - percentile rounds to 1.0).'
-            )
+        pcts = _validation.validate_unit_interval_probs(
+            percentiles, 'percentiles'
+        )
         return self._fitter.flow_values_from_exceedance_probabilities(
-            exceedance_probabilities=exceedance
+            exceedance_probabilities=1.0 - pcts
         )
 
     def percentiles_from_flow_values(
@@ -448,20 +400,11 @@ class ReturnPeriodCalculator:
             DistributionParameterError: If the untransformed quantile overflows
                 float64 range.
         """
-        rps = np.asarray(return_periods, dtype=float)
-        if np.any(~np.isfinite(rps)) or np.any(rps <= 1.0):
-            raise ValueError(
-                'All return periods must be finite and strictly greater than '
-                '1.0.'
-            )
-        probs = 1.0 / rps
-        if np.any((1.0 - probs) >= 1.0):
-            raise ValueError(
-                'Return period exceeds float64 precision (1 - 1/T rounds to '
-                '1.0); use smaller return periods.'
-            )
+        rps = _validation.validate_return_periods(
+            return_periods, name='return periods'
+        )
         return self._fitter.flow_values_from_exceedance_probabilities(
-            exceedance_probabilities=probs
+            exceedance_probabilities=1.0 / rps
         )
 
     def return_periods_from_flow_values(

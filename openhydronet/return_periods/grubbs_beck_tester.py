@@ -43,7 +43,7 @@ from numpy.typing import ArrayLike, NDArray
 from scipy import special as scipy_special
 from scipy import stats as scipy_stats
 
-from openhydronet.return_periods import exceptions
+from openhydronet.return_periods import _validation, exceptions
 
 # Sample size bounds for the Bulletin 17B K_n critical value table.
 _MIN_B17B_SAMPLE_SIZE = 10
@@ -325,13 +325,9 @@ def _prepare_outlier_samples(
     test_name: str,
 ) -> tuple[NDArray[np.float64], int, int]:
     """Validate and sort positive ``log10`` observations and zero count."""
-    if (
-        isinstance(num_zero_flows, bool)
-        or not isinstance(num_zero_flows, (int, np.integer))
-        or num_zero_flows < 0
-    ):
-        raise ValueError('num_zero_flows must be a non-negative integer.')
-    zero_extra = int(num_zero_flows)
+    zero_extra = _validation.require_int(
+        num_zero_flows, 'num_zero_flows', min_val=0
+    )
     arr = np.asarray(data, dtype=float).ravel()
     if not is_log_transformed:
         if np.any(arr < 0.0) or np.any(~np.isfinite(arr)):
@@ -433,7 +429,55 @@ def _compute_omega_statistics(
     return omega_stats
 
 
-class MultipleGrubbsBeckTester:
+class _BaseGrubbsBeckTester:
+    """Shared low-outlier screening state and read-only properties."""
+
+    def _finalize_split(
+        self,
+        sorted_positive: NDArray[np.float64],
+        zero_count: int,
+        candidate_thresh: float,
+    ) -> None:
+        """Partition ``sorted_positive`` around ``candidate_thresh``."""
+        self._num_zero_flows = zero_count
+        strictly_below = sorted_positive < candidate_thresh
+        self._klow = zero_count + int(np.sum(strictly_below))
+        self._threshold = candidate_thresh if self._klow > 0 else -np.inf
+        self._out_of_pop_sample = sorted_positive[strictly_below]
+        self._in_pop_sample = sorted_positive[~strictly_below]
+
+    @property
+    def in_population_sample(self) -> NDArray[np.float64]:
+        """Return retained ``log10`` observations at or above ``threshold``."""
+        return self._in_pop_sample.copy()
+
+    @property
+    def out_of_population_sample(self) -> NDArray[np.float64]:
+        """Return positive ``log10`` low outliers strictly below threshold."""
+        return self._out_of_pop_sample.copy()
+
+    @property
+    def threshold(self) -> float:
+        """Return the PILF threshold in ``log10`` space (``-inf`` if none)."""
+        return self._threshold
+
+    @property
+    def pilf_threshold(self) -> float:
+        """Return the PILF threshold in flow units (``0.0`` when none)."""
+        return _pilf_threshold_in_flow_units(self._threshold)
+
+    @property
+    def klow(self) -> int:
+        """Return total number of low outliers (including zero flows)."""
+        return self._klow
+
+    @property
+    def num_zero_flows(self) -> int:
+        """Return the number of zero-flow observations in the record."""
+        return self._num_zero_flows
+
+
+class MultipleGrubbsBeckTester(_BaseGrubbsBeckTester):
     """Official USGS Bulletin 17C Multiple Grubbs-Beck Test (MGBT) for PILFs.
 
     Screens up to the lowest ``floor(n / 2)`` observations of an annual flood
@@ -494,7 +538,6 @@ class MultipleGrubbsBeckTester:
             min_positive=_MIN_MGBT_SAMPLE_SIZE,
             test_name='MGBT',
         )
-        self._num_zero_flows = zero_count
         n2 = n_total // 2
 
         if zero_count >= n2:
@@ -545,41 +588,7 @@ class MultipleGrubbsBeckTester:
         candidate_thresh = (
             float(sorted_positive[positive_outliers]) if klow > 0 else -np.inf
         )
-        strictly_below = sorted_positive < candidate_thresh
-        self._klow = zero_count + int(np.sum(strictly_below))
-        self._threshold = candidate_thresh if self._klow > 0 else -np.inf
-        self._out_of_pop_sample = sorted_positive[strictly_below]
-        self._in_pop_sample = sorted_positive[~strictly_below]
-
-    @property
-    def in_population_sample(self) -> NDArray[np.float64]:
-        """Return retained ``log10`` observations at or above ``threshold``."""
-        return self._in_pop_sample.copy()
-
-    @property
-    def out_of_population_sample(self) -> NDArray[np.float64]:
-        """Return positive ``log10`` low outliers strictly below threshold."""
-        return self._out_of_pop_sample.copy()
-
-    @property
-    def threshold(self) -> float:
-        """Return the PILF threshold in ``log10`` space (``-inf`` if none)."""
-        return self._threshold
-
-    @property
-    def pilf_threshold(self) -> float:
-        """Return the PILF threshold in flow units (``0.0`` when none)."""
-        return _pilf_threshold_in_flow_units(self._threshold)
-
-    @property
-    def klow(self) -> int:
-        """Return the total number of low outliers (including zero flows)."""
-        return self._klow
-
-    @property
-    def num_zero_flows(self) -> int:
-        """Return the number of zero-flow observations in the MGBT record."""
-        return self._num_zero_flows
+        self._finalize_split(sorted_positive, zero_count, candidate_thresh)
 
     @property
     def p_values(self) -> NDArray[np.float64]:
@@ -592,7 +601,7 @@ class MultipleGrubbsBeckTester:
         return self._omega_statistics.copy()
 
 
-class GrubbsBeckTester:
+class GrubbsBeckTester(_BaseGrubbsBeckTester):
     """Sequential low-outlier test using the Bulletin 17B K_n table.
 
     Applies sequential iterative screening from the smallest positive
@@ -641,7 +650,6 @@ class GrubbsBeckTester:
             min_positive=_MIN_B17B_SAMPLE_SIZE,
             test_name='Bulletin 17B Grubbs-Beck test',
         )
-        self._num_zero_flows = zero_count
 
         kn_table = _load_kn_table()
         sample_size = len(sorted_positive)
@@ -677,38 +685,4 @@ class GrubbsBeckTester:
         else:
             candidate_thresh = -np.inf
 
-        strictly_below = sorted_positive < candidate_thresh
-        self._klow = zero_count + int(np.sum(strictly_below))
-        self._threshold = candidate_thresh if self._klow > 0 else -np.inf
-        self._out_of_pop_sample = sorted_positive[strictly_below]
-        self._in_pop_sample = sorted_positive[~strictly_below]
-
-    @property
-    def in_population_sample(self) -> NDArray[np.float64]:
-        """Return ``log10`` observations retained in the flood population."""
-        return self._in_pop_sample.copy()
-
-    @property
-    def out_of_population_sample(self) -> NDArray[np.float64]:
-        """Return positive ``log10`` observations flagged as low outliers."""
-        return self._out_of_pop_sample.copy()
-
-    @property
-    def threshold(self) -> float:
-        """Return the low-outlier threshold in ``log10`` space."""
-        return self._threshold
-
-    @property
-    def pilf_threshold(self) -> float:
-        """Return the low-outlier threshold in flow units (``0.0`` if none)."""
-        return _pilf_threshold_in_flow_units(self._threshold)
-
-    @property
-    def klow(self) -> int:
-        """Return total number of low outliers (including zero flows)."""
-        return self._klow
-
-    @property
-    def num_zero_flows(self) -> int:
-        """Return the number of zero-flow observations in the record."""
-        return self._num_zero_flows
+        self._finalize_split(sorted_positive, zero_count, candidate_thresh)

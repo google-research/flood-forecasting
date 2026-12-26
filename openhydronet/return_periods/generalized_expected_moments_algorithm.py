@@ -33,6 +33,10 @@ from openhydronet.return_periods import (
     grubbs_beck_tester,
     theoretical_distribution_utilities,
 )
+from openhydronet.return_periods.theoretical_distribution_utilities import (
+    _wilson_hilferty_poly,
+    _wilson_hilferty_z_to_y,
+)
 
 # Relative convergence tolerance on the L-infinity moment change.
 _CONVERGENCE_TOLERANCE = 1e-10
@@ -118,20 +122,8 @@ def _wilson_hilferty_standardized_moments(
     if abs(g) < _ZERO_SKEW_TOL:
         y_l, y_u = z_l_clipped, z_h_clipped
     else:
-        u_l = 0.5 * g * z_l_clipped
-        u_h = 0.5 * g * z_h_clipped
-        c_m1_l = np.where(
-            u_l > -1.0,
-            np.expm1(np.log1p(np.where(u_l > -1.0, u_l, 0.0)) / 3.0),
-            -1.0,
-        )
-        c_m1_h = np.where(
-            u_h > -1.0,
-            np.expm1(np.log1p(np.where(u_h > -1.0, u_h, 0.0)) / 3.0),
-            -1.0,
-        )
-        y_l = np.clip((6.0 / g) * ((g * g) / 36.0 + c_m1_l), -1e20, 1e20)
-        y_u = np.clip((6.0 / g) * ((g * g) / 36.0 + c_m1_h), -1e20, 1e20)
+        y_l = np.clip(_wilson_hilferty_z_to_y(z_l_clipped, g)[0], -1e20, 1e20)
+        y_u = np.clip(_wilson_hilferty_z_to_y(z_h_clipped, g)[0], -1e20, 1e20)
 
     y_low, y_high = np.minimum(y_l, y_u), np.maximum(y_l, y_u)
     p0 = np.maximum(
@@ -162,11 +154,7 @@ def _wilson_hilferty_standardized_moments(
         ey[i] = np.where(valid, boundary / safe_p0 + (i - 1) * ey[i - 2], 0.0)
 
     # Wilson-Hilferty cubic polynomial coefficients and powers Z, Z^2, Z^3.
-    a0 = -g * (3888.0 - 108.0 * (g**2) + (g**4)) / 23328.0
-    a1 = (1.0 - (g**2) / 36.0) ** 2
-    a2 = (g / 6.0) * (1.0 - (g**2) / 36.0)
-    a3 = (g**2) / 108.0
-    poly = np.array([a0, a1, a2, a3], dtype=float)
+    poly = np.array(_wilson_hilferty_poly(g), dtype=float)
     p2 = np.convolve(poly, poly)
     p3 = np.convolve(p2, poly)
 
@@ -425,22 +413,19 @@ class GEMAFitter(base_fitter.BaseFitter):
 
     def _set_data_intervals(self, *, use_multiple_grubbs_beck: bool) -> None:
         """Screen for PILFs and record EMA lower/upper censoring bounds."""
-        tester: (
+        tester_cls: type[
             grubbs_beck_tester.MultipleGrubbsBeckTester
             | grubbs_beck_tester.GrubbsBeckTester
+        ] = (
+            grubbs_beck_tester.MultipleGrubbsBeckTester
+            if use_multiple_grubbs_beck
+            else grubbs_beck_tester.GrubbsBeckTester
         )
-        if use_multiple_grubbs_beck:
-            tester = grubbs_beck_tester.MultipleGrubbsBeckTester(
-                data=self.transformed_sample,
-                num_zero_flows=self.num_zero_flows,
-                is_log_transformed=self.log_transform,
-            )
-        else:
-            tester = grubbs_beck_tester.GrubbsBeckTester(
-                data=self.transformed_sample,
-                num_zero_flows=self.num_zero_flows,
-                is_log_transformed=self.log_transform,
-            )
+        tester = tester_cls(
+            data=self.transformed_sample,
+            num_zero_flows=self.num_zero_flows,
+            is_log_transformed=self.log_transform,
+        )
 
         num_pilfs = tester.klow
         if self.log_transform:

@@ -612,3 +612,84 @@ def test_causal_onset_precision_excludes_ongoing_flood_and_matches_onsets() -> (
         compute_precision_recall_f1_single_rp(
             obs, sim_mid, 5.0, 5.0, lead_day=0
         )
+
+
+@pytest.mark.unit
+def test_causal_onset_boundary_predecessor_nan_is_non_evaluable() -> None:
+    """Boundary predecessor NaN before an exceedance marks event NaN."""
+    # obs[8]=0, obs[9]=NaN, obs[10]=10: onset status at lo=10 is ambiguous.
+    obs_ambig = _series_with_peaks(20, {9: np.nan, 10: 10.0})
+
+    # w=0, lead=2: lo=10, issue day=8 (dry), must be non-evaluable (not P=0).
+    sim_at_10 = _series_with_peaks(20, {10: 10.0})
+    prec, rec, f1_val, n_obs, n_sim = compute_precision_recall_f1_single_rp(
+        obs_ambig, sim_at_10, 5.0, 5.0, window_days=0, lead_day=2
+    )
+    assert (n_obs, n_sim) == (0, 0)
+    assert np.all(np.isnan([prec, rec, f1_val]))
+
+    # w=2, lead=4: sim[12]=10 has lo=10, issue day=8 (dry), all of [10, 15)
+    # finite -> still ambiguous because obs[9]=NaN and obs[10]>=thresh.
+    sim_at_12 = _series_with_peaks(20, {12: 10.0})
+    prec2, rec2, f1_2, n_obs2, n_sim2 = compute_precision_recall_f1_single_rp(
+        obs_ambig, sim_at_12, 5.0, 5.0, window_days=2, lead_day=4
+    )
+    assert (n_obs2, n_sim2) == (0, 0)
+    assert np.all(np.isnan([prec2, rec2, f1_2]))
+
+    # With another observed flood present, discarding the ambiguous sim event
+    # yields n_obs=1, n_sim=0, recall=0.0, f1=NaN (not 0.0).
+    obs_with_earlier = _series_with_peaks(20, {2: 10.0, 9: np.nan, 10: 10.0})
+    prec3, rec3, f1_3, n_obs3, n_sim3 = compute_precision_recall_f1_single_rp(
+        obs_with_earlier, sim_at_10, 5.0, 5.0, window_days=0, lead_day=2
+    )
+    assert (n_obs3, n_sim3) == (1, 0)
+    assert np.isnan(prec3)
+    assert rec3 == 0.0
+    assert np.isnan(f1_3)
+
+    # When obs[lo] < obs_thresh, obs[lo - 1]=NaN does NOT create ambiguity.
+    obs_below_lo = _series_with_peaks(20, {9: np.nan, 11: 10.0})
+    prec4, rec4, f1_4, n_obs4, n_sim4 = compute_precision_recall_f1_single_rp(
+        obs_below_lo,
+        sim_at_10,
+        5.0,
+        5.0,
+        window_days=2,
+        late_window_days=0,
+        lead_day=2,
+    )
+    assert (n_obs4, n_sim4) == (1, 1)
+    assert (prec4, rec4, f1_4) == (1.0, 1.0, 1.0)
+
+
+@pytest.mark.unit
+def test_direct_lead_day_defaults_late_window_causally() -> None:
+    """Omitting late_window_days with lead_day enforces causal late bound."""
+    obs = _series_with_peaks(20, {10: 10.0})
+
+    # Lead 1 with w=2 defaults late_days to min(2, 0) = 0: 1-day-late forecast
+    # at day 11 (issued day 10) must miss recall (not inherit late_days=2).
+    sim_late1 = _series_with_peaks(20, {11: 10.0})
+    prec1, rec1, f1_1, n_obs1, n_sim1 = compute_precision_recall_f1_single_rp(
+        obs, sim_late1, 5.0, 5.0, window_days=2, lead_day=1
+    )
+    assert (n_obs1, n_sim1) == (1, 0)
+    assert np.isnan(prec1)
+    assert (rec1, f1_1) == (0.0, 0.0)
+
+    # Lead 2 with w=3 defaults late_days to min(3, 1) = 1:
+    # - sim[13] (issued day 11, river dry, 3 days late) must miss both P & R.
+    # - sim[11] (issued day 9, river dry, 1 day late) hits both P & R.
+    sim_late3 = _series_with_peaks(20, {13: 10.0})
+    prec2, rec2, f1_2, n_obs2, n_sim2 = compute_precision_recall_f1_single_rp(
+        obs, sim_late3, 5.0, 5.0, window_days=3, lead_day=2
+    )
+    assert (n_obs2, n_sim2) == (1, 1)
+    assert (prec2, rec2, f1_2) == (0.0, 0.0, 0.0)
+
+    prec3, rec3, f1_3, n_obs3, n_sim3 = compute_precision_recall_f1_single_rp(
+        obs, sim_late1, 5.0, 5.0, window_days=3, lead_day=2
+    )
+    assert (n_obs3, n_sim3) == (1, 1)
+    assert (prec3, rec3, f1_3) == (1.0, 1.0, 1.0)
