@@ -22,6 +22,7 @@ import logging
 import lzma
 import math
 import re
+import stat
 import struct
 import threading
 import time
@@ -37,10 +38,9 @@ import requests
 
 from openhydronet.maas._io import (
     MtimeFileCache,
+    finalize_archive_series,
     open_archive_dataset,
     open_npz_archive,
-    records_from_archive_arrays,
-    select_archive_axis,
 )
 from openhydronet.maas.config import (
     CANONICAL_RETURN_PERIODS,
@@ -51,6 +51,7 @@ from openhydronet.maas.config import (
     OFFICIAL_GEOGLOWS_RP_YEARS,
     parse_finite_float,
     parse_int,
+    utc_calendar_day,
 )
 from openhydronet.maas.networks import (
     as_linkno,
@@ -67,10 +68,8 @@ from openhydronet.utils.http import (
     ThreadLocalSessionMixin,
     build_http_session,
     close_response,
-    read_bounded_bytes,
-    read_bounded_json,
+    request_bounded,
     validate_https_url,
-    validate_response_urls,
     validate_timeout,
 )
 
@@ -731,12 +730,11 @@ def extract_retrospective_series(
 
 
 def _iso_date_str(raw: object) -> str:
-    """Trim a date/timestamp value to a `YYYY-MM-DD` string, or `''`."""
+    """Trim a date/timestamp value to a UTC `YYYY-MM-DD` string, or `''`."""
     if raw is None:
         return ''
-    if isinstance(raw, datetime):
-        dt = raw.astimezone(UTC) if raw.tzinfo is not None else raw
-        return dt.strftime('%Y-%m-%d')
+    if (day := utc_calendar_day(raw)) is not None:
+        return f'{day[0]:04d}-{day[1]:02d}-{day[2]:02d}'
     return str(raw).strip()[:_ISO_DATE_LEN]
 
 
@@ -810,23 +808,13 @@ def extract_geoglows_zarr_series(
         )
         if len(matches) == 0:
             raise KeyError(f'river_id {river_id} not found in {zarr_path}')
-        sub = ds[var_name].isel({riv_dim: int(matches[0])})
-        if 'time' not in sub.dims:
-            raise ValueError(
-                f'GEOGLOWS archive {zarr_path} has no `time` dimension on the '
-                f'reach series; found dims {tuple(str(d) for d in sub.dims)}.'
-            )
-        sub = select_archive_axis(
-            sub, 'ensemble', ensemble_index, param_name='ensemble_index'
+        return finalize_archive_series(
+            ds[var_name].isel({riv_dim: int(matches[0])}),
+            zarr_path,
+            axes=(('ensemble', ensemble_index, 'ensemble_index'),),
+            include_time=True,
+            label='GEOGLOWS reach series',
         )
-        if (remaining := tuple(str(d) for d in sub.dims)) != ('time',):
-            raise ValueError(
-                f'Unexpected dimensions {remaining} on GEOGLOWS reach series '
-                f'in {zarr_path}; expected exactly ("time",).'
-            )
-        times = sub['time'].to_numpy()
-        vals = np.asarray(sub.to_numpy(), dtype=float)
-    return records_from_archive_arrays(times, vals, include_time=True)
 
 
 def _get_zarr_rivid_index(npy_path: Path) -> dict[str, np.ndarray] | None:
@@ -905,23 +893,22 @@ def _get_bounded(
     as_json: bool,
     max_bytes: int,
 ) -> bytes | Mapping[str, Any] | None:
-    """Stream-fetch bounded JSON mapping or bytes (`None` if status !=200)."""
-    kw: dict[str, Any] = {'timeout': timeout_s, 'stream': True}
-    if not as_json:
-        kw['headers'] = _BINARY_HEADERS
-    resp = session.get(url, **kw)
+    """Stream-fetch bounded JSON mapping or bytes (`None` on HTTP error)."""
     try:
-        validate_response_urls(
-            resp, require_https=url.lower().startswith('https://')
+        payload = request_bounded(
+            session,
+            url,
+            as_json=as_json,
+            max_bytes=max_bytes,
+            timeout=timeout_s,
+            require_https=url.lower().startswith('https://'),
+            headers=None if as_json else _BINARY_HEADERS,
         )
-        if resp.status_code != HTTPStatus.OK:
-            return None
-        if not as_json:
-            return read_bounded_bytes(resp, max_bytes=max_bytes)
-        doc = read_bounded_json(resp, max_bytes=max_bytes)
-        return doc if isinstance(doc, Mapping) else None
-    finally:
-        close_response(resp)
+    except requests.HTTPError:
+        return None
+    if as_json:
+        return payload if isinstance(payload, Mapping) else None
+    return payload if isinstance(payload, bytes) else None
 
 
 def _get_cloudfront_zarr_meta(
@@ -1186,7 +1173,11 @@ def _resolve_geoglows_cache_file(
     if cache_dir is None:
         return None
     for cand in (cache_dir / 'geoglows_v2' / filename, cache_dir / filename):
-        if cand.is_file() and cand.stat().st_size > 0:
+        try:
+            st = cand.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_size > 0:
             return cand
     return None
 
@@ -1247,32 +1238,30 @@ class GeoGLOWSClient(ThreadLocalSessionMixin):
             with self._state_lock:
                 if time.monotonic() < float(getattr(self, breaker[0])):
                     return None
-        resp = self.session.get(
-            f'{self.base_url}{path}',
-            params=params,
-            timeout=eff_timeout,
-            stream=True,
-        )
         try:
-            validate_response_urls(
-                resp,
+            payload = request_bounded(
+                self.session,
+                f'{self.base_url}{path}',
+                as_json=True,
+                timeout=eff_timeout,
                 require_https=self.base_url.lower().startswith('https://'),
+                params=params,
             )
-            if resp.status_code == HTTPStatus.NOT_FOUND:
+        except requests.HTTPError as exc:
+            status = getattr(exc.response, 'status_code', None)
+            if status == HTTPStatus.NOT_FOUND:
                 return None
             if (
                 breaker is not None
                 and self.enable_circuit_breaker
-                and resp.status_code >= HTTPStatus.INTERNAL_SERVER_ERROR
+                and isinstance(status, int)
+                and status >= HTTPStatus.INTERNAL_SERVER_ERROR
             ):
                 with self._state_lock:
                     setattr(self, breaker[0], time.monotonic() + breaker[1])
                 if not breaker[2]:
                     return None
-            resp.raise_for_status()
-            payload = read_bounded_json(resp)
-        finally:
-            close_response(resp)
+            raise
         return payload if isinstance(payload, Mapping) else None
 
     def _try_cloudfront_forecast(
@@ -1355,10 +1344,19 @@ class GeoGLOWSClient(ThreadLocalSessionMixin):
             if self.use_local_index
             else None
         )
-        if rp_npz is not None and (
-            cached_rp := lookup_cached_geoglows_return_periods(rid, rp_npz)
-        ):
-            return cached_rp
+        if rp_npz is not None:
+            try:
+                cached_rp = lookup_cached_geoglows_return_periods(rid, rp_npz)
+            except (OSError, ValueError, KeyError) as exc:
+                logger.warning(
+                    'Ignoring corrupt local GEOGLOWS return-period cache '
+                    '%s: %s',
+                    rp_npz,
+                    exc,
+                )
+                cached_rp = None
+            if cached_rp:
+                return cached_rp
 
         payload = self._get_json(
             f'/returnperiods/{rid}',

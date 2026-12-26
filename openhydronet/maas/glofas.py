@@ -17,15 +17,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from openhydronet.maas._io import (
+    finalize_archive_series,
     open_archive_dataset,
-    records_from_archive_arrays,
-    select_archive_axis,
 )
 from openhydronet.maas.config import (
     CANONICAL_RETURN_PERIODS,
@@ -35,15 +34,14 @@ from openhydronet.maas.config import (
     GLOFAS_RES_DEG,
     parse_finite_float,
     rounded_at,
+    utc_calendar_day,
 )
 from openhydronet.maas.networks import glofas_cell_center
 from openhydronet.maas.thresholds import summarize_reanalysis_return_periods
 from openhydronet.utils.http import (
     ThreadLocalSessionMixin,
-    close_response,
-    read_bounded_json,
+    request_bounded,
     validate_https_url,
-    validate_response_urls,
     validate_timeout,
 )
 
@@ -241,52 +239,30 @@ def parse_glofas_forecast_response(
     }
 
 
-def _parse_iso_date(raw_t: object) -> str | None:
-    """Return canonical UTC `YYYY-MM-DD` for a date/timestamp, or `None`."""
-    if isinstance(raw_t, np.datetime64):
-        return (
-            None
-            if np.isnat(raw_t)
-            else str(np.datetime_as_string(raw_t, unit='D'))
-        )
-    if isinstance(raw_t, date) and not isinstance(raw_t, datetime):
-        return raw_t.isoformat()
-    try:
-        dt = (
-            datetime.fromisoformat(raw_t.strip())
-            if isinstance(raw_t, str)
-            else raw_t
-        )
-        if not isinstance(dt, datetime):
-            return None
-        if dt.tzinfo is not None:
-            dt = dt.astimezone(UTC)
-        return f'{int(dt.year):04d}-{int(dt.month):02d}-{int(dt.day):02d}'
-    except (OverflowError, TypeError, ValueError):
-        return None
-
-
 def _valid_reanalysis_date_span(
     times: Iterable[object],
     values: Iterable[object],
 ) -> tuple[str, str] | None:
     """Return `(first_date, last_date)` across finite non-negative values."""
-    first_date: str | None = None
-    last_date: str | None = None
+    first_day: tuple[int, int, int] | None = None
+    last_day: tuple[int, int, int] | None = None
     for raw_t, raw_v in zip(times, values, strict=False):
         fv = parse_finite_float(raw_v)
         if fv is None or fv < 0.0:
             continue
-        iso_day = _parse_iso_date(raw_t)
-        if iso_day is None:
+        day = utc_calendar_day(raw_t)
+        if day is None:
             continue
-        if first_date is None or iso_day < first_date:
-            first_date = iso_day
-        if last_date is None or iso_day > last_date:
-            last_date = iso_day
-    if first_date is None or last_date is None:
+        if first_day is None or day < first_day:
+            first_day = day
+        if last_day is None or day > last_day:
+            last_day = day
+    if first_day is None or last_day is None:
         return None
-    return first_date, last_date
+    return (
+        f'{first_day[0]:04d}-{first_day[1]:02d}-{first_day[2]:02d}',
+        f'{last_day[0]:04d}-{last_day[1]:02d}-{last_day[2]:02d}',
+    )
 
 
 def _reanalysis_period_label(
@@ -440,34 +416,17 @@ def extract_glofas_zarr_series(  # noqa: PLR0913
                 f'Cell ({cell_lat}, {cell_lon}) is outside archive domain '
                 f'in {zarr_path}.'
             )
-        sub = ds[var_name].isel({lat_coord: lat_idx, lon_coord: lon_idx})
-        dims = tuple(str(d) for d in sub.dims)
-        time_dim = (
-            'time'
-            if 'time' in dims
-            else ('valid_time' if 'valid_time' in dims else None)
+        return finalize_archive_series(
+            ds[var_name].isel({lat_coord: lat_idx, lon_coord: lon_idx}),
+            zarr_path,
+            time_dims=('time', 'valid_time'),
+            axes=(
+                ('step', step_index, 'step_index'),
+                ('number', member_index, 'member_index'),
+            ),
+            include_time=False,
+            label='GloFAS point series',
         )
-        if time_dim is None:
-            raise ValueError(
-                f'GloFAS archive {zarr_path} has no `time` or `valid_time` '
-                f'dimension on the point series; found dims {dims}.'
-            )
-        sub = select_archive_axis(
-            sub, 'step', step_index, param_name='step_index'
-        )
-        sub = select_archive_axis(
-            sub, 'number', member_index, param_name='member_index'
-        )
-        remaining = tuple(str(d) for d in sub.dims)
-        if remaining != (time_dim,):
-            raise ValueError(
-                f'Unexpected dimensions {remaining} on GloFAS point series in '
-                f'{zarr_path}; expected exactly ({time_dim!r},).'
-            )
-        times = sub[time_dim].to_numpy()
-        vals = np.asarray(sub.to_numpy(), dtype=float)
-
-    return records_from_archive_arrays(times, vals, include_time=False)
 
 
 class GloFASClient(ThreadLocalSessionMixin):
@@ -496,24 +455,16 @@ class GloFASClient(ThreadLocalSessionMixin):
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Fetch and validate a bounded JSON payload from Open-Meteo."""
-        eff_timeout = (
-            self.timeout_s if timeout_s is None else validate_timeout(timeout_s)
-        )
-        resp = self.session.get(
+        payload = request_bounded(
+            self.session,
             self.base_url,
+            as_json=True,
+            timeout=self.timeout_s
+            if timeout_s is None
+            else validate_timeout(timeout_s),
+            require_https=self.base_url.lower().startswith('https://'),
             params=params,
-            timeout=eff_timeout,
-            stream=True,
         )
-        try:
-            validate_response_urls(
-                resp,
-                require_https=self.base_url.lower().startswith('https://'),
-            )
-            resp.raise_for_status()
-            payload = read_bounded_json(resp)
-        finally:
-            close_response(resp)
         return dict(payload) if isinstance(payload, Mapping) else {}
 
     def fetch_forecast(

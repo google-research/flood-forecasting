@@ -17,10 +17,8 @@
 from __future__ import annotations
 
 import argparse
-import errno
 import json
 import logging
-import math
 import os
 import sqlite3
 import stat
@@ -29,9 +27,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from openhydronet.maas import config as maas_cfg
-from openhydronet.maas._io import assert_no_symlink_in_path
 from openhydronet.utils.file_paths import atomic_write_path
 from openhydronet.utils.http import validate_timeout
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    read_nofollow_regular_bytes,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -87,49 +88,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _check_key_stat(fd: int, key_file: Path) -> None:
-    """Validate `fstat(fd)` is a regular file within size limits."""
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f'--floodhub-api-key-file not regular: {key_file}')
-    mode = stat.S_IMODE(st.st_mode)
-    if os.name == 'posix' and mode & _POSIX_GROUP_OTHER_MASK:
-        logger.warning('Key file %s mode %o; use chmod 600.', key_file, mode)
-    if st.st_size > _MAX_KEY_BYTES:
-        raise ValueError(f'Key file > {_MAX_KEY_BYTES} bytes: {key_file}')
-
-
 def _load_floodhub_api_key(key_file: Path | None) -> str:
     """Resolve the FloodHub API key from a bounded regular file or env var."""
     if key_file is None:
         return maas_cfg.validate_api_key(
             os.environ.get('FLOODHUB_API_KEY', '').strip()
         )
-    if not hasattr(os, 'O_NOFOLLOW') and key_file.is_symlink():
-        raise ValueError(f'Key file is a symlink: {key_file}')
-    flags = (
-        os.O_RDONLY
-        | getattr(os, 'O_BINARY', 0)
-        | getattr(os, 'O_NONBLOCK', 0)
-        | getattr(os, 'O_NOFOLLOW', 0)
+    raw, st = read_nofollow_regular_bytes(
+        key_file,
+        max_bytes=_MAX_KEY_BYTES,
+        label='--floodhub-api-key-file',
+        return_stat=True,
     )
-    try:
-        fd = os.open(key_file, flags)
-    except FileNotFoundError as exc:
-        raise FileNotFoundError(f'Key file missing: {key_file}') from exc
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError(f'Key file is a symlink: {key_file}') from exc
-        raise
-    try:
-        _check_key_stat(fd, key_file)
-    except BaseException:
-        os.close(fd)
-        raise
-    with os.fdopen(fd, 'rb') as handle:
-        raw = handle.read(_MAX_KEY_BYTES + 1)
-    if len(raw) > _MAX_KEY_BYTES:
-        raise ValueError(f'Key file > {_MAX_KEY_BYTES} bytes: {key_file}')
+    mode = stat.S_IMODE(st.st_mode)
+    if os.name == 'posix' and mode & _POSIX_GROUP_OTHER_MASK:
+        logger.warning('Key file %s mode %o; use chmod 600.', key_file, mode)
     try:
         key_text = raw.decode('utf-8').strip()
     except UnicodeDecodeError as exc:
@@ -137,33 +110,27 @@ def _load_floodhub_api_key(key_file: Path | None) -> str:
     return maas_cfg.validate_api_key(key_text, label='--floodhub-api-key-file')
 
 
-def _validate_output_path(output: Path | None) -> None:
-    """Reject symlink or non-regular `--output` targets."""
+def _validate_output_path(output: Path | None) -> Path | None:
+    """Reject symlink/junction or non-regular `--output` targets."""
     if output is None:
-        return
-    abs_out = output.expanduser().absolute()
-    assert_no_symlink_in_path(abs_out)
+        return None
+    resolved = assert_no_symlink_components(output, label='--output')
     try:
-        st = abs_out.lstat()
+        st = resolved.lstat()
     except FileNotFoundError:
-        return
+        return resolved
     if stat.S_ISLNK(st.st_mode):
         raise ValueError(f'Refusing symlink --output path: {output}')
     if not stat.S_ISREG(st.st_mode):
         raise ValueError(f'Refusing non-regular output path: {output}')
+    return resolved
 
 
 def _validate_cli_args(args: argparse.Namespace) -> None:
     """Validate parsed CLI numeric flags and output target upfront."""
-    for flag, val, lo, hi in (
-        ('--lat', args.lat, maas_cfg.MIN_LAT, maas_cfg.MAX_LAT),
-        ('--lon', args.lon, maas_cfg.MIN_LON, maas_cfg.MAX_LON),
-    ):
-        if not (math.isfinite(val) and lo <= val <= hi):
-            raise ValueError(f'{flag} must be in [{lo:g}, {hi:g}]: {val}')
+    maas_cfg.validate_lat_lon(args.lat, args.lon)
     validate_timeout(args.timeout, label='--timeout')
-    if args.forecast_days < 1:
-        raise ValueError(f'--forecast-days must be >= 1: {args.forecast_days}')
+    maas_cfg.validate_positive_int(args.forecast_days, label='--forecast-days')
     _validate_output_path(args.output)
 
 
@@ -198,11 +165,10 @@ def _run(args: argparse.Namespace) -> int:
         )
     payload = {k: v for k, v in result.items() if k != 'dataframe'}
     text = json.dumps(payload, indent=2, allow_nan=False) + '\n'
-    if args.output is None:
+    if (resolved_out := _validate_output_path(args.output)) is None:
         sys.stdout.write(text)
     else:
-        _validate_output_path(args.output)
-        with atomic_write_path(args.output) as tmp_path:
+        with atomic_write_path(resolved_out) as tmp_path:
             tmp_path.write_text(text, encoding='utf-8')
     return 0
 

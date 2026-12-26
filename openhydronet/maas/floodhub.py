@@ -29,14 +29,13 @@ from collections.abc import (
 )
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 import requests
 
 from openhydronet.maas._io import (
     MtimeFileCache,
-    assert_no_symlink_in_path,
     open_npz_archive,
 )
 from openhydronet.maas.config import (
@@ -50,9 +49,12 @@ from openhydronet.maas.config import (
     MAX_LON,
     MIN_LAT,
     MIN_LON,
+    ensure_utc,
     haversine_km,
     parse_finite_float,
+    parse_iso_utc,
     validate_api_key,
+    validate_positive_int,
 )
 from openhydronet.utils.file_paths import atomic_write_path
 from openhydronet.utils.http import (
@@ -64,6 +66,7 @@ from openhydronet.utils.http import (
     validate_https_url_for_credentials,
     validate_timeout,
 )
+from openhydronet.utils.safety import assert_no_symlink_components
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -110,7 +113,7 @@ _DIST_SCORE_WEIGHT = 0.04
 _UNKNOWN_AREA_PENALTY = 1.0
 _MIN_LOG_AREA_KM2 = 10.0
 _EPOCH_MIN_UTC = datetime.min.replace(tzinfo=UTC)
-_GAUGE_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]+$')
+_GAUGE_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,128}$')
 _METER_UNIT_TOKENS = frozenset({'meters', 'meter', 'm'})
 _FEET_UNIT_TOKENS = frozenset({'feet', 'ft', 'foot'})
 _UNSPECIFIED_UNIT = 'GAUGE_VALUE_UNIT_UNSPECIFIED'
@@ -137,15 +140,40 @@ _LIVE_GAUGE_META_KEYS: tuple[str, ...] = (
 _CATALOG_MEM_CACHE: MtimeFileCache[dict[str, Any]] = MtimeFileCache()
 
 
-def _validate_gauge_id(gauge_id: str) -> str:
-    """Validate a FloodHub `gauge_id` against path/query injection."""
-    if not isinstance(gauge_id, str):
+@overload
+def validate_gauge_id(
+    gauge_id: str, *, allow_none: Literal[False] = False
+) -> str: ...
+
+
+@overload
+def validate_gauge_id(
+    gauge_id: str | None, *, allow_none: Literal[True]
+) -> str | None: ...
+
+
+def validate_gauge_id(
+    gauge_id: str | None, *, allow_none: bool = False
+) -> str | None:
+    """Validate a FloodHub `gauge_id` against path/query/cache injection."""
+    if gauge_id is None:
+        if allow_none:
+            return None
         raise TypeError('`gauge_id` must be a non-empty string.')
+    if not isinstance(gauge_id, str):
+        expected = 'string or None' if allow_none else 'non-empty string'
+        raise TypeError(f'`gauge_id` must be a {expected}.')
     cleaned = gauge_id.strip()
-    if not cleaned or '..' in cleaned or not _GAUGE_ID_RE.match(cleaned):
+    if not cleaned:
+        if allow_none:
+            return None
         raise ValueError(
-            f'Invalid FloodHub `gauge_id`: {gauge_id!r}. Expected only '
-            'alphanumeric characters, underscores, hyphens, dots, or colons.'
+            f'Invalid FloodHub `gauge_id`: {gauge_id!r}. Must be non-empty.'
+        )
+    if cleaned == '.' or '..' in cleaned or not _GAUGE_ID_RE.fullmatch(cleaned):
+        raise ValueError(
+            f'Invalid FloodHub `gauge_id`: {gauge_id!r}. Expected 1-128 '
+            'characters matching [A-Za-z0-9_.:-] (not "." or "..").'
         )
     return cleaned
 
@@ -244,27 +272,6 @@ def _request_floodhub_json(  # noqa: PLR0913
         return payload if isinstance(payload, Mapping) else None
     finally:
         close_response(resp)
-
-
-def _ensure_utc(now_utc: datetime | None) -> datetime:
-    """Return a UTC-aware `datetime`, defaulting to `datetime.now(UTC)`."""
-    if now_utc is None:
-        return datetime.now(UTC)
-    return (
-        now_utc.replace(tzinfo=UTC)
-        if now_utc.tzinfo is None
-        else now_utc.astimezone(UTC)
-    )
-
-
-def _parse_iso_utc(raw: object) -> datetime | None:
-    """Parse an ISO-8601 date or timestamp into a UTC-aware `datetime`."""
-    if not isinstance(raw, str) or not (text := raw.strip()):
-        return None
-    try:
-        return _ensure_utc(datetime.fromisoformat(text))
-    except (ValueError, OverflowError):
-        return None
 
 
 def _parse_valid_lat_lon(loc: object) -> tuple[float, float] | None:
@@ -417,7 +424,7 @@ def _parse_issue_points(
     for rng in issue.get('forecastRanges') or ():
         if not isinstance(rng, Mapping):
             continue
-        start_dt = _parse_iso_utc(rng.get('forecastStartTime'))
+        start_dt = parse_iso_utc(rng.get('forecastStartTime'))
         if start_dt is None:
             continue
         val = _convert_floodhub_value(rng.get('value'), scale=scale)
@@ -445,7 +452,7 @@ def _select_latest_forecast_issue(
             issue, value_key=value_key, scale=scale
         )
         raw_iss = str(issue.get('issuedTime') or '')
-        iss_dt = _parse_iso_utc(raw_iss)
+        iss_dt = parse_iso_utc(raw_iss)
         iss_str = iss_dt.strftime('%Y-%m-%dT%H:%M:%SZ') if iss_dt else raw_iss
         max_dt = max(finite_dts) if finite_dts else _EPOCH_MIN_UTC
         candidates.append(
@@ -487,7 +494,7 @@ def parse_floodhub_forecast_response(
     missing/unspecified metadata units as `value_type='unknown'` so stage or
     CFS gauges never silently leak into `m³/s` discharge series.
     """
-    ref_now = _ensure_utc(now_utc)
+    ref_now = ensure_utc(now_utc)
     vtype, unit, raw_unit, vkey, scale, thresholds = _extract_floodhub_metadata(
         metadata_payload, gauge_id
     )
@@ -540,7 +547,7 @@ def _future_values(
     now_utc: datetime | None = None,
 ) -> list[float]:
     """Values of `key` at or after today's UTC date (all values if none)."""
-    today_date = _ensure_utc(now_utc).date()
+    today_date = ensure_utc(now_utc).date()
     future: list[float] = []
     all_vals: list[float] = []
     for rec in records or ():
@@ -548,7 +555,7 @@ def _future_values(
         if val is None:
             continue
         all_vals.append(val)
-        dt = _parse_iso_utc(rec.get('time'))
+        dt = parse_iso_utc(rec.get('time'))
         if dt is not None and dt.date() >= today_date:
             future.append(val)
     return future or all_vals
@@ -884,13 +891,12 @@ def _download_and_save_global_catalog(
     max_pages: int = _MAX_CATALOG_PAGES,
 ) -> None:
     """Download global FloodHub status tiles and persist atomically."""
-    assert_no_symlink_in_path(target_path, label='FloodHub catalog path')
+    assert_no_symlink_components(target_path, label='FloodHub catalog path')
     cleaned_key = validate_api_key(api_key, label='api_key')
     cleaned_url = validate_https_url_for_credentials(
         base_url, cleaned_key, label='floodhub_base_url'
     ).rstrip('/')
-    if max_pages <= 0:
-        raise ValueError(f'`max_pages` must be positive, got {max_pages}.')
+    validate_positive_int(max_pages, label='max_pages')
 
     tiles = [
         (lat0, lat1, float(lon0), float(lon0 + 60))
@@ -919,8 +925,10 @@ def _download_and_save_global_catalog(
         results = list(ex.map(_fetch_tile, tiles))
 
     arrays = _pack_catalog_arrays(results)
-    assert_no_symlink_in_path(target_path, label='FloodHub catalog path')
-    with atomic_write_path(target_path, suffix='.tmp.npz') as tmp_path:
+    resolved_target = assert_no_symlink_components(
+        target_path, label='FloodHub catalog path'
+    )
+    with atomic_write_path(resolved_target, suffix='.tmp.npz') as tmp_path:
         np.savez_compressed(tmp_path, **arrays)
 
 
@@ -980,8 +988,7 @@ class FloodHubClient(ThreadLocalSessionMixin):
         max_pages: int = _DEFAULT_SEARCH_MAX_PAGES,
     ) -> list[dict[str, Any]]:
         """Query FloodHub gauges in a bbox (antimeridian-safe, paginated)."""
-        if max_pages <= 0:
-            raise ValueError(f'`max_pages` must be positive, got {max_pages}.')
+        validate_positive_int(max_pages, label='max_pages')
         by_id: dict[str, dict[str, Any]] = {}
         for tile in _split_bbox_tiles(min_lat, min_lon, max_lat, max_lon):
             for payload in _iter_area_status_pages(
@@ -1003,7 +1010,7 @@ class FloodHubClient(ThreadLocalSessionMixin):
         self, gauge_id: str, now_utc: datetime | None = None
     ) -> dict[str, Any]:
         """Fetch 7-day forecast and thresholds for a FloodHub gauge."""
-        gid, ref_now = _validate_gauge_id(gauge_id), _ensure_utc(now_utc)
+        gid, ref_now = validate_gauge_id(gauge_id), ensure_utc(now_utc)
         start_s = (ref_now - timedelta(days=7)).strftime('%Y-%m-%d')
         end_s = (ref_now + timedelta(days=1)).strftime('%Y-%m-%d')
         f_payload = self._get_json_or_none(
@@ -1024,7 +1031,7 @@ class FloodHubClient(ThreadLocalSessionMixin):
 
     def fetch_flood_status(self, gauge_id: str) -> dict[str, Any] | None:
         """Fetch latest FloodHub flood status for `gauge_id`."""
-        gid = _validate_gauge_id(gauge_id)
+        gid = validate_gauge_id(gauge_id)
         payload = self._get_json_or_none(
             f'{self.base_url}/floodStatus:queryLatestFloodStatusByGaugeIds',
             {'gaugeIds': gid},
@@ -1057,8 +1064,7 @@ class FloodHubClient(ThreadLocalSessionMixin):
         include_non_verified: bool = True,
     ) -> list[dict[str, Any]] | None:
         """Return pre-cached FloodHub gauges inside a bbox if available."""
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
-            raise ValueError(f'`limit` must be an integer >= 0, got {limit!r}.')
+        validate_positive_int(limit, label='limit', min_val=0)
         if (cat := self._load_catalog()) is None:
             return None
         if limit == 0:
@@ -1272,4 +1278,5 @@ __all__ = [
     'normalize_floodhub_trend',
     'parse_floodhub_forecast_response',
     'parse_floodhub_gauges_response',
+    'validate_gauge_id',
 ]
