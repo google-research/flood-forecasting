@@ -21,6 +21,7 @@ from unittest import mock
 
 import geopandas as gpd
 import numpy as np
+import pandas as pd
 import pytest
 from shapely.geometry import LineString
 
@@ -201,6 +202,39 @@ def test_geoparquet_and_parquet_filters_bbox_and_nulls(
     assert set(all_reaches) == {101, 102, 103, 201}
     assert all_reaches[103].stream_order == 1
     assert all_reaches[103].upstream_area_km2 == 0.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('suffix', ['.geoparquet', '.parquet'])
+def test_parquet_where_raises_and_list_river_layers_checks_id_col(
+    tmp_path: Path, suffix: str
+) -> None:
+    """Verify Parquet rejects SQL where=, checks id col, and handles pd.NA."""
+    pq_path = tmp_path / f'RiverATLAS_v10{suffix}'
+    _make_riveratlas_gdf(
+        [{'HYRIV_ID': 301, 'lon0': -88.0, 'lat0': 40.0}]
+    ).to_parquet(pq_path)
+    with pytest.raises(NotImplementedError, match='where='):
+        hydro_io.read_raw_layer(pq_path, where='ORD_STRA >= 5')
+
+    assert list_river_layers(pq_path, required_id_col='HYRIV_ID') == [
+        (None, None)
+    ]
+    assert list_river_layers(pq_path, required_id_col='MISSING_COL') == []
+
+    no_id_pq = tmp_path / f'no_id{suffix}'
+    gpd.GeoDataFrame(
+        {'OTHER': [1]},
+        geometry=[LineString([(0.0, 0.0), (1.0, 1.0)])],
+        crs='EPSG:4326',
+    ).to_parquet(no_id_pq)
+    assert list_river_layers(no_id_pq, required_id_col='HYRIV_ID') == []
+
+    assert hydro_io.is_null_value(pd.NA)
+    assert hydro_io.is_null_value(pd.NaT)
+    assert hydro_io.is_null_value(None)
+    assert hydro_io.is_null_value(float('nan'))
+    assert not hydro_io.is_null_value(0)
 
 
 @pytest.mark.unit

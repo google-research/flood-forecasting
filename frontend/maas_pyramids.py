@@ -22,7 +22,6 @@ while delegating core snapping and provider APIs to `openhydronet.maas`.
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import math
 import os
@@ -66,7 +65,10 @@ from openhydronet.multimet.catchment_delineation import (
     HYDRORIVERS_FILENAME,
     PARQUET_VECTOR_SUFFIXES,
     RIVERATLAS_FILENAMES,
+    RIVERATLAS_NESTED_GLOBS,
     RIVERATLAS_REGIONAL_GLOBS,
+    SUPPORTED_VECTOR_FILE_SUFFIXES,
+    extract_parquet_geom_col,
     is_readable_vector_source,
     list_river_layers,
 )
@@ -211,6 +213,7 @@ _COORD0_TOL: float = 1e-4
 _LDD_MIN_CODE: int = 1
 _LDD_PIT_CODE: int = 5
 _LDD_MAX_CODE: int = 9
+_PREFILTER_MIN_AREA_KM2: float = 50.0
 _BASE_MIN_AREA_KM2: float = 100.0
 _COARSE_DOWN_AREA_KM2: float = 5000.0
 _FINE_KEEP_AREA_KM2: float = 500.0
@@ -1391,11 +1394,33 @@ def _resolve_floodhub_lut_flags(
     return np.zeros(len(hyriv), dtype=np.bool_), shp_hybas
 
 
-_RIVERATLAS_NESTED_GLOBS: tuple[str, ...] = (
-    'RiverATLAS_v10*.gpkg',
-    'RiverATLAS_v10*.geoparquet',
-    'RiverATLAS_v10*.parquet',
-    'RiverATLAS_v10*.gdb',
+_RIVER_SRC_LABEL = 'RiverATLAS / HydroRIVERS source'
+_RIVERATLAS_COL_SPECS: tuple[tuple[str, str, int | float | None, Any], ...] = (
+    ('hyriv', 'HYRIV_ID', None, np.int32),
+    ('next_down', 'NEXT_DOWN', 0, np.int32),
+    ('area', 'UPLAND_SKM', 0.0, np.float32),
+    ('order', 'ORD_STRA', 0, np.int8),
+    ('hybas', 'HYBAS_L12', 0, np.int64),
+)
+_RA_DIRS = (
+    ('riveratlas',),
+    ('hydroatlas', 'riveratlas'),
+    ('RiverATLAS_v10_shp',),
+)
+_HR_DIRS = (('HydroRIVERS_v10_shp',), ('hydrorivers',))
+_RIVER_SEARCH_SPECS: tuple[tuple[tuple[str, ...], str | None], ...] = (
+    *(((*s, n), None) for s in (*_RA_DIRS, ()) for n in RIVERATLAS_FILENAMES),
+    *((s, RIVERATLAS_REGIONAL_GLOBS[0]) for s in _RA_DIRS),
+    *(((*s, HYDRORIVERS_FILENAME), None) for s in (*_HR_DIRS, ())),
+    *((s, RIVERATLAS_REGIONAL_GLOBS[1]) for s in _HR_DIRS),
+)
+_RIVER_DIR_TIERS = (
+    (
+        RIVERATLAS_FILENAMES,
+        RIVERATLAS_NESTED_GLOBS,
+        RIVERATLAS_REGIONAL_GLOBS[0],
+    ),
+    ((HYDRORIVERS_FILENAME,), (), RIVERATLAS_REGIONAL_GLOBS[1]),
 )
 
 
@@ -1425,102 +1450,67 @@ def _validate_gdb_dir(gdb_dir: Path, *, label: str) -> Path:
     return resolved
 
 
-class _RiverAtlasColumnParts(NamedTuple):
-    """Per-source column array accumulators before concatenation."""
-
-    hyriv: list[np.ndarray]
-    next_down: list[np.ndarray]
-    area: list[np.ndarray]
-    order: list[np.ndarray]
-    hybas: list[np.ndarray]
-    geoms: list[np.ndarray]
-
-
-def _resolve_nested_riveratlas_files(resolved: Path) -> list[Path]:
-    """Return validated nested RiverATLAS files/containers under `resolved`."""
-    for pattern in _RIVERATLAS_NESTED_GLOBS:
-        validated_nested: list[Path] = []
-        for match in sorted(resolved.rglob(pattern)):
-            if is_link_or_junction(match):
-                assert_no_symlink_components(
-                    match, label='RiverATLAS / HydroRIVERS source'
-                )
-            if is_readable_vector_source(match):
-                validated_nested.extend(resolve_riveratlas_vector_files(match))
-        if validated_nested:
-            return validated_nested
-    return []
-
-
-def _resolve_named_riveratlas_file(resolved: Path, name: str) -> list[Path]:
-    """Resolve `resolved / name` if present, rejecting symlink traversal."""
-    cand = resolved / name
+def _validate_river_source_entry(cand: Path) -> Path | None:
+    """Return validated `cand` if readable file or `.gdb`, else None."""
     if is_link_or_junction(cand):
-        assert_no_symlink_components(
-            cand, label='RiverATLAS / HydroRIVERS source'
-        )
-    return resolve_riveratlas_vector_files(cand) if cand.exists() else []
+        assert_no_symlink_components(cand, label=_RIVER_SRC_LABEL)
+    if not cand.exists():
+        return None
+    if cand.is_dir():
+        if not is_readable_vector_source(cand):
+            return None
+        _validate_gdb_dir(cand, label='RiverATLAS / HydroRIVERS FileGDB')
+    elif cand.suffix.lower() not in SUPPORTED_VECTOR_FILE_SUFFIXES:
+        return None
+    else:
+        validate_regular_file(cand, label='RiverATLAS / HydroRIVERS file')
+    return cand
 
 
-def _resolve_riveratlas_dir_files(resolved: Path) -> list[Path]:
-    """Expand a directory containing RiverATLAS or HydroRIVERS vector files."""
-    for name in RIVERATLAS_FILENAMES:
-        hit = _resolve_named_riveratlas_file(resolved, name)
-        if hit:
-            return hit
-    nested = _resolve_nested_riveratlas_files(resolved)
-    if nested:
-        return nested
-    ra_matches = sorted(resolved.glob(RIVERATLAS_REGIONAL_GLOBS[0]))
-    if ra_matches:
-        return [
-            p for m in ra_matches for p in resolve_riveratlas_vector_files(m)
-        ]
-    hr_hit = _resolve_named_riveratlas_file(resolved, HYDRORIVERS_FILENAME)
-    if hr_hit:
-        return hr_hit
-    hr_matches = sorted(resolved.glob(RIVERATLAS_REGIONAL_GLOBS[1]))
-    if hr_matches:
-        return [
-            p for m in hr_matches for p in resolve_riveratlas_vector_files(m)
-        ]
-    raise FileNotFoundError(
-        f'No RiverATLAS v1.0 or HydroRIVERS v1.0 files found in {resolved}'
+def _resolve_river_glob(
+    directory: Path, pattern: str, *, recursive: bool = False
+) -> list[Path]:
+    """Return validated readable vector entries matching `pattern`."""
+    if is_link_or_junction(directory):
+        assert_no_symlink_components(directory, label=_RIVER_SRC_LABEL)
+    if not directory.is_dir():
+        return []
+    matches = sorted(
+        directory.rglob(pattern) if recursive else directory.glob(pattern)
     )
+    if not matches:
+        return []
+    assert_no_symlink_components(directory, label=_RIVER_SRC_LABEL)
+    return [e for m in matches if (e := _validate_river_source_entry(m))]
 
 
 def resolve_riveratlas_vector_files(source_path: Path) -> list[Path]:
-    """Validate and expand a RiverATLAS v1.0 or HydroRIVERS source path.
-
-    Supports a single regular vector file (`.shp`, `.gpkg`, `.geoparquet`,
-    `.parquet`), an ESRI File Geodatabase directory (`RiverATLAS_v10.gdb`), or
-    a directory containing either a global RiverATLAS/HydroRIVERS archive or
-    regional `RiverATLAS_v10_*.shp` / `HydroRIVERS_v10_*.shp` shapefiles.
-    Rejects any symlink traversal or non-regular file.
-    """
-    resolved = assert_no_symlink_components(
-        source_path, label='RiverATLAS / HydroRIVERS source'
-    )
-    if not resolved.exists():
-        raise FileNotFoundError(
-            f'RiverATLAS / HydroRIVERS source does not exist: {resolved}'
-        )
-    if not resolved.is_dir():
-        regular = validate_regular_file(
-            resolved, label='RiverATLAS / HydroRIVERS file'
-        )
-        if not is_readable_vector_source(regular):
+    """Validate and expand a RiverATLAS v1.0 or HydroRIVERS source path."""
+    res = assert_no_symlink_components(source_path, label=_RIVER_SRC_LABEL)
+    if not res.exists():
+        raise FileNotFoundError(f'{_RIVER_SRC_LABEL} does not exist: {res}')
+    if not res.is_dir():
+        reg = validate_regular_file(res, label='RiverATLAS / HydroRIVERS file')
+        if not is_readable_vector_source(reg):
             raise ValueError(
-                f'Unsupported RiverATLAS / HydroRIVERS file format: {regular}'
+                f'Unsupported RiverATLAS / HydroRIVERS file format: {reg}'
             )
-        return [regular]
-    if resolved.suffix.lower() == '.gdb':
+        return [reg]
+    if res.suffix.lower() == '.gdb':
         return [
-            _validate_gdb_dir(
-                resolved, label='RiverATLAS / HydroRIVERS FileGDB'
-            )
+            _validate_gdb_dir(res, label='RiverATLAS / HydroRIVERS FileGDB')
         ]
-    return _resolve_riveratlas_dir_files(resolved)
+    for names, nested_pats, glob_pat in _RIVER_DIR_TIERS:
+        globs = (*((p, True) for p in nested_pats), (glob_pat, False))
+        for name in names:
+            if is_link_or_junction(c := res / name) or c.exists():
+                return resolve_riveratlas_vector_files(c)
+        for pat, rec in globs:
+            if hits := _resolve_river_glob(res, pat, recursive=rec):
+                return hits
+    raise FileNotFoundError(
+        f'No RiverATLAS v1.0 or HydroRIVERS v1.0 files found in {res}'
+    )
 
 
 def _read_parquet_riveratlas_df(src: Path) -> Any:  # noqa: ANN401
@@ -1529,92 +1519,65 @@ def _read_parquet_riveratlas_df(src: Path) -> Any:  # noqa: ANN401
     import pyarrow.parquet as pq  # noqa: PLC0415
 
     schema = pq.read_schema(src)
-    schema_set = set(schema.names)
-    geom_col = 'geometry'
-    if schema.metadata and b'geo' in schema.metadata:
-        try:
-            geo_meta = json.loads(schema.metadata[b'geo'].decode('utf-8'))
-            primary = geo_meta.get('primary_column')
-            if isinstance(primary, str) and primary in schema_set:
-                geom_col = primary
-        except (ValueError, UnicodeDecodeError):
-            pass
-    wanted = ('HYRIV_ID', 'NEXT_DOWN', 'UPLAND_SKM', 'ORD_STRA', 'HYBAS_L12')
-    cols = [c for c in wanted if c in schema_set]
-    read_cols = [*cols, geom_col] if geom_col in schema_set else cols
-    df = gpd.read_parquet(src, columns=read_cols)
-    if len(df) == 0 or 'UPLAND_SKM' not in df.columns:
-        return df.iloc[0:0]
-    return df.loc[df['UPLAND_SKM'].fillna(-1.0) >= _BASE_MIN_AREA_KM2]
-
-
-def _append_riveratlas_frame(
-    df: Any,  # noqa: ANN401
-    parts: _RiverAtlasColumnParts,
-) -> None:
-    """Append cleaned numpy arrays from a GeoDataFrame slice."""
-    if len(df) == 0:
-        return
-    valid = df['HYRIV_ID'].notna()
-    if not bool(valid.all()):
-        df = df.loc[valid]
-    if len(df) == 0:
-        return
-    parts.hyriv.append(df['HYRIV_ID'].to_numpy(dtype=np.int32))
-    parts.next_down.append(df['NEXT_DOWN'].fillna(0).to_numpy(dtype=np.int32))
-    parts.area.append(df['UPLAND_SKM'].fillna(0.0).to_numpy(dtype=np.float32))
-    parts.order.append(df['ORD_STRA'].fillna(0).to_numpy(dtype=np.int8))
-    parts.hybas.append(
-        df['HYBAS_L12'].fillna(0).to_numpy(dtype=np.int64)
-        if 'HYBAS_L12' in df.columns
-        else np.zeros(len(df), dtype=np.int64)
+    names = set(schema.names)
+    geom_col = extract_parquet_geom_col(schema, names)
+    cols = [c for _, c, _, _ in _RIVERATLAS_COL_SPECS if c in names]
+    df = gpd.read_parquet(
+        src, columns=[*cols, geom_col] if geom_col in names else cols
     )
-    parts.geoms.append(df.geometry.to_numpy())
+    if not len(df) or 'UPLAND_SKM' not in df.columns:
+        return df.iloc[0:0]
+    return df.loc[df['UPLAND_SKM'].fillna(-1.0) >= _PREFILTER_MIN_AREA_KM2]
 
 
 def _read_riveratlas_columns(
     source_paths: Sequence[Path],
 ) -> _RiverAtlasColumns:
     """Read, concatenate, sort, and deduplicate FloodHub pyramid columns."""
-    parts = _RiverAtlasColumnParts([], [], [], [], [], [])
-    for src in source_paths:
-        if src.suffix.lower() in PARQUET_VECTOR_SUFFIXES:
-            df = _read_parquet_riveratlas_df(src)
-            _append_riveratlas_frame(df, parts)
+    where = f'UPLAND_SKM >= {_PREFILTER_MIN_AREA_KM2:g}'
+    req = [c for _, c, _, _ in _RIVERATLAS_COL_SPECS[:-1]]
+
+    def _iter_frames() -> Iterator[Any]:
+        for src in source_paths:
+            if src.suffix.lower() in PARQUET_VECTOR_SUFFIXES:
+                yield _read_parquet_riveratlas_df(src)
+                continue
+            for layer, _ in list_river_layers(src, required_id_col='HYRIV_ID'):
+                fields = pyogrio.read_info(str(src), layer=layer).get(
+                    'fields', ()
+                )
+                cols = [*req, 'HYBAS_L12'] if 'HYBAS_L12' in fields else req
+                yield pyogrio.read_dataframe(
+                    str(src), layer=layer, columns=cols, where=where
+                )
+
+    parts: dict[str, list[np.ndarray]] = {
+        k: [] for k in _RiverAtlasColumns._fields
+    }
+    for df in _iter_frames():
+        cleaned = df.loc[df['HYRIV_ID'].notna()] if len(df) else df
+        if not len(cleaned):
             continue
-        layers = list_river_layers(src, required_id_col='HYRIV_ID')
-        for layer_name, _ in layers:
-            fields = set(
-                pyogrio.read_info(str(src), layer=layer_name).get('fields', ())
-            )
-            cols = ['HYRIV_ID', 'NEXT_DOWN', 'UPLAND_SKM', 'ORD_STRA']
-            if 'HYBAS_L12' in fields:
-                cols.append('HYBAS_L12')
-            df = pyogrio.read_dataframe(
-                str(src),
-                layer=layer_name,
-                columns=cols,
-                where='UPLAND_SKM >= 50',
-            )
-            _append_riveratlas_frame(df, parts)
-    if not parts.hyriv:
+        for key, col, fill, dt in _RIVERATLAS_COL_SPECS:
+            if col not in cleaned.columns:
+                parts[key].append(np.zeros(len(cleaned), dtype=dt))
+            else:
+                s = cleaned[col] if fill is None else cleaned[col].fillna(fill)
+                parts[key].append(s.to_numpy(dtype=dt))
+        parts['geoms'].append(cleaned.geometry.to_numpy())
+    if not parts['hyriv']:
         return _RiverAtlasColumns(
-            hyriv=np.zeros(0, dtype=np.int32),
-            next_down=np.zeros(0, dtype=np.int32),
-            area=np.zeros(0, dtype=np.float32),
-            order=np.zeros(0, dtype=np.int8),
-            hybas=np.zeros(0, dtype=np.int64),
-            geoms=np.empty(0, dtype=object),
+            *(np.zeros(0, dtype=dt) for _, _, _, dt in _RIVERATLAS_COL_SPECS),
+            np.empty(0, dtype=object),
         )
-    hyriv = np.concatenate(parts.hyriv)
-    _, unique_idx = np.unique(hyriv, return_index=True)
+    hyriv = np.concatenate(parts['hyriv'])
+    _, idx = np.unique(hyriv, return_index=True)
     return _RiverAtlasColumns(
-        hyriv=hyriv[unique_idx],
-        next_down=np.concatenate(parts.next_down)[unique_idx],
-        area=np.concatenate(parts.area)[unique_idx],
-        order=np.concatenate(parts.order)[unique_idx],
-        hybas=np.concatenate(parts.hybas)[unique_idx],
-        geoms=np.concatenate(parts.geoms)[unique_idx],
+        hyriv[idx],
+        *(
+            np.concatenate(parts[k])[idx]
+            for k in _RiverAtlasColumns._fields[1:]
+        ),
     )
 
 
@@ -2190,96 +2153,22 @@ def validate_shapefile_sidecars(
     return resolved
 
 
-def _check_single_river_candidate(cand: Path) -> Path | None:
-    """Return validated `cand` if it is a readable vector source, else None."""
-    if is_link_or_junction(cand):
-        assert_no_symlink_components(
-            cand, label='RiverATLAS / HydroRIVERS source'
-        )
-    if not is_readable_vector_source(cand):
-        return None
-    assert_no_symlink_components(cand, label='RiverATLAS / HydroRIVERS source')
-    if cand.is_dir() and cand.suffix.lower() == '.gdb':
-        _validate_gdb_dir(cand, label='RiverATLAS / HydroRIVERS FileGDB')
-    return cand
-
-
-def _check_regional_river_dir(cand_dir: Path, glob_pat: str) -> Path | None:
-    """Return validated `cand_dir` if it holds matching regional shapefiles."""
-    if is_link_or_junction(cand_dir):
-        assert_no_symlink_components(cand_dir, label='RiverATLAS directory')
-    if not cand_dir.is_dir():
-        return None
-    matches = sorted(cand_dir.glob(glob_pat))
-    if not matches:
-        return None
-    assert_no_symlink_components(cand_dir, label='RiverATLAS directory')
-    for match in matches:
-        validate_regular_file(match, label='RiverATLAS / HydroRIVERS file')
-    return cand_dir
-
-
 def find_hydrorivers_shp(search_dirs: Sequence[Path]) -> Path | None:
     """Locate `RiverATLAS_v10` (CC-BY-4.0) or `HydroRIVERS_v10.shp`.
 
     Prefers open CC-BY-4.0 RiverATLAS v1.0 files and regional directories
-    before falling back to `HydroRIVERS_v10.shp`.
-
-    Args:
-        search_dirs: Candidate root directories to inspect in priority order.
-
-    Returns:
-        First existing path to a RiverATLAS v1.0 or HydroRIVERS v1.0 source,
-        or `None`.
-
-    Raises:
-        ValueError: If a discovered source path traverses a symlink.
+    before falling back to `HydroRIVERS_v10.shp`. Rejects symlinks.
     """
-    ra_single_candidates: tuple[tuple[str, ...], ...] = tuple(
-        (*sub, name)
-        for sub in (
-            ('riveratlas',),
-            ('hydroatlas', 'riveratlas'),
-            ('RiverATLAS_v10_shp',),
-            (),
-        )
-        for name in RIVERATLAS_FILENAMES
-    )
-    ra_dir_candidates: tuple[tuple[str, ...], ...] = (
-        ('riveratlas',),
-        ('hydroatlas', 'riveratlas'),
-        ('RiverATLAS_v10_shp',),
-    )
-    hr_single_candidates: tuple[tuple[str, ...], ...] = (
-        ('HydroRIVERS_v10_shp', HYDRORIVERS_FILENAME),
-        ('hydrorivers', HYDRORIVERS_FILENAME),
-        (HYDRORIVERS_FILENAME,),
-    )
-    hr_dir_candidates: tuple[tuple[str, ...], ...] = (
-        ('HydroRIVERS_v10_shp',),
-        ('hydrorivers',),
-    )
     for base in search_dirs:
-        for rel in ra_single_candidates:
-            hit = _check_single_river_candidate(base.joinpath(*rel))
-            if hit is not None:
-                return hit
-        for rel in ra_dir_candidates:
-            hit = _check_regional_river_dir(
-                base.joinpath(*rel), RIVERATLAS_REGIONAL_GLOBS[0]
+        for rel, glob_pat in _RIVER_SEARCH_SPECS:
+            cand = base.joinpath(*rel)
+            found = (
+                _validate_river_source_entry(cand) is not None
+                if glob_pat is None
+                else bool(_resolve_river_glob(cand, glob_pat))
             )
-            if hit is not None:
-                return hit
-        for rel in hr_single_candidates:
-            hit = _check_single_river_candidate(base.joinpath(*rel))
-            if hit is not None:
-                return hit
-        for rel in hr_dir_candidates:
-            hit = _check_regional_river_dir(
-                base.joinpath(*rel), RIVERATLAS_REGIONAL_GLOBS[1]
-            )
-            if hit is not None:
-                return hit
+            if found:
+                return cand
     return None
 
 

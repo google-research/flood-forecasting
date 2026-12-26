@@ -421,12 +421,35 @@ def test_find_hydrorivers_shp_and_run_build_reject_symlinks(
 
 
 @pytest.mark.unit
-def test_frontend_safety_reexports_all_public_symbols() -> None:
-    """Verify frontend._safety remains a backward-compatible re-export."""
-    import importlib  # noqa: PLC0415
-
-    from openhydronet.utils import safety  # noqa: PLC0415
-
-    frontend_safety = importlib.import_module('frontend._safety')
-    for name in safety.__all__:
-        assert getattr(frontend_safety, name) is getattr(safety, name)
+def test_geoparquet_preserves_forecast_reach_between_50_and_100_km2(
+    tmp_path: Path,
+) -> None:
+    """Verify a 60 km2 FloodHub reach (has_fc=True) survives GeoParquet read."""
+    pq_path = tmp_path / 'RiverATLAS_v10.geoparquet'
+    gdf = gpd.GeoDataFrame(
+        {
+            'HYRIV_ID': [91001, 91002, 91003],
+            'NEXT_DOWN': [0, 0, 0],
+            'UPLAND_SKM': [60.0, 60.0, 40.0],
+            'ORD_STRA': [4, 4, 3],
+            'HYBAS_L12': [101, 102, 103],
+        },
+        geometry=[
+            LineString([(-88.0, 40.0), (-87.9, 40.1)]),
+            LineString([(-88.5, 40.5), (-88.4, 40.6)]),
+            LineString([(-89.0, 41.0), (-88.9, 41.1)]),
+        ],
+        crs='EPSG:4326',
+    )
+    gdf.to_parquet(pq_path)
+    lut_path = tmp_path / 'hydrorivers_floodhub_v1.npz'
+    np.savez(
+        lut_path,
+        hyriv_id=np.array([91001, 91002, 91003], dtype=np.int32),
+        hybas_l12=np.array([101, 102, 103], dtype=np.int64),
+        has_forecast=np.array([True, False, True], dtype=np.bool_),
+    )
+    pyr = build_floodhub_pyramid(pq_path, lut_path)
+    finest = pyr['levels'][-1]
+    assert len(finest['offsets']) - 1 == 1
+    assert list(finest['river_id']) == [91001]

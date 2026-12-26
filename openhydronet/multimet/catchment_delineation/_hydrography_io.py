@@ -64,7 +64,7 @@ PARQUET_VECTOR_SUFFIXES: frozenset[str] = frozenset({'.parquet', '.geoparquet'})
 SUPPORTED_VECTOR_FILE_SUFFIXES: frozenset[str] = frozenset(
     {'.shp', '.gpkg', '.parquet', '.geoparquet'}
 )
-_RIVERATLAS_NESTED_GLOBS: tuple[str, ...] = (
+RIVERATLAS_NESTED_GLOBS: tuple[str, ...] = (
     'RiverATLAS_v10*.gpkg',
     'RiverATLAS_v10*.geoparquet',
     'RiverATLAS_v10*.parquet',
@@ -189,7 +189,7 @@ def split_antimeridian_bbox(
     return (bbox,)
 
 
-def _extract_parquet_geom_col(schema: object, schema_set: set[str]) -> str:
+def extract_parquet_geom_col(schema: object, schema_set: set[str]) -> str:
     """Return the primary geometry column name from GeoParquet metadata."""
     geom_col = 'geometry'
     metadata = getattr(schema, 'metadata', None)
@@ -218,7 +218,7 @@ def _read_parquet_layer(
     schema = pq.read_schema(path)
     schema_names = list(schema.names)
     schema_set = set(schema_names)
-    geom_col = _extract_parquet_geom_col(schema, schema_set)
+    geom_col = extract_parquet_geom_col(schema, schema_set)
 
     if columns is not None:
         avail_cols = [
@@ -273,6 +273,11 @@ def read_raw_layer(  # noqa: PLR0913
     """Read raw attribute columns and optional WKB geometries."""
     path_obj = Path(path)
     if path_obj.suffix.lower() in PARQUET_VECTOR_SUFFIXES:
+        if where is not None:
+            raise NotImplementedError(
+                'SQL where= filtering is not supported for '
+                'Parquet/GeoParquet sources.'
+            )
         return _read_parquet_layer(
             path_obj,
             bbox=bbox,
@@ -461,49 +466,36 @@ def is_readable_vector_source(path: Path) -> bool:
     return False
 
 
-def _parse_valid_bounds(
-    raw_bounds: object,
-) -> tuple[float, float, float, float] | None:
-    """Return a 4-tuple of finite bounds floats, or None when invalid."""
-    if not isinstance(raw_bounds, (tuple, list, np.ndarray)):
-        return None
-    if len(raw_bounds) != _BBOX_COORDS_LEN:
-        return None
-    vals = tuple(float(raw_bounds[i]) for i in range(_BBOX_COORDS_LEN))
-    if not all(math.isfinite(v) for v in vals):
-        return None
-    return (vals[0], vals[1], vals[2], vals[3])
-
-
 def list_river_layers(
-    path: Path,
-    *,
-    required_id_col: str = 'HYRIV_ID',
+    path: Path, *, required_id_col: str = 'HYRIV_ID'
 ) -> list[tuple[str | None, tuple[float, float, float, float] | None]]:
-    """Return ``(layer_name, bounds)`` entries containing ``required_id_col``.
-
-    For multi-layer containers (`.gdb` and `.gpkg`), inspects each layer via
-    ``pyogrio.list_layers`` / ``pyogrio.read_info`` and retains only layers
-    that contain ``required_id_col``. For single-layer files (`.shp`,
-    `.parquet`, `.geoparquet`), returns ``[(None, bounds)]``.
-    """
+    """Return ``(layer_name, bounds)`` with ``required_id_col``."""
     suffix = path.suffix.lower()
     if suffix in PARQUET_VECTOR_SUFFIXES:
-        return [(None, None)]
+        import pyarrow.parquet as pq  # noqa: PLC0415
+
+        has_col = required_id_col in pq.read_schema(path).names
+        return [(None, None)] if has_col else []
     if suffix in ('.gdb', '.gpkg'):
         matched: list[
             tuple[str | None, tuple[float, float, float, float] | None]
         ] = []
         for layer_info in pyogrio.list_layers(str(path)):
-            layer_name = str(layer_info[0])
-            info = pyogrio.read_info(str(path), layer=layer_name)
-            if required_id_col in set(info.get('fields', ())):
+            name = str(layer_info[0])
+            info = pyogrio.read_info(str(path), layer=name)
+            if required_id_col in info.get('fields', ()):
                 matched.append(
-                    (layer_name, _parse_valid_bounds(info.get('total_bounds')))
+                    (name, _parse_valid_bounds(info.get('total_bounds')))
                 )
         return matched
-    info = pyogrio.read_info(str(path))
-    return [(None, _parse_valid_bounds(info.get('total_bounds')))]
+    return [
+        (
+            None,
+            _parse_valid_bounds(
+                pyogrio.read_info(str(path)).get('total_bounds')
+            ),
+        )
+    ]
 
 
 def _expand_vector_source(
@@ -529,30 +521,20 @@ def _expand_vector_source(
 
 def _resolve_nested_riveratlas_sources(resolved: Path) -> list[VectorSource]:
     """Return expanded nested RiverATLAS containers under `resolved`, if any."""
-    for pattern in _RIVERATLAS_NESTED_GLOBS:
+    for pattern in RIVERATLAS_NESTED_GLOBS:
         nested = [
-            p
+            src
             for p in sorted(resolved.rglob(pattern))
             if is_readable_vector_source(p)
+            for src in _expand_vector_source(p)
         ]
         if nested:
-            expanded: list[VectorSource] = []
-            for p in nested:
-                expanded.extend(_expand_vector_source(p))
-            return expanded
+            return nested
     return []
 
 
-def resolve_hydrorivers_sources(
-    path: str | Path,
-) -> list[VectorSource]:
-    """Resolve a HydroRIVERS or CC-BY-4.0 RiverATLAS v1.0 vector source.
-
-    Accepts a single vector file (`.shp`, `.gpkg`, `.geoparquet`, `.parquet`),
-    an ESRI File Geodatabase directory (`RiverATLAS_v10.gdb`), or a directory
-    containing either a global RiverATLAS/HydroRIVERS archive or regional
-    `RiverATLAS_v10_*.shp` / `HydroRIVERS_v10_*.shp` shapefiles.
-    """
+def resolve_hydrorivers_sources(path: str | Path) -> list[VectorSource]:
+    """Resolve a HydroRIVERS or CC-BY-4.0 RiverATLAS v1.0 vector source."""
     resolved = Path(path).expanduser().resolve()
     if is_readable_vector_source(resolved):
         return _expand_vector_source(resolved)
@@ -560,25 +542,21 @@ def resolve_hydrorivers_sources(
         raise FileNotFoundError(
             f'RiverATLAS / HydroRIVERS source does not exist: {resolved}'
         )
-    for name in RIVERATLAS_FILENAMES:
-        cand = resolved / name
-        if is_readable_vector_source(cand):
-            return _expand_vector_source(cand)
-    nested_sources = _resolve_nested_riveratlas_sources(resolved)
-    if nested_sources:
-        return nested_sources
-    ra_partitions = discover_partitions(resolved, RIVERATLAS_REGIONAL_GLOBS[0])
-    if ra_partitions:
-        return [VectorSource(p.path, p.bounds, None) for p in ra_partitions]
-    hr_cand = resolved / HYDRORIVERS_FILENAME
-    if is_readable_vector_source(hr_cand):
-        return _expand_vector_source(hr_cand)
-    hr_partitions = discover_partitions(resolved, RIVERATLAS_REGIONAL_GLOBS[1])
-    if hr_partitions:
-        return [VectorSource(p.path, p.bounds, None) for p in hr_partitions]
+    for names, nested_ok, pat in (
+        (RIVERATLAS_FILENAMES, True, RIVERATLAS_REGIONAL_GLOBS[0]),
+        ((HYDRORIVERS_FILENAME,), False, RIVERATLAS_REGIONAL_GLOBS[1]),
+    ):
+        for name in names:
+            if is_readable_vector_source(cand := resolved / name):
+                return _expand_vector_source(cand)
+        if nested_ok and (
+            nested := _resolve_nested_riveratlas_sources(resolved)
+        ):
+            return nested
+        if parts := discover_partitions(resolved, pat):
+            return [VectorSource(p.path, p.bounds, None) for p in parts]
     raise FileNotFoundError(
-        'No RiverATLAS v1.0 or HydroRIVERS v1.0 vector files found in '
-        f'{resolved}'
+        f'No RiverATLAS v1.0 or HydroRIVERS v1.0 files found in {resolved}'
     )
 
 

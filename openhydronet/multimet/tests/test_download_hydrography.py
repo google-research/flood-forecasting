@@ -382,6 +382,38 @@ def test_safe_extract_zip_blocks_zipslip_symlinks_reserved_and_limits(
 
 
 @pytest.mark.unit
+def test_safe_extract_zip_rejects_preexisting_symlinks_inside_dest(
+    tmp_path: Path,
+) -> None:
+    """Verify pre-existing file/dir symlinks inside dest_dir are rejected."""
+    dest = tmp_path / 'extract'
+    dest.mkdir()
+    victim = dest / 'victim.txt'
+    victim.write_text('do-not-overwrite', encoding='utf-8')
+    (dest / 'sub.txt').symlink_to(victim)
+
+    file_zip = tmp_path / 'overwrite_link.zip'
+    with zipfile.ZipFile(file_zip, 'w') as zf:
+        zf.writestr('sub.txt', 'pwned')
+    with pytest.raises(ValueError, match='symlink'):
+        dl.safe_extract_zip(file_zip, dest)
+    assert victim.read_text(encoding='utf-8') == 'do-not-overwrite'
+
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    inside_real = dest / 'real_in'
+    inside_real.mkdir()
+    for link_name, target_dir in (('sub', outside), ('sub_in', inside_real)):
+        (dest / link_name).symlink_to(target_dir)
+        dir_zip = tmp_path / f'{link_name}_dir.zip'
+        with zipfile.ZipFile(dir_zip, 'w') as zf:
+            zf.writestr(f'{link_name}/pwn.txt', 'pwned')
+        with pytest.raises(ValueError, match='symlink'):
+            dl.safe_extract_zip(dir_zip, dest)
+        assert not (target_dir / 'pwn.txt').exists()
+
+
+@pytest.mark.unit
 def test_download_extract_overwrite_and_no_extract(tmp_path: Path) -> None:
     """Verify atomic download, --no-extract, and overwrite=False/True."""
     src_zip = tmp_path / 'sample.zip'

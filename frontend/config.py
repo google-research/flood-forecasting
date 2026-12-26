@@ -116,10 +116,6 @@ def format_gcs_uri_config_hint(dataset_key: str) -> str:
 
 BASIN_ATLAS_GDB_NAME = 'BasinATLAS_v10.gdb'
 HYDRO_ATLAS_LEV12_PARQUET_NAME = 'hydro_atlas_lev12.parquet'
-RIVERATLAS_GDB_NAME = 'RiverATLAS_v10.gdb'
-RIVERATLAS_GPKG_NAME = 'RiverATLAS_v10.gpkg'
-RIVERATLAS_PARQUET_NAME = 'RiverATLAS_v10.geoparquet'
-RIVERATLAS_SHP_NAME = 'RiverATLAS_v10.shp'
 HYDRORIVERS_SHP_NAME = HYDRORIVERS_FILENAME
 HISTORICAL_MASTER_ZARR_NAME = 'historical_training_master.zarr'
 FORECAST_LATEST_ZARR_NAME = 'forecast_latest.zarr'
@@ -541,10 +537,6 @@ __all__ = [
     'PROFILES_DIR',
     'RAINVIEWER_MAPS_URL',
     'REALTIME_DIR',
-    'RIVERATLAS_GDB_NAME',
-    'RIVERATLAS_GPKG_NAME',
-    'RIVERATLAS_PARQUET_NAME',
-    'RIVERATLAS_SHP_NAME',
     'RIVER_NETWORKS_DIR',
     'SHARED_DEMS_DIR',
     'SHARED_DIR',
