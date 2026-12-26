@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import functools
 import math
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -79,6 +80,7 @@ from openhydronet.multimet.utils.geometry import (
     extract_polygonal,
     geodesic_area_km2,
 )
+from openhydronet.utils.file_paths import is_link_or_junction
 
 if TYPE_CHECKING:
     from shapely.geometry.base import BaseGeometry
@@ -179,9 +181,46 @@ def _get_worker_delineator(
 
 
 _HYDRORIVERS_SUFFIXES: frozenset[str] = frozenset(
-    {'.gdb', '.gpkg', '.parquet', '.shp'}
+    {'.gdb', '.geoparquet', '.gpkg', '.parquet', '.shp'}
 )
 _HYDRORIVERS_PREFIXES: tuple[str, ...] = ('riveratlas', 'hydrorivers')
+_MAX_RIVER_PROBE_DEPTH = 3
+
+
+def _is_hydrorivers_entry_name(name: str, *, is_dir: bool) -> bool:
+    """Return True if ``name`` looks like a RiverATLAS/HydroRIVERS source."""
+    low = name.lower()
+    if not low.startswith(_HYDRORIVERS_PREFIXES):
+        return False
+    if is_dir:
+        return low.endswith('.gdb')
+    return Path(low).suffix in _HYDRORIVERS_SUFFIXES
+
+
+def _contains_hydrorivers_source(
+    root_dir: Path, *, max_depth: int = _MAX_RIVER_PROBE_DEPTH
+) -> bool:
+    """Probe ``root_dir`` up to ``max_depth`` without following symlinks."""
+    base_parts = len(root_dir.parts)
+    for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+        cur = Path(dirpath)
+        depth = len(cur.parts) - base_parts
+        if any(
+            _is_hydrorivers_entry_name(fname, is_dir=False)
+            for fname in filenames
+        ):
+            return True
+        next_dirs: list[str] = []
+        for dname in dirnames:
+            child = cur / dname
+            if is_link_or_junction(child):
+                continue
+            if _is_hydrorivers_entry_name(dname, is_dir=True):
+                return True
+            if depth < max_depth and not dname.lower().endswith('.gdb'):
+                next_dirs.append(dname)
+        dirnames[:] = next_dirs
+    return False
 
 
 @functools.lru_cache(maxsize=4)
@@ -193,11 +232,7 @@ def _get_cached_river_network(
     if net_p.suffix.lower() in _HYDRORIVERS_SUFFIXES:
         return RiverNetwork.from_hydrorivers(net_p)
     if net_p.is_dir():
-        if any(
-            child.suffix.lower() in _HYDRORIVERS_SUFFIXES
-            and child.name.lower().startswith(_HYDRORIVERS_PREFIXES)
-            for child in net_p.iterdir()
-        ):
+        if _contains_hydrorivers_source(net_p):
             return RiverNetwork.from_hydrorivers(net_p)
         if any(net_p.glob('riv_pfaf_*.shp')) or any(
             net_p.glob('pfaf_level_02/riv_pfaf_*.shp')
