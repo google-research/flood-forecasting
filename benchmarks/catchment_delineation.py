@@ -178,15 +178,32 @@ def _get_worker_delineator(
     return _WORKER_STATE.delineator
 
 
+_HYDRORIVERS_SUFFIXES: frozenset[str] = frozenset(
+    {'.gdb', '.gpkg', '.parquet', '.shp'}
+)
+_HYDRORIVERS_PREFIXES: tuple[str, ...] = ('riveratlas', 'hydrorivers')
+
+
 @functools.lru_cache(maxsize=4)
 def _get_cached_river_network(
     river_network_path: str, dataset_id: str
 ) -> RiverNetwork:
     """Load and cache a vector RiverNetwork per process."""
     net_p = Path(river_network_path)
-    if dataset_id == 'merit_hydro_90m' or (
-        net_p.is_dir() and any(net_p.glob('riv_pfaf_*.shp'))
-    ):
+    if net_p.suffix.lower() in _HYDRORIVERS_SUFFIXES:
+        return RiverNetwork.from_hydrorivers(net_p)
+    if net_p.is_dir():
+        if any(
+            child.suffix.lower() in _HYDRORIVERS_SUFFIXES
+            and child.name.lower().startswith(_HYDRORIVERS_PREFIXES)
+            for child in net_p.iterdir()
+        ):
+            return RiverNetwork.from_hydrorivers(net_p)
+        if any(net_p.glob('riv_pfaf_*.shp')) or any(
+            net_p.glob('pfaf_level_02/riv_pfaf_*.shp')
+        ):
+            return RiverNetwork.from_merit_basins(net_p)
+    if dataset_id == 'merit_hydro_90m':
         return RiverNetwork.from_merit_basins(net_p)
     return RiverNetwork.from_hydrorivers(net_p)
 

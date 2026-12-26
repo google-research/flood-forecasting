@@ -50,6 +50,7 @@ from openhydronet.multimet.utils.storage import (
     positive_int as _storage_positive_int,
 )
 from openhydronet.utils.file_paths import is_dangerous_root
+from openhydronet.utils.safety import is_link_or_junction
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -468,7 +469,7 @@ def storage_locations_overlap(
 def safe_rmtree_within(target: Path, parent: Path) -> None:
     """Safely delete ``target`` only when it is strictly inside ``parent``."""
     parent_resolved = parent.resolve()
-    if target.is_symlink():
+    if is_link_or_junction(target):
         msg = f'Refusing to remove symlink directory: {target}'
         raise ValueError(msg)
     target_resolved = target.resolve()
@@ -482,6 +483,9 @@ def safe_rmtree_within(target: Path, parent: Path) -> None:
             f'Refusing to remove directory outside {parent_resolved}: '
             f'{target_resolved}'
         )
+        raise ValueError(msg)
+    if is_link_or_junction(target) or is_link_or_junction(target_resolved):
+        msg = f'Refusing to remove symlink directory: {target}'
         raise ValueError(msg)
     if not target_resolved.exists():
         return

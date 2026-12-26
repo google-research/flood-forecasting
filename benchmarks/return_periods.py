@@ -33,6 +33,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -250,12 +251,66 @@ class _RWorkerPoolConfig:
     salvage_stage1: bool = False
 
 
+def _relative_to_repo_root(
+    path: Path, label: str, repo_root: Path
+) -> tuple[Path, Path]:
+    """Return ``(resolved_root, relative_path)`` without collapsing links."""
+    raw = path.expanduser()
+    raw_root = repo_root.expanduser()
+    if '..' in raw.parts:
+        raise ValueError(
+            f'{label} must not contain parent traversal (..): {path}'
+        )
+    if not raw.is_absolute():
+        raw = Path.cwd() / raw
+    if not raw_root.is_absolute():
+        raw_root = Path.cwd() / raw_root
+    root_resolved = raw_root.resolve()
+    for candidate_root in (raw_root, root_resolved):
+        if raw.is_relative_to(candidate_root):
+            return root_resolved, raw.relative_to(candidate_root)
+    raise ValueError(
+        f'Refusing {label} outside repository root {root_resolved}: {path}'
+    )
+
+
+def _require_regular_file_in_repo(
+    path: Path, label: str, repo_root: Path
+) -> Path:
+    """Validate ``path`` is a regular file with no symlink below repo root."""
+    root_resolved, rel = _relative_to_repo_root(path, label, repo_root)
+    cur = root_resolved
+    for part in rel.parts:
+        if part in ('', '.'):
+            continue
+        cur = cur / part
+        if is_link_or_junction(cur):
+            raise ValueError(f'Refusing symlink {label}: {cur}')
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise ValueError(
+            f'Refusing {label} outside repository root {root_resolved}: '
+            f'{resolved}'
+        )
+    try:
+        st = resolved.lstat()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f'Missing {label} at {path}.\n{SETUP_INSTRUCTIONS}'
+        ) from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f'{label} must be a regular file: {resolved}')
+    return resolved
+
+
 def _require_regular_file(
     path: Path, label: str, *, repo_root: Path | None = None
 ) -> Path:
     """Ensure ``path`` is a regular file with no symlink escape."""
+    if repo_root is not None:
+        return _require_regular_file_in_repo(path, label, repo_root)
     try:
-        resolved = validate_regular_file(path, label=label)
+        return validate_regular_file(path, label=label)
     except FileNotFoundError as exc:
         raise FileNotFoundError(
             f'Missing {label} at {path}.\n{SETUP_INSTRUCTIONS}'
@@ -264,16 +319,6 @@ def _require_regular_file(
         if 'symlink' in str(exc) and not str(exc).startswith('Refusing'):
             raise ValueError(f'Refusing symlink: {exc}') from exc
         raise
-    if repo_root is not None:
-        root_resolved = assert_no_symlink_components(
-            repo_root, label='repository root'
-        )
-        if not resolved.is_relative_to(root_resolved):
-            raise ValueError(
-                f'Refusing {label} outside repository root {root_resolved}: '
-                f'{resolved}'
-            )
-    return resolved
 
 
 def _parse_num(

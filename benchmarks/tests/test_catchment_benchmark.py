@@ -386,6 +386,13 @@ class TestCatchmentBenchmarkModule:
         )
         merit_empty_dir = tmp_path / 'merit_empty'
         merit_empty_dir.mkdir()
+        merit_nested = tmp_path / 'merit_nested'
+        (merit_nested / 'pfaf_level_02').mkdir(parents=True)
+        (merit_nested / 'pfaf_level_02' / 'riv_pfaf_71.shp').write_bytes(b'')
+        gpkg_file = tmp_path / 'RiverATLAS_v10.gpkg'
+        gpkg_file.write_bytes(b'')
+        parquet_file = tmp_path / 'HydroRIVERS_v10.parquet'
+        parquet_file.write_bytes(b'')
 
         calls: list[tuple[str, Path]] = []
 
@@ -416,6 +423,19 @@ class TestCatchmentBenchmarkModule:
             assert cd_bench._get_cached_river_network(  # noqa: SLF001
                 str(merit_empty_dir), 'merit_hydro_90m'
             ) == ('merit', merit_empty_dir)
+            assert cd_bench._get_cached_river_network(  # noqa: SLF001
+                str(merit_nested), 'hydrosheds_90m'
+            ) == ('merit', merit_nested)
+            for hydro_path in (
+                gdb_dir,
+                regional_dir,
+                shp_file,
+                gpkg_file,
+                parquet_file,
+            ):
+                assert cd_bench._get_cached_river_network(  # noqa: SLF001
+                    str(hydro_path), 'merit_hydro_90m'
+                ) == ('hydrorivers', hydro_path)
         finally:
             cd_bench._get_cached_river_network.cache_clear()  # noqa: SLF001
 
@@ -425,6 +445,12 @@ class TestCatchmentBenchmarkModule:
             ('hydrorivers', shp_file),
             ('merit', merit_dir),
             ('merit', merit_empty_dir),
+            ('merit', merit_nested),
+            ('hydrorivers', gdb_dir),
+            ('hydrorivers', regional_dir),
+            ('hydrorivers', shp_file),
+            ('hydrorivers', gpkg_file),
+            ('hydrorivers', parquet_file),
         ]
 
     def test_gcs_precache_uses_dataset_cache_dir_merit_and_skips_missing(

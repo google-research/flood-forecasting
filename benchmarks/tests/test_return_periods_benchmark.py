@@ -1140,6 +1140,21 @@ def test_round2_zip_lzma_and_intermediate_dir_symlinks_rejected(
             repo_root=src_sym_repo,
         )
 
+    real_parent = tmp_path / 'real_parent'
+    (real_parent / 'repo' / 'src').mkdir(parents=True)
+    real_file = real_parent / 'repo' / 'src' / 'emafit.f'
+    real_file.write_text('c ok\n', encoding='utf-8')
+    sym_parent = tmp_path / 'sym_parent'
+    symlink_or_skip(sym_parent, real_parent)
+    assert (
+        rp_bench._require_regular_file(  # noqa: SLF001
+            sym_parent / 'repo' / 'src' / 'emafit.f',
+            'emafit.f',
+            repo_root=sym_parent / 'repo',
+        )
+        == real_file.resolve()
+    )
+
     r_sym_repo = tmp_path / 'peakfqr_sym_r'
     (r_sym_repo / 'src').mkdir(parents=True)
     local_so = r_sym_repo / 'src' / 'peakfq.so'
