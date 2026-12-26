@@ -14,7 +14,7 @@ There is also a :doc:`tutorial <tutorial/tutorial>` that walks you through train
 The :doc:`modelzoo <usage/models>` lists the models available in this repository.
 The :doc:`configuration reference <usage/config>` documents all config arguments, including the ``assimilation_config`` block for data assimilation, which corrects forecasts of a trained Mean-Embedding-Forecast-LSTM with recent streamflow observations at evaluation time.
 The :doc:`catchment delineation guide <usage/catchment_delineation>` explains how to extract watershed boundary polygons directly from DEM flow direction grids.
-If you are working with your own watersheds, the :doc:`static attribute extractor guide <usage/static_extractor>` shows how to create Caravan-compatible static attribute tables from watershed boundary files.
+If you are working with your own watersheds, the :doc:`static attribute extractor guide <usage/static_extractor>` shows how to create Caravan-compatible static attribute tables from watershed boundary files, while the :doc:`gridded weather archives guide <usage/gridded_archives>` and :doc:`MultiMet forcing extractor guide <usage/multimet_extractor>` cover building daily gridded precipitation archives and extracting basin-averaged meteorological time series.
 The :doc:`return period calculator guide <usage/return_periods>` explains how to compute USGS Bulletin 17C flood frequency curves, low-outlier thresholds, return-period discharge quantiles, and causal flood-event forecast evaluation metrics.
 Finally, the :doc:`API docs <api/openhydronet>` show in-depth information on all modules, classes, and functions within OpenHydroNet.
 
@@ -27,6 +27,8 @@ You might also be interested in our `team's webpage <https://sites.research.goog
    usage/quickstart
    usage/catchment_delineation
    usage/static_extractor
+   usage/gridded_archives
+   usage/multimet_extractor
    usage/return_periods
    usage/models
    tutorial/tutorial
