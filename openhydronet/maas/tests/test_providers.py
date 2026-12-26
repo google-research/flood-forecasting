@@ -2007,6 +2007,18 @@ def test_geoglows_symlink_cache_dir_bad_coords_and_rp_periods(
         pytest.raises(ValueError, match='could not convert string to float'),
     ):
         client.fetch_river_id('bad', 20.0)  # type: ignore[arg-type]
+    for bad_lat, bad_lon in (
+        (True, 20.0),
+        (10.0, False),
+        (np.True_, 20.0),
+        (float('nan'), 20.0),
+        (10.0, float('inf')),
+        (float('-inf'), 20.0),
+        (999.0, 20.0),
+        (10.0, -181.0),
+    ):
+        with pytest.raises(ValueError, match='lat'):
+            client.fetch_river_id(bad_lat, bad_lon)  # type: ignore[arg-type]
     assert 'Ignoring corrupt local GEOGLOWS snap index' not in caplog.text
     sess.get.assert_not_called()
 
@@ -2018,6 +2030,9 @@ def test_geoglows_symlink_cache_dir_bad_coords_and_rp_periods(
         ('bool_dtype', np.array([True, False]), np.ones((1, 2))),
         ('inf_val', np.array([2.0, np.inf]), np.ones((1, 2))),
         ('nan_val', np.array([2.0, np.nan]), np.ones((1, 2))),
+        ('non_positive', np.array([-2, 0, 1]), np.ones((1, 3))),
+        ('non_integral', np.array([1.5, 2.5, 5.5]), np.ones((1, 3))),
+        ('huge_float', np.array([2.0, 1e16]), np.ones((1, 2))),
     ]
     for name, periods, vals in bad_cases:
         npz_path = tmp_path / f'bad_{name}.npz'
