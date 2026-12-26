@@ -1409,15 +1409,6 @@ _RA_DIRS = (
     ('RiverATLAS_v10_shp',),
 )
 _HR_DIRS = (('HydroRIVERS_v10_shp',), ('hydrorivers',))
-_SHAPEFILE_SIDECAR_SUFFIXES: tuple[str, ...] = (
-    '.dbf',
-    '.shx',
-    '.prj',
-    '.cpg',
-    '.qix',
-    '.sbn',
-    '.sbx',
-)
 _RIVER_SEARCH_SPECS: tuple[tuple[tuple[str, ...], str | None, bool], ...] = (
     *(
         ((*s, n), None, False)
@@ -1465,18 +1456,6 @@ def _validate_gdb_dir(gdb_dir: Path, *, label: str) -> Path:
     return resolved
 
 
-def _validate_shapefile_sidecars(path: Path) -> None:
-    """Validate existing or symlinked sibling sidecars of a `.shp` file."""
-    if path.suffix.lower() != '.shp':
-        return
-    for suffix in _SHAPEFILE_SIDECAR_SUFFIXES:
-        sidecar = path.with_suffix(suffix)
-        if sidecar.exists() or is_link_or_junction(sidecar):
-            validate_regular_file(
-                sidecar, label=f'RiverATLAS / HydroRIVERS sidecar ({suffix})'
-            )
-
-
 def _validate_river_source_entry(cand: Path) -> Path | None:
     """Return validated `cand` if readable file or `.gdb`, else None."""
     if is_link_or_junction(cand):
@@ -1491,7 +1470,7 @@ def _validate_river_source_entry(cand: Path) -> Path | None:
         return None
     else:
         validate_regular_file(cand, label='RiverATLAS / HydroRIVERS file')
-        _validate_shapefile_sidecars(cand)
+        validate_shapefile_sidecars(cand, label='RiverATLAS / HydroRIVERS')
     return cand
 
 
@@ -1555,7 +1534,7 @@ def resolve_riveratlas_vector_files(source_path: Path) -> list[Path]:
             raise ValueError(
                 f'Unsupported RiverATLAS / HydroRIVERS file format: {reg}'
             )
-        _validate_shapefile_sidecars(reg)
+        validate_shapefile_sidecars(reg, label='RiverATLAS / HydroRIVERS')
         return [reg]
     if res.suffix.lower() == '.gdb':
         return [

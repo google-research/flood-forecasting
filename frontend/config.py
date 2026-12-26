@@ -421,7 +421,7 @@ def _is_riveratlas_source(
     """Return True if `path` is a readable RiverATLAS/HydroRIVERS vector."""
     if is_readable_vector_source(path):
         return True
-    if not path.is_dir():
+    if not path.is_dir() or path.suffix.lower() == '.gdb':
         return False
     return any(
         is_readable_vector_source(match)

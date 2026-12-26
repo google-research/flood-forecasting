@@ -39,7 +39,6 @@ from openhydronet.multimet.catchment_delineation.hydrography import RiverNetwork
 from openhydronet.utils.safety import (
     assert_no_symlink_components,
     is_link_or_junction,
-    validate_regular_file,
     validate_safe_directory,
 )
 

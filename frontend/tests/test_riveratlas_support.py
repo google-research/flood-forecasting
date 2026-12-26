@@ -32,6 +32,7 @@ from frontend.maas_pyramids import (
     find_hydrorivers_shp,
     resolve_riveratlas_vector_files,
 )
+from frontend.tests.conftest import make_symlink
 from frontend.tools import build_river_pyramids
 from openhydronet.multimet.catchment_delineation.hydrography import (
     resolve_hydrorivers_sources,
@@ -602,3 +603,46 @@ def test_symlinked_dbf_sidecar_and_subdir_rejected(tmp_path: Path) -> None:
     (ra_dir2 / 'link_sub').symlink_to(outside)
     with pytest.raises(ValueError, match='symlink'):
         find_hydrorivers_shp((rn2,))
+
+
+@pytest.mark.unit
+def test_wrapper_gdb_dir_resolves_to_parent_riveratlas_dir(
+    tmp_path: Path,
+) -> None:
+    """Wrapper `RiverATLAS_v10.gdb/RiverATLAS_v10.gdb` yields `riveratlas/`."""
+    rn = tmp_path / 'rn'
+    ra_dir = rn / 'riveratlas'
+    inner_gdb = ra_dir / 'RiverATLAS_v10.gdb' / 'RiverATLAS_v10.gdb'
+    inner_gdb.mkdir(parents=True)
+    (inner_gdb / 'a00000001.gdbtable').write_bytes(b'stub')
+    default_hr = tmp_path / 'default_hr.shp'
+
+    p1, p2, p3, p4, p5 = _patch_config_roots(
+        tmp_path, river_networks=rn, default_hr=default_hr
+    )
+    with p1, p2, p3, p4, p5:
+        resolved = frontend_config.resolve_hydrography_paths()
+        assert resolved['hydrorivers_shp'] == ra_dir
+        assert resolved['riveratlas_path'] == ra_dir
+    assert find_hydrorivers_shp((rn,)) == ra_dir
+    assert resolve_riveratlas_vector_files(ra_dir) == [inner_gdb]
+
+
+@pytest.mark.unit
+def test_uppercase_symlinked_sidecars_rejected(tmp_path: Path) -> None:
+    """Case-variant sibling sidecars (`.DBF`, `.SHX`, `.PRJ`, `.CPG`) fail."""
+    outside = tmp_path / 'outside.dat'
+    outside.write_bytes(b'secret')
+    for suffix in ('.DBF', '.SHX', '.PRJ', '.CPG'):
+        rn = tmp_path / f'rn_{suffix.lstrip(".")}'
+        ra_dir = rn / 'riveratlas'
+        ra_dir.mkdir(parents=True)
+        shp = ra_dir / 'RiverATLAS_v10_na.shp'
+        shp.write_bytes(b'shp')
+        make_symlink(ra_dir / f'RiverATLAS_v10_na{suffix}', outside)
+        with pytest.raises(ValueError, match='symlink'):
+            find_hydrorivers_shp((rn,))
+        with pytest.raises(ValueError, match='symlink'):
+            resolve_riveratlas_vector_files(ra_dir)
+        with pytest.raises(ValueError, match='symlink'):
+            resolve_riveratlas_vector_files(shp)
