@@ -26,13 +26,13 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from openhydronet.maas.config import (  # noqa: F401
+    from openhydronet.maas.config import (
         CANONICAL_RETURN_PERIODS,
         DEFAULT_RETURN_PERIOD_METHOD,
         PROVIDERS,
         MaaSConfig,
     )
-    from openhydronet.maas.fetcher import (  # noqa: F401
+    from openhydronet.maas.fetcher import (
         MaaSDataFetcher,
         SQLiteCache,
         fetch_forecasts,
@@ -41,21 +41,21 @@ if TYPE_CHECKING:
         fetch_return_periods,
         resolve_reaches,
     )
-    from openhydronet.maas.floodhub import FloodHubClient  # noqa: F401
-    from openhydronet.maas.geoglows import (  # noqa: F401
+    from openhydronet.maas.floodhub import FloodHubClient
+    from openhydronet.maas.geoglows import (
         GeoGLOWSClient,
         extract_geoglows_zarr_series,
     )
-    from openhydronet.maas.glofas import (  # noqa: F401
+    from openhydronet.maas.glofas import (
         DEFAULT_GLOFAS_REFERENCE,
         GloFASClient,
         extract_glofas_zarr_series,
     )
-    from openhydronet.maas.networks import (  # noqa: F401
+    from openhydronet.maas.networks import (
         glofas_cell_center,
         load_snap_index,
     )
-    from openhydronet.maas.thresholds import (  # noqa: F401
+    from openhydronet.maas.thresholds import (
         classify_exceedance,
         compute_empirical_weibull_return_periods,
         compute_gumbel_return_periods,
@@ -110,7 +110,34 @@ _SYMBOL_TO_MODULE: MappingProxyType[str, str] = MappingProxyType(
     }
 )
 
-__all__ = sorted(_SYMBOL_TO_MODULE)  # noqa: PLE0605
+__all__ = [
+    'CANONICAL_RETURN_PERIODS',
+    'DEFAULT_GLOFAS_REFERENCE',
+    'DEFAULT_RETURN_PERIOD_METHOD',
+    'PROVIDERS',
+    'FloodHubClient',
+    'GeoGLOWSClient',
+    'GloFASClient',
+    'MaaSConfig',
+    'MaaSDataFetcher',
+    'SQLiteCache',
+    'classify_exceedance',
+    'compute_empirical_weibull_return_periods',
+    'compute_gumbel_return_periods',
+    'compute_return_periods',
+    'estimate_return_period_years',
+    'extract_geoglows_zarr_series',
+    'extract_glofas_zarr_series',
+    'fetch_forecasts',
+    'fetch_gauges',
+    'fetch_historical',
+    'fetch_return_periods',
+    'fit_return_periods',
+    'glofas_cell_center',
+    'load_snap_index',
+    'resolve_reaches',
+    'thresholds_from_return_periods',
+]
 
 if not TYPE_CHECKING:
 

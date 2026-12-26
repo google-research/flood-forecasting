@@ -314,8 +314,14 @@ class SQLiteCache:
         try:
             with closing(self._connect(readonly=True)) as conn:
                 return conn.execute(sql, (cache_key,)).fetchone()
-        except sqlite3.OperationalError:
-            if Path(f'{self.db_path}-wal').exists():
+        except sqlite3.OperationalError as exc:
+            err_text = str(exc).lower()
+            if (
+                'locked' in err_text
+                or 'busy' in err_text
+                or Path(f'{self.db_path}-wal').exists()
+                or Path(f'{self.db_path}-journal').exists()
+            ):
                 return None
             with closing(self._connect(readonly=True, immutable=True)) as conn:
                 return conn.execute(sql, (cache_key,)).fetchone()
@@ -337,7 +343,8 @@ class SQLiteCache:
                 conn.execute('PRAGMA journal_mode=WAL')
             conn.execute(
                 f'CREATE TABLE IF NOT EXISTS "{self.table_name}" ('
-                'cache_key TEXT PRIMARY KEY, payload TEXT, created_at REAL)'
+                'cache_key TEXT PRIMARY KEY NOT NULL, '
+                'payload TEXT, created_at REAL)'
             )
             conn.commit()
         self._initialized = True
@@ -375,8 +382,14 @@ class SQLiteCache:
         max_entries: int | None = None,
     ) -> None:
         """Persist strict RFC-8259 JSON, optionally pruning oldest rows."""
+        if not isinstance(cache_key, str):
+            raise TypeError(
+                f'cache_key must be a str, got {type(cache_key).__name__}.'
+            )
         limit = (
-            validate_positive_int(max_entries, label='max_entries')
+            validate_positive_int(
+                max_entries, label='max_entries', max_val=(1 << 63) - 1
+            )
             if max_entries is not None
             else None
         )
@@ -395,7 +408,7 @@ class SQLiteCache:
                         if limit is not None:
                             conn.execute(
                                 f'DELETE FROM "{self.table_name}" '  # noqa: S608
-                                'WHERE cache_key IN (SELECT cache_key '
+                                'WHERE rowid IN (SELECT rowid '
                                 f'FROM "{self.table_name}" '
                                 'ORDER BY created_at DESC, rowid DESC '
                                 'LIMIT -1 OFFSET ?)',
@@ -609,6 +622,7 @@ def _to_discharge_series(
         pd.to_datetime(list(raw_times[:n]), utc=True, format='ISO8601')
         .tz_convert(None)
         .normalize()
+        .as_unit('ns')
     )
     vals = [
         v
