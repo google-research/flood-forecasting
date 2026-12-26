@@ -2194,6 +2194,89 @@ class FineTuneWorkflowIntegrationTests(unittest.TestCase):
         assert ep0_save['meta']['uses_local_forcing'] is False
         assert ep0_save['meta']['forcing_mode'] == 'global_only'
 
+        # Saving epoch 0 of a base model WITH local weights and no
+        # model_meta.json forcing_mode falls back to global_and_local rather
+        # than inheriting a stale sess_state['forcing_mode'].
+        sess_state_path = (
+            finetune_service._session_root(  # noqa: SLF001
+                self._USER, TEST_BASIN, SYNTH_MODEL_ID
+            )
+            / 'session_state.json'
+        )
+        orig_sess_text = sess_state_path.read_text(encoding='utf-8')
+        try:
+            patched = json.loads(orig_sess_text)
+            patched['forcing_mode'] = 'local_only'
+            sess_state_path.write_text(json.dumps(patched), encoding='utf-8')
+            with (
+                mock.patch.object(
+                    finetune_service,
+                    '_state_dict_has_local_forcing',
+                    return_value=True,
+                ),
+                mock.patch.object(
+                    finetune_service, 'read_model_meta', return_value={}
+                ),
+            ):
+                ep0_loc = (
+                    finetune_service.save_finetune_checkpoint_to_inventory(
+                        username=self._USER,
+                        basin_id=TEST_BASIN,
+                        model_id=SYNTH_MODEL_ID,
+                        epoch=0,
+                        model_name='Epoch Zero Local Fallback',
+                    )
+                )
+            assert ep0_loc['meta']['forcing_mode'] == 'global_and_local'
+        finally:
+            sess_state_path.write_text(orig_sess_text, encoding='utf-8')
+
+        # Baseline cache signature for a ghost user must not create its dir.
+        self._assert_round3_ghost_sig_and_downgrade()
+
+    def _assert_round3_ghost_sig_and_downgrade(self) -> None:
+        pm = profile_manager.get_profile_manager()
+        ghost = 'ghost_r3_ft_sig'
+        assert not (pm.profiles_dir / ghost).exists()
+        finetune_service._compute_baseline_cache_signature(  # noqa: SLF001
+            (ghost, TEST_BASIN, SYNTH_MODEL_ID), 'global_only', {}
+        )
+        assert not (pm.profiles_dir / ghost).exists()
+
+        # Downgrading include_local=False on a model without local-forcing
+        # support also updates resolved_forcing_mode to 'global_only'.
+        class _NoLocalModel:
+            dynamic_embedding_modules = ()
+
+        with (
+            tempfile.TemporaryDirectory(prefix='r3_downgrade_') as tmp_run,
+            mock.patch.object(
+                finetune_service,
+                'get_model_class',
+                return_value=_NoLocalModel,
+            ),
+            mock.patch.object(
+                finetune_service,
+                '_has_native_global_inputs',
+                return_value=True,
+            ),
+            mock.patch.object(
+                finetune_service,
+                '_build_finetune_config',
+                return_value=mock.MagicMock(),
+            ),
+            mock.patch.object(finetune_service, '_prepare_leak_free_scaler'),
+        ):
+            bundle = finetune_service._prepare_finetune_run_config(  # noqa: SLF001
+                self._USER,
+                TEST_BASIN,
+                SYNTH_MODEL_ID,
+                Path(tmp_run),
+                forcing_mode='global_and_local',
+            )
+        assert bundle.include_local is False
+        assert bundle.resolved_forcing_mode == 'global_only'
+
     def _assert_same_slug_and_rollback(self) -> None:
         pm = profile_manager.get_profile_manager()
         legacy_base = pm.get_model_runs_dir(self._USER) / SYNTH_MODEL_RUN

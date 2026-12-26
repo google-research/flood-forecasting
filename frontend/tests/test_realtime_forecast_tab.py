@@ -4011,6 +4011,39 @@ class RealtimeForecastTabTest(unittest.TestCase):
         assert gen_before < rfs._DA_SESSION_GEN  # noqa: SLF001
         assert not rfs._DA_SESSIONS_BY_KEY  # noqa: SLF001
 
+    def test_round3_readonly_helpers_and_bar_close_cancel(self) -> None:
+        """Read-only helpers skip mkdir; bar_close ignores cancel_ev."""
+        rfs = realtime_forecast_service
+        pm = profile_manager.get_profile_manager()
+        ghost = 'ghost_r3_readonly_user'
+        ghost_dir = pm.profiles_dir / ghost
+        assert not ghost_dir.exists()
+        assert rfs.load_basin_return_periods(ghost, 'b1') == {}
+        assert not ghost_dir.exists()
+        with pytest.raises(KeyError):
+            rfs._load_static_attributes_for_basin(ghost, 'b1', ['area'])  # noqa: SLF001
+        assert not ghost_dir.exists()
+
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        rfs._FETCH_PROGRESS.pop('r3_bar_user')  # noqa: SLF001
+        rfs._handle_fetch_progress_event(  # noqa: SLF001
+            'r3_bar_user', {'event': 'bar_close'}, cancel_ev=cancel_ev
+        )
+        rfs._init_user_fetch_progress(  # noqa: SLF001
+            'r3_bar_user', ['b1'], 'coldstart', ['ERA5_LAND'], 1
+        )
+        try:
+            rfs._handle_fetch_progress_event(  # noqa: SLF001
+                'r3_bar_user', {'event': 'bar_close'}, cancel_ev=cancel_ev
+            )
+            with pytest.raises(rfs.RealtimeFetchCancelledError):
+                rfs._handle_fetch_progress_event(  # noqa: SLF001
+                    'r3_bar_user', {'event': 'bar_step'}, cancel_ev=cancel_ev
+                )
+        finally:
+            rfs._FETCH_PROGRESS.pop('r3_bar_user')  # noqa: SLF001
+
 
 if __name__ == '__main__':
     unittest.main()

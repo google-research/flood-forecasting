@@ -1022,6 +1022,273 @@ class ServerSecurityTest(unittest.TestCase):
             include_extended_keys=True,
         ) == pytest.approx(42.5)
 
+    def test_round3_sanitize_headers_cors_depth_and_progress_store(
+        self,
+    ) -> None:
+        """Verify R3 server hardening, ProgressStore bounds, and JS guards."""
+        sanitize = server_mod._sanitize_error_message  # noqa: SLF001
+        assert 'https://example.com/a/b' in sanitize(
+            'fail https://example.com/a/b'
+        )
+        assert 'http://example.com/x' in sanitize('fail http://example.com/x')
+        assert 'gs://bucket/key' in sanitize('fail gs://bucket/key')
+        assert 'user@example.com' in sanitize('contact user@example.com')
+        assert 'https://host/user@example.com' in sanitize(
+            'see https://host/user@example.com'
+        )
+        redacted = sanitize(
+            r'C:\Users\x\y C:/Users/x/y https://u:p@host/x '
+            'https://solo_tok@host/y api_key=\'abc\' password="pw" '
+            'passwd=p2 secret=s1 client_secret=xyz refresh_token=rt '
+            'access_token=at apikey=ak Basic dXNlcjpwdw== Bearer btok'
+        )
+        assert '<path>' in redacted
+        assert 'https://***@host/x' in redacted
+        assert 'https://***@host/y' in redacted
+        for leaked in (
+            'Users',
+            'u:p',
+            'solo_tok',
+            'abc',
+            '"pw"',
+            '=p2',
+            '=s1',
+            'xyz',
+            '=rt',
+            '=at',
+            '=ak',
+            'dXNlcjpwdw==',
+            'btok',
+        ):
+            assert leaked not in redacted, f'{leaked!r} leaked in {redacted!r}'
+
+        # _count_coord_vertices depth cap + RecursionError -> HTTP 400.
+        nested: Any = [0.0, 0.0]
+        for _ in range(server_mod._MAX_GEOJSON_DEPTH + 2):  # noqa: SLF001
+            nested = [nested]
+        with pytest.raises(ValueError, match='nested too deeply'):
+            server_mod._count_coord_vertices(nested, 1000)  # noqa: SLF001
+        with mock.patch.object(
+            server_mod.OpenHydroNetHandler,
+            '_post_polygons_upload',
+            side_effect=RecursionError('too deep'),
+        ):
+            st_rec, _, _ = self._json_post('/api/polygons/upload', {})
+        assert st_rec == 400
+
+        # Malformed bracketed Host / Origin return None and 400/403 (no abort).
+        self._assert_round3_headers_and_cors()
+
+    def _assert_round3_headers_and_cors(self) -> None:
+        assert server_mod._parse_host_header('[::1') is None  # noqa: SLF001
+        assert server_mod._parse_host_header('foo]bar') is None  # noqa: SLF001
+        assert (
+            server_mod._parse_http_url_origin(  # noqa: SLF001
+                'http://[::1', strict_origin=True
+            )
+            is None
+        )
+        conn = http.client.HTTPConnection('127.0.0.1', self.port)
+        try:
+            conn.putrequest('GET', '/api/datasets', skip_host=True)
+            conn.putheader('Host', '[::1')
+            conn.endheaders()
+            assert conn.getresponse().status in (400, 403)
+        finally:
+            conn.close()
+
+        # Duplicate Sec-Fetch-Site, Content-Type, X-User-Profile -> HTTP 400.
+        for hdr in ('Sec-Fetch-Site', 'Content-Type', 'X-User-Profile'):
+            c_dup = http.client.HTTPConnection('127.0.0.1', self.port)
+            try:
+                c_dup.putrequest('GET', '/api/datasets')
+                c_dup.putheader(hdr, 'same-origin')
+                c_dup.putheader(hdr, 'cross-site')
+                c_dup.endheaders()
+                assert c_dup.getresponse().status == 400, hdr
+            finally:
+                c_dup.close()
+
+        # CORS ACAO reflection rules on loopback, wildcard, and non-loopback.
+        self._assert_round3_cors_reflection()
+
+    def _assert_round3_cors_reflection(self) -> None:
+        _, hdrs_lb, _ = self._raw_request(
+            'GET',
+            '/api/datasets',
+            headers={'Origin': f'http://localhost:{self.port}'},
+        )
+        assert (
+            hdrs_lb.get('access-control-allow-origin')
+            == f'http://localhost:{self.port}'
+        )
+
+        wc = ThreadingHTTPServer(('0.0.0.0', 0), OpenHydroNetHandler)  # noqa: S104
+        wc_thread = threading.Thread(target=wc.serve_forever, daemon=True)
+        wc_thread.start()
+        try:
+            c_wc = http.client.HTTPConnection('127.0.0.1', wc.server_port)
+            try:
+                c_wc.putrequest('GET', '/api/datasets', skip_host=True)
+                c_wc.putheader('Host', f'localhost:{wc.server_port}')
+                c_wc.putheader('Origin', f'http://localhost:{wc.server_port}')
+                c_wc.endheaders()
+                resp_wc = c_wc.getresponse()
+                resp_wc.read()
+                assert (
+                    resp_wc.getheader('Access-Control-Allow-Origin')
+                    == f'http://localhost:{wc.server_port}'
+                )
+            finally:
+                c_wc.close()
+
+            wc.allowed_hosts = ('10.0.0.5',)  # type: ignore[attr-defined]
+            c_lan = http.client.HTTPConnection('127.0.0.1', wc.server_port)
+            try:
+                c_lan.putrequest('GET', '/api/datasets', skip_host=True)
+                c_lan.putheader('Host', f'10.0.0.5:{wc.server_port}')
+                c_lan.putheader('Origin', f'http://localhost:{wc.server_port}')
+                c_lan.endheaders()
+                resp_lan = c_lan.getresponse()
+                resp_lan.read()
+                assert resp_lan.getheader('Access-Control-Allow-Origin') is None
+            finally:
+                c_lan.close()
+        finally:
+            wc.shutdown()
+            wc.server_close()
+
+        with mock.patch.object(
+            OpenHydroNetHandler, '_bound_host', return_value='10.0.0.5'
+        ):
+            c_bind = http.client.HTTPConnection('127.0.0.1', self.port)
+            try:
+                c_bind.putrequest('GET', '/api/datasets', skip_host=True)
+                c_bind.putheader('Host', f'10.0.0.5:{self.port}')
+                c_bind.putheader('Origin', f'http://localhost:{self.port}')
+                c_bind.endheaders()
+                resp_bind = c_bind.getresponse()
+                resp_bind.read()
+                assert (
+                    resp_bind.getheader('Access-Control-Allow-Origin') is None
+                )
+            finally:
+                c_bind.close()
+
+        # ProgressStore: atomic claim + initial_state, isolation, bounded gens.
+        self._assert_round3_progress_store()
+        self._assert_round3_index_html_guards()
+
+    def _assert_round3_progress_store(self) -> None:
+        store: mc.ProgressStore[str] = mc.ProgressStore(8, with_cancel=True)
+        gen_a = store.cancel_generation('a')
+        gen_b = store.cancel_generation('b')
+        store.cancel('a')
+        assert (
+            store.claim_cancel_event(
+                'a', expected_gen=gen_a, initial_state={'active': True}
+            )
+            is None
+        )
+        assert 'a' not in store.by_user
+        ev_b = store.claim_cancel_event(
+            'b', expected_gen=gen_b, initial_state={'active': True}
+        )
+        assert ev_b is not None
+        assert store.by_user['b'] == {'active': True}
+        for i in range(1000):
+            key = f'user_{i}'
+            g = store.cancel_generation(key)
+            store.claim_cancel_event(
+                key, expected_gen=g, initial_state={'active': True}
+            )
+            store.set(key, {'active': False})
+            store.cancel(key)
+        assert len(store._cancel_gens) <= 8  # noqa: SLF001
+        assert len(store.by_user) <= 8
+        assert store.cancel_events is not None
+        assert len(store.cancel_events) <= 8
+
+        # index.html JS guards: loadWeatherRadarUrl, pollBackgroundJob, stopAll.
+
+    def _assert_round3_index_html_guards(self) -> None:
+        import re  # noqa: PLC0415
+        import shutil  # noqa: PLC0415
+
+        html = (
+            Path(server_mod.__file__).resolve().parent / 'static' / 'index.html'
+        ).read_text(encoding='utf-8')
+        assert 'last.path != null && last.path !== ' in html
+        assert (
+            "typeof last.time !== 'number' || !Number.isFinite(last.time)"
+            in html
+        )
+        assert (
+            'try { errBody = await resp.json(); } catch (_) {}\n'
+            '            if (stopped) return;'
+        ) in html
+        stop_match = re.search(
+            r'if \(currentForecastJobPollInterval\) \{.*?\n      \}',
+            html[html.index('stopAllActiveDownloads') :],
+            re.DOTALL,
+        )
+        assert stop_match is not None
+        assert 'fetchForecastBtn' in stop_match.group(0)
+        assert 'fcstBtn.disabled = false' in stop_match.group(0)
+        node_bin = shutil.which('node')
+        if node_bin:
+            m = re.search(
+                r'function loadWeatherRadarUrl\(\) \{.*?\n    \}',
+                html,
+                re.DOTALL,
+            )
+            assert m is not None
+            js_lines = [
+                "const assert = require('node:assert');",
+                'let weatherRadarTime = null;',
+                "let activeWeatherModel = 'm', activeWeatherVar = 'p';",
+                'let currentWeatherStep = 0;',
+                'const updateWeatherStatus = () => {};',
+                'const updateWeatherTimelineUI = () => {};',
+                'let payload = null;',
+                'global.fetch = async () => ({ json: async () => payload });',
+                m.group(0),
+                '(async () => {',
+                "  const h = 'https://tilecache.rainviewer.com';",
+                "  const fb = '/api/weather/tiles/m/precipitation/0/'",
+                "    + '{z}/{x}/{y}.png';",
+                '  const badFrames = [',
+                "    { path: ['/x'], time: 1 },",
+                '    { path: 123, time: 1 },',
+                "    { path: 'nope', time: 1 },",
+                "    { path: '', time: '' },",
+                '    { path: null, time: null },',
+                '    { time: false },',
+                "    { time: '123' },",
+                '  ];',
+                '  for (const frame of badFrames) {',
+                '    payload = { host: h, radar: { past: [frame] } };',
+                '    assert.strictEqual(await loadWeatherRadarUrl(), fb);',
+                '  }',
+                '  payload = { host: h, radar: { past: [',
+                "    { path: '/v2/radar/99', time: 99 },",
+                '  ] } };',
+                '  assert.strictEqual(await loadWeatherRadarUrl(),',
+                "    h + '/v2/radar/99/256/{z}/{x}/{y}/2/1_1.png');",
+                '  payload = { host: h, radar: { past: [{ time: 42 }] } };',
+                '  assert.strictEqual(await loadWeatherRadarUrl(),',
+                "    h + '/v2/radar/42/256/{z}/{x}/{y}/2/1_1.png');",
+                '})();',
+            ]
+            res = subprocess.run(  # noqa: S603
+                [node_bin, '-e', '\n'.join(js_lines)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert res.returncode == 0, res.stderr
+
 
 if __name__ == '__main__':
     unittest.main()

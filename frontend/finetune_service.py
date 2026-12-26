@@ -3139,7 +3139,7 @@ def _compute_baseline_cache_signature(
         and is_zarr_dir(zpath := child / 'timeseries.zarr')
         and not is_link_or_junction(zpath)
     ]
-    statics_zarr = pm.get_statics_zarr_path(username)
+    statics_zarr = pm.get_statics_zarr_path(username, create=False)
     statics_sig = (
         str(zarr_cache_signature(statics_zarr))
         if is_zarr_dir(statics_zarr) and not is_link_or_junction(statics_zarr)
@@ -3147,8 +3147,8 @@ def _compute_baseline_cache_signature(
     )
     attr_csv_mtime = _latest_mtime_ns(
         (
-            pm.get_caravan_attributes_dir(username),
-            pm.get_attributes_dir(username),
+            pm.get_caravan_attributes_dir(username, create=False),
+            pm.get_attributes_dir(username, create=False),
         )
     )
     part_keys = (
@@ -3425,6 +3425,7 @@ def _prepare_finetune_run_config(  # noqa: PLR0913
                 'local forcing inputs.'
             )
         include_local = False
+        resolved_forcing_mode = 'global_only'
     else:
         include_local = want_local
 
@@ -5064,26 +5065,19 @@ def save_finetune_checkpoint_to_inventory(
             base_ckpt, sess_dir, epoch_val
         )
         sess_state = _read_json_dict(sess_dir / 'session_state.json')
-        base_meta_mode = (
-            str(read_model_meta(base_run_dir).get('forcing_mode') or '').strip()
-            if epoch_val == 0 and has_local_weights
-            else ''
-        )
-        saved_forcing_mode = (
-            'global_only'
-            if epoch_val == 0 and not has_local_weights
-            else (
-                base_meta_mode
-                or str(
-                    sess_state.get('forcing_mode')
-                    or (
-                        'global_and_local'
-                        if has_local_weights
-                        else 'global_only'
-                    )
-                )
+        if epoch_val == 0:
+            if has_local_weights:
+                base_meta_mode = str(
+                    read_model_meta(base_run_dir).get('forcing_mode') or ''
+                ).strip()
+                saved_forcing_mode = base_meta_mode or 'global_and_local'
+            else:
+                saved_forcing_mode = 'global_only'
+        else:
+            saved_forcing_mode = str(
+                sess_state.get('forcing_mode')
+                or ('global_and_local' if has_local_weights else 'global_only')
             )
-        )
         source_cfg_path = assert_no_symlink_components(
             sess_dir / 'run' / 'config.yml'
             if epoch_val > 0 and (sess_dir / 'run' / 'config.yml').is_file()

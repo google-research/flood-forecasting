@@ -165,24 +165,28 @@ _INT_RE = re.compile(r'^[+-]?\d+$')
 _FLOAT_RE = re.compile(r'^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$')
 _USERNAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$')
 _ABS_PATH_RE = re.compile(
-    r'(?:[A-Za-z]:[\\/][^\s\'"]+|'
+    r'(?:(?<![A-Za-z0-9+.-])[A-Za-z]:[\\/][^\s\'"]+|'
     r'\\\\[^\s\\\'"]+\\[^\s\'"]+|'
     r'/(?:tmp|var|etc|home|Users|private|usr|opt|root|google|mnt|srv|'
     r'proc|sys|dev|Volumes|run|data|scratch|app|cns|System|Library|'
     r'Applications)/[^\s\'"]*)'
 )
 _SECRET_KV_RE = re.compile(
-    r'(\b(?:api_?key|token|access_token)\s*=\s*)([^\s&,\'"#;]+)',
+    r'(\b(?:api_?key|access_token|refresh_token|client_secret|'
+    r'secret|passwd|password|token)\s*=\s*[\'"]?)([^\s&,\'"#;]+)',
     re.IGNORECASE,
 )
-_BEARER_RE = re.compile(r'(\bBearer\s+)([^\s\'"#;]+)', re.IGNORECASE)
-_URL_USERINFO_RE = re.compile(r'(://)([^\s/@:\'"]+:[^\s/@\'"]+@)')
+_BEARER_RE = re.compile(r'(\b(?:Bearer|Basic)\s+)([^\s\'"#;]+)', re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r'(://)([^\s/@\'"]+@)')
 _SINGLE_VALUE_HEADERS: tuple[str, ...] = (
     'Host',
     'Origin',
     'Referer',
+    'Sec-Fetch-Site',
+    'Content-Type',
     'Content-Length',
     'Transfer-Encoding',
+    'X-User-Profile',
 )
 _WILDCARD_BIND_HOSTS: frozenset[str] = frozenset({'', '0.0.0.0', '::'})  # noqa: S104
 _SERVER_ADDR_MIN_LEN = 2
@@ -756,8 +760,8 @@ def _parse_host_header(
         or has_control_chars(host_str)
     ):
         return None
-    parsed = urllib.parse.urlsplit(f'http://{host_str}')
     try:
+        parsed = urllib.parse.urlsplit(f'http://{host_str}')
         port = parsed.port
     except ValueError:
         return None
@@ -791,7 +795,11 @@ def _parse_http_url_origin(
         or has_control_chars(raw)
     ):
         return None
-    parsed = urllib.parse.urlsplit(raw)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
     has_invalid_parts = (
         parsed.scheme not in ('http', 'https')
         or parsed.username is not None
@@ -801,14 +809,8 @@ def _parse_http_url_origin(
             and bool(parsed.path or parsed.query or parsed.fragment)
         )
     )
-    if has_invalid_parts:
-        return None
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
     host = parsed.hostname
-    if host is None:
+    if has_invalid_parts or host is None:
         return None
     if strict_origin:
         authority = raw.split('://', 1)[1]
@@ -910,8 +912,12 @@ def _read_extracted_attributes_cache(json_cache_path: Path) -> dict[str, Any]:
     return dict(raw_by_id) if isinstance(raw_by_id, dict) else {}
 
 
-def _count_coord_vertices(coords: object, remaining: int) -> int:
+def _count_coord_vertices(
+    coords: object, remaining: int, *, _depth: int = 0
+) -> int:
     """Count GeoJSON vertices recursively and enforce a strict vertex cap."""
+    if _depth > _MAX_GEOJSON_DEPTH:
+        raise ValueError('GeoJSON coordinates nested too deeply.')
     if not isinstance(coords, list):
         raise TypeError('GeoJSON coordinates must be arrays.')
     if not coords:
@@ -935,7 +941,9 @@ def _count_coord_vertices(coords: object, remaining: int) -> int:
         return 1
     total = 0
     for item in coords:
-        count = _count_coord_vertices(item, remaining - total)
+        count = _count_coord_vertices(
+            item, remaining - total, _depth=_depth + 1
+        )
         total += count
         if total > remaining:
             raise ValueError(
@@ -1234,8 +1242,21 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
         """Write strict loopback CORS headers and `Vary` onto the response."""
         origins = self.headers.get_all('Origin') or []
         origin = origins[0] if len(origins) == 1 else None
-        if origin is not None and _is_loopback_http_url(
-            origin, strict_origin=True, expected_port=self._bound_port()
+        parsed_origin = (
+            _parse_http_url_origin(origin, strict_origin=True)
+            if origin is not None
+            else None
+        )
+        bound_port = self._bound_port()
+        if (
+            origin is not None
+            and parsed_origin is not None
+            and parsed_origin[1] in _LOOPBACK_HOSTS
+            and (bound_port is None or parsed_origin[2] == bound_port)
+            and (
+                self._bound_host() in _LOOPBACK_BIND_HOSTS
+                or parsed_origin[1] in self._allowed_hosts()
+            )
         ):
             self.send_header('Access-Control-Allow-Origin', origin)
         vary = 'Origin, Accept-Encoding' if vary_accept_encoding else 'Origin'
@@ -1513,6 +1534,7 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
             (
                 ValueError,
                 TypeError,
+                RecursionError,
                 UnsupportedHydroATLASLevelError,
                 GEOSException,
             ),

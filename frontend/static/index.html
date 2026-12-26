@@ -2986,6 +2986,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           if (resp.status === 400 || resp.status === 404 || resp.status === 410) {
             let errBody = {};
             try { errBody = await resp.json(); } catch (_) {}
+            if (stopped) return;
             stop();
             const failedJob = { status: 'failed', error: errBody.error || errBody.message || `HTTP ${resp.status}`, http_status: resp.status };
             if (cbs.onDone) cbs.onDone(failedJob);
@@ -8762,17 +8763,17 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           if (data.host !== 'https://tilecache.rainviewer.com') {
             throw new Error('disallowed radar host');
           }
-          if (typeof last.path === 'string' && last.path) {
-            if (!/^\/[A-Za-z0-9/_-]+$/.test(last.path)) {
+          if (last.path != null && last.path !== '') {
+            if (typeof last.path !== 'string' || !/^\/[A-Za-z0-9/_-]+$/.test(last.path)) {
               throw new Error('invalid radar path');
             }
-          } else if (!Number.isFinite(Number(last.time))) {
+          } else if (typeof last.time !== 'number' || !Number.isFinite(last.time)) {
             throw new Error('invalid radar timestamp');
           }
           weatherRadarTime = new Date(last.time * 1000);
           const host = data.host;
           // RainViewer addresses frames by "path" now; the old /v2/radar/<time>/ URLs return 410.
-          const base = last.path ? `${host}${last.path}` : `${host}/v2/radar/${encodeURIComponent(String(last.time))}`;
+          const base = (typeof last.path === 'string' && last.path) ? `${host}${last.path}` : `${host}/v2/radar/${encodeURIComponent(String(last.time))}`;
           updateWeatherStatus();
           updateWeatherTimelineUI();
           return `${base}/256/{z}/{x}/{y}/2/1_1.png`;
@@ -18839,6 +18840,14 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       if (currentForecastJobPollInterval) {
         currentForecastJobPollInterval.cancel();
         currentForecastJobPollInterval = null;
+        const fcstBtn = document.getElementById('fetchForecastBtn');
+        if (fcstBtn) {
+          fcstBtn.disabled = false;
+          fcstBtn.innerHTML = `<i data-lucide="cloud-rain" class="w-4 h-4"></i> Extract Real-Time Weather Forecasts (Zarr)`;
+          if (typeof lucide !== 'undefined' && lucide.createIcons) {
+            lucide.createIcons();
+          }
+        }
       }
       activeWeatherRefreshJobId = null;
       activeHistJobId = null;

@@ -1877,7 +1877,7 @@ def load_basin_return_periods(
                 if normalized:
                     return normalized
 
-    for feat in pm.load_watersheds(username):
+    for feat in pm.load_watersheds(username, create=False):
         props = feat.get('properties') or {}
         cid = str(props.get('catchment_id') or feat.get('id') or '').strip()
         if cid == catchment_id and isinstance(props, dict):
@@ -3383,14 +3383,14 @@ def _make_fetch_state(user_key: str, **overrides: Any) -> dict[str, Any]:  # noq
     return state
 
 
-def _init_user_fetch_progress(
+def _build_initial_fetch_progress_state(
     user_key: str,
     target_ids: list[str],
     norm_mode: str,
     requested_products: list[str],
     spinup_days: int,
 ) -> dict[str, Any]:
-    """Initialize and register the in-memory fetch progress state for a user."""
+    """Build the initial in-memory fetch progress state for a user."""
     now = time.time()
     est_days = int(spinup_days) + 1 if norm_mode == 'coldstart' else 7
     products_map = {
@@ -3423,24 +3423,39 @@ def _init_user_fetch_progress(
         if requested_products
         else 'Preparing real-time fetch...'
     )
+    return _make_fetch_state(
+        user_key,
+        active=True,
+        status='running',
+        mode=norm_mode,
+        catchment_id=target_ids[0] if target_ids else None,
+        catchment_ids=list(target_ids),
+        started_at=now,
+        updated_at=now,
+        current_product=(requested_products[0] if requested_products else None),
+        total_products_count=len(requested_products),
+        message=msg,
+        products_order=list(requested_products),
+        products=products_map,
+    )
+
+
+def _init_user_fetch_progress(
+    user_key: str,
+    target_ids: list[str],
+    norm_mode: str,
+    requested_products: list[str],
+    spinup_days: int,
+) -> dict[str, Any]:
+    """Initialize and register the in-memory fetch progress state for a user."""
     return _FETCH_PROGRESS.set(
         user_key,
-        _make_fetch_state(
-            user_key,
-            active=True,
-            status='running',
-            mode=norm_mode,
-            catchment_id=target_ids[0] if target_ids else None,
-            catchment_ids=list(target_ids),
-            started_at=now,
-            updated_at=now,
-            current_product=(
-                requested_products[0] if requested_products else None
-            ),
-            total_products_count=len(requested_products),
-            message=msg,
-            products_order=list(requested_products),
-            products=products_map,
+        _build_initial_fetch_progress_state(
+            user_key=user_key,
+            target_ids=target_ids,
+            norm_mode=norm_mode,
+            requested_products=requested_products,
+            spinup_days=spinup_days,
         ),
     )
 
@@ -3615,9 +3630,10 @@ def _handle_fetch_progress_event(
 ) -> None:
     """Process a single progress event from ``RealtimeForcingFetcher``."""
     event_type = str(ev.get('event') or '')
+    should_check_cancel = event_type != 'bar_close' and cancel_ev is not None
 
     def _apply(state: dict[str, Any]) -> None:
-        if cancel_ev is not None and cancel_ev.is_set():
+        if should_check_cancel and cancel_ev is not None and cancel_ev.is_set():
             raise RealtimeFetchCancelledError('Download stopped by user.')
         if event_type in (
             'init',
@@ -3656,7 +3672,12 @@ def _handle_fetch_progress_event(
         _recompute_overall_fetch_progress(state)
 
     updated = _FETCH_PROGRESS.update(user_key, _apply)
-    if not updated and cancel_ev is not None and cancel_ev.is_set():
+    if (
+        should_check_cancel
+        and not updated
+        and cancel_ev is not None
+        and cancel_ev.is_set()
+    ):
         raise RealtimeFetchCancelledError('Download stopped by user.')
 
 
@@ -3801,18 +3822,20 @@ def _execute_tracked_multimet_fetch(  # noqa: PLR0913
         if resolved_enums
         else list(mm_realtime.DEFAULT_REALTIME_PRODUCTS)
     )
-    cancel_ev = _FETCH_PROGRESS.claim_cancel_event(
-        user_key, expected_gen=entry_cancel_gen
-    )
-    if cancel_ev is None:
-        raise RealtimeFetchCancelledError('Download stopped by user.')
-    _init_user_fetch_progress(
+    initial_state = _build_initial_fetch_progress_state(
         user_key=user_key,
         target_ids=target_ids,
         norm_mode=norm_mode,
         requested_products=requested_prod_names,
         spinup_days=eff_lookback,
     )
+    cancel_ev = _FETCH_PROGRESS.claim_cancel_event(
+        user_key,
+        expected_gen=entry_cancel_gen,
+        initial_state=initial_state,
+    )
+    if cancel_ev is None:
+        raise RealtimeFetchCancelledError('Download stopped by user.')
 
     def _on_progress(ev: dict[str, Any]) -> None:
         _handle_fetch_progress_event(user_key, ev, cancel_ev=cancel_ev)
@@ -3926,7 +3949,7 @@ def fetch_realtime_forcing_for_catchment(  # noqa: PLR0913
     pm = profile_manager.get_profile_manager()
     ws_by_id = {
         cid: feat
-        for feat in pm.load_watersheds(username)
+        for feat in pm.load_watersheds(username, create=False)
         if (
             cid := str(
                 feat.get('properties', {}).get('catchment_id')
@@ -4192,10 +4215,10 @@ def _load_static_attributes_for_basin(
     pm = profile_manager.get_profile_manager()
     row: pd.Series | None = None
 
-    statics_zarr = pm.get_statics_zarr_path(username)
+    statics_zarr = pm.get_statics_zarr_path(username, create=False)
     if not is_link_or_junction(statics_zarr) and is_zarr_dir(statics_zarr):
         loaded_attrs = load_caravan_attributes(
-            data_dir=pm.get_statics_dir(username)
+            data_dir=pm.get_statics_dir(username, create=False)
         )
         try:
             row = _lookup_row_in_df(
@@ -4208,8 +4231,8 @@ def _load_static_attributes_for_basin(
 
     csv_attrs = read_profile_static_csv_attributes(
         [
-            pm.get_caravan_attributes_dir(username),
-            pm.get_attributes_dir(username),
+            pm.get_caravan_attributes_dir(username, create=False),
+            pm.get_attributes_dir(username, create=False),
         ],
         catchment_id,
     )
