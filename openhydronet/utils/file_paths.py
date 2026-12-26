@@ -261,12 +261,37 @@ def _is_numpy_temporal_array(obj: object) -> bool:
     )
 
 
+def _sanitize_masked_temporal(data: Any, mask: Any) -> Any:  # noqa: ANN401
+    """Convert a NumPy temporal ``(data, mask)`` pair to JSON values."""
+    if data.ndim == 0:
+        if bool(mask[()]):
+            return None
+        text = str(data[()])
+        return None if text == 'NaT' else text
+    return [
+        _sanitize_masked_temporal(d_item, m_item)
+        for d_item, m_item in zip(data, mask, strict=True)
+    ]
+
+
+def _sanitize_plain_temporal(arr: Any) -> Any:  # noqa: ANN401
+    """Convert a plain NumPy temporal array to strings (``NaT`` -> ``None``)."""
+    if arr.shape == ():
+        text = str(arr[()])
+        return None if text == 'NaT' else text
+    return [_sanitize_plain_temporal(item) for item in arr]
+
+
 def _sanitize_numpy_temporal_array(obj: Any) -> Any:  # noqa: ANN401
     """Convert a NumPy temporal array to strings (``NaT`` -> ``None``)."""
-    if obj.shape == ():
-        text = str(obj[()])
-        return None if text == 'NaT' else text
-    return [_sanitize_numpy_temporal_array(item) for item in obj]
+    np_mod = sys.modules.get('numpy')
+    if np_mod is not None and isinstance(obj, np_mod.ma.MaskedArray):
+        return _sanitize_masked_temporal(
+            np_mod.asarray(obj.data), np_mod.ma.getmaskarray(obj)
+        )
+    if np_mod is not None:
+        obj = np_mod.asarray(obj)
+    return _sanitize_plain_temporal(obj)
 
 
 def _sanitize_scalar(obj: Any, seen: set[int]) -> Any:  # noqa: ANN401

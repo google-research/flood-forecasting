@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 __all__ = [
     'PinnedHTTPSAdapter',
     'assert_no_symlink_components',
+    'assert_not_system_directory',
     'assert_safe_sqlite_path',
     'is_link_or_junction',
     'open_nofollow_regular_fd',
@@ -245,6 +246,33 @@ def _assert_not_in_subtrees(
             )
 
 
+def assert_not_system_directory(
+    path: Path | str,
+    *,
+    label: str = 'directory',
+) -> None:
+    """Reject protected OS subtrees and exact unsafe root directories.
+
+    Checks both the expanded path and its resolved target without rejecting
+    ``..`` segments or symlinked ancestor directories.
+    """
+    raw = Path(path).expanduser()
+    resolved: Path | None = None
+    with contextlib.suppress(OSError, RuntimeError):
+        resolved = raw.resolve()
+    candidates = (
+        (raw,) if resolved is None or resolved == raw else (raw, resolved)
+    )
+    subtrees = _system_subtrees()
+    exact_unsafe = _exact_unsafe_roots()
+    for candidate in candidates:
+        _assert_not_in_subtrees(candidate, subtrees, label=label)
+        if candidate in exact_unsafe:
+            raise ValueError(
+                f'Refusing to use protected directory as {label}: {candidate}'
+            )
+
+
 def validate_safe_directory(
     path: Path | str,
     *,
@@ -272,8 +300,7 @@ def validate_safe_directory(
         raise ValueError(f'{label} must be a non-empty path.')
     raw = Path(path).expanduser()
 
-    subtrees = _system_subtrees()
-    _assert_not_in_subtrees(raw, subtrees, label=label)
+    _assert_not_in_subtrees(raw, _system_subtrees(), label=label)
 
     resolved = assert_no_symlink_components(raw, label=label)
 
@@ -290,13 +317,9 @@ def validate_safe_directory(
             f'Refusing to use dangerous root as {label}: {resolved}'
         )
 
-    exact_unsafe = _exact_unsafe_roots()
-    if raw in exact_unsafe or resolved in exact_unsafe:
-        raise ValueError(
-            f'Refusing to use protected directory as {label}: {resolved}'
-        )
-
-    _assert_not_in_subtrees(resolved, subtrees, label=label)
+    assert_not_system_directory(resolved, label=label)
+    if raw != resolved:
+        assert_not_system_directory(raw, label=label)
     return resolved
 
 
@@ -660,9 +683,24 @@ def _raise_for_status_redacted(resp: requests.Response, safe_url: str) -> None:
     try:
         resp.raise_for_status()
     except requests.HTTPError as exc:
+        scrubbed_response: requests.Response | None = None
+        if exc.response is not None:
+            scrubbed_response = requests.Response()
+            scrubbed_response.status_code = exc.response.status_code
+            scrubbed_response.reason = exc.response.reason
+            scrubbed_response.headers.update(
+                {
+                    key: val
+                    for key, val in exc.response.headers.items()
+                    if key.lower() != 'set-cookie'
+                }
+            )
+            scrubbed_response.url = safe_url
+            scrubbed_response.request = None
+            scrubbed_response.history = []
         redacted = requests.HTTPError(
             f'HTTP {resp.status_code} Error for url: {safe_url}',
-            response=exc.response,
+            response=scrubbed_response,
         )
         redacted.request = None
         raise redacted from None

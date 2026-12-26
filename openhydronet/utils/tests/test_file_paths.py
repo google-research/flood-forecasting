@@ -402,6 +402,30 @@ def test_sanitize_json_numpy_temporal_arrays_and_object_cycles() -> None:
         'dt_0d_nat': np.array('NaT', dtype='datetime64[ns]'),
         'td_1d': np.array([2, 'NaT'], dtype='timedelta64[D]'),
         'dt_empty': np.empty((0, 2), dtype='datetime64[D]'),
+        'dt_masked_1d': np.ma.masked_array(
+            np.array(
+                ['2025-01-01', '2025-01-02', 'NaT'], dtype='datetime64[D]'
+            ),
+            mask=[False, True, False],
+        ),
+        'dt_masked_0d': np.ma.masked_array(
+            np.datetime64('2025-01-03'), mask=True
+        ),
+        'dt_unmasked_0d': np.ma.masked_array(
+            np.datetime64('2025-01-04'), mask=False
+        ),
+        'dt_masked_2d': np.ma.masked_array(
+            np.array(
+                [['2025-01-05', '2025-01-06'], ['NaT', '2025-01-07']],
+                dtype='datetime64[D]',
+            ),
+            mask=[[True, False], [False, False]],
+        ),
+        'td_masked_1d': np.ma.masked_array(
+            np.array([4, 5], dtype='timedelta64[D]'), mask=[True, False]
+        ),
+        'dt_matrix': np.matrix([['2025-01-01']], dtype='datetime64[D]'),
+        'td_matrix': np.matrix([[3, 'NaT']], dtype='timedelta64[D]'),
     }
     sanitized = file_paths.sanitize_json_value(payload)
     assert sanitized == {
@@ -411,6 +435,13 @@ def test_sanitize_json_numpy_temporal_arrays_and_object_cycles() -> None:
         'dt_0d_nat': None,
         'td_1d': ['2 days', None],
         'dt_empty': [],
+        'dt_masked_1d': ['2025-01-01', None, None],
+        'dt_masked_0d': None,
+        'dt_unmasked_0d': '2025-01-04',
+        'dt_masked_2d': [[None, '2025-01-06'], [None, '2025-01-07']],
+        'td_masked_1d': [None, '5 days'],
+        'dt_matrix': [['2025-01-01']],
+        'td_matrix': [['3 days', None]],
     }
     assert (
         json.loads(file_paths.dumps_strict_json(payload, sanitize=True))

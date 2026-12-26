@@ -696,3 +696,68 @@ def test_open_pinned_https_stream_redacts_mixed_quote_query() -> None:
     assert 'tok=' not in msg
     assert 'sec' not in msg
     assert 'http://example.com/path' in msg
+
+
+@pytest.mark.unit
+def test_raise_for_status_redacted_scrubs_attached_response() -> None:
+    """_raise_for_status_redacted attaches a scrubbed Response copy."""
+    pinned_url = 'https://93.184.216.34/secret?token=abc#frag'
+    safe_url = 'https://example.com/secret'
+    resp = requests.Response()
+    resp.status_code = 403
+    resp.reason = 'Forbidden'
+    resp.url = pinned_url
+    resp.headers['Content-Type'] = 'application/json'
+    resp.headers['Set-Cookie'] = 'sid=supersecret; HttpOnly'
+    resp.request = requests.Request(
+        'GET',
+        pinned_url,
+        headers={'Authorization': 'Bearer tok', 'Cookie': 'sid=supersecret'},
+    ).prepare()
+    resp.history = [requests.Response()]
+    resp._content = b'{"leak": true}'  # noqa: SLF001
+
+    with pytest.raises(requests.HTTPError) as exc_info:
+        safety._raise_for_status_redacted(resp, safe_url)  # noqa: SLF001
+
+    err = exc_info.value
+    assert err.__cause__ is None
+    assert err.request is None
+    assert err.response is not None
+    assert err.response is not resp
+    assert err.response.status_code == 403
+    assert err.response.reason == 'Forbidden'
+    assert err.response.url == safe_url
+    assert err.response.request is None
+    assert err.response.history == []
+    assert err.response.headers.get('Content-Type') == 'application/json'
+    assert 'set-cookie' not in {k.lower() for k in err.response.headers}
+    assert err.response.content is None
+    # Original response object is not mutated.
+    assert resp.url == pinned_url
+    assert resp.request is not None
+    assert 'Set-Cookie' in resp.headers
+
+
+@pytest.mark.unit
+def test_assert_not_system_directory(tmp_path: Path) -> None:
+    """assert_not_system_directory rejects OS dirs and allows .. and links."""
+    if sys.platform != 'win32':
+        for sys_dir in (Path('/etc'), Path('/etc/sub'), Path('/usr/bin')):
+            with pytest.raises(ValueError, match='system directory'):
+                safety.assert_not_system_directory(sys_dir, label='store')
+        for exact_dir in (Path('/'), Path('/var'), Path('/usr')):
+            with pytest.raises(ValueError, match='protected directory'):
+                safety.assert_not_system_directory(exact_dir, label='store')
+
+    real_dir = tmp_path / 'real' / 'sub'
+    real_dir.mkdir(parents=True)
+    safety.assert_not_system_directory(real_dir / '..' / 'sub', label='store')
+    sym_parent = tmp_path / 'sym'
+    _symlink_or_skip(sym_parent, tmp_path / 'real')
+    safety.assert_not_system_directory(sym_parent / 'sub', label='store')
+    if sys.platform != 'win32':
+        sym_etc = tmp_path / 'sym_etc'
+        _symlink_or_skip(sym_etc, Path('/etc'))
+        with pytest.raises(ValueError, match='system directory'):
+            safety.assert_not_system_directory(sym_etc / 'sub', label='store')
