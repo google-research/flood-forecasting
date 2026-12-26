@@ -728,6 +728,7 @@ def extract_nowcast_from_archive(  # noqa: PLR0913 - flat explicit public API
         combined_missing = np.zeros(
             (n_basins, len(aligned.valid_target_indices)), dtype=np.float32
         )
+        any_active_band = False
 
         for target_band, (
             band_spec,
@@ -741,6 +742,7 @@ def extract_nowcast_from_archive(  # noqa: PLR0913 - flat explicit public API
 
             converted_3d = band_spec.transform(raw_vals, src_name)
             del raw_vals
+            band_has_data = bool(np.isfinite(converted_3d).any())
             reduced_vals, reduced_missing = (
                 aligned.matrix.reduce_3d_with_coverage(converted_3d)
             )
@@ -749,13 +751,17 @@ def extract_nowcast_from_archive(  # noqa: PLR0913 - flat explicit public API
                 buf.data_vars[target_band][1][
                     :, aligned.valid_target_indices
                 ] = reduced_vals[:, aligned.valid_sub_indices]
-                combined_missing = np.maximum(
-                    combined_missing,
-                    reduced_missing[:, aligned.valid_sub_indices],
-                )
+                if band_has_data:
+                    combined_missing = np.maximum(
+                        combined_missing,
+                        reduced_missing[:, aligned.valid_sub_indices],
+                    )
+                    any_active_band = True
 
         if aligned.valid_target_indices and aligned.resolved_bands:
-            buf.missing_out[:, aligned.valid_target_indices] = combined_missing
+            buf.missing_out[:, aligned.valid_target_indices] = (
+                combined_missing if any_active_band else np.float32(1.0)
+            )
 
     return buf.to_dataset()
 
@@ -766,9 +772,16 @@ def _align_forecast_leads(
     """Map archive ``lead_time`` indices onto 0-based ``[0, lead_days)``."""
     raw_leads = sub['lead_time'].to_numpy()
     if np.issubdtype(raw_leads.dtype, np.timedelta64):
-        lead_days_arr = (
-            pd.to_timedelta(raw_leads) / pd.Timedelta(days=1)
-        ).astype(int)
+        lead_td = pd.to_timedelta(raw_leads)
+        one_day = pd.Timedelta(days=1)
+        if bool(lead_td.isna().any()) or bool(
+            (lead_td % one_day != pd.Timedelta(0)).any()
+        ):
+            raise ValueError(
+                'Archive lead_time timedelta values must be whole-day '
+                f'multiples, got {raw_leads.tolist()!r}.'
+            )
+        lead_days_arr = (lead_td // one_day).to_numpy(dtype=int)
     else:
         lead_days_arr = np.asarray(raw_leads, dtype=int)
 

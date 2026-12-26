@@ -109,6 +109,7 @@ _SECTION4_MIN_LEN_CATEGORY = 11
 _SECTION4_MIN_LEN_SURFACE_TYPE = 23
 _SUBDAILY_3H_CUTOFF_HOURS = 144
 _HOURS_PER_DAY = 24
+_SIX_HOURLY_STEPS_PER_DAY = 4
 _SECONDS_PER_DAY = 86400.0
 _KELVIN_OFFSET = 273.15
 _HALF_CIRCLE_DEG = 180.0
@@ -558,6 +559,8 @@ def _read_index_files(
                 ) from exc
         for path, val in raw_cat.items():
             if isinstance(val, BaseException):
+                if not isinstance(val, Exception):
+                    raise val
                 continue
             raw_bytes = (
                 val.encode('utf-8') if isinstance(val, str) else bytes(val)
@@ -787,7 +790,12 @@ def open_wb2_hres_dataset(zarr_url: str | xr.Dataset) -> xr.Dataset:
         'total_precipitation_6hr',
     ]
     avail = [v for v in target_surface_vars if v in ds.data_vars]
-    return ds[avail] if avail else ds
+    if not avail:
+        return ds
+    pruned = ds[avail]
+    if not isinstance(zarr_url, xr.Dataset):
+        pruned.set_close(ds.close)
+    return pruned
 
 
 _TD_UNIT_SCALE: tuple[tuple[str, float], ...] = (
@@ -847,7 +855,7 @@ def _select_wb2_tp(
     result: tuple[np.ndarray, np.ndarray] | None = None
     if tp_var == 'total_precipitation_6hr':
         step_idx = np.where((lead_hours > h_start) & (lead_hours <= h_end))[0]
-        if step_idx.size > 0:
+        if step_idx.size == _SIX_HOURLY_STEPS_PER_DAY:
             result = (
                 np.sum(tp_reduced[:, step_idx], axis=1),
                 np.max(tp_miss[:, step_idx], axis=1),
@@ -925,6 +933,8 @@ class HRESExtractor(BaseExtractor):
             self.source = 'open_data'
             self.data_dir = data_dir_str or ECMWF_OPEN_DATA_BUCKET
 
+        self.lats: np.ndarray | None
+        self.lons: np.ndarray | None
         if self.source in {'public', 'wb2', 'open_data'}:
             self.lats = np.linspace(-90.0, 90.0, 721, dtype=np.float64)
             self.lons = np.linspace(-180.0, 179.75, 1440, dtype=np.float64)
@@ -933,8 +943,8 @@ class HRESExtractor(BaseExtractor):
             if inferred is not None:
                 self.lats, self.lons = inferred
             else:
-                self.lats = np.linspace(-90.0, 90.0, 1801, dtype=np.float64)
-                self.lons = np.linspace(-180.0, 179.9, 3600, dtype=np.float64)
+                self.lats = None
+                self.lons = None
 
     def _try_infer_archive_coords(self) -> tuple[np.ndarray, np.ndarray] | None:
         """Infer ``(lats, lons)`` from a locally accessible archive store."""
@@ -1109,11 +1119,16 @@ class HRESExtractor(BaseExtractor):
     ) -> dict[str, np.ndarray]:
         """Extract 1 forecast initialization date across 10 lead days."""
         dt_ts = normalize_utc_date(dt)
-        spinup_cutoff = (
-            dt_ts + pd.Timedelta(days=1)
-            if tuple(lead_steps) == (_HOURS_PER_DAY,)
-            else None
-        )
+        steps_tuple = tuple(lead_steps)
+        if steps_tuple == tuple(OPEN_DATA_LEAD_STEPS):
+            spinup_cutoff: pd.Timestamp | None = None
+        elif steps_tuple == (_HOURS_PER_DAY,):
+            spinup_cutoff = dt_ts + pd.Timedelta(days=1)
+        else:
+            raise ValueError(
+                f'Unsupported lead_steps={list(steps_tuple)!r}; expected '
+                f'{list(OPEN_DATA_LEAD_STEPS)!r} or [{_HOURS_PER_DAY}].'
+            )
         ds_day = self.extract_for_basins(
             basins_gdf,
             start_date=dt_ts,

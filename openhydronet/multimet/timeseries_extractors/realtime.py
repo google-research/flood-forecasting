@@ -23,6 +23,7 @@ for execution by ``openhydronet``'s ``Multimet`` dataset class.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import logging
 import os
@@ -81,6 +82,9 @@ from openhydronet.multimet.utils.zonal import ZonalWeightMatrix
 from openhydronet.utils.file_paths import get_cache_root
 
 if TYPE_CHECKING:
+    from types import TracebackType
+    from typing import Self
+
     import fsspec
     import geopandas as gpd
 
@@ -576,6 +580,7 @@ class RealtimeForcingFetcher:
             if dynamical_loaders is not None
             else {}
         )
+        self._owned_dynamical_loaders: set[str] = set()
         self.include_ensemble_members = bool(include_ensemble_members)
 
         if self.output_dir.startswith(('gs://', 'gcs://')) or gcp_project:
@@ -782,7 +787,31 @@ class RealtimeForcingFetcher:
         if loader is None:
             loader = DynamicalDataLoader(dataset_id)
             self.dynamical_loaders[prod_name] = loader
+            self._owned_dynamical_loaders.add(prod_name)
         return loader
+
+    def close(self) -> None:
+        """Close all ``DynamicalDataLoader`` instances created here."""
+        owned_keys = list(self._owned_dynamical_loaders)
+        self._owned_dynamical_loaders.clear()
+        with contextlib.ExitStack() as stack:
+            for key in owned_keys:
+                loader = self.dynamical_loaders.pop(key, None)
+                if loader is not None:
+                    stack.callback(loader.close)
+
+    def __enter__(self) -> Self:
+        """Enter context manager and return ``self``."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Close owned loaders on context-manager exit."""
+        self.close()
 
     @staticmethod
     def _validate_weights_for_extractor(
@@ -1209,7 +1238,7 @@ def fetch_realtime_multimet(  # noqa: PLR0913 - public convenience entry point
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> RealtimeFetchResult:
     """Fetch Cold-Start or Hot-Start real-time forcings into Zarr stores."""
-    fetcher = RealtimeForcingFetcher(
+    with RealtimeForcingFetcher(
         output_dir=output_dir,
         hres_bucket=hres_bucket,
         imerg_source=imerg_source,
@@ -1222,21 +1251,21 @@ def fetch_realtime_multimet(  # noqa: PLR0913 - public convenience entry point
         hres_fs=hres_fs,
         dynamical_loaders=dynamical_loaders,
         include_ensemble_members=include_ensemble_members,
-    )
-    return fetcher.fetch(
-        basins=basins,
-        mode=mode,
-        reference_date=reference_date,
-        lookback_days=lookback_days,
-        products=products,
-        hot_start_state_path=hot_start_state_path,
-        spinup_only_lead_1d=spinup_only_lead_1d,
-        full_forecast_days=full_forecast_days,
-        id_column=id_column,
-        overwrite=overwrite,
-        weights_cache=weights_cache,
-        progress_callback=progress_callback,
-    )
+    ) as fetcher:
+        return fetcher.fetch(
+            basins=basins,
+            mode=mode,
+            reference_date=reference_date,
+            lookback_days=lookback_days,
+            products=products,
+            hot_start_state_path=hot_start_state_path,
+            spinup_only_lead_1d=spinup_only_lead_1d,
+            full_forecast_days=full_forecast_days,
+            id_column=id_column,
+            overwrite=overwrite,
+            weights_cache=weights_cache,
+            progress_callback=progress_callback,
+        )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

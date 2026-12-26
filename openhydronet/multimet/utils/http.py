@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import netrc
@@ -22,6 +23,7 @@ import os
 import time
 import types
 import urllib.parse
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,6 +32,7 @@ import requests
 from openhydronet.multimet.utils.storage import normalize_utc_date
 from openhydronet.utils.file_paths import atomic_write_path
 from openhydronet.utils.http import (
+    close_response,
     read_bounded_json,
     validate_https_url,
 )
@@ -38,7 +41,7 @@ from openhydronet.utils.http import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
     import pandas as pd
 
@@ -52,6 +55,11 @@ _DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 _AUTH_HTTP_STATUSES = frozenset({401, 403})
 _HTTP_NOT_FOUND = 404
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_REDIRECT_HTTP_STATUSES = frozenset({301, 302, 303, 307, 308})
+_DEFAULT_MAX_REDIRECTS = 10
+_SENSITIVE_REDIRECT_HEADERS = frozenset(
+    {'authorization', 'proxy-authorization', 'cookie'}
+)
 
 _EARTHDATA_EXACT_HOSTS: frozenset[str] = frozenset({'urs.earthdata.nasa.gov'})
 _EARTHDATA_SUFFIX_HOSTS: tuple[str, ...] = (
@@ -62,7 +70,7 @@ _EARTHDATA_SUFFIX_HOSTS: tuple[str, ...] = (
 
 def _is_allowed_earthdata_url(url: str | None) -> bool:
     """Return True iff ``url`` is HTTPS and targets an allowlisted NASA host."""
-    if not url:
+    if not url or '\\' in url:
         return False
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme.lower() != 'https':
@@ -150,19 +158,124 @@ class _StreamOptions:
     resource_label: str
 
 
-def _open_http_stream(
+def _get_location_header(resp: object) -> str | None:
+    """Return the response ``Location`` header value case-insensitively."""
+    headers = getattr(resp, 'headers', None)
+    if not isinstance(headers, Mapping):
+        return None
+    for key, val in headers.items():
+        if isinstance(key, str) and key.lower() == 'location':
+            return val if isinstance(val, str) else None
+    return None
+
+
+def _url_origin(url: str) -> tuple[str, str, int]:
+    """Return normalized ``(scheme, hostname, port)`` for ``url``."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or '').lower().rstrip('.')
+    default_port = 443 if scheme == 'https' else 80
+    return (scheme, host, parsed.port or default_port)
+
+
+def _validate_redirect_target(next_url: str, *, allow_http: bool) -> str:
+    """Validate a redirect target URL before issuing the next request."""
+    try:
+        return _validate_http_url(next_url, allow_http=allow_http)
+    except ValueError as exc:
+        if not allow_http and next_url.strip(' ').lower().startswith('http://'):
+            raise ValueError(
+                f'Plain HTTP URL rejected during redirect: {exc}'
+            ) from exc
+        raise ValueError(
+            f'Invalid redirect URL: expected an HTTPS URL ({exc}).'
+        ) from exc
+
+
+def _resolve_next_redirect(
+    resp: requests.Response,
+    *,
+    status_code: int,
+    current_url: str,
+    allow_http: bool,
+) -> str:
+    """Extract and validate the ``Location`` target of a redirect response."""
+    location = _get_location_header(resp)
+    if not location:
+        raise requests.HTTPError(
+            f'Redirect {status_code} missing Location header.',
+            response=resp if isinstance(resp, requests.Response) else None,
+        )
+    return _validate_redirect_target(
+        urllib.parse.urljoin(current_url, location), allow_http=allow_http
+    )
+
+
+def _open_http_stream(  # noqa: PLR0913 - internal stream opener
     url: str,
     *,
     session: requests.Session | None,
     headers: Mapping[str, str] | None,
     timeout: int,
+    allow_http: bool = False,
+    max_redirects: int = _DEFAULT_MAX_REDIRECTS,
 ) -> requests.Response:
-    """Open a streaming HTTP GET response via ``session`` or ``requests``."""
+    """Open a streaming GET, validating each redirect hop before following."""
     getter = session.get if session is not None else requests.get
-    kwargs: dict[str, Any] = {'stream': True, 'timeout': timeout}
-    if headers is not None:
-        kwargs['headers'] = dict(headers)
-    return getter(url, **kwargs)
+    current_url = url
+    hop_headers = dict(headers) if headers is not None else None
+    history: list[requests.Response] = []
+
+    for hop in range(max_redirects + 1):
+        kwargs: dict[str, Any] = {
+            'stream': True,
+            'timeout': timeout,
+            'allow_redirects': False,
+        }
+        if hop_headers is not None:
+            kwargs['headers'] = dict(hop_headers)
+        resp = getter(current_url, **kwargs)
+        status_code = getattr(resp, 'status_code', None)
+        if (
+            isinstance(status_code, int)
+            and not isinstance(status_code, bool)
+            and status_code in _REDIRECT_HTTP_STATUSES
+        ):
+            try:
+                if hop >= max_redirects:
+                    raise requests.TooManyRedirects(
+                        f'Exceeded {max_redirects} redirects while fetching '
+                        f'{url}.',
+                        response=resp
+                        if isinstance(resp, requests.Response)
+                        else None,
+                    )
+                next_url = _resolve_next_redirect(
+                    resp,
+                    status_code=status_code,
+                    current_url=current_url,
+                    allow_http=allow_http,
+                )
+            finally:
+                close_response(resp)
+            if hop_headers is not None and _url_origin(next_url) != _url_origin(
+                current_url
+            ):
+                hop_headers = {
+                    k: v
+                    for k, v in hop_headers.items()
+                    if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
+                }
+            history.append(resp)
+            current_url = next_url
+            continue
+        if history and not getattr(resp, 'history', None):
+            with contextlib.suppress(AttributeError, TypeError):
+                resp.history = list(history)
+        return resp
+    raise requests.TooManyRedirects(
+        f'Exceeded {max_redirects} redirects while fetching {url}.'
+    )
 
 
 def _check_html_response(
@@ -338,7 +451,11 @@ def download_http_file(  # noqa: PLR0913 - flat explicit public download kwargs
 
     return _retry_http_request(
         lambda: _open_http_stream(
-            url, session=session, headers=headers, timeout=timeout
+            url,
+            session=session,
+            headers=headers,
+            timeout=timeout,
+            allow_http=allow_http,
         ),
         _handle_download,
         url=url,
@@ -361,7 +478,11 @@ def check_http_url_exists(  # noqa: PLR0913 - flat explicit public kwargs
     """Return True if an HTTP resource responds 2xx, False on HTTP 404."""
     _validate_http_url(url, allow_http=allow_http)
     with _open_http_stream(
-        url, session=session, headers=headers, timeout=timeout
+        url,
+        session=session,
+        headers=headers,
+        timeout=timeout,
+        allow_http=allow_http,
     ) as resp:
         _validate_response_urls(resp, allow_http=allow_http)
         return _check_http_status(resp, url, resource_label, raise_on_404=False)

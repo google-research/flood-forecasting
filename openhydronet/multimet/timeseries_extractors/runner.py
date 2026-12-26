@@ -34,7 +34,6 @@ from openhydronet.multimet.timeseries_extractors._common import (
     add_common_extraction_args,
     load_or_build_cached_weights,
     normalize_source_mode,
-    parse_cli_data_dirs,  # noqa: F401 - re-exported for callers
     run_extraction_cli,
     validate_date_bounds,
 )

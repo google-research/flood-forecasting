@@ -47,8 +47,12 @@ from openhydronet.multimet.timeseries_extractors.config import (
     ProductType,
 )
 from openhydronet.multimet.utils.gcs import configure_gcp_project
-from openhydronet.multimet.utils.storage import is_remote_target
+from openhydronet.multimet.utils.storage import (
+    is_remote_target,
+    resolve_zarr_target,
+)
 from openhydronet.utils.file_paths import atomic_write_path, is_dangerous_root
+from openhydronet.utils.safety import safe_rmtree
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -119,8 +123,9 @@ def remove_store_path(store_path: str | os.PathLike[str]) -> None:
     roots (where ``fs_path.strip('/')`` contains no ``'/'``).
     """
     path_str = os.fspath(store_path)
-    if is_remote_target(path_str):
-        fs, fs_path = fsspec.core.url_to_fs(path_str)
+    resolved_path, is_remote = resolve_zarr_target(path_str)
+    if is_remote:
+        fs, fs_path = fsspec.core.url_to_fs(resolved_path)
         trimmed = fs_path.strip('/')
         if '/' not in trimmed:
             raise ValueError(
@@ -131,13 +136,12 @@ def remove_store_path(store_path: str | os.PathLike[str]) -> None:
             fs.rm(fs_path, recursive=True)
         return
 
-    local_path = Path(path_str)
+    local_path = Path(resolved_path)
     if is_dangerous_root(local_path):
         raise ValueError(
             f'Refusing to delete dangerous root path: {local_path}'
         )
-    if local_path.exists():
-        shutil.rmtree(local_path)
+    safe_rmtree(local_path, label='Zarr store')
 
 
 def _swap_remote_store_directory(
@@ -207,7 +211,7 @@ def _swap_store_directory(
             shutil.move(str(target_path), str(backup_path))
             moved_to_backup = True
         shutil.move(tmp_store_path, str(target_path))
-    except Exception:
+    except BaseException:
         if (
             moved_to_backup
             and backup_path.exists()
@@ -310,6 +314,15 @@ def repair_zarr_basin_dimension_mismatch(
     return repaired
 
 
+def _strip_chunk_encoding(ds: xr.Dataset) -> xr.Dataset:
+    """Return a shallow copy of ``ds`` without stale Zarr chunk encodings."""
+    cleaned = ds.copy(deep=False)
+    for var in cleaned.variables.values():
+        var.encoding.pop('chunks', None)
+        var.encoding.pop('preferred_chunks', None)
+    return cleaned
+
+
 def _safe_to_zarr(
     ds: xr.Dataset,
     store_path: str | os.PathLike[str],
@@ -323,10 +336,7 @@ def _safe_to_zarr(
         repair_zarr_basin_dimension_mismatch(store_path)
         if 'align_chunks' in sig.parameters:
             kwargs.setdefault('align_chunks', True)
-        ds = ds.copy(deep=False)
-        for var in ds.variables.values():
-            var.encoding.pop('chunks', None)
-            var.encoding.pop('preferred_chunks', None)
+        ds = _strip_chunk_encoding(ds)
     ds.to_zarr(store_path, **kwargs)
 
 
@@ -953,15 +963,12 @@ class MultiMetZarrWriter:
         return store_path
 
     @staticmethod
-    def _marked_missing_basin_mask(
+    def _marked_missing_basin_mask_for_var(
         z_root: zarr.Group,
-        product: Product,
+        missing_var: str | None,
         day_idx: int,
-        *,
-        is_forecast: bool,
     ) -> tuple[bool, np.ndarray | None]:
-        """Return ``(in_bounds, mask)`` for basins marked missing on day_idx."""
-        missing_var = MISSING_FRACTION_VAR.get(product)
+        """Return ``(in_bounds, mask)`` for one missing-fraction variable."""
         if not (missing_var and missing_var in z_root):
             return True, None
         m_arr = z_root[missing_var]
@@ -969,12 +976,16 @@ class MultiMetZarrWriter:
             return True, None
         if day_idx < 0 or day_idx >= m_arr.shape[1]:
             return False, None
-        m_slice = np.asarray(
-            m_arr[:, day_idx, :] if is_forecast else m_arr[:, day_idx],
-            dtype=np.float32,
-        )
-        marked = np.isfinite(m_slice) & (m_slice >= 1.0)
-        return True, (np.all(marked, axis=1) if is_forecast else marked)
+        if m_arr.ndim == _NDIM_4D:
+            m_slice = np.asarray(m_arr[:, day_idx, :, :], dtype=np.float32)
+            marked = np.isfinite(m_slice) & (m_slice >= 1.0)
+            return True, np.all(marked, axis=(1, 2))
+        if m_arr.ndim == _NDIM_3D:
+            m_slice = np.asarray(m_arr[:, day_idx, :], dtype=np.float32)
+            marked = np.isfinite(m_slice) & (m_slice >= 1.0)
+            return True, np.all(marked, axis=1)
+        m_slice = np.asarray(m_arr[:, day_idx], dtype=np.float32)
+        return True, (np.isfinite(m_slice) & (m_slice >= 1.0))
 
     @staticmethod
     def _decode_store_date_at(
@@ -1034,9 +1045,17 @@ class MultiMetZarrWriter:
             day_dt = cls._decode_store_date_at(z_root, day_idx)
             if day_dt is not None and day_dt < _HRES_RADIATION_START_DATE:
                 optional_bands.update(_HRES_RADIATION_BANDS)
-        return [b for b in PRODUCT_BANDS[product] if b not in optional_bands]
+        required = [
+            b for b in PRODUCT_BANDS[product] if b not in optional_bands
+        ]
+        required.extend(
+            ens_band
+            for ens_band in ENSEMBLE_MEMBER_BANDS.get(product, ())
+            if ens_band in z_root and ens_band not in optional_bands
+        )
+        return required
 
-    def is_date_chunk_written(
+    def is_date_chunk_written(  # noqa: C901
         self,
         product: Product,
         day_idx: int,
@@ -1061,11 +1080,17 @@ class MultiMetZarrWriter:
             z_root, product, day_idx, var_name
         )
 
-        is_forecast = PRODUCT_TYPES[product] == ProductType.FORECAST
-        in_bounds, basin_marked_missing = self._marked_missing_basin_mask(
-            z_root, product, day_idx, is_forecast=is_forecast
+        in_bounds, basin_marked_missing = (
+            self._marked_missing_basin_mask_for_var(
+                z_root, MISSING_FRACTION_VAR.get(product), day_idx
+            )
         )
-        if not in_bounds:
+        ens_in_bounds, ens_marked_missing = (
+            self._marked_missing_basin_mask_for_var(
+                z_root, ENSEMBLE_MISSING_FRACTION_VAR.get(product), day_idx
+            )
+        )
+        if not in_bounds or not ens_in_bounds:
             return False
 
         checked_any = False
@@ -1081,18 +1106,21 @@ class MultiMetZarrWriter:
             checked_any = True
             if arr.shape[0] == 0 or day_idx < 0 or day_idx >= arr.shape[1]:
                 return False
-            slice_data = np.asarray(
-                arr[:, day_idx, :] if is_forecast else arr[:, day_idx],
-                dtype=np.float32,
-            )
-            has_finite = (
-                np.any(np.isfinite(slice_data), axis=1)
-                if is_forecast
-                else np.isfinite(slice_data)
-            )
+            if arr.ndim == _NDIM_4D:
+                slice_data = np.asarray(arr[:, day_idx, :, :], dtype=np.float32)
+                has_finite = np.any(np.isfinite(slice_data), axis=(1, 2))
+                marked_missing = ens_marked_missing
+            elif arr.ndim == _NDIM_3D:
+                slice_data = np.asarray(arr[:, day_idx, :], dtype=np.float32)
+                has_finite = np.any(np.isfinite(slice_data), axis=1)
+                marked_missing = basin_marked_missing
+            else:
+                slice_data = np.asarray(arr[:, day_idx], dtype=np.float32)
+                has_finite = np.isfinite(slice_data)
+                marked_missing = basin_marked_missing
             basin_ok = (
-                has_finite | basin_marked_missing
-                if basin_marked_missing is not None
+                has_finite | marked_missing
+                if marked_missing is not None
                 else has_finite
             )
             if not bool(np.all(basin_ok)):
@@ -1195,8 +1223,8 @@ class MultiMetZarrWriter:
             len(existing_dates) > 0
             and min(dates_to_add) <= existing_dates.max()
         ):
-            _, indices = self.expand_date_range(product, parsed_dates)
-            return (indices[0], indices[-1] + 1)
+            _, indices = self.expand_date_range(product, dates_to_add)
+            return (min(indices), max(indices) + 1)
 
         dates_to_add = sorted(dates_to_add)
         old_len = len(existing_dates)
@@ -1251,12 +1279,13 @@ class MultiMetZarrWriter:
             )
 
         union_dates = existing_dates.union(req_dates).sort_values()
-        max_existing = existing_dates.max()
         new_dates_to_add = [
             d for d in union_dates if d not in set(existing_dates)
         ]
 
-        if all(d > max_existing for d in new_dates_to_add):
+        if len(existing_dates) == 0 or all(
+            d > existing_dates.max() for d in new_dates_to_add
+        ):
             self.append_dates(product, new_dates_to_add)
             self._open_groups.pop(product, None)
             updated_info = self.get_store_info(product)
@@ -1265,6 +1294,8 @@ class MultiMetZarrWriter:
                 updated_dates,
                 [int(updated_dates.get_loc(d)) for d in req_dates],
             )
+
+        max_existing = existing_dates.max()
 
         logger.info(
             'Reindexing %s store dates from [%s..%s] to [%s..%s]...',
@@ -1314,7 +1345,7 @@ class MultiMetZarrWriter:
                 backed_up = True
                 fs.rm(basin_path, recursive=True)
             _safe_to_zarr(coord_ds, store_path, mode='a', consolidated=True)
-        except Exception:
+        except BaseException:
             if backed_up and fs.exists(backup_path):
                 if fs.exists(basin_path):
                     fs.rm(basin_path, recursive=True)
@@ -1344,7 +1375,7 @@ class MultiMetZarrWriter:
                 target_basin_dir.replace(backup_basin_dir)
                 moved_old = True
             (tmp_coord_store / 'basin').replace(target_basin_dir)
-        except Exception:
+        except BaseException:
             if (
                 moved_old
                 and backup_basin_dir.exists()
@@ -1598,7 +1629,10 @@ class MultiMetZarrWriter:
         tmp_swap_path = MultiMetZarrWriter(tmp_swap_dir).get_store_path(product)
         try:
             _safe_to_zarr(
-                ds_chunked, tmp_swap_path, mode='w', consolidated=True
+                _strip_chunk_encoding(ds_chunked),
+                tmp_swap_path,
+                mode='w',
+                consolidated=True,
             )
         except Exception:
             remove_store_path(tmp_swap_dir)

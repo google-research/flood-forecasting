@@ -559,3 +559,37 @@ class TestCMRQuery:
         rc = imerg_module.main(['--target-zarr', target, '--source', 'local'])
         assert rc == 1
         assert 'Error:' in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        'extra_kwargs',
+        [{'overwrite': True}, {'extend_archive': True}],
+    )
+    def test_in_place_rejects_conflicting_flags_before_preflight(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        extra_kwargs: dict[str, bool],
+    ) -> None:
+        """Verify in_place+overwrite/extend_archive fail before deletion."""
+        existing_store = tmp_path / 'existing.zarr'
+        existing_store.mkdir()
+        (existing_store / '.zgroup').write_text(
+            '{"zarr_format": 2}', encoding='utf-8'
+        )
+        sentinel = existing_store / 'keep.txt'
+        sentinel.write_text('precious', encoding='utf-8')
+
+        def fail_preflight(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError('preflight_zarr_store must not be called')
+
+        monkeypatch.setattr(
+            imerg_module, 'preflight_zarr_store', fail_preflight
+        )
+
+        with pytest.raises(ValueError, match='--in-place'):
+            imerg_module.build_imerg_archive(
+                target_zarr=str(existing_store),
+                in_place=True,
+                **extra_kwargs,
+            )
+        assert sentinel.read_text(encoding='utf-8') == 'precious'

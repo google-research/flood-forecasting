@@ -480,11 +480,8 @@ def test_hres_archive_01_deg_grid_with_precomputed_weights_matrix(
     ext_arch_default = HRESExtractor(
         data_dir='gs://example-bucket/hres_01deg.zarr', source='archive'
     )
-    assert ext_arch_default.lats.shape == (1801,)
-    assert ext_arch_default.lons.shape == (3600,)
-    assert np.isclose(
-        abs(ext_arch_default.lats[1] - ext_arch_default.lats[0]), 0.1
-    )
+    assert ext_arch_default.lats is None
+    assert ext_arch_default.lons is None
 
     ext_wb2 = HRESExtractor(source='wb2')
     assert ext_wb2.lats.shape == (721,)
@@ -891,3 +888,41 @@ def test_archive_aligns_0_360_and_antimeridian_precomputed_weights(
     np.testing.assert_allclose(
         ds_anti['cpc_precipitation'].to_numpy(), 6.5, atol=1e-4
     )
+
+
+def test_nowcast_all_nan_secondary_band_and_non_integer_leads(
+    tmp_path: Path, us_basins_gdf: gpd.GeoDataFrame
+) -> None:
+    """Verify all-NaN secondary band stays ignored and 30h leads raise."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        gridded_archive,
+    )
+
+    lats = np.linspace(-89.75, 89.75, 360, dtype=np.float32)
+    lons = np.linspace(-179.75, 179.75, 720, dtype=np.float32)
+    times = pd.date_range('2022-05-01', '2022-05-02', freq='D')
+    precip = np.full((len(times), len(lats), len(lons)), 4.0, dtype=np.float32)
+    stations = np.full(precip.shape, np.nan, dtype=np.float32)
+    store_path = tmp_path / 'cpc_nan_stations.zarr'
+    xr.Dataset(
+        data_vars={
+            'cpc_precipitation': (['time', 'latitude', 'longitude'], precip),
+            'cpc_num_stations': (['time', 'latitude', 'longitude'], stations),
+        },
+        coords={'time': times.to_numpy(), 'latitude': lats, 'longitude': lons},
+    ).to_zarr(store_path)
+
+    ds_out = extract_nowcast_from_archive(
+        Product.CPC,
+        str(store_path),
+        us_basins_gdf,
+        start_date='2022-05-01',
+        end_date='2022-05-02',
+    )
+    assert np.allclose(ds_out['cpc_missing_fraction'].to_numpy(), 0.0)
+
+    bad_sub = xr.Dataset(
+        coords={'lead_time': np.array([np.timedelta64(30, 'h')])}
+    )
+    with pytest.raises(ValueError, match='whole-day'):
+        gridded_archive._align_forecast_leads(bad_sub, lead_days=10)  # noqa: SLF001

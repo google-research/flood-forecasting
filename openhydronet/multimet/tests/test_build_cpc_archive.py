@@ -36,6 +36,7 @@ from openhydronet.multimet.gridded_archive_builders.build_cpc_archive import (
     write_batch_to_zarr,
 )
 from openhydronet.multimet.tests.conftest import PSL_LATS, PSL_LONS
+from openhydronet.multimet.utils.storage import open_zarr_store
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -370,7 +371,7 @@ class TestWriteBatchToZarr:
         assert first is not None
         write_batch_to_zarr(first, target, is_initial_write=True)
 
-        with xr.open_zarr(target, consolidated=True) as store:
+        with open_zarr_store(target) as store:
             assert len(store['time']) == 1
             assert store[CPC_VARIABLE].shape == (1, 360, 720)
 
@@ -382,7 +383,7 @@ class TestWriteBatchToZarr:
         assert rest is not None
         write_batch_to_zarr(rest, target, is_initial_write=False)
 
-        with xr.open_zarr(target, consolidated=True) as store:
+        with open_zarr_store(target) as store:
             assert len(store['time']) == 3
             assert store[CPC_VARIABLE].shape == (3, 360, 720)
             times = pd.to_datetime(store['time'].to_numpy())

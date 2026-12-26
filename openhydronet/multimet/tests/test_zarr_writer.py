@@ -37,6 +37,7 @@ from shapely.geometry import box
 from openhydronet.multimet.timeseries_extractors import _common
 from openhydronet.multimet.timeseries_extractors.config import (
     ENSEMBLE_MEMBER_BANDS,
+    ENSEMBLE_MISSING_FRACTION_VAR,
     PRODUCT_BANDS,
     PRODUCT_METADATA_ATTRS,
     Product,
@@ -339,10 +340,29 @@ def test_expand_date_range_forecast_product(writer: MultiMetZarrWriter) -> None:
         assert np.isnan(vals[0, 4, :]).all()
 
 
+def _allow_memory_zarr_scheme(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow fsspec ``memory://`` URIs solely inside an in-memory unit test."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        zarr_writer,
+    )
+    from openhydronet.multimet.utils import storage  # noqa: PLC0415
+
+    orig_resolve = storage.resolve_zarr_target
+
+    def _resolve(target: str) -> tuple[str, bool]:
+        if target.startswith('memory://'):
+            return target, True
+        return orig_resolve(target)
+
+    monkeypatch.setattr(storage, 'resolve_zarr_target', _resolve)
+    monkeypatch.setattr(zarr_writer, 'resolve_zarr_target', _resolve)
+
+
 def test_initialize_zarr_store_local_and_remote_memory_roundtrip(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify initialize_zarr_store on memory:// and local ensemble stores."""
+    _allow_memory_zarr_scheme(monkeypatch)
     basins = ['b_01', 'b_02', 'b_03']
     dates = pd.date_range('2022-01-01', periods=4, freq='D')
 
@@ -530,6 +550,7 @@ def test_write_or_append_remote_memory_store_without_local_dir_creation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Remote memory:// writes never create local ./memory: directories."""
+    _allow_memory_zarr_scheme(monkeypatch)
     work_dir = tmp_path / 'clean_cwd'
     work_dir.mkdir()
     monkeypatch.chdir(work_dir)
@@ -576,11 +597,6 @@ def test_initialize_zarr_store_preserves_long_basin_ids(tmp_path: Path) -> None:
     store_path = writer.initialize_zarr_store(Product.CPC, long_basins, dates)
     with xr.open_zarr(store_path, consolidated=True) as ds:
         assert list(ds['basin'].values) == long_basins
-
-
-# ---------------------------------------------------------------------------
-# Regression tests for PR #378 hardening
-# ---------------------------------------------------------------------------
 
 
 def test_expand_date_range_failed_local_move_rolls_back_original_store(
@@ -722,8 +738,11 @@ def test_validate_date_chunk_alignment(tmp_path: Path) -> None:
         )
 
 
-def test_remote_memory_write_or_append_longer_basin_id_readable() -> None:
+def test_remote_memory_write_or_append_longer_basin_id_readable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """B3: memory:// basin dtype widening keeps backup outside Zarr root."""
+    _allow_memory_zarr_scheme(monkeypatch)
     mem_root = 'memory://test_remote_b3_longer_basin_id'
     fs, root_path = fsspec.core.url_to_fs(mem_root)
     if fs.exists(root_path):
@@ -1043,4 +1062,95 @@ def test_merge_4d_ensemble_with_3d_missing_fraction_fallback(
         np.asarray(z_root['aifs_ens_missing_fraction'][:])[0, 0],
         [0.2, 1.0],
         atol=1e-6,
+    )
+
+
+def test_remove_store_path_rejects_chaining_and_symlinks(
+    tmp_path: Path,
+) -> None:
+    """Verify remove_store_path rejects '::' URIs and symlink directories."""
+    with pytest.raises(ValueError, match='::'):
+        remove_store_path('simplecache::gs://bucket/store.zarr')
+
+    victim = tmp_path / 'victim.zarr'
+    victim.mkdir()
+    sentinel = victim / 'keep.txt'
+    sentinel.write_text('precious', encoding='utf-8')
+    link = tmp_path / 'link.zarr'
+    link.symlink_to(victim, target_is_directory=True)
+
+    with pytest.raises(ValueError, match='symlink'):
+        remove_store_path(link)
+    assert sentinel.read_text(encoding='utf-8') == 'precious'
+
+
+def test_expand_date_range_strips_stale_chunk_encoding(
+    writer: MultiMetZarrWriter,
+) -> None:
+    """Verify expand_date_range rewrites stores with date_chunk > 1."""
+    dates = pd.date_range('2020-01-10', periods=4, freq='D')
+    store_path = Path(writer.get_store_path(Product.CPC))
+    store_path.parent.mkdir(parents=True, exist_ok=True)
+    ds = _make_cpc_ds(['b1'], dates, 3.5).chunk({'basin': 1, 'date': 4})
+    ds.to_zarr(store_path, mode='w', zarr_format=2, consolidated=True)
+
+    all_dates, indices = writer.expand_date_range(
+        Product.CPC, pd.date_range('2020-01-08', periods=2, freq='D')
+    )
+    assert len(all_dates) == 6
+    assert indices == [0, 1]
+    with xr.open_zarr(store_path, consolidated=True) as reopened:
+        vals = reopened['cpc_precipitation'].to_numpy()[0]
+        assert np.isnan(vals[:2]).all()
+        np.testing.assert_allclose(vals[2:], 3.5)
+
+
+def test_is_date_chunk_written_checks_4d_ensemble_and_missing_var(
+    tmp_path: Path,
+) -> None:
+    """Verify 4D ensemble member bands and ens_missing_fraction are checked."""
+    writer = MultiMetZarrWriter(tmp_path / 'ens_check')
+    dates = list(pd.date_range('2025-01-01', periods=2, freq='D'))
+    store_path = writer.initialize_zarr_store(
+        Product.AIFS_ENS,
+        ['b1'],
+        dates,
+        include_ensemble_members=True,
+        ensemble_members=[0, 1],
+    )
+    z_root = zarr.open_group(store_path, mode='r+')
+    for band in PRODUCT_BANDS[Product.AIFS_ENS]:
+        z_root[band][:, 0, :] = 1.0
+    z_root['aifs_ens_missing_fraction'][:, 0, :] = 0.0
+
+    # Summary bands populated, but 4D ensemble member bands are still NaN.
+    assert writer.is_date_chunk_written(Product.AIFS_ENS, 0) is False
+
+    ens_bands = ENSEMBLE_MEMBER_BANDS[Product.AIFS_ENS]
+    ens_miss = ENSEMBLE_MISSING_FRACTION_VAR[Product.AIFS_ENS]
+    for eb in ens_bands:
+        z_root[eb][:, 0, 0, 0] = 2.0
+    assert writer.is_date_chunk_written(Product.AIFS_ENS, 0) is True
+    assert (
+        writer.is_date_chunk_written(Product.AIFS_ENS, 0, var_name=ens_bands[0])
+        is True
+    )
+
+    # All-NaN 4D band marked explicitly missing via ens_missing_fraction == 1.
+    for eb in ens_bands:
+        z_root[eb][:, 0, :, :] = np.nan
+    z_root[ens_miss][:, 0, :, :] = 1.0
+    assert writer.is_date_chunk_written(Product.AIFS_ENS, 0) is True
+
+
+def test_resolve_weights_cache_path_nonexistent_dir(tmp_path: Path) -> None:
+    """Verify non-existent paths without .npz suffix resolve per product."""
+    missing_dir = tmp_path / 'weights_dir'
+    assert _common.resolve_weights_cache_path(str(missing_dir), 'CPC') == (
+        missing_dir / 'weights_cpc.npz'
+    )
+    missing_npz = tmp_path / 'single.npz'
+    assert (
+        _common.resolve_weights_cache_path(str(missing_npz), 'CPC')
+        == missing_npz
     )

@@ -49,15 +49,17 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> Any:  # noqa: ANN401 - module objects are untyped
-    """Lazily import archive builder submodules on first attribute access."""
-    module_name = _SUBMODULES.get(name)
-    if module_name is None:
-        msg = f'module {__name__!r} has no attribute {name!r}'
-        raise AttributeError(msg)
-    value = importlib.import_module(f'{__name__}.{module_name}')
-    globals()[name] = value
-    return value
+if not TYPE_CHECKING:
+
+    def __getattr__(name: str) -> Any:  # noqa: ANN401 - untyped modules
+        """Lazily import archive builder submodules on first access."""
+        module_name = _SUBMODULES.get(name)
+        if module_name is None:
+            msg = f'module {__name__!r} has no attribute {name!r}'
+            raise AttributeError(msg)
+        value = importlib.import_module(f'{__name__}.{module_name}')
+        globals()[name] = value
+        return value
 
 
 def __dir__() -> list[str]:
