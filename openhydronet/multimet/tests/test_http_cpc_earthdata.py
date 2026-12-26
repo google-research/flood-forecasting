@@ -232,6 +232,70 @@ class TestHttpEarthdataAndCpcUtilities:
             sess.rebuild_auth(prep_r, requests.Response())
             assert 'Authorization' not in prep_r.headers
 
+    def test_earthdata_session_skips_basic_auth_on_cmr_hosts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify CMR omits Basic auth (strips headers) while keeping Bearer."""
+        for var in (
+            'EARTHDATA_TOKEN',
+            'EARTHDATA_USERNAME',
+            'EARTHDATA_PASSWORD',
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        basic_sess = http_utils.EarthdataSession(
+            username='u',
+            password='p',  # noqa: S106
+        )
+        for cmr_url in (
+            'https://cmr.earthdata.nasa.gov/search/granules.json',
+            'https://cmr.uat.earthdata.nasa.gov/search/granules.json',
+            'https://cmr.sit.earthdata.nasa.gov/search/granules.json',
+            'https://CMR.EARTHDATA.NASA.GOV./search/granules.json',
+        ):
+            prep = basic_sess.prepare_request(requests.Request('GET', cmr_url))
+            assert 'Authorization' not in prep.headers
+
+        for basic_url in (
+            'https://urs.earthdata.nasa.gov/oauth/authorize',
+            'https://gpm1.gesdisc.eosdis.nasa.gov/data/file.nc4',
+            'https://data.gesdisc.earthdata.nasa.gov/data/file.nc4',
+        ):
+            prep = basic_sess.prepare_request(
+                requests.Request('GET', basic_url)
+            )
+            assert prep.headers.get('Authorization', '').startswith('Basic ')
+
+        # Pre-existing Authorization header is stripped on CMR with Basic creds.
+        prep_pre = basic_sess.prepare_request(
+            requests.Request(
+                'GET',
+                'https://cmr.earthdata.nasa.gov/search/granules.json',
+                headers={'Authorization': 'Basic c3RhbGU6Y3JlZHM='},
+            )
+        )
+        assert 'Authorization' not in prep_pre.headers
+
+        # Redirect from URS -> CMR strips Basic auth via rebuild_auth.
+        urs_resp = requests.Response()
+        urs_resp.url = 'https://urs.earthdata.nasa.gov/oauth/authorize'
+        prep_redir = requests.Request(
+            'GET',
+            'https://cmr.earthdata.nasa.gov/search/granules.json',
+            headers={'Authorization': 'Basic dTpw'},
+        ).prepare()
+        basic_sess.rebuild_auth(prep_redir, urs_resp)
+        assert 'Authorization' not in prep_redir.headers
+
+        # Bearer token is still sent to CMR.
+        token_sess = http_utils.EarthdataSession(token='tok')  # noqa: S106
+        prep_tok = token_sess.prepare_request(
+            requests.Request(
+                'GET', 'https://cmr.earthdata.nasa.gov/search/granules.json'
+            )
+        )
+        assert prep_tok.headers.get('Authorization') == 'Bearer tok'
+
     def test_download_daily_imerg_validation_retry_and_session_close(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:

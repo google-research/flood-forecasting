@@ -65,6 +65,13 @@ _EARTHDATA_SUFFIX_HOSTS: tuple[str, ...] = (
     '.earthdata.nasa.gov',
     '.gesdisc.eosdis.nasa.gov',
 )
+_EARTHDATA_NO_BASIC_HOSTS: frozenset[str] = frozenset(
+    {
+        'cmr.earthdata.nasa.gov',
+        'cmr.uat.earthdata.nasa.gov',
+        'cmr.sit.earthdata.nasa.gov',
+    }
+)
 
 
 def _is_allowed_earthdata_url(url: str | None) -> bool:
@@ -570,13 +577,18 @@ class EarthdataSession(requests.Session):
     ) -> None:
         """Attach Earthdata credentials only for allowlisted HTTPS NASA URLs."""
         prepared_request.headers.pop('Authorization', None)
-        if not _is_allowed_earthdata_url(prepared_request.url):
+        url = prepared_request.url
+        if not url or not _is_allowed_earthdata_url(url):
             return
 
         if self.token:
             prepared_request.headers['Authorization'] = f'Bearer {self.token}'
         elif self.username and self.password:
-            prepared_request.prepare_auth((self.username, self.password))
+            host = (
+                (urllib.parse.urlparse(url).hostname or '').lower().rstrip('.')
+            )
+            if host not in _EARTHDATA_NO_BASIC_HOSTS:
+                prepared_request.prepare_auth((self.username, self.password))
 
     def prepare_request(
         self, request: requests.Request
