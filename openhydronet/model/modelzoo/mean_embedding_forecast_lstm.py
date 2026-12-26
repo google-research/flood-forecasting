@@ -707,6 +707,32 @@ class MeanEmbeddingForecastLSTM(BaseModel):
         initial_state: tuple[torch.Tensor, torch.Tensor] | None = None,
         return_state: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        if masked_mean_embeddings.size(1) == 0:
+            batch_size = masked_mean_embeddings.size(0)
+            device = masked_mean_embeddings.device
+            dtype = masked_mean_embeddings.dtype
+            output = torch.empty(
+                (batch_size, 0, lstm.hidden_size), device=device, dtype=dtype
+            )
+            if return_state:
+                state = (
+                    initial_state
+                    if initial_state is not None
+                    else (
+                        torch.zeros(
+                            (lstm.num_layers, batch_size, lstm.hidden_size),
+                            device=device,
+                            dtype=dtype,
+                        ),
+                        torch.zeros(
+                            (lstm.num_layers, batch_size, lstm.hidden_size),
+                            device=device,
+                            dtype=dtype,
+                        ),
+                    )
+                )
+                return output, state
+            return output
         if other_inputs is not None:
             masked_mean_embeddings = torch.cat(
                 [masked_mean_embeddings, other_inputs], dim=-1

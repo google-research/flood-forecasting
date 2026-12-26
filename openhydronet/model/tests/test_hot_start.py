@@ -1534,3 +1534,102 @@ def test_mean_embedding_seq_length_zero_with_forecast_overlap_eval_parity(
     sim = captured[0]['streamflow_sim'].to_numpy()
     assert sim.shape == (1, lead_time)
     np.testing.assert_allclose(sim, expected[:, :, 0], atol=1e-5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('head', ['regression', 'cmal'])
+def test_mean_embedding_seq_length_zero_lead_time_zero(
+    tmp_path: Path, head: str
+) -> None:
+    """MeanEmbedding forward and _calc_lstm handle T=0 without calling LSTM."""
+    cfg_dict = get_base_cfg(tmp_path)
+    cfg_dict.update(
+        {
+            'model': 'MeanEmbeddingForecastLSTM',
+            'seq_length': 0,
+            'lead_time': 0,
+            'forecast_overlap': 2,
+            'head': head,
+            'loss': 'cmal' if head == 'cmal' else 'mse',
+            'n_distributions': 1,
+        }
+    )
+    cfg = Config(cfg_dict, dev_mode=True)
+    with (
+        patch('openhydronet.model.datautils.scaler.Scaler.load'),
+        patch('openhydronet.model.datautils.scaler.Scaler.check_zero_scale'),
+    ):
+        model = MeanEmbeddingForecastLSTM(cfg).eval()
+
+    data = {
+        'x_d_hindcast': {
+            'pr_day_gridmet': torch.empty(1, 0, 1),
+            'tmmn_day_gridmet': torch.empty(1, 0, 1),
+        },
+        'x_d_forecast': {
+            'pr_day_gridmet': torch.randn(1, 2, 1),
+            'tmmn_day_gridmet': torch.randn(1, 2, 1),
+        },
+        'x_s': torch.randn(1, len(cfg.static_attributes)),
+    }
+    state_path = tmp_path / f'state_{head}.npz'
+    h_init = np.full((1, 1, cfg.hidden_size), 1.5, dtype=np.float32)
+    np.savez(
+        state_path,
+        h_hindcast=h_init,
+        c_hindcast=h_init,
+        h_forecast=h_init,
+        c_forecast=h_init,
+    )
+
+    for use_hot_start in (False, True):
+        if use_hot_start:
+            model.load_state_from_disk(state_path)
+        else:
+            model.reset_state()
+        with torch.no_grad():
+            out = model(data)
+        if head == 'regression':
+            assert out['y_hat'].shape == (1, 0, 1)
+        else:
+            assert out['mu'].shape[:2] == (1, 0)
+            assert out['b'].shape[:2] == (1, 0)
+            assert out['tau'].shape[:2] == (1, 0)
+            assert out['pi'].shape[:2] == (1, 0)
+
+    if head == 'regression':
+        empty_emb = torch.empty(2, 0, 16, dtype=torch.float64)
+        static_emb = torch.empty(2, 16, dtype=torch.float64)
+        given_state = (
+            torch.ones(1, 2, cfg.hidden_size, dtype=torch.float64),
+            torch.full((1, 2, cfg.hidden_size), 2.0, dtype=torch.float64),
+        )
+        with patch.object(
+            model.hindcast_lstm,
+            'forward',
+            side_effect=AssertionError('LSTM should not be called for T=0'),
+        ):
+            out_only = model._calc_lstm(  # noqa: SLF001
+                model.hindcast_lstm, empty_emb, static_emb
+            )
+            assert out_only.shape == (2, 0, cfg.hidden_size)
+            assert out_only.dtype == torch.float64
+
+            out_cold, (h_c, c_c) = model._calc_lstm(  # noqa: SLF001
+                model.hindcast_lstm, empty_emb, static_emb, return_state=True
+            )
+            assert out_cold.shape == (2, 0, cfg.hidden_size)
+            assert h_c.shape == (1, 2, cfg.hidden_size)
+            assert h_c.dtype == torch.float64
+            assert torch.equal(h_c, torch.zeros_like(h_c))
+            assert torch.equal(c_c, torch.zeros_like(c_c))
+
+            _, (h_g, c_g) = model._calc_lstm(  # noqa: SLF001
+                model.hindcast_lstm,
+                empty_emb,
+                static_emb,
+                initial_state=given_state,
+                return_state=True,
+            )
+            assert h_g is given_state[0]
+            assert c_g is given_state[1]
