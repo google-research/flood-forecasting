@@ -45,6 +45,14 @@ Configuration Files
      - :mod:`~openhydronet.model.modelzoo.handoff_forecast_lstm`
      - Template configuration for hot-start inference (``seq_length: 0``, ``batch_size: 1``, ``hot_start_path`` / ``save_state`` / ``save_state_format``).
 
+   * - ``finetune-target-config.yml``
+     - :mod:`~openhydronet.model.modelzoo.mean_embedding_forecast_lstm`
+     - Target fine-tuning configuration adapting a pre-trained global checkpoint (``base_run_dir``) to local streamflow observations by updating only ``static_embedding_fc`` and ``head``.
+
+   * - ``finetune-input-config.yml``
+     - :mod:`~openhydronet.model.modelzoo.mean_embedding_forecast_lstm`
+     - Local-input fine-tuning configuration attaching new local weather products (e.g., ``daymet``, ``gefs_reforecast``) to a pre-trained global checkpoint under ``nan_handling_method: masked_mean`` while keeping pre-trained global product embeddings frozen.
+
 
 Operational Models
 ~~~~~~~~~~~~~~~~~~
@@ -63,3 +71,11 @@ Benchmarking & Development
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The configurations prefixed with ``camels-multimet-`` are specifically designed for testing on the CAMELS-US dataset. These CAMELS experiments are used internally by the Google team to verify that system updates do not degrade model performance.
+
+Fine-Tuning
+~~~~~~~~~~~
+
+The two ``finetune-*.yml`` configurations adapt the shipped pre-trained global checkpoint (``pretrained-models/google-floodhub-settings-110-epochs``) using ``openhydronet-run finetune``:
+
+* ``finetune-target-config.yml`` performs **target fine-tuning** on local streamflow observations by unfreezing only ``static_embedding_fc`` and ``head`` while keeping all weather embeddings and LSTM weights frozen.
+* ``finetune-input-config.yml`` performs **local-input fine-tuning** by supplying both the global MultiMet store and a local Zarr product directory in ``dynamics_data_dir``, adding new local weather products (such as ``daymet`` and ``gefs_reforecast``) under ``nan_handling_method: masked_mean``, and training only the new product embeddings (with ``static_embedding_fc`` and ``head`` optionally uncommentable). See :doc:`../usage/models` for a step-by-step walkthrough.

@@ -149,7 +149,14 @@ Forecast Flood-Event Evaluation
 
 Both ``obs_2d`` and ``sim_2d`` have shape ``(N_dates, N_leads)`` indexed by **valid (target) dates** ``dates`` (not forecast issue dates), matching OpenHydroNet's ``(date, time_step)`` evaluation layout where each lead column can have its own NaN mask. 0-based column ``lead_idx`` corresponds to 1-based lead day :math:`L = \text{lead\_idx} + 1` (reported under ``*_lead{L}``).
 
-By default (``causal=True``), event matching enforces strict causality for lead :math:`L` forecasts: the late-forecast offset is capped at :math:`c = \min(\text{window\_days}, \max(0, L - 1))` so a matched forecast must be issued strictly before the flood onset day (Recall searches ``[t_obs - window_days, t_obs + c]``; Precision searches ``[t_sim - c, t_sim + window_days]``). Pass ``causal=False`` for symmetric ``±window_days`` matching (as in Nearing et al., 2024), and ``compute_lp3_lead0=True`` (when ``0 in lead_indices``) to also emit ``simple_lp3`` lead-1 recall/F1 keys.
+By default (``causal=True``), event matching enforces strict causality (Option A causal onset precision) for lead :math:`L` forecasts, with the allowed late-forecast offset capped at :math:`c = \min(\text{window\_days}, \max(0, L - 1))` so a matched forecast issued on day ``t_sim - L`` must strictly precede the flood onset day:
+
+* **Raw up-crossings only:** Events are raw upward threshold crossings (``get_up_crossing_indices``, where day ``i - 1 < threshold`` and day ``i >= threshold``, or day ``0 >= threshold``; interior ``NaN`` gaps do not split a single exceedance). No mandatory dead-band is applied.
+* **Pre-onset precision filtering:** Any simulated up-crossing at ``t_sim`` whose forecast issue day ``t_sim - L`` falls while observed flow is already flooding (``obs[t_sim - L] >= obs_thresh``) or non-finite is excluded from precision (counted as neither a hit nor a false alarm).
+* **Onset-to-onset precision matching:** Each remaining pre-onset simulated crossing must match an observed **onset** (up-crossing) within ``[t_sim - c, t_sim + window_days]``.
+* **Recall and F1 remain uncompromised:** Every observed up-crossing at ``t_obs`` is still evaluated for recall against simulated exceedances (``sim >= sim_thresh``) in ``[t_obs - window_days, t_obs + c]``, so missed onsets remain penalized in both recall and F1.
+
+Pass ``causal=False`` for symmetric ``±window_days`` crossing-vs-exceedance matching (as in Nearing et al., 2024), and ``compute_lp3_lead0=True`` (when ``0 in lead_indices``) to also emit ``simple_lp3`` lead-1 recall/F1 keys.
 
 **Returned keys:**
 

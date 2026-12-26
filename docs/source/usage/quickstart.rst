@@ -96,7 +96,8 @@ A small amount of data is provided in the ``tutorial/Caravan-nc`` folder of the 
    mkdir -p ~/data/
    tar -xvzf Caravan-nc.tar.gz -C ~/data/
 
-   # Convert to Zarr for fast cloud-native training (or read NetCDF directly)
+   # Convert to Zarr (writes streamflow.zarr and attributes.zarr) for fast
+   # cloud-native training, or read NetCDF directly
    openhydronet-run convert-caravan --caravan-dir ~/data/Caravan-nc --output-dir ~/data/Caravan-zarr
 
 MultiMet Data
@@ -160,6 +161,15 @@ Training a model
 .. code-block:: bash
 
    openhydronet-run train --config-file tutorial/configs/train-config.yml
+
+Fine-tuning a pre-trained model
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+To adapt a pre-trained checkpoint (such as ``pretrained-models/google-floodhub-settings-110-epochs``) to local streamflow observations or new local weather inputs (see ``example-configs/finetune-target-config.yml`` and ``example-configs/finetune-input-config.yml``):
+
+.. code-block:: bash
+
+   openhydronet-run finetune --config-file example-configs/finetune-target-config.yml
 
 Evaluation
 ^^^^^^^^^^

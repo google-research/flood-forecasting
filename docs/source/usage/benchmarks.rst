@@ -77,7 +77,7 @@ Key CLI flags (run ``python -m benchmarks.catchment_delineation --help`` for all
      - Description
    * - ``--dataset``
      - Yes
-     - Path to benchmark Parquet dataset (containing ``latitude``, ``longitude``, ``reference_area_km2``, and ``geometry_wkt``).
+     - Path or ``gs://`` URI to benchmark Parquet dataset (containing ``latitude``, ``longitude``, ``reference_area_km2``, and ``geometry_wkt``). Two hosted cohorts are available on ``gs://open-multimet-public/ancillary-data/benchmarks/``: ``benchmark_basins_1000.parquet`` (``1,200`` open CC-BY-4.0 basins: ``1,003`` GRDC + ``197`` CAMELS-IND) and ``benchmark_basins_500.parquet`` (``490`` Caravan basins).
    * - ``--dem``
      - No
      - DEM dataset identifier (``hydrosheds_90m`` or ``merit_hydro_90m``, default ``hydrosheds_90m``).
@@ -86,7 +86,7 @@ Key CLI flags (run ``python -m benchmarks.catchment_delineation --help`` for all
      - Delineation mode: ``dem`` (default) or ``hybrid`` (requires ``--river-network-path``).
    * - ``--river-network-path``
      - Conditional
-     - Path to HydroRIVERS shapefile or MERIT-Basins river directory (required when ``--mode hybrid``).
+     - Path to a CC-BY-4.0 RiverATLAS v1.0 single-file vector (``.gpkg``, ``.geoparquet``, ``.parquet``, ``.shp``), HydroRIVERS shapefile, or MERIT-Basins river directory (required when ``--mode hybrid``; note that the standalone ``delineate-catchment`` CLI uses ``--riveratlas-path`` / ``--hydrorivers-shp``).
    * - ``--tiles-dir``
      - Conditional
      - Local directory or ``gs://`` URI (paired with ``--cache-dir``) containing 5° × 5° ``.npy`` D8 flow-direction tiles (provide ``--tiles-dir`` or ``--gcs-uri``).
@@ -117,13 +117,14 @@ Key CLI flags (run ``python -m benchmarks.catchment_delineation --help`` for all
 
 .. code-block:: bash
 
+   # 1,200-basin open CC-BY-4.0 cohort (1,003 GRDC + 197 CAMELS-IND)
    python -m benchmarks.catchment_delineation \
-     --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet \
+     --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_1000.parquet \
      --tiles-dir /path/to/tiles_5deg \
      --workers 16 \
      --save-geometries \
-     --output ./benchmark_out/catchment_500_results.parquet \
-     --export-redelineated-dataset ./benchmark_out/benchmark_basins_500_redelineated.parquet
+     --output ./benchmark_out/catchment_1000_results.parquet \
+     --export-redelineated-dataset ./benchmark_out/benchmark_basins_1000_redelineated.parquet
 
 2. ``benchmarks.static_extractor``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

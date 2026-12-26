@@ -9,7 +9,7 @@ Welcome to OpenHydroNet's documentation!
 This is the documentation for the OpenHydroNet Python package.
 The source code is available on `GitHub <https://github.com/google-research/flood-forecasting/>`_.
 
-On this documentation page, you'll find a :doc:`quickstart guide <usage/quickstart>` with step-by-step instructions on installation, required datasets, and command-line usage.
+On this documentation page, you'll find a :doc:`quickstart guide <usage/quickstart>` with step-by-step instructions on installation, required datasets, and command-line usage, and a :doc:`v1 to v2 migration guide <usage/migration>` if you are upgrading from v1.
 There is also a :doc:`tutorial <tutorial/tutorial>` that walks you through training your first model.
 The :doc:`modelzoo <usage/models>` lists the models available in this repository.
 The :doc:`configuration reference <usage/config>` documents all config arguments, including the ``assimilation_config`` block for data assimilation, which corrects forecasts of a trained Mean-Embedding-Forecast-LSTM with recent streamflow observations at evaluation time.
@@ -28,6 +28,7 @@ You might also be interested in our `team's webpage <https://sites.research.goog
    :caption: Contents:
 
    usage/quickstart
+   usage/migration
    usage/catchment_delineation
    usage/static_extractor
    usage/gridded_archives

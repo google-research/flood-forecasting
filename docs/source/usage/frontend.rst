@@ -97,4 +97,18 @@ Environment Variables & Data Paths
      - Not set (explicit opt-in)
      - Explicit local or GCS archive URIs: ``OPENHYDRONET_HYDROATLAS_GCS_URI``, ``OPENHYDRONET_ERA5_CLIMATE_GCS_URI``, ``OPENHYDRONET_ERA5_ARCHIVE_URI``, ``OPENHYDRONET_CPC_ARCHIVE_URI``, ``OPENHYDRONET_IMERG_ARCHIVE_URI``, and ``OPENHYDRONET_HRES_ARCHIVE_URI``. There is no silent runtime fallback to public buckets.
 
-DEM tiles, river networks (CC-BY-4.0 ``RiverATLAS_v10`` or ``HydroRIVERS_v10.shp``), and HydroATLAS tables cached locally by the server are stored in ``~/.cache/openhydronet/data/``. Use ``download-hydrography`` to download upstream hydrography and Models-as-a-Service (MaaS) static files directly from their official publishers (run ``download-hydrography --list`` to see supported datasets and license terms). This cache folder is fixed: ``OPENHYDRONET_DATA_DIR`` does not change it. Publicly redistributable archives hosted in ``gs://open-multimet-public/`` require explicit opt-in via the ``OPENHYDRONET_*_URI`` environment variables above; review ``gs://open-multimet-public/LICENSE`` and the repository ``NOTICE`` file for per-dataset license terms.
+DEM tiles, river networks (CC-BY-4.0 ``RiverATLAS_v10`` or ``HydroRIVERS_v10.shp``), and HydroATLAS tables cached locally by the server are stored in ``~/.cache/openhydronet/data/``. Use ``download-hydrography`` to download upstream hydrography and Models-as-a-Service (MaaS) static files directly from their official publishers (run ``download-hydrography --list`` to see supported datasets and license terms). This cache folder is fixed: ``OPENHYDRONET_DATA_DIR`` does not change it. Publicly redistributable archives hosted in ``gs://open-multimet-public/`` (including ``ancillary-data/hydroatlas/riveratlas/``, ``ancillary-data/ui-pyramids/``, ``ancillary-data/glofas/glofas_v4/``, ``ancillary-data/geoglows/geoglows_v2/``, and ``gridded-data-archives/{CPC,IMERG,ERA5_LAND}/daily_surface.zarr``; note that redistribution clearance is pending for the hosted ``0.1°`` ``HRES`` staging snapshot) require explicit opt-in via the ``OPENHYDRONET_*_URI`` environment variables above; review ``gs://open-multimet-public/LICENSE`` and the repository ``NOTICE`` file for per-dataset license terms.
+
+Basemaps & Building River Pyramids
+----------------------------------
+
+* **Shaded Relief vs. Local DEM basemaps:** The map picker includes a keyless **Shaded Relief** basemap (Esri ``World_Shaded_Relief``, requires no API key or local DEM tiles) alongside **Local DEM** (``/api/tiles/dem/{z}/{x}/{y}.png``, rendered on demand from locally cached HydroSHEDS 90 m elevation tiles).
+* **Building UI GeoJSON & MaaS ``.npz`` river pyramids:** Pre-built UI pyramids are hosted at ``gs://open-multimet-public/ancillary-data/ui-pyramids/``, or you can generate them locally from CC-BY-4.0 RiverATLAS v1.0, HydroRIVERS, MERIT-Basins, and MaaS network directories using ``frontend/tools/build_river_pyramids.py``:
+
+.. code-block:: bash
+
+   python -m frontend.tools.build_river_pyramids \
+     --output-dir ~/.cache/openhydronet/data/ui-pyramids \
+     --riveratlas-path ~/.cache/openhydronet/data/riveratlas/RiverATLAS_v10.gdb \
+     --river-networks-dir ~/.cache/openhydronet/data/river_networks \
+     --models glofas,geoglows

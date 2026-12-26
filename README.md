@@ -22,8 +22,14 @@ The deep learning architectures in this repository (`MeanEmbeddingForecastLSTM` 
 - **Step-by-Step Tutorial (Setup, CLIs & Python APIs):** [`TUTORIAL.md`](./TUTORIAL.md)
 - **Interactive Tutorial Notebook:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google/github/google-research/flood-forecasting/blob/main/tutorial/OpenHydroNet_Tutorial.ipynb) ([YouTube Walkthrough](https://www.youtube.com/watch?v=431Kr3mxidU))
 - **Full Documentation (ReadTheDocs):** [openhydronet.readthedocs.io](https://openhydronet.readthedocs.io/)
+- **Release Notes & v1 → v2 Migration Guide:** [`CHANGELOG.md`](./CHANGELOG.md)
+- **AI / Coding-Agent Documentation:** [`AGENTS.md`](./AGENTS.md), [`llms.txt`](./llms.txt), [`llms-full.txt`](./llms-full.txt)
 - **Pre-Built Caravan-MultiMet Dataset:** `gs://caravan-multimet/v1.1` ([Shalev et al., 2026](https://arxiv.org/abs/2601.04886))
-- **Public Gridded Archives & Ancillary Data (explicit opt-in URIs):** `gs://open-multimet-public/` (`CPC`, `IMERG`, `ERA5_LAND`, `HRES` daily Zarr archives, HydroATLAS v1.0 / `era5_climate`, and `benchmark_basins_500.parquet`; pass explicitly via `--archive-store` / `--gcs-gdb-uri` — no silent runtime defaults; see `gs://open-multimet-public/LICENSE` and `NOTICE` for per-dataset license terms)
+- **Public Gridded Archives & Ancillary Data (explicit opt-in URIs):** `gs://open-multimet-public/` — pass URIs explicitly via `--archive-store`, `--gcs-gdb-uri`, or `OPENHYDRONET_*_URI` (no silent runtime defaults; see `gs://open-multimet-public/LICENSE` and [`NOTICE`](./NOTICE) for per-dataset license terms):
+  - Gridded weather archives: `gridded-data-archives/{CPC,IMERG,ERA5_LAND}/daily_surface.zarr` (redistribution clearance is pending for the hosted `0.1°` `HRES` staging snapshot; use CC-BY-4.0 `0.25°` ECMWF Open Data / WeatherBench 2 via `--source open_data` / `--source wb2`)
+  - Hydrography & MaaS networks: `ancillary-data/hydroatlas/` (including `ancillary-data/hydroatlas/riveratlas/` CC-BY-4.0 RiverATLAS v1.0), `ancillary-data/glofas/glofas_v4/`, `ancillary-data/geoglows/geoglows_v2/`, and `ancillary-data/ui-pyramids/`
+  - Benchmark cohorts: `ancillary-data/benchmarks/benchmark_basins_1000.parquet` (`1,200` open CC-BY-4.0 basins: `1,003` GRDC + `197` CAMELS-IND) and `benchmark_basins_500.parquet`
+  - Caravan Extensions streamflow: `caravan-new/caravan-extensions/timeseries/streamflow.zarr` (contains `337` CC-BY-NC-4.0 basins — `camelscz` `249` + `lamahice` `88`; filter out gauge IDs starting with `camelscz_` or `lamahice_` when strictly commercial licensing is required)
 - **Pre-Trained Global Model Checkpoint:** [`pretrained-models/Pretrained-Models-README.md`](./pretrained-models/Pretrained-Models-README.md)
 
 ---
@@ -42,7 +48,7 @@ All installable Python modules live under the single `openhydronet` namespace:
 | **External Flood Forecasts (MaaS)** | [`openhydronet/maas/`](./openhydronet/maas/) | Queries, aligns, and compares operational river forecasts and return-period thresholds across Google FloodHub, Copernicus GloFAS v4, and GEOGLOWS ECMWF v2 (`fetch-maas-forecast`). | [`openhydronet/maas/README.md`](./openhydronet/maas/README.md) |
 | **Flood Return Periods** | [`openhydronet/return_periods/`](./openhydronet/return_periods/) | Computes flood return periods using the official USGS Bulletin 17C methodology (`MultipleGrubbsBeckTester` + `GEMAFitter` Expected Moments Algorithm) and causal flood-event forecast evaluation. | [`openhydronet/return_periods/README.md`](./openhydronet/return_periods/README.md) |
 | **Verification Benchmarks** *(repo-only)* | [`benchmarks/`](./benchmarks/) | Standalone verification suite (run via `python -m benchmarks.<module>`, not installed into `site-packages`) checking numerical parity against Caravan, Caravan-MultiMet v1.1, HydroATLAS, and USGS `peakfqr`/`MGBT`. | [`benchmarks/README.md`](./benchmarks/README.md) |
-| **Interactive Web UI** *(repo-only)* | [`frontend/`](./frontend/) | Local browser platform (run via `python -m frontend.server`, not packaged into wheels) for weather maps, MaaS flood comparison, basin delineation, static attributes, fine-tuning, and live forecasting with data assimilation. | [`frontend/README.md`](./frontend/README.md) |
+| **Interactive Web UI** *(repo-only)* | [`frontend/`](./frontend/) | Local browser platform (run via `python -m frontend.server`, not packaged into wheels) for weather maps, MaaS flood comparison, basin delineation, static attributes, fine-tuning, and live forecasting with data assimilation; includes keyless `Shaded Relief` vs. `Local DEM` basemaps and `frontend/tools/build_river_pyramids.py` for building UI/MaaS river pyramids. | [`frontend/README.md`](./frontend/README.md) |
 
 ---
 
@@ -129,6 +135,8 @@ See **Section 2** of [`TUTORIAL.md`](./TUTORIAL.md#section-2-using-the-backend-c
   - [`floodhub-settings-config.yml`](./example-configs/floodhub-settings-config.yml): Global Caravan-MultiMet training setup for `mean_embedding_forecast_lstm` (2025 FloodHub generation settings).
   - [`handoff-forecast-lstm-config.yml`](./example-configs/handoff-forecast-lstm-config.yml): Global Caravan-MultiMet training setup for `handoff_forecast_lstm` (2024 FloodHub generation settings).
   - [`template_hot_start_config.yml`](./example-configs/template_hot_start_config.yml): Template configuration for saving and reloading LSTM states (`save_state`, `save_state_format`, `hot_start_path`).
+  - [`finetune-target-config.yml`](./example-configs/finetune-target-config.yml): Target fine-tuning setup adapting `static_embedding_fc` and `head` on local streamflow observations.
+  - [`finetune-input-config.yml`](./example-configs/finetune-input-config.yml): Local-input fine-tuning setup adding regional weather forcings under `nan_handling_method: masked_mean` (with optional zero-initialized residual `local_static_embeddings_fc`).
   - [`camels-multimet-mean-embedding-forecast-lstm-config.yml`](./example-configs/camels-multimet-mean-embedding-forecast-lstm-config.yml): 531-basin CAMELS-US benchmark setup for `mean_embedding_forecast_lstm`.
   - [`camels-multimet-mean-embedding-forecast-lstm-assimilation-config.yml`](./example-configs/camels-multimet-mean-embedding-forecast-lstm-assimilation-config.yml): 531-basin CAMELS-US setup with variational data assimilation (`assimilation_config`).
   - [`camels-multimet-handoff-forecast-lstm-config.yml`](./example-configs/camels-multimet-handoff-forecast-lstm-config.yml): 531-basin CAMELS-US benchmark setup for `handoff_forecast_lstm`.

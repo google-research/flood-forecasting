@@ -62,6 +62,53 @@ background term pulling them towards their unassimilated values; the model weigh
 Dynamic embeddings are overridden after the masked mean, i.e. where each LSTM consumes them, and
 overrides never cover the forecast horizon. See the ``assimilation_config`` block in :doc:`config`.
 
+Fine-Tuning a Pre-Trained Model
+-------------------------------
+
+OpenHydroNet ships two ready-to-use fine-tuning configurations in ``example-configs/`` that build on the pre-trained global ``MeanEmbeddingForecastLSTM`` checkpoint (``pretrained-models/google-floodhub-settings-110-epochs``):
+
+1. Target Fine-Tuning (``example-configs/finetune-target-config.yml``)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use target fine-tuning when you have local streamflow observations and want to adapt the model's static attribute interpreter and output head while keeping the global weather embeddings and LSTM backbone frozen.
+
+1. Copy ``example-configs/finetune-target-config.yml`` and update ``dynamics_data_dir``, ``targets_data_dir``, ``statics_data_dir``, and the basin list paths (always override data paths explicitly so fine-tuning does not inherit paths stored in ``base_run_dir/config.yml``).
+2. Keep ``finetune_modules`` focused on ``static_embedding_fc`` and ``head`` with a smaller learning rate (for example ``initial_learning_rate: 0.0005``).
+3. Launch fine-tuning and evaluate the adapted checkpoint:
+
+.. code-block:: bash
+
+   openhydronet-run finetune --config-file example-configs/finetune-target-config.yml
+   openhydronet-run evaluate --run-dir ./runs/finetune-target-example
+
+2. Local-Input Fine-Tuning (``example-configs/finetune-input-config.yml``)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use local-input fine-tuning when you want to add new regional weather forcings (such as Daymet, local radar, or regional NWP forecasts) or optional local static attributes to a pre-trained ``MeanEmbeddingForecastLSTM`` without re-scaling or overwriting the global product embeddings.
+
+1. Organize each new local dynamic product under ``<local_dyn>/<PRODUCT_UPPER>/timeseries.zarr`` (for example ``/path/to/local_dyn/DAYMET/timeseries.zarr``) and pass both the global MultiMet store and your local directory as a list in ``dynamics_data_dir``.
+2. Set ``nan_handling_method: masked_mean`` and append the new products to ``hindcast_inputs`` and/or ``forecast_inputs`` (unused base products are dropped cleanly, and missing dates or basins are masked automatically).
+3. List only the newly added product embeddings under ``finetune_modules`` (and optionally add ``local_static_attributes`` with ``local_static_embeddings_fc`` — zero-initialized as a residual onto ``static_embedding_fc`` so epoch-0 predictions match the base checkpoint — or uncomment ``static_embedding_fc`` / ``head`` to adapt them jointly):
+
+.. code-block:: yaml
+
+   finetune_modules:
+     hindcast_embeddings_fc:
+       - daymet
+     forecast_embeddings_fc:
+       - gefs_reforecast
+     # local_static_embeddings_fc: true
+     # static_embedding_fc: true
+     # head: true
+
+4. Launch local-input fine-tuning:
+
+.. code-block:: bash
+
+   openhydronet-run finetune --config-file example-configs/finetune-input-config.yml
+
+See ``pretrained-models/Pretrained-Models-README.md`` for full checkpoint details and additional fine-tuning tips.
+
 Implementing a new model
 ^^^^^^^^^^^^^^^^^^^^^^^^
 The listing below shows the skeleton of a template model you can use to start implementing your own model.
