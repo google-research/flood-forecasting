@@ -539,3 +539,76 @@ def test_intermittent_river_zero_lp3_threshold_does_not_inflate_score() -> None:
     # RP1.01 threshold is 0.0 under LP3 -> must be NaN (not 1.0); F1 must be 0.
     assert np.isnan(float(metrics['RP1.01_F1_lp3']))
     assert float(metrics['RP_ExpF1Norm_lp3']) == pytest.approx(0.0)
+
+
+@pytest.mark.unit
+def test_causal_onset_precision_excludes_ongoing_flood_and_matches_onsets() -> (
+    None
+):
+    """Forecast crossings issued mid-flood are excluded; others match onsets."""
+    # Sustained flood on days 10..15 (single onset at day 10).
+    obs = _series_with_peaks(25, dict.fromkeys(range(10, 16), 10.0))
+
+    # Lead 2 crossing at day 14 (issued day 12, during active flood) -> excluded
+    # from precision (n_sim=0, P=NaN), recall=0 (missed day 10), F1=0.
+    sim_mid = _series_with_peaks(25, {14: 10.0, 15: 10.0})
+    prec, rec, f1_val, n_obs, n_sim = compute_precision_recall_f1_single_rp(
+        obs, sim_mid, 5.0, 5.0, window_days=2, late_window_days=1, lead_day=2
+    )
+    assert (n_obs, n_sim) == (1, 0)
+    assert np.isnan(prec)
+    assert rec == 0.0
+    assert f1_val == 0.0
+
+    # Same flood, plus a valid pre-onset crossing at day 9 (lead 2, issued day 7
+    # when river is dry) -> only day 9 counts in precision (1/1 = 1.0).
+    sim_pre_and_mid = _series_with_peaks(25, {9: 10.0, 14: 10.0})
+    prec2, rec2, f1_2, n_obs2, n_sim2 = compute_precision_recall_f1_single_rp(
+        obs,
+        sim_pre_and_mid,
+        5.0,
+        5.0,
+        window_days=2,
+        late_window_days=1,
+        lead_day=2,
+    )
+    assert (n_obs2, n_sim2) == (1, 1)
+    assert (prec2, rec2, f1_2) == (1.0, 1.0, 1.0)
+
+    # Lead 5 crossing at day 14 (issued day 9, before onset at 10) is 4 days
+    # late (outside [12, 16]) -> NOT excluded, and does NOT match ongoing flood
+    # tail on days 12..15 because no onset is in [12, 16] -> false positive!
+    sim_late_pre = _series_with_peaks(25, {14: 10.0})
+    prec3, rec3, f1_3, n_obs3, n_sim3 = compute_precision_recall_f1_single_rp(
+        obs,
+        sim_late_pre,
+        5.0,
+        5.0,
+        window_days=2,
+        late_window_days=2,
+        lead_day=5,
+    )
+    assert (n_obs3, n_sim3) == (1, 1)
+    assert (prec3, rec3, f1_3) == (0.0, 0.0, 0.0)
+
+    # NaN on issue day (day 12) discards the simulated event and leaves F1=NaN.
+    obs_nan_issue = obs.copy()
+    obs_nan_issue[12] = np.nan
+    prec4, rec4, f1_4, n_obs4, n_sim4 = compute_precision_recall_f1_single_rp(
+        obs_nan_issue,
+        sim_mid,
+        5.0,
+        5.0,
+        window_days=2,
+        late_window_days=1,
+        lead_day=2,
+    )
+    assert (n_obs4, n_sim4) == (1, 0)
+    assert np.isnan(prec4)
+    assert rec4 == 0.0
+    assert np.isnan(f1_4)
+
+    with pytest.raises(ValueError, match='lead_day'):
+        compute_precision_recall_f1_single_rp(
+            obs, sim_mid, 5.0, 5.0, lead_day=0
+        )
