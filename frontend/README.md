@@ -46,8 +46,8 @@ You can configure local dataset caches, explicit opt-in GCS archive URIs, and AP
 | `ERA5_CLIMATE_CACHE_DIR` | `~/.cache/openhydronet/data/era5_climate` | Local cache directory for pre-computed ERA5-Land 1981–2020 catchment climate indices. |
 | `OPENHYDRONET_EE_PROJECT` | *(none)* | Google Cloud project ID for Google Earth Engine when downloading missing MERIT-Hydro 90 m D8 tiles on demand. |
 | `OPENHYDRONET_HYDROATLAS_GCS_URI` | *(unset; explicit opt-in)* | Explicit GCS URI for HydroATLAS v1.0 ancillary data (e.g., `gs://open-multimet-public/ancillary-data/hydroatlas/BasinATLAS_v10.gdb`). Never falls back silently. |
-| `OPENHYDRONET_ERA5_CLIMATE_GCS_URI` | *(unset; explicit opt-in)* | Explicit GCS URI for pre-computed ERA5-Land climate indices (e.g., `gs://open-multimet-public/ancillary-data/era5_climate`). |
-| `OPENHYDRONET_ERA5_ARCHIVE_URI`, `OPENHYDRONET_CPC_ARCHIVE_URI`, `OPENHYDRONET_IMERG_ARCHIVE_URI`, `OPENHYDRONET_HRES_ARCHIVE_URI` | *(unset; explicit opt-in)* | Explicit local or GCS Zarr archive URIs for historical extraction (`CPC`, `IMERG`, `ERA5_LAND`, `HRES` public examples live in `gs://open-multimet-public/`; see `gs://open-multimet-public/LICENSE` and [`NOTICE`](../NOTICE)). |
+| `OPENHYDRONET_ERA5_CLIMATE_GCS_URI` | *(unset; explicit opt-in)* | Explicit GCS URI for pre-computed ERA5-Land climate indices (e.g., `gs://open-multimet-public/ancillary-data/hydroatlas/era5_climate`). |
+| `OPENHYDRONET_ERA5_ARCHIVE_URI`, `OPENHYDRONET_CPC_ARCHIVE_URI`, `OPENHYDRONET_IMERG_ARCHIVE_URI`, `OPENHYDRONET_HRES_ARCHIVE_URI` | *(unset; explicit opt-in)* | Explicit local or GCS Zarr archive URIs for historical extraction (`CPC`, `IMERG`, `ERA5_LAND` public examples live in `gs://open-multimet-public/`; redistribution clearance is pending for the hosted `0.1°` `HRES` staging snapshot — use CC-BY-4.0 `0.25°` ECMWF Open Data / WeatherBench 2 via `--source open_data` / `--source wb2`; see `gs://open-multimet-public/LICENSE` and [`NOTICE`](../NOTICE)). |
 
 ---
 

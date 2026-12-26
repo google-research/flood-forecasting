@@ -29,7 +29,7 @@ Run any benchmark module from the repository root using ``python -m benchmarks.<
      - Evaluates 90 m (3-arc-second) D8 watershed delineation and pour-point snapping against published Caravan and GRDC reference polygons (``IoU``, ``Dice``, and relative area error in :math:`\text{km}^2`).
    * - ``python -m benchmarks.static_extractor``
      - ``openhydronet.multimet.static_extractor``
-     - Compares extracted HydroATLAS Level 12 (196 variables) and ERA5-Land climate (14 variables) attributes against the 210 published Caravan reference attributes.
+     - Compares extracted HydroATLAS Level 12 (195 HydroATLAS Level 12 + 1 derived (``area_fraction_used_for_aggregation``) = 196 variables) and ERA5-Land climate (14 stored variables) attributes against the 210 published Caravan reference attributes (out of 216 extracted).
    * - ``python -m benchmarks.gridded_archive_builders``
      - ``openhydronet.multimet.gridded_archive_builders``
      - Rebuilds a date window of NOAA CPC (``0.5°``) or NASA IMERG V07 (``0.1°``) gridded precipitation archives from upstream files and checks cell-by-cell parity against a reference ``daily_surface.zarr`` store.
@@ -149,7 +149,7 @@ Key CLI flags (run ``python -m benchmarks.static_extractor --help`` for all opti
      - Local path to ``BasinATLAS_v10.gdb`` (or pass ``--gcs-gdb-uri`` with ``--no-download``).
    * - ``--era5-source``
      - Yes
-     - Climate extraction mode: ``hybas``, ``gridded``, or ``none`` (196 HydroATLAS attributes only).
+     - Climate extraction mode: ``hybas``, ``gridded``, or ``none`` (195 HydroATLAS Level 12 + 1 derived (``area_fraction_used_for_aggregation``) = 196 attributes only, out of 210 benchmarked / 216 extracted).
    * - ``--era5-cache-dir``
      - Conditional
      - Local directory containing ``{continent}_climate_indices.txt`` tables when ``--era5-source hybas``.

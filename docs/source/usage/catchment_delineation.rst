@@ -304,7 +304,7 @@ The repository-only ``benchmarks/`` suite provides ``python -m benchmarks.catchm
 Third-Party Data Licenses & Attribution
 ---------------------------------------
 
-OpenHydroNet does not bundle or redistribute third-party hydrography or elevation datasets (aside from a tiny 5-basin unit-test fixture under ``tests/test_data/``). Users must obtain raw datasets directly from their upstream providers and comply with their licenses:
+OpenHydroNet does not bundle or redistribute third-party hydrography or elevation datasets (aside from a tiny 5-basin unit-test fixture under ``openhydronet/multimet/tests/test_data/``). Users must obtain raw datasets directly from their upstream providers and comply with their licenses:
 
 * **HydroSHEDS / HydroBASINS / HydroRIVERS** (Lehner et al., 2008; Lehner & Grill, 2013): Freely available for scientific, educational, and commercial use under the HydroSHEDS License Agreement (and CC BY 4.0 for newer v2 products), with redistribution of raw datasets subject to the dataset terms at `hydrosheds.org <https://www.hydrosheds.org/>`_.
 * **HydroATLAS** (Linke et al., 2019, when combining delineated basins with ``openhydronet.multimet.static_extractor``): Licensed under **CC BY 4.0** (scientific, educational, and commercial use permitted with attribution). Obtain raw data directly from `hydrosheds.org/hydroatlas <https://www.hydrosheds.org/hydroatlas>`_.

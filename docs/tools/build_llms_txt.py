@@ -34,7 +34,12 @@ _CORE_DOCS = (
     ('AGENTS.md', 'Layout, 14 CLIs, invariants, and agent dev commands.'),
     ('CHANGELOG.md', 'Release history and v2 migration notes.'),
     ('TUTORIAL.md', 'End-to-end CLI and Python API walkthrough.'),
+    (
+        'pretrained-models/Pretrained-Models-README.md',
+        'Pretrained global checkpoint details and fine-tuning guide.',
+    ),
     ('NOTICE', 'Third-party dataset licenses and attributions.'),
+    ('llms-full.txt', 'Complete concatenated reference for LLM ingestion.'),
 )
 _USAGE_DESCRIPTIONS = {
     'benchmarks.rst': 'Parity benchmarks (Caravan, HydroATLAS, Bulletin 17C).',
@@ -63,7 +68,10 @@ _CONFIG_DESCRIPTIONS = {
     'finetune-input-config.yml': 'Fine-tune a pretrained model on new inputs.',
     'finetune-target-config.yml': 'Fine-tune a model on custom targets.',
     'floodhub-settings-config.yml': 'Former FloodHub multi-source settings.',
-    'handoff-forecast-lstm-config.yml': 'Minimal HandoffForecastLSTM config.',
+    'handoff-forecast-lstm-config.yml': (
+        'Full global 2024 FloodHub HandoffForecastLSTM setup '
+        '(former operational).'
+    ),
     'template_hot_start_config.yml': 'Incremental Hot-Start state template.',
 }
 _REPO_ONLY_DOCS = (
@@ -76,6 +84,9 @@ _APACHE_HEADER_RE = re.compile(
     r'[ \t]*limitations under the License\.\n+',
 )
 _RST_UNDERLINE_RE = re.compile(r'^[=\-~^"+`*#:_]{3,}$')
+_VERSION_RE = re.compile(
+    r'^__version__\s*=\s*[\'"]([^\'"]+)[\'"]', re.MULTILINE
+)
 _INTRO = (
     '> Open-source deep learning flood forecasting models, meteorological '
     'forcing extractors, catchment delineation, static catchment attributes, '
@@ -104,7 +115,7 @@ def build_llms_txt(repo_root: Path) -> str:
     base = GITHUB_BLOB_BASE
     lines = ['# OpenHydroNet', '', _INTRO, '', '## Core Documentation', '']
     for rel, desc in _CORE_DOCS:
-        if not (repo_root / rel).is_file():
+        if rel != 'llms-full.txt' and not (repo_root / rel).is_file():
             raise FileNotFoundError(f'Required doc missing: {repo_root / rel}')
         lines.append(f'- [{rel}]({base}/{rel}): {desc}')
     lines += ['', '## Usage Guides', '']
@@ -127,12 +138,33 @@ def build_llms_txt(repo_root: Path) -> str:
     return '\n'.join(lines).rstrip() + '\n'
 
 
+def _read_package_version(repo_root: Path, proj: dict[str, object]) -> str:
+    if isinstance(ver := proj.get('version'), str):
+        return ver
+    about = repo_root / 'openhydronet/__about__.py'
+    if not about.is_file():
+        raise FileNotFoundError(f'Version file missing: {about}')
+    match = _VERSION_RE.search(about.read_text('utf-8'))
+    if match is None:
+        raise ValueError(f'Could not find __version__ in {about}')
+    return match.group(1)
+
+
 def _format_pyproject_summary(repo_root: Path) -> str:
     proj = tomllib.loads((repo_root / 'pyproject.toml').read_text('utf-8')).get(
         'project', {}
     )
-    lines = ['## Package Metadata (`pyproject.toml`)', '']
-    lines += ['### Console Scripts (`[project.scripts]`)', '']
+    version = _read_package_version(repo_root, proj)
+    requires_python = proj.get('requires-python', '')
+    lines = [
+        '## Package Metadata (`pyproject.toml`)',
+        '',
+        f'- `version`: `{version}` (from `openhydronet/__about__.py`)',
+        f'- `requires-python`: `{requires_python}`',
+        '',
+        '### Console Scripts (`[project.scripts]`)',
+        '',
+    ]
     lines += [f'- `{k}` = `{v}`' for k, v in proj.get('scripts', {}).items()]
     lines += [
         '',
@@ -155,10 +187,15 @@ def build_llms_full_txt(repo_root: Path) -> str:
         p.relative_to(repo_root).as_posix()
         for p in sorted((repo_root / 'docs/source/usage').glob('*.rst'))
     ]
-    tail = (*usage, 'frontend/README.md', 'benchmarks/README.md')
+    tail = (
+        *usage,
+        'pretrained-models/Pretrained-Models-README.md',
+        'frontend/README.md',
+        'benchmarks/README.md',
+        'NOTICE',
+    )
     parts = [
         '# OpenHydroNet — Complete Reference',
-        '',
         _NOTE,
         *(sec(r) for r in ('README.md', 'AGENTS.md', 'CHANGELOG.md')),
         f'---\n\n{_format_pyproject_summary(repo_root)}',

@@ -24,11 +24,11 @@ The deep learning architectures in this repository (`MeanEmbeddingForecastLSTM` 
 - **Full Documentation (ReadTheDocs):** [openhydronet.readthedocs.io](https://openhydronet.readthedocs.io/)
 - **Release Notes & v1 → v2 Migration Guide:** [`CHANGELOG.md`](./CHANGELOG.md)
 - **AI / Coding-Agent Documentation:** [`AGENTS.md`](./AGENTS.md), [`llms.txt`](./llms.txt), [`llms-full.txt`](./llms-full.txt)
-- **Pre-Built Caravan-MultiMet Dataset:** `gs://caravan-multimet/v1.1` ([Shalev et al., 2026](https://arxiv.org/abs/2601.04886))
+- **Pre-Built Caravan-MultiMet Dataset:** `gs://caravan-multimet/v1.1` ([Shalev & Kratzert, 2024](https://arxiv.org/abs/2411.09459), *Caravan MultiMet: Extending Caravan with Multiple Weather Nowcasts and Forecasts*)
 - **Public Gridded Archives & Ancillary Data (explicit opt-in URIs):** `gs://open-multimet-public/` — pass URIs explicitly via `--archive-store`, `--gcs-gdb-uri`, or `OPENHYDRONET_*_URI` (no silent runtime defaults; see `gs://open-multimet-public/LICENSE` and [`NOTICE`](./NOTICE) for per-dataset license terms):
   - Gridded weather archives: `gridded-data-archives/{CPC,IMERG,ERA5_LAND}/daily_surface.zarr` (redistribution clearance is pending for the hosted `0.1°` `HRES` staging snapshot; use CC-BY-4.0 `0.25°` ECMWF Open Data / WeatherBench 2 via `--source open_data` / `--source wb2`)
   - Hydrography & MaaS networks: `ancillary-data/hydroatlas/` (including `ancillary-data/hydroatlas/riveratlas/` CC-BY-4.0 RiverATLAS v1.0), `ancillary-data/glofas/glofas_v4/`, `ancillary-data/geoglows/geoglows_v2/`, and `ancillary-data/ui-pyramids/`
-  - Benchmark cohorts: `ancillary-data/benchmarks/benchmark_basins_1000.parquet` (`1,200` open CC-BY-4.0 basins: `1,003` GRDC + `197` CAMELS-IND) and `benchmark_basins_500.parquet`
+  - Benchmark cohorts: `ancillary-data/benchmarks/benchmark_basins_1000.parquet` (`1,200` open CC-BY-4.0 basins: `1,003` GRDC + `197` CAMELS-IND) and `benchmark_basins_500.parquet` (`490` Caravan basins)
   - Caravan Extensions streamflow: `caravan-new/caravan-extensions/timeseries/streamflow.zarr` (contains `337` CC-BY-NC-4.0 basins — `camelscz` `249` + `lamahice` `88`; filter out gauge IDs starting with `camelscz_` or `lamahice_` when strictly commercial licensing is required)
 - **Pre-Trained Global Model Checkpoint:** [`pretrained-models/Pretrained-Models-README.md`](./pretrained-models/Pretrained-Models-README.md)
 

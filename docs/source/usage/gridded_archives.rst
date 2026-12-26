@@ -146,7 +146,7 @@ All multi-word flags use ``--kebab-case`` as the primary spelling (legacy
    any pre-cached NetCDF files; raises an error if ``--target-zarr`` does not
    already exist.
 -  ``--num-workers``: Number of years to download and process in parallel
-   (integer, default: number of CPU cores up to ``32``). Set to ``1`` to run
+   (integer, default: number of CPU cores up to ``8``). Set to ``1`` to run
    one year at a time.
 -  ``--gcp-project`` (or ``--project``): Google Cloud project ID used for
    billing and authentication when ``--target-zarr`` is a ``gs://`` bucket

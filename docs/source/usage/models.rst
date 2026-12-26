@@ -79,7 +79,7 @@ Use target fine-tuning when you have local streamflow observations and want to a
 .. code-block:: bash
 
    openhydronet-run finetune --config-file example-configs/finetune-target-config.yml
-   openhydronet-run evaluate --run-dir ./runs/finetune-target-example
+   openhydronet-run evaluate --run-dir ./runs/finetune-target-example_<DDMM_HHMMSS>
 
 2. Local-Input Fine-Tuning (``example-configs/finetune-input-config.yml``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -117,7 +117,7 @@ The listing below shows the skeleton of a template model you can use to start im
 
 1.  **Inherit from BaseModel:** Your class must inherit from :py:class:`openhydronet.model.modelzoo.basemodel.BaseModel`.
 2.  **Define module_parts:** You must define a list called ``module_parts`` containing the names of the sub-modules (e.g., LSTMs, Linear layers) in your class. This is required for the fine-tuning logic to know which parts of the model to freeze or unfreeze.
-3.  **Register the Model:** Once implemented, you must modify :py:func:`openhydronet.model.modelzoo.__init__.get_model` to instantiate your class when its name is found in the config.
+3.  **Register the Model:** Once implemented, you must modify :py:func:`openhydronet.model.modelzoo.get_model` to instantiate your class when its name is found in the config.
 4.  **(Optional) Missing-input support:** If your model can consume dynamic input tensors containing ``NaN`` values (for example via masked mean embeddings), set ``supports_missing_inputs = True`` on the class so :py:class:`~openhydronet.model.training.basetrainer.BaseTrainer` allows training with ``nan_sequence_probability`` / ``nan_streak_probability`` (see :py:mod:`openhydronet.model.training.input_dropout`). :py:class:`~openhydronet.model.training.input_dropout.InputDropout` guarantees that every timestep with at least one valid group before dropout retains at least one valid group afterward in each active pool (hindcast, forecast overlap/horizon, and shared groups in the horizon when forecast-only groups exist); timesteps already all-``NaN`` in the source data remain ``NaN``.
 5.  **(Optional) Data assimilation hooks:** A model only supports data assimilation if it implements the
     hooks the engine in :py:mod:`openhydronet.model.evaluation.assimilation` relies on (see

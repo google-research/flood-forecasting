@@ -1,14 +1,14 @@
 Example Configuration Files
 ===========================
 
-The ``~/flood-forecasting/example-configs`` directory contains reference configuration files in YAML format. These files define the experimental setups for different model architectures and datasets used in Google's production forecasting systems.
+The ``example-configs/`` directory contains reference configuration files in YAML format. These files define the experimental setups for different model architectures and datasets used in Google's former operational forecasting systems.
 
 Overview
 ~~~~~~~~
 
 The configurations provided here serve two primary purposes:
 
-* **Operational Replication:** Replicating the exact or near-exact settings used by the Google FloodHub production models.
+* **Former Operational Replication:** Replicating the exact or near-exact settings used by former Google FloodHub operational models.
 * **Benchmarking:** Providing stable baselines for model development and evaluation on standard datasets like CAMELS-US.
 
 Configuration Files
@@ -54,8 +54,8 @@ Configuration Files
      - Local-input fine-tuning configuration attaching new local weather products (e.g., ``daymet``, ``gefs_reforecast``) to a pre-trained global checkpoint under ``nan_handling_method: masked_mean`` while keeping pre-trained global product embeddings frozen.
 
 
-Operational Models
-~~~~~~~~~~~~~~~~~~
+Former Operational Models
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 FloodHub 2025 (Mean Embeddings)
 -------------------------------

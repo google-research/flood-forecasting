@@ -58,7 +58,7 @@ All console scripts are declared in `pyproject.toml` under `[project.scripts]`:
 | `openhydronet-run` | `openhydronet.model.run:_main` | Train, fine-tune, or evaluate forecasting models from a YAML config. |
 | `openhydronet-schedule-runs` | `openhydronet.model.run_scheduler:_main` | Schedule multiple training/evaluation runs across available devices. |
 | `delineate-catchment` | `openhydronet.multimet.catchment_delineation.cli:main` | Delineate upstream watershed polygons and drainage areas from 90 m D8 grids. |
-| `download-hydrography` | `openhydronet.multimet.catchment_delineation.tools.download_hydrography:main` | Download HydroSHEDS / HydroRIVERS hydrography datasets. |
+| `download-hydrography` | `openhydronet.multimet.catchment_delineation.tools.download_hydrography:main` | Download upstream hydrography (CC-BY-4.0 `riveratlas`, `geoglows-v2`, HydroSHEDS / HydroRIVERS) and install local `merit-basins` / `glofas-v4` archives. |
 | `download-merit-d8-tiles` | `openhydronet.multimet.catchment_delineation.tools.download_merit_d8_tiles:main` | Download MERIT-Hydro 90 m D8 flow-direction tiles. |
 | `slice-continental-dems` | `openhydronet.multimet.catchment_delineation.tools.slice_continental_dems:main` | Slice continental DEM rasters into 5-degree D8 tiles. |
 | `extract-caravan-static` | `openhydronet.multimet.static_extractor.cli:main` | Extract 216 Caravan static catchment attributes for a basin shapefile/GeoJSON. |
@@ -143,7 +143,9 @@ Do not violate these invariants when modifying or extending the codebase:
      - **Pre-onset filtering:** Simulated up-crossings whose in-bounds issue
        day `t_sim - L` falls while `obs[t_sim - L] >= obs_thresh` (already
        flooding) or non-finite are excluded from precision (neither hit nor
-       false alarm).
+       false alarm). When `t_sim < L`, day `0` (`obs[0]`) is checked instead:
+       excluded if `obs[0] >= obs_thresh` or non-finite, and kept if finite and
+       below `obs_thresh`.
      - **Onset-to-onset matching:** Events are raw upward threshold crossings
        (no dead-band; interior `NaN` gaps do not split an exceedance).
        Remaining pre-onset simulated crossings must match an observed **onset**
@@ -155,8 +157,10 @@ Do not violate these invariants when modifying or extending the codebase:
        if a simulated crossing's precision window left boundary
        `lo = max(0, t_sim - c)` has `lo > 0`, `obs[lo] >= obs_thresh`, and a
        non-finite predecessor `obs[lo - 1]`, that crossing is marked
-       non-evaluable and excluded from precision (any non-finite day inside
-       `[lo, t_sim + window_days]` also excludes the crossing from precision).
+       non-evaluable and excluded from precision unless a confirmed observed
+       onset already falls inside `[lo, t_sim + window_days]` (preserving
+       confirmed hits). Any non-finite day inside `[lo, t_sim + window_days]`
+       also excludes the crossing from precision.
 
 7. **Explicit-URI policy (zero silent cloud fallbacks):**
    - Never silently fall back at runtime to `gs://open-multimet-public/` or any

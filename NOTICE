@@ -51,7 +51,8 @@ Third-Party Dataset Attributions & License Notices
 
 OpenHydroNet source code is licensed under Apache-2.0 (with NeuralHydrology
 BSD-3-Clause attribution above). OpenHydroNet does not bundle third-party
-hydrography, meteorological, or hydrological datasets in its Python package;
+hydrography, meteorological, or hydrological datasets in its Python package
+(aside from the public-domain USGS Bulletin 17B lookup table noted below);
 users accessing external datasets or hosted open mirrors (such as
 gs://open-multimet-public/ or gs://caravan-multimet/v1.1) must comply with
 each upstream provider's license and attribution terms:
@@ -144,3 +145,56 @@ Copyright © European Centre for Medium-Range Weather Forecasts (ECMWF).
 Disclaimer: ECMWF does not accept any liability whatsoever for any error or
 omission in the data, their availability, or for any loss or damage arising
 from their use.
+
+11. Global Runoff Data Centre (GRDC)
+------------------------------------
+The Global Runoff Data Centre, 56068 Koblenz, Germany.
+The externally hosted benchmark cohort benchmark_basins_1000.parquet includes
+1,003 CC-BY-4.0 GRDC stations sourced via Caravan extensions.
+License: Creative Commons Attribution 4.0 International (CC BY 4.0) for the
+included stations; attribute GRDC and the Caravan extension accordingly.
+
+12. HydroSHEDS & HydroRIVERS (User-Downloaded Only)
+---------------------------------------------------
+Lehner, B., Verdin, K., and Jarvis, A. (2008). New global hydrography derived
+from spaceborne elevation data. Eos, Transactions AGU, 89(10), 93-94.
+Lehner, B., and Grill, G. (2013). Global river hydrography and network routing:
+baseline data and new approaches to study the world's large river systems.
+Hydrological Processes, 27(15), 2171-2186.
+Terms: https://www.hydrosheds.org/terms-of-use
+License: HydroSHEDS License Agreement (non-redistributable). Not bundled or
+redistributed by OpenHydroNet; users download raw files directly via upstream
+providers (e.g., `download-hydrography --accept-hydrosheds-license`).
+
+13. MERIT-Basins (User-Downloaded Only)
+---------------------------------------
+Lin, P., Pan, M., Beck, H. E., Yang, Y., Yamazaki, D., Frasson, R., David,
+C. H., Durand, M., Pavelsky, T. M., Allen, G. H., Gleason, C. J., and Wood,
+E. F. (2019). Global reconstruction of naturalized river flows at 2.94 million
+reaches. Water Resources Research, 55(8), 6499-6516.
+Portal: https://www.reachhydro.org/home/params/merit-basins
+License: Creative Commons Attribution-NonCommercial-ShareAlike 4.0
+International (CC BY-NC-SA 4.0). Not bundled or redistributed by OpenHydroNet;
+users download raw archives directly from the ReachHydro portal.
+
+14. USGS Bulletin 17B Reference Table (bulletin17b_kn_table.csv)
+----------------------------------------------------------------
+Bundled in openhydronet/return_periods/bulletin17b_kn_table.csv (derived from
+U.S. Geological Survey Bulletin 17B Appendix 4, Interagency Advisory Committee
+on Water Data, 1982).
+License: U.S. Government Public Domain Work (17 U.S.C. § 105).
+
+15. External APIs & Catalogs (Repo-Only Frontend / Optional Fetchers)
+---------------------------------------------------------------------
+- Open-Meteo Flood API (https://flood-api.open-meteo.com): Free public endpoint
+  access is non-commercial only under the Open-Meteo Terms of Use
+  (https://open-meteo.com/en/terms; CC BY 4.0 attribution; rate-limited).
+  Commercial use requires a paid license or direct Copernicus CEMS access.
+- RainViewer (https://api.rainviewer.com; repo-only frontend): Optional radar
+  and precipitation map tile API queried directly by the local frontend subject
+  to RainViewer's API terms of service.
+- dynamical.org & NOAA (https://dynamical.org/; repo-only frontend and optional
+  `openhydronet[dynamical]` extractors): dynamical.org Icechunk catalog
+  metadata is provided under CC BY 4.0 attribution alongside each upstream
+  weather agency's terms. NOAA NCEP operational forecast products (GFS, GEFS,
+  HRRR) are U.S. Government Public Domain Works (17 U.S.C. § 105).

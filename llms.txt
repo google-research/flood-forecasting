@@ -8,7 +8,9 @@
 - [AGENTS.md](https://github.com/google-research/flood-forecasting/blob/main/AGENTS.md): Layout, 14 CLIs, invariants, and agent dev commands.
 - [CHANGELOG.md](https://github.com/google-research/flood-forecasting/blob/main/CHANGELOG.md): Release history and v2 migration notes.
 - [TUTORIAL.md](https://github.com/google-research/flood-forecasting/blob/main/TUTORIAL.md): End-to-end CLI and Python API walkthrough.
+- [pretrained-models/Pretrained-Models-README.md](https://github.com/google-research/flood-forecasting/blob/main/pretrained-models/Pretrained-Models-README.md): Pretrained global checkpoint details and fine-tuning guide.
 - [NOTICE](https://github.com/google-research/flood-forecasting/blob/main/NOTICE): Third-party dataset licenses and attributions.
+- [llms-full.txt](https://github.com/google-research/flood-forecasting/blob/main/llms-full.txt): Complete concatenated reference for LLM ingestion.
 
 ## Usage Guides
 
@@ -33,7 +35,7 @@
 - [finetune-input-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/finetune-input-config.yml): Fine-tune a pretrained model on new inputs.
 - [finetune-target-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/finetune-target-config.yml): Fine-tune a model on custom targets.
 - [floodhub-settings-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/floodhub-settings-config.yml): Former FloodHub multi-source settings.
-- [handoff-forecast-lstm-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/handoff-forecast-lstm-config.yml): Minimal HandoffForecastLSTM config.
+- [handoff-forecast-lstm-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/handoff-forecast-lstm-config.yml): Full global 2024 FloodHub HandoffForecastLSTM setup (former operational).
 - [template_hot_start_config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/template_hot_start_config.yml): Incremental Hot-Start state template.
 
 ## Repository-Only Tools

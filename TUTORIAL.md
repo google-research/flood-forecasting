@@ -180,7 +180,7 @@ And five delineation modes (`--mode`):
 - `dem` (default) — Pure 90 m D8 flow-direction pixel tracing.
 - `hybrid` — Snaps to a vector river reach (HydroRIVERS or MERIT-Basins) and traces the 90 m D8 grid inside the outlet catchment.
 - `ridgeline` — Dissolves upstream vector unit catchments (HydroBASINS Level 12 or MERIT-Basins).
-- `exact_pour_point` — Combines upstream vector unit catchments with a 90 m D8-clipped outlet unit catchment.
+- `exact_pour_point` — Combines upstream vector unit catchments with a vector-clipped (at the pour point) outlet unit catchment.
 - `unit_catchment` — Returns only the local unit catchment polygon containing the point.
 
 #### CLI Commands
