@@ -1,0 +1,71 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ==============================================================================
+# OpenHydroNet v2 — Target Fine-Tuning Example Configuration
+# ==============================================================================
+# Adapts a pre-trained global model (such as the shipped FloodHub-settings
+# checkpoint) to local streamflow observations by updating only the output head
+# and static attribute embedding while freezing the weather embeddings and
+# LSTM backbone.
+#
+# Run with:
+#   openhydronet-run finetune --config-file example-configs/finetune-target-config.yml
+
+# Path to the pre-trained base run directory (contains config.yml, scaler.zarr,
+# and model_epoch*.pt).
+base_run_dir: ./pretrained-models/google-floodhub-settings-110-epochs
+
+experiment_name: finetune-target-example
+run_dir: ./runs/finetune-target-example
+
+# Basin ID lists (one gauge_id per line).
+train_basin_file: ./example-configs/camels-us-531-basins-list.txt
+validation_basin_file: ./example-configs/camels-us-531-basins-list.txt
+test_basin_file: ./example-configs/camels-us-531-basins-list.txt
+
+# Always override data directories explicitly so fine-tuning does not inherit
+# machine-specific paths saved inside the base run's config.yml.
+dynamics_data_dir: /path/to/multimet_dynamics
+targets_data_dir: /path/to/local/streamflow.zarr
+statics_data_dir: /path/to/local/attributes.zarr
+
+# Update only the static attribute interpreter and output head; all weather
+# embeddings and LSTM weights remain frozen.
+finetune_modules:
+  - static_embedding_fc
+  - head
+
+# Optional date overrides (DD/MM/YYYY); omit to inherit from base_run_dir.
+train_start_date: 01/10/2000
+train_end_date: 30/09/2015
+validation_start_date: 01/10/2015
+validation_end_date: 30/09/2018
+test_start_date: 01/10/2018
+test_end_date: 30/09/2023
+
+# Fine-tuning hyperparameters (smaller learning rate than training from scratch).
+epochs: 20
+batch_size: 256
+learning_rate_strategy: StepLR
+initial_learning_rate: 0.0005
+learning_rate_drop_factor: 0.8
+learning_rate_epochs_drop: 5
+max_updates_per_epoch: -1
+
+validate_every: 1
+validate_n_random_basins: -1
+metrics:
+  - NSE
+  - KGE
