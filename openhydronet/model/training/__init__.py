@@ -13,7 +13,8 @@
 # limitations under the License.
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 import torch
 
@@ -21,7 +22,109 @@ import openhydronet.model.training.loss as loss
 from openhydronet.model.training import regularization
 from openhydronet.model.utils.config import Config
 
+__all__ = [
+    'create_lr_scheduler',
+    'get_loss_obj',
+    'get_optimizer',
+    'get_regularization_obj',
+]
+
 LOGGER = logging.getLogger(__name__)
+
+
+def _cfg_optional(cfg: Config, key: str) -> Any:  # noqa: ANN401
+    """Return explicitly configured value for ``key``, or ``None`` if unset."""
+    if hasattr(cfg, 'as_dict'):
+        return cfg.as_dict().get(key)
+    return getattr(cfg, key, None)
+
+
+def create_lr_scheduler(  # noqa: PLR0913
+    optimizer: torch.optim.Optimizer,
+    cfg: Config,
+    *,
+    default_step_size: int = 10,
+    default_gamma: float = 0.5,
+    default_patience: int | None = 5,
+    default_factor: float = 0.5,
+    default_min_lr: float = 1e-6,
+) -> tuple[torch.optim.lr_scheduler.LRScheduler, Callable[[float], None]]:
+    """Create the configured PyTorch LR scheduler and epoch step callback."""
+    strategy = cfg.learning_rate_strategy
+    raw_drop = _cfg_optional(cfg, 'learning_rate_epochs_drop')
+    raw_factor = _cfg_optional(cfg, 'learning_rate_drop_factor')
+
+    match strategy:
+        case 'ConstantLR':
+            lr_scheduler = torch.optim.lr_scheduler.ConstantLR(
+                optimizer,
+                factor=1.0,
+                total_iters=1,
+            )
+
+            def lr_step(_loss: float) -> None:
+                pass
+
+        case 'StepLR':
+            if raw_drop is not None and int(raw_drop) < 0:
+                raise ValueError(
+                    'learning_rate_epochs_drop must be >= 0 for StepLR, '
+                    f'got {raw_drop!r}.'
+                )
+            step_size = (
+                int(raw_drop)
+                if raw_drop is not None and int(raw_drop) > 0
+                else default_step_size
+            )
+            if step_size <= 0:
+                raise ValueError(
+                    f'StepLR step_size must be > 0, got {step_size!r}.'
+                )
+            gamma = (
+                float(raw_factor) if raw_factor is not None else default_gamma
+            )
+            lr_scheduler = torch.optim.lr_scheduler.StepLR(
+                optimizer,
+                step_size=step_size,
+                gamma=gamma,
+            )
+
+            def lr_step(_loss: float) -> None:
+                lr_scheduler.step()
+
+        case 'ReduceLROnPlateau':
+            if raw_drop is not None and int(raw_drop) < 0:
+                raise ValueError(
+                    'learning_rate_epochs_drop must be >= 0 for '
+                    f'ReduceLROnPlateau, got {raw_drop!r}.'
+                )
+            resolved_default = (
+                5 if default_patience is None else default_patience
+            )
+            patience = (
+                int(raw_drop) if raw_drop is not None else resolved_default
+            )
+            if patience < 0:
+                raise ValueError(
+                    f'ReduceLROnPlateau patience must be >= 0, got {patience!r}.'
+                )
+            factor = (
+                float(raw_factor) if raw_factor is not None else default_factor
+            )
+            lr_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer,
+                factor=factor,
+                patience=patience,
+                min_lr=default_min_lr,
+            )
+
+            def lr_step(val_loss: float) -> None:
+                lr_scheduler.step(val_loss)
+
+        case _:
+            raise ValueError(f'learning_rate_strategy unsupported: {strategy}')
+
+    return lr_scheduler, lr_step
 
 
 def get_optimizer(

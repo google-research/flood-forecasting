@@ -14,6 +14,7 @@
 
 
 import csv
+import io
 import math
 import os
 import re
@@ -29,11 +30,19 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from openhydronet.model.datautils.scaler import Scaler
-from openhydronet.model.utils.config import Config
+from openhydronet.model.datautils.scaler import Scaler, resolve_scaler_dir
+from openhydronet.model.modelzoo.fc import FC
+from openhydronet.model.utils.config import Config, EmbeddingSpec, WeightInitOpt
 from openhydronet.model.utils.samplingutils import sample_pointpredictions
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    read_nofollow_regular_bytes,
+)
 
 _STATE_TENSOR_NDIM = 3
+_MAX_STATE_FILE_BYTES = 64 * 1024 * 1024
+_NPZ_CHUNK_BYTES = 65536
+_MAX_FLOAT_ITEMSIZE = 8
 _STATE_CSV_COLUMNS: tuple[str, ...] = (
     'state',
     'layer',
@@ -58,12 +67,221 @@ _ALLOWED_LSTM_STATE_KEYS: frozenset[str] = frozenset(
 )
 
 
+def validate_local_static_attributes_support(
+    cfg: Config, model_or_cls: object
+) -> None:
+    """Raise ValueError if ``local_static_attributes`` is set for an unsupported model."""
+    if not cfg.local_static_attributes:
+        return
+    target = getattr(model_or_cls, '_orig_mod', model_or_cls)
+    if not getattr(target, 'supports_local_static_attributes', False):
+        cls_name = (
+            target.__name__
+            if isinstance(target, type)
+            else type(target).__name__
+        )
+        raise ValueError(
+            f"Model '{cfg.model}' ({cls_name}) does not support "
+            "'local_static_attributes' (only 'mean_embedding_forecast_lstm' "
+            'supports them).'
+        )
+
+
+def _read_bounded_zip_member(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    remaining: int,
+    max_bytes: int,
+    source: Path,
+) -> bytes:
+    """Read a zip member in bounded chunks enforcing actual decompressed cap."""
+    buf = bytearray()
+    with zf.open(info, 'r') as member:
+        while True:
+            chunk = member.read(min(_NPZ_CHUNK_BYTES, remaining - len(buf) + 1))
+            if not chunk:
+                break
+            if len(buf) + len(chunk) > remaining:
+                raise ValueError(
+                    f'Hot-start state NPZ {source} uncompressed size '
+                    f'exceeds maximum allowed size ({max_bytes} bytes).'
+                )
+            buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_validated_npy_bytes(
+    member_bytes: bytes,
+    *,
+    member_name: str,
+    max_bytes: int,
+    source: Path,
+) -> np.ndarray:
+    """Parse and validate an ``.npy`` header before allocating the array."""
+    bio = io.BytesIO(member_bytes)
+    version = np.lib.format.read_magic(bio)
+    if version == (1, 0):
+        shape, fortran_order, dtype = np.lib.format.read_array_header_1_0(bio)
+    elif version == (2, 0):
+        shape, fortran_order, dtype = np.lib.format.read_array_header_2_0(bio)
+    else:
+        raise ValueError(
+            f'Unsupported .npy format version {version} for member '
+            f'{member_name!r} in {source}.'
+        )
+    if dtype.hasobject:
+        raise ValueError(
+            f'Object arrays are not allowed in hot-start NPZ {source} '
+            f'(member {member_name!r}).'
+        )
+    if dtype.itemsize <= 0:
+        raise ValueError(
+            f'Unsupported zero-width dtype {dtype} for member '
+            f'{member_name!r} in {source}.'
+        )
+    if not all(
+        isinstance(dim, int) and not isinstance(dim, bool) and dim >= 0
+        for dim in shape
+    ):
+        raise ValueError(
+            f'Invalid array shape {shape!r} for member {member_name!r} '
+            f'in {source}.'
+        )
+    payload_offset = bio.tell()
+    actual_payload = len(member_bytes) - payload_offset
+    expected_payload = math.prod(shape) * dtype.itemsize
+    if expected_payload > max_bytes:
+        raise ValueError(
+            f'Hot-start state NPZ {source} array {member_name!r} declared '
+            f'payload size ({expected_payload} bytes) exceeds maximum allowed '
+            f'size ({max_bytes} bytes).'
+        )
+    if expected_payload != actual_payload:
+        raise ValueError(
+            f'Truncated or mismatched .npy payload for member {member_name!r} '
+            f'in {source}: header expects {expected_payload} bytes for shape '
+            f'{shape} and dtype {dtype}, got {actual_payload} bytes.'
+        )
+    order = 'F' if fortran_order else 'C'
+    return (
+        np.frombuffer(member_bytes, dtype=dtype, offset=payload_offset)
+        .reshape(shape, order=order)
+        .copy()
+    )
+
+
+def _validate_and_normalize_state_array(
+    arr: np.ndarray, slot_name: str, path: str | Path
+) -> np.ndarray:
+    """Validate dtype/rank/finiteness and normalize byte order to native."""
+    if not (
+        np.issubdtype(arr.dtype, np.floating)
+        or np.issubdtype(arr.dtype, np.integer)
+    ):
+        raise ValueError(
+            f'Hot-start state array {slot_name!r} in {path} must '
+            f'have a real numeric dtype, got {arr.dtype}.'
+        )
+    if arr.dtype.kind == 'f' and arr.dtype.itemsize > _MAX_FLOAT_ITEMSIZE:
+        raise ValueError(
+            f'Hot-start state array {slot_name!r} in {path} uses unsupported '
+            f'extended-precision float dtype {arr.dtype}.'
+        )
+    if not 1 <= arr.ndim <= _STATE_TENSOR_NDIM:
+        raise ValueError(
+            f'Hot-start state array {slot_name!r} in {path} must '
+            f'have 1 to {_STATE_TENSOR_NDIM} dimensions, got '
+            f'shape {arr.shape}.'
+        )
+    native = (
+        arr
+        if arr.dtype.isnative
+        else arr.astype(arr.dtype.newbyteorder('='), copy=True)
+    )
+    with np.errstate(over='ignore'):
+        arr_f32 = native.astype(np.float32, copy=False)
+    if not (np.isfinite(native).all() and np.isfinite(arr_f32).all()):
+        raise ValueError(
+            f'Hot-start state array {slot_name!r} in {path} '
+            'contains non-finite or float32-overflowing values.'
+        )
+    return native
+
+
+def _read_npz_archive_members(
+    zf: zipfile.ZipFile, *, max_bytes: int, source: Path
+) -> dict[str, np.ndarray]:
+    """Read and validate all ``.npy`` members of an open ``.npz`` archive."""
+    infos = zf.infolist()
+    total_uncompressed = sum(info.file_size for info in infos)
+    if total_uncompressed > max_bytes:
+        raise ValueError(
+            f'Hot-start state NPZ {source} uncompressed size '
+            f'({total_uncompressed} bytes) exceeds maximum allowed '
+            f'size ({max_bytes} bytes).'
+        )
+    arrays: dict[str, np.ndarray] = {}
+    total_read = 0
+    for info in infos:
+        if info.is_dir():
+            raise ValueError(
+                f'Unexpected directory entry {info.filename!r} in '
+                f'hot-start NPZ {source}.'
+            )
+        key = info.filename.removesuffix('.npy')
+        if key in arrays:
+            raise ValueError(
+                f'Duplicate array entry {key!r} in hot-start NPZ {source}.'
+            )
+        member_bytes = _read_bounded_zip_member(
+            zf,
+            info,
+            remaining=max_bytes - total_read,
+            max_bytes=max_bytes,
+            source=source,
+        )
+        total_read += len(member_bytes)
+        arrays[key] = _read_validated_npy_bytes(
+            member_bytes,
+            member_name=info.filename,
+            max_bytes=max_bytes,
+            source=source,
+        )
+    return arrays
+
+
+def _read_state_bytes(source: Path) -> bytes:
+    """Read a regular non-symlink hot-start state file with a size bound."""
+    try:
+        return read_nofollow_regular_bytes(
+            source,
+            max_bytes=_MAX_STATE_FILE_BYTES,
+            label='hot-start state',
+        )
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f'Hot-start state file not found: {source}'
+        ) from None
+    except ValueError as exc:
+        if 'symlink' in str(exc).lower():
+            raise ValueError(
+                f'Refusing to load hot-start state from symlink: {source}'
+            ) from exc
+        if not source.is_symlink() and source.is_dir():
+            raise IsADirectoryError(
+                f'Hot-start state path is a directory: {source}'
+            ) from exc
+        raise
+
+
 class BaseModel(nn.Module):
     """Abstract base model class, don't use this class for model training.
 
-    Use subclasses of this class for training/evaluating different models, e.g. use `CudaLSTM` for training a standard
-    LSTM model or `EA-LSTM` for training an Entity-Aware-LSTM. Refer to  :doc:`Documentation/Modelzoo </usage/models>`
-    for a full list of available models and how to integrate a new model.
+    Use subclasses of this class for training/evaluating different models, e.g.
+    ``HandoffForecastLSTM`` or ``MeanEmbeddingForecastLSTM``. Refer to
+    :doc:`Documentation/Modelzoo </usage/models>` for a full list of available
+    models and how to integrate a new model.
 
     Parameters
     ----------
@@ -72,7 +290,11 @@ class BaseModel(nn.Module):
     """
 
     # specify submodules of the model that can later be used for finetuning. Names must match class attributes
-    module_parts = []
+    module_parts: ClassVar[list[str]] = []
+
+    # Per-product ModuleDict attribute names that may gain new product keys
+    # during fine-tuning.
+    dynamic_embedding_modules: ClassVar[tuple[str, ...]] = ()
 
     # Names of internal tensors that a data assimilation (DA) procedure may
     # read from the forward output dict and override via the keyword argument
@@ -93,17 +315,23 @@ class BaseModel(nn.Module):
     # this model can safely consume (empty means only strict `None` / `'none'`).
     supported_nan_handling_methods: ClassVar[frozenset[str]] = frozenset()
 
+    # Whether this model consumes `local_static_attributes`.
+    supports_local_static_attributes: ClassVar[bool] = False
+
     def __init__(self, cfg: Config):
-        super(BaseModel, self).__init__()
+        super().__init__()
+        validate_local_static_attributes_support(cfg, self)
         self.cfg = cfg
         self.output_size = len(cfg.target_variables)
         if cfg.head.lower() in ['cmal', 'cmal_deterministic']:
             self.output_size *= 4 * cfg.n_distributions
+        scaler_dir = resolve_scaler_dir(cfg, is_train=False)
         self._scaler = Scaler(
-            scaler_dir=(cfg.base_run_dir if cfg.is_finetuning else cfg.run_dir),
+            scaler_dir=scaler_dir,
             calculate_scaler=False,
         )
         self._preloaded_state = None
+        self.newly_initialized_embeddings: set[tuple[str, str]] = set()
 
     def sample(
         self,
@@ -124,7 +352,7 @@ class BaseModel(nn.Module):
         data : dict[str, torch.Tensor]
             Dictionary, containing input features as key-value pairs.
         n_samples : int
-            Number of point predictions that ought ot be sampled form the model.
+            Number of point predictions to sample from the model.
         outputs, optional
             Model forward result
 
@@ -246,6 +474,105 @@ class BaseModel(nn.Module):
         """Reset in-memory hot-start state between basins."""
         self._preloaded_state = None
 
+    def _create_fc(self, embedding_spec: EmbeddingSpec, input_size: int) -> FC:
+        """Create an FC embedding module from ``embedding_spec``."""
+        assert input_size > 0, 'Cannot create embedding layer with input size 0'
+
+        emb_type = embedding_spec.type.lower()
+        assert emb_type == 'fc', f'{emb_type=} not supported'
+
+        hiddens = embedding_spec.hiddens
+        assert len(hiddens) > 0, 'hiddens must have at least one entry'
+
+        activation = embedding_spec.activation
+        assert len(activation) == len(hiddens), (
+            'hiddens and activation layers must match'
+        )
+
+        return FC(
+            input_size=input_size,
+            hidden_sizes=hiddens,
+            activation=activation,
+            dropout=float(embedding_spec.dropout),
+            xavier_init=WeightInitOpt.FC_XAVIER in self.cfg.weight_init_opts,
+        )
+
+    def _load_lstm_state_from_disk(self, path: str | Path) -> None:
+        """Validate and pre-load a hot-start LSTM state file into memory."""
+        self._preloaded_state = self._validate_lstm_hot_start_state(
+            self._read_state_file(path), path
+        )
+
+    def _save_lstm_state(
+        self,
+        hindcast_state: tuple[torch.Tensor, torch.Tensor],
+        forecast_state: tuple[torch.Tensor, torch.Tensor],
+        path: str | Path,
+    ) -> None:
+        """Persist hindcast and forecast LSTM ``(h, c)`` pairs to ``path``."""
+        h_hind, c_hind = hindcast_state
+        h_fore, c_fore = forecast_state
+        self._write_state_file(
+            {
+                'h_hindcast': h_hind.detach().cpu().numpy(),
+                'c_hindcast': c_hind.detach().cpu().numpy(),
+                'h_forecast': h_fore.detach().cpu().numpy(),
+                'c_forecast': c_fore.detach().cpu().numpy(),
+            },
+            path,
+        )
+
+    def _decode_preloaded_lstm_states(
+        self, *, device: torch.device, dtype: torch.dtype
+    ) -> tuple[
+        tuple[torch.Tensor, torch.Tensor] | None,
+        tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
+        """Convert preloaded hot-start numpy arrays to 3D ``(h, c)`` tuples."""
+        state = getattr(self, '_preloaded_state', None)
+        if state is None:
+            return None, None
+
+        def _to_3d(arr: np.ndarray) -> torch.Tensor:
+            if (
+                arr.dtype.kind == 'f'
+                and arr.dtype.itemsize > _MAX_FLOAT_ITEMSIZE
+            ):
+                raise ValueError(
+                    'Hot-start state array uses unsupported extended-precision '
+                    f'float dtype {arr.dtype}.'
+                )
+            native = (
+                arr
+                if arr.dtype.isnative
+                else arr.astype(arr.dtype.newbyteorder('='), copy=True)
+            )
+            if not native.flags.writeable:
+                native = native.copy()
+            tensor = torch.from_numpy(native).to(device=device, dtype=dtype)
+            if not torch.isfinite(tensor).all():
+                raise ValueError(
+                    'Hot-start state array contains values that are non-finite '
+                    f'or overflow target dtype {dtype}.'
+                )
+            while tensor.ndim < _STATE_TENSOR_NDIM:
+                tensor = tensor.unsqueeze(0)
+            return tensor
+
+        def _pair(
+            h_key: str, h_alias: str, c_key: str, c_alias: str
+        ) -> tuple[torch.Tensor, torch.Tensor] | None:
+            h_arr = state.get(h_key, state.get(h_alias))
+            c_arr = state.get(c_key, state.get(c_alias))
+            if h_arr is not None and c_arr is not None:
+                return (_to_3d(h_arr), _to_3d(c_arr))
+            return None
+
+        return (
+            _pair('h_hindcast', 'h_hind', 'c_hindcast', 'c_hind'),
+            _pair('h_forecast', 'h_fore', 'c_forecast', 'c_fore'),
+        )
+
     @staticmethod
     def _validate_csv_state_array(state_name: str, arr: np.ndarray) -> None:
         """Validate a single state array before CSV serialization."""
@@ -326,7 +653,17 @@ class BaseModel(nn.Module):
                 f'Unsupported hot-start state file extension {target.suffix!r} '
                 f'for {target}. Expected ".npz" or ".csv".'
             )
-        write_target = target.resolve()
+        try:
+            write_target = assert_no_symlink_components(
+                target, label='hot-start state'
+            )
+        except ValueError as exc:
+            if 'symlink' in str(exc).lower():
+                raise ValueError(
+                    'Refusing to write hot-start state through symlink: '
+                    f'{target}'
+                ) from exc
+            raise
         if write_target.is_dir():
             raise IsADirectoryError(
                 f'Hot-start state path is a directory: {target}'
@@ -334,11 +671,20 @@ class BaseModel(nn.Module):
         if suffix == '.csv':
             cls._validate_csv_state(state, target)
 
-        existing_mode = (
-            stat.S_IMODE(write_target.stat().st_mode)
-            if os.name == 'posix' and write_target.is_file()
-            else None
-        )
+        existing_mode: int | None = None
+        if os.name == 'posix':
+            try:
+                st = write_target.lstat()
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if stat.S_ISLNK(st.st_mode):
+                    raise ValueError(
+                        'Refusing to write hot-start state through symlink: '
+                        f'{target}'
+                    )
+                if stat.S_ISREG(st.st_mode):
+                    existing_mode = stat.S_IMODE(st.st_mode)
         tmp_path = write_target.with_name(
             f'.{write_target.name}.{uuid.uuid4().hex}.tmp'
         )
@@ -440,39 +786,40 @@ class BaseModel(nn.Module):
     @classmethod
     def _read_csv_state_file(cls, source: Path) -> dict[str, np.ndarray]:
         """Read and validate a tidy CSV hot-start state file."""
+        raw_bytes = _read_state_bytes(source)
         entries: dict[str, dict[tuple[int, int, int], float]] = {}
         max_dims: dict[str, list[int]] = {}
         try:
-            with source.open('r', encoding='utf-8-sig', newline='') as handle:
-                reader = csv.reader(handle)
-                header = next(reader, None)
-                if header is None:
+            handle = io.StringIO(raw_bytes.decode('utf-8-sig'), newline='')
+            reader = csv.reader(handle)
+            header = next(reader, None)
+            if header is None:
+                raise ValueError(
+                    f'Hot-start state CSV file is empty: {source}'
+                )
+            if tuple(col.strip() for col in header) != _STATE_CSV_COLUMNS:
+                raise ValueError(
+                    f'Invalid header in hot-start state CSV {source}. '
+                    f'Expected {list(_STATE_CSV_COLUMNS)!r}.'
+                )
+            for row in reader:
+                if not row or (len(row) == 1 and not row[0].strip()):
+                    continue
+                line_no = reader.line_num
+                state_name, coord, val = cls._parse_csv_state_row(
+                    row, line_no=line_no, source=source
+                )
+                state_map = entries.setdefault(state_name, {})
+                if coord in state_map:
                     raise ValueError(
-                        f'Hot-start state CSV file is empty: {source}'
+                        f'Duplicate coordinate {coord} for state '
+                        f'{state_name!r} on line {line_no} of {source}.'
                     )
-                if tuple(col.strip() for col in header) != _STATE_CSV_COLUMNS:
-                    raise ValueError(
-                        f'Invalid header {header!r} in hot-start state CSV '
-                        f'{source}. Expected {list(_STATE_CSV_COLUMNS)!r}.'
-                    )
-                for row in reader:
-                    if not row or (len(row) == 1 and not row[0].strip()):
-                        continue
-                    line_no = reader.line_num
-                    state_name, coord, val = cls._parse_csv_state_row(
-                        row, line_no=line_no, source=source
-                    )
-                    state_map = entries.setdefault(state_name, {})
-                    if coord in state_map:
-                        raise ValueError(
-                            f'Duplicate coordinate {coord} for state '
-                            f'{state_name!r} on line {line_no} of {source}.'
-                        )
-                    state_map[coord] = val
-                    dims = max_dims.setdefault(state_name, [0, 0, 0])
-                    dims[0] = max(dims[0], coord[0])
-                    dims[1] = max(dims[1], coord[1])
-                    dims[2] = max(dims[2], coord[2])
+                state_map[coord] = val
+                dims = max_dims.setdefault(state_name, [0, 0, 0])
+                dims[0] = max(dims[0], coord[0])
+                dims[1] = max(dims[1], coord[1])
+                dims[2] = max(dims[2], coord[2])
         except csv.Error as exc:
             raise ValueError(
                 f'Malformed hot-start state CSV {source}: {exc}'
@@ -488,20 +835,17 @@ class BaseModel(nn.Module):
     @staticmethod
     def _read_npz_state_file(source: Path) -> dict[str, np.ndarray]:
         """Read and validate a ``.npz`` hot-start state archive."""
-        try:
-            loaded = np.load(source, allow_pickle=False)
-        except (zipfile.BadZipFile, EOFError, OSError, ValueError) as exc:
-            raise ValueError(
-                f'Invalid or corrupted hot-start NPZ file {source}: {exc}'
-            ) from exc
-        if not hasattr(loaded, 'files'):
+        raw_bytes = _read_state_bytes(source)
+        if raw_bytes.startswith(np.lib.format.MAGIC_PREFIX):
             raise ValueError(
                 f'Hot-start state file {source} is not a valid NPZ archive '
-                f'(loaded {type(loaded).__name__}).'
+                '(got a standalone .npy array).'
             )
         try:
-            with loaded as archive:
-                arrays = {key: archive[key] for key in archive.files}
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), 'r') as zf:
+                arrays = _read_npz_archive_members(
+                    zf, max_bytes=_MAX_STATE_FILE_BYTES, source=source
+                )
         except (
             zipfile.BadZipFile,
             zlib.error,
@@ -522,18 +866,21 @@ class BaseModel(nn.Module):
     def _read_state_file(cls, path: str | Path) -> dict[str, np.ndarray]:
         """Load hot-start state arrays from a ``.npz`` or ``.csv`` file."""
         source = Path(path)
+        suffix = source.suffix.lower()
+        if suffix == '.npz':
+            return cls._read_npz_state_file(source)
+        if suffix == '.csv':
+            return cls._read_csv_state_file(source)
+        if source.is_symlink() or source.parent.is_symlink():
+            raise ValueError(
+                f'Refusing to load hot-start state from symlink: {source}'
+            )
         if source.is_dir():
             raise IsADirectoryError(
                 f'Hot-start state path is a directory: {source}'
             )
         if not source.is_file():
             raise FileNotFoundError(f'Hot-start state file not found: {source}')
-
-        suffix = source.suffix.lower()
-        if suffix == '.npz':
-            return cls._read_npz_state_file(source)
-        if suffix == '.csv':
-            return cls._read_csv_state_file(source)
         raise ValueError(
             f'Unsupported hot-start state file extension {source.suffix!r} '
             f'for {source}. Expected ".npz" or ".csv".'
@@ -568,6 +915,7 @@ class BaseModel(nn.Module):
                 'Expected hindcast/forecast h and c states '
                 '(h_hindcast, c_hindcast, h_forecast, c_forecast).'
             )
+        normalized = dict(state)
         for group, (h_canon, h_alias), (
             c_canon,
             c_alias,
@@ -579,19 +927,27 @@ class BaseModel(nn.Module):
                     f'Missing required {group} hot-start state in {path}: '
                     f'expected both {h_canon!r} and {c_canon!r}.'
                 )
-            if h_arr.shape != c_arr.shape:
+            h_key = h_canon if h_canon in state else h_alias
+            c_key = c_canon if c_canon in state else c_alias
+            h_norm = _validate_and_normalize_state_array(h_arr, h_canon, path)
+            c_norm = _validate_and_normalize_state_array(c_arr, c_canon, path)
+            if h_norm.shape != c_norm.shape:
                 raise ValueError(
                     f'Mismatched shapes for {group} hot-start state in {path}: '
-                    f'{h_canon!r} has shape {h_arr.shape}, '
-                    f'{c_canon!r} has shape {c_arr.shape}.'
+                    f'{h_canon!r} has shape {h_norm.shape}, '
+                    f'{c_canon!r} has shape {c_norm.shape}.'
                 )
-        return state
+            normalized[h_key] = h_norm
+            normalized[c_key] = c_norm
+        return normalized
 
     def pre_model_hook(
         self, data: dict[str, torch.Tensor], is_train: bool
     ) -> dict[str, torch.Tensor]:
         """A function to execute before the model in training, validation and test.
-        The beahvior can be adapted depending on the run configuration and the provided arguments.
+
+        The behavior can be adapted depending on the run configuration and the
+        provided arguments.
 
         Parameters
         ----------

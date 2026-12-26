@@ -1833,3 +1833,53 @@ def test_validate_samples_shared_group_horizon_invariant() -> None:
         np.flatnonzero(valid_union.sel(basin='basin_A').to_numpy()),
         [2, 3, 6, 7],
     )
+
+
+@pytest.mark.unit
+def test_validate_samples_overlap_preserves_size_one_dims() -> None:
+    """forecast_overlap validation keeps size-1 basin and date dims intact."""
+    dates_1d = pd.date_range('2020-01-01', periods=1, freq='D')
+    ds_1x1 = xr.Dataset(
+        {
+            'f_p': (('basin', 'date', 'lead_time'), np.ones((1, 1, 2))),
+        },
+        coords={'basin': ['basin_0'], 'date': dates_1d, 'lead_time': [1, 2]},
+    )
+    valid_1x1, masks_1x1 = validate_samples(
+        is_train=False,
+        dataset=ds_1x1,
+        sample_dates=dates_1d,
+        nan_handling_method=None,
+        forecast_features=['f_p'],
+        forecast_overlap=1,
+        lead_time=2,
+        min_lead_time=1,
+    )
+    assert valid_1x1.dims == ('basin', 'date')
+    assert valid_1x1.shape == (1, 1)
+    overlap_1x1 = next(m for m in masks_1x1 if m.name == 'forecast_overlap')
+    assert overlap_1x1.dims == ('basin', 'date')
+
+    dates_4d = pd.date_range('2020-01-01', periods=4, freq='D')
+    ds_1x4 = xr.Dataset(
+        {
+            'f_p': (('basin', 'date', 'lead_time'), np.ones((1, 4, 2))),
+        },
+        coords={'basin': ['basin_0'], 'date': dates_4d, 'lead_time': [1, 2]},
+    )
+    valid_1x4, masks_1x4 = validate_samples(
+        is_train=False,
+        dataset=ds_1x4,
+        sample_dates=dates_4d,
+        nan_handling_method=None,
+        forecast_features=['f_p'],
+        forecast_overlap=2,
+        lead_time=2,
+        min_lead_time=1,
+    )
+    overlap_1x4 = next(m for m in masks_1x4 if m.name == 'forecast_overlap')
+    assert overlap_1x4.dims == ('basin', 'date')
+    np.testing.assert_array_equal(
+        valid_1x4.sel(basin='basin_0').to_numpy(),
+        [False, False, True, True],
+    )

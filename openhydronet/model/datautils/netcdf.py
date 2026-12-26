@@ -47,6 +47,12 @@ from xarray.coders import CFTimedeltaCoder
 
 from openhydronet.model.utils.configutils import normalize_product_key
 from openhydronet.model.utils.tqdm import AutoRefreshTqdm
+from openhydronet.utils.file_paths import (
+    is_gcs_uri,
+    is_zarr_dir,
+    normalize_gcs_uri,
+    validate_safe_path_segment,
+)
 
 __all__ = [
     'NETCDF_SUFFIXES',
@@ -55,6 +61,7 @@ __all__ = [
     'list_netcdf_files',
     'load_netcdf_attributes',
     'load_netcdf_timeseries',
+    'resolve_zarr_store',
 ]
 
 LOGGER = logging.getLogger(__name__)
@@ -64,9 +71,69 @@ _HDF5_MAGIC = b'\x89HDF\r\n\x1a\n'
 _ONE_DAY = pd.Timedelta(days=1)
 
 
-def _is_cloud_path(path: Path | str) -> bool:
-    normalized = str(path).replace('\\', '/')
-    return normalized.startswith(('gs://', 'gs:/'))
+def _as_path_list(
+    paths: Path | str | list[Path | str],
+) -> list[Path | str]:
+    """Normalize a single path or list of paths to a list."""
+    return paths if isinstance(paths, list) else [paths]
+
+
+def _reject_netcdf_file_path(path: Path | str) -> Path:
+    """Return ``Path(path)`` after rejecting a direct NetCDF file path."""
+    p = Path(path)
+    if p.is_file() and p.suffix.lower() in NETCDF_SUFFIXES:
+        raise ValueError(
+            'Expected a directory containing NetCDF files, got file: '
+            f'{p}. Pass its parent directory instead.'
+        )
+    return p
+
+
+def _validate_product_name(product: str) -> str:
+    """Validate ``product`` as a safe path segment with a non-empty key."""
+    validate_safe_path_segment(product, label='product name')
+    product_norm = normalize_product_key(product)
+    if not product_norm:
+        raise ValueError(
+            f'Invalid product name {product!r}: must contain at least one '
+            'alphanumeric character.'
+        )
+    return product_norm
+
+
+def resolve_zarr_store(
+    path: Path | str,
+    canonical_name: str,
+    *,
+    append_gcs_canonical: bool = True,
+    reject_sibling_dirs: bool = False,
+    missing_label: str = '',
+) -> Path | str | None:
+    """Resolve a Zarr store path deterministically without heuristic probing."""
+    if is_gcs_uri(path):
+        uri = normalize_gcs_uri(path)
+        if uri.endswith('.zarr'):
+            return uri
+        return f'{uri}/{canonical_name}' if append_gcs_canonical else None
+
+    p = Path(path)
+    prefix = f'{missing_label} ' if missing_label else ''
+    if p.suffix == '.zarr':
+        if not p.exists():
+            raise FileNotFoundError(f'{prefix}Zarr store not found: {p}')
+        return p
+    if p.is_file() and p.suffix.lower() in NETCDF_SUFFIXES:
+        return None
+    if not p.exists():
+        data_label = f'{prefix}data' if prefix else 'Data'
+        raise FileNotFoundError(f'{data_label} path not found: {p}')
+    if is_zarr_dir(p):
+        return p
+    candidate = p / canonical_name
+    has_sibling_dirs = reject_sibling_dirs and any(
+        sub.is_dir() for sub in p.glob('*') if sub.name != canonical_name
+    )
+    return candidate if candidate.exists() and not has_sibling_dirs else None
 
 
 def _is_netcdf_filename(name: str) -> bool:
@@ -137,9 +204,11 @@ def _decode_lead_time_coord(ds: xr.Dataset) -> xr.Dataset:
     coord = ds.coords['lead_time']
     if np.issubdtype(coord.dtype, np.timedelta64):
         return ds
-    decoded = CFTimedeltaCoder().decode(
-        ds.variables['lead_time'], name='lead_time'
-    )
+    try:
+        coder = CFTimedeltaCoder(decode_via_units=True)
+    except TypeError:
+        coder = CFTimedeltaCoder()
+    decoded = coder.decode(ds.variables['lead_time'], name='lead_time')
     if np.issubdtype(decoded.dtype, np.timedelta64):
         ds = ds.assign_coords(
             lead_time=(decoded.dims, np.asarray(decoded.data))
@@ -165,7 +234,7 @@ def _close_all(handles: Sequence[xr.Dataset]) -> None:
 
 def list_netcdf_files(directory: Path | str) -> list[Path]:
     """Return sorted visible ``.nc`` / ``.nc4`` files directly in dir."""
-    if _is_cloud_path(directory):
+    if is_gcs_uri(directory):
         return []
     p = Path(directory)
     if not p.is_dir():
@@ -179,7 +248,7 @@ def list_netcdf_files(directory: Path | str) -> list[Path]:
 
 def has_netcdf_files(directory: Path | str) -> bool:
     """Return True if ``directory`` directly holds visible NetCDF files."""
-    if _is_cloud_path(directory):
+    if is_gcs_uri(directory):
         return False
     p = Path(directory)
     if not p.is_dir():
@@ -195,21 +264,25 @@ def find_product_netcdf_dir(
     dynamics_path: Path | str, product: str
 ) -> Path | None:
     """Find a product subfolder under ``dynamics_path`` with NetCDF files."""
-    if _is_cloud_path(dynamics_path):
+    product_norm = _validate_product_name(product)
+    if is_gcs_uri(dynamics_path):
         return None
     p = Path(dynamics_path)
     if not p.is_dir():
         return None
+    resolved_root = p.resolve()
 
     direct = p / product
-    if has_netcdf_files(direct):
+    if direct.resolve().is_relative_to(resolved_root) and has_netcdf_files(
+        direct
+    ):
         return direct
 
-    product_norm = normalize_product_key(product)
     for sub in sorted(p.iterdir()):
         if (
             sub.is_dir()
             and normalize_product_key(sub.name) == product_norm
+            and sub.resolve().is_relative_to(resolved_root)
             and has_netcdf_files(sub)
         ):
             return sub
@@ -680,9 +753,22 @@ def _subset_multi_basin_vars(
         one_d_vars = [
             name for name, da in ds.data_vars.items() if da.dims == ('basin',)
         ]
-        if not one_d_vars:
+        one_d_coords = (
+            [
+                name
+                for name, da in ds.coords.items()
+                if name not in ds.dims
+                and name not in ds.data_vars
+                and da.dims == ('basin',)
+            ]
+            if opts.include_coords
+            else []
+        )
+        if not one_d_vars and not one_d_coords:
             return None
-        ds = ds[one_d_vars]
+        if one_d_coords:
+            ds = ds.reset_coords(one_d_coords)
+        ds = ds[one_d_vars + one_d_coords]
 
     non_index_coords = [c for c in ds.coords if c not in ds.dims]
     if non_index_coords:
@@ -978,12 +1064,7 @@ def load_netcdf_attributes(
     if basins is not None and len(basins) == 0:
         raise ValueError('Basin list must be non-empty.')
 
-    directory = Path(data_dir)
-    if directory.is_file() and _is_netcdf_filename(directory.name):
-        raise ValueError(
-            f'Expected a directory containing NetCDF files, got file: '
-            f'{directory}. Pass its parent directory instead.'
-        )
+    directory = _reject_netcdf_file_path(data_dir)
 
     nc_files = list_netcdf_files(directory)
     if not nc_files:
@@ -1065,12 +1146,7 @@ def load_netcdf_timeseries(
     if batch_size <= 0:
         raise ValueError(f'batch_size must be positive, got {batch_size}.')
 
-    directory = Path(data_dir)
-    if directory.is_file() and _is_netcdf_filename(directory.name):
-        raise ValueError(
-            f'Expected a directory containing NetCDF files, got file: '
-            f'{directory}. Pass its parent directory instead.'
-        )
+    directory = _reject_netcdf_file_path(data_dir)
 
     nc_files = list_netcdf_files(directory)
     if not nc_files:

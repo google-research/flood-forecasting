@@ -17,6 +17,8 @@ import logging
 import torch
 import torch.nn as nn
 
+from openhydronet.model.utils import autocast_disabled
+from openhydronet.model.utils.cmal_deterministic import mixture_mean
 from openhydronet.model.utils.config import Config
 
 LOGGER = logging.getLogger(__name__)
@@ -113,16 +115,17 @@ class Regression(BaseHead):
         super(Regression, self).__init__()
 
         # TODO: Add multi-layer support
-        layers = [nn.Linear(n_in, n_out)]
-        if activation != 'linear':
-            if activation.lower() == 'relu':
-                layers.append(nn.ReLU())
-            elif activation.lower() == 'softplus':
-                layers.append(nn.Softplus())
-            else:
-                LOGGER.warning(
-                    f"## WARNING: Ignored output activation {activation} and used 'linear' instead."
-                )
+        layers: list[nn.Module] = [nn.Linear(n_in, n_out)]
+        act = activation.lower()
+        if act == 'relu':
+            layers.append(nn.ReLU())
+        elif act == 'softplus':
+            layers.append(nn.Softplus())
+        elif act != 'linear':
+            LOGGER.warning(
+                "## WARNING: Ignored output activation %s and used 'linear' instead.",
+                activation,
+            )
         self.net = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -188,6 +191,8 @@ class CMAL(BaseHead):
         self.n_distributions = n_distributions
 
         self._softplus = torch.nn.Softplus(2)
+        # Matches MaskedCMALLoss.clamp_eps (1e-5) so head outputs stay strictly
+        # inside the valid parameter domain under FP32 evaluation.
         self._eps = 1e-5
 
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -204,20 +209,25 @@ class CMAL(BaseHead):
             Dictionary, containing the mixture component parameters and weights; where the key 'mu'stores the means,
             the key 'b' the scale parameters, the key 'tau' the skewness parameters, and the key 'pi' the weights).
         """
-        h = torch.relu(self.fc1(x))
-        h = self.fc2(h)
+        with autocast_disabled(x.device.type):
+            if x.dtype != self.fc1.weight.dtype:
+                x = x.to(self.fc1.weight.dtype)
+            h = torch.relu(self.fc1(x))
+            h = self.fc2(h)
+            if h.dtype in (torch.float16, torch.bfloat16):
+                h = h.float()
 
-        m_latent, b_latent, t_latent, p_latent = h.chunk(4, dim=-1)
+            m_latent, b_latent, t_latent, p_latent = h.chunk(4, dim=-1)
 
-        # enforce properties on component parameters and weights:
-        m = m_latent  # no restrictions (depending on setting m>0 might be useful)
-        b = (
-            self._softplus(b_latent) + self._eps
-        )  # scale > 0 (softplus was working good in tests)
-        t = (1 - self._eps) * torch.sigmoid(t_latent) + self._eps  # 0 > tau > 1
-        p = (1 - self._eps) * torch.softmax(
-            p_latent, dim=-1
-        ) + self._eps  # sum(pi) = 1 & pi > 0
+            # Enforce properties on component parameters and weights:
+            m = m_latent
+            b = self._softplus(b_latent) + self._eps  # scale > 0
+            # Keep tau strictly in [eps, 1 - eps] under FP32 (using 1 - 2*eps
+            # avoids rounding (1 - eps) * 1.0 + eps back to 1.0).
+            t = (1.0 - 2.0 * self._eps) * torch.sigmoid(t_latent) + self._eps
+            p = (1.0 - self._eps) * torch.softmax(
+                p_latent, dim=-1
+            ) + self._eps  # sum(pi) = 1 & pi > 0
 
         return {'mu': m, 'b': b, 'tau': t, 'pi': p}
 
@@ -238,6 +248,4 @@ class CMAL(BaseHead):
         shape = (*mu.shape[:-1], -1, n_distributions)
         mu, b, tau, pi = (e.reshape(shape) for e in (mu, b, tau, pi))
         pi = pi / pi.sum(dim=-1, keepdim=True)
-        tau = torch.clamp(tau, min=1e-6, max=1.0 - 1e-6)
-        means = mu + b * (1 - 2 * tau) / (tau * (1 - tau))
-        return torch.sum(pi * means, dim=-1)
+        return mixture_mean(mu, b, tau, pi).squeeze(-1)

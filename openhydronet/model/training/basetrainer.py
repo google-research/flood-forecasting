@@ -22,21 +22,23 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.optim.lr_scheduler
 from torch.amp import GradScaler, autocast
 from torch.utils.data import Dataset
 
 from openhydronet.model.datasetzoo import get_dataset
 from openhydronet.model.datasetzoo.multimet import MultimetDataLoader
 from openhydronet.model.datautils.utils import load_basin_file
-from openhydronet.model.datautils.validate_samples import (
-    normalize_nan_handling_method,
-    validate_model_nan_handling,
-)
 from openhydronet.model.evaluation import get_tester
 from openhydronet.model.evaluation.tester import BaseTester
-from openhydronet.model.modelzoo import get_model, get_model_class
+from openhydronet.model.modelzoo import (
+    apply_finetune_freeze_spec,
+    get_model,
+    get_model_class,
+    load_model_weights,
+    validate_model_config_compatibility,
+)
 from openhydronet.model.training import (
+    create_lr_scheduler,
     get_loss_obj,
     get_optimizer,
     get_regularization_obj,
@@ -44,7 +46,12 @@ from openhydronet.model.training import (
 )
 from openhydronet.model.training.input_dropout import InputDropout
 from openhydronet.model.training.logger import Logger
-from openhydronet.model.utils import safe_torch_load
+from openhydronet.model.utils import (
+    move_batch_to_device,
+    resolve_checkpoint,
+    resolve_device,
+    safe_torch_load,
+)
 from openhydronet.model.utils.config import Config
 from openhydronet.model.utils.logging_utils import setup_logging
 from openhydronet.model.utils.tqdm import AutoRefreshTqdm as tqdm
@@ -172,37 +179,30 @@ class BaseTrainer(object):
             collate_fn=ds.collate_fn,
         )
 
-    def _freeze_model_parts(self):
-        # freeze all model weights
-        for param in self.model.parameters():
-            param.requires_grad = False
+    def _freeze_model_parts(self) -> None:
+        """Freeze all weights except those listed in ``finetune_modules``."""
+        apply_finetune_freeze_spec(self.model, self.cfg.finetune_modules)
 
-        unresolved_modules = []
-
-        # unfreeze parameters specified in config as tuneable parameters
-        if isinstance(self.cfg.finetune_modules, list):
-            for module_part in self.cfg.finetune_modules:
-                if module_part in self.model.module_parts:
-                    module = getattr(self.model, module_part)
-                    for param in module.parameters():
-                        param.requires_grad = True
-                else:
-                    unresolved_modules.append(module_part)
-        else:
-            # if it was no list, it has to be a dictionary
-            for module_group, module_parts in self.cfg.finetune_modules.items():
-                if module_group in self.model.module_parts:
-                    if isinstance(module_parts, str):
-                        module_parts = [module_parts]
-                    for module_part in module_parts:
-                        module = getattr(self.model, module_group)[module_part]
-                        for param in module.parameters():
-                            param.requires_grad = True
-                else:
-                    unresolved_modules.append(module_group)
-        if unresolved_modules:
-            LOGGER.warning(
-                f'Could not resolve the following module parts for finetuning: {unresolved_modules}'
+    def _load_initial_weights(self) -> None:
+        """Load the checkpoint a new (non-resumed) training run starts from."""
+        if self.cfg.checkpoint_path is not None:
+            LOGGER.info(
+                'Starting training from Checkpoint %s',
+                self.cfg.checkpoint_path,
+            )
+            self._load_model_weights(
+                self.cfg.checkpoint_path,
+                allow_new_embeddings=self.cfg.is_finetuning,
+            )
+        elif self.cfg.is_finetuning:
+            # Default for fine-tuning is the latest checkpoint in base_run_dir.
+            _, checkpoint_path, _ = resolve_checkpoint(
+                self.cfg.base_run_dir, label='base_run_dir'
+            )
+            LOGGER.info('Starting training from checkpoint %s', checkpoint_path)
+            self._load_model_weights(
+                checkpoint_path,
+                allow_new_embeddings=True,
             )
 
     def initialize_training(self):
@@ -212,18 +212,12 @@ class BaseTrainer(object):
         tensorboard logging, and Tester class.
         If called in a ``continue_training`` context, this model will also restore the model and optimizer state.
         """
-        # Validate model compatibility with NaN-handling and input dropout
-        # before loading datasets.
-        if normalize_nan_handling_method(self.cfg.nan_handling_method) not in (
-            None,
-            'none',
-        ):
-            validate_model_nan_handling(
-                get_model_class(self.cfg), self.cfg.nan_handling_method
-            )
+        # Validate model compatibility with NaN-handling, local static
+        # attributes, and input dropout before loading datasets.
+        model_cls = get_model_class(self.cfg)
+        validate_model_config_compatibility(self.cfg, model_cls)
         input_dropout = InputDropout.from_config(self.cfg)
         if input_dropout.enabled:
-            model_cls = get_model_class(self.cfg)
             if not getattr(model_cls, 'supports_missing_inputs', False):
                 raise ValueError(
                     f"Model '{model_cls.__name__}' does not support "
@@ -239,7 +233,7 @@ class BaseTrainer(object):
 
         LOGGER.debug('init model')
         self.model = self._get_model().to(self.device)
-        validate_model_nan_handling(self.model, self.cfg.nan_handling_method)
+        validate_model_config_compatibility(self.cfg, self.model)
 
         if input_dropout.enabled:
             target_model = getattr(self.model, '_orig_mod', self.model)
@@ -259,22 +253,16 @@ class BaseTrainer(object):
         else:
             self._input_dropout = None
 
-        if self.cfg.checkpoint_path is not None:
-            LOGGER.info(
-                'Starting training from Checkpoint %s',
-                self.cfg.checkpoint_path,
+        resume_optimizer_path: Path | None = None
+        if self.cfg.is_continue_training:
+            resume_epoch, resume_weight_path, resume_optimizer_path = (
+                self._resolve_resume_checkpoint()
             )
-            self._load_model_weights(self.cfg.checkpoint_path)
-        elif self.cfg.checkpoint_path is None and self.cfg.is_finetuning:
-            # the default for finetuning is the last model state
-            checkpoint_path = [
-                x
-                for x in sorted(
-                    list(self.cfg.base_run_dir.glob('model_epoch*.pt'))
-                )
-            ][-1]
-            LOGGER.info('Starting training from checkpoint %s', checkpoint_path)
-            self._load_model_weights(checkpoint_path)
+            self._restore_model_weights(
+                epoch=resume_epoch, weight_path=resume_weight_path
+            )
+        else:
+            self._load_initial_weights()
 
         # Freeze model parts from pre-trained model.
         if self.cfg.is_finetuning:
@@ -287,9 +275,9 @@ class BaseTrainer(object):
         # Add possible regularization terms to the loss function.
         self._set_regularization()
 
-        # restore optimizer and model state if training is continued
-        if self.cfg.is_continue_training:
-            self._restore_training_state()
+        # Restore optimizer state if training is continued.
+        if resume_optimizer_path is not None:
+            self._restore_optimizer_state(optimizer_path=resume_optimizer_path)
 
         self.experiment_logger = Logger(cfg=self.cfg)
         if self.cfg.log_tensorboard:
@@ -301,13 +289,13 @@ class BaseTrainer(object):
             self.experiment_logger.update = len(self.loader) * self._epoch
 
         if self.cfg.validate_every is not None:
-            if self.cfg.validate_n_random_basins < 1:
-                warn_msg = [
-                    f'Validation set to validate every {self.cfg.validate_every} epoch(s), but ',
-                    "'validate_n_random_basins' not set or set to zero. Will validate on the entire validation set.",
-                ]
-                LOGGER.warning(''.join(warn_msg))
-                self.cfg.validate_n_random_basins = self.cfg.number_of_basins
+            if self.cfg.validate_n_random_basins == 0:
+                LOGGER.warning(
+                    'Validation set to validate every %s epoch(s), but '
+                    "'validate_n_random_basins' not set or set to zero. Will "
+                    'validate on the entire validation set.',
+                    self.cfg.validate_every,
+                )
             self.validator = self._get_tester()
 
         if self.cfg.target_noise_std is not None:
@@ -327,43 +315,15 @@ class BaseTrainer(object):
             self._target_std = torch.tensor(target_stds).to(self.device)
 
     def _create_lr_scheduler(self):
-        match self.cfg.learning_rate_strategy:
-            case 'ConstantLR':
-                # Keep learning rate constant.
-                lr_scheduler = torch.optim.lr_scheduler.ConstantLR(
-                    self.optimizer,
-                    factor=1.0,
-                    total_iters=1,
-                )
-
-                def lr_step(loss: float):
-                    pass
-
-            case 'StepLR':
-                # Step down by a factor every step size epocs, regardless of loss.
-                lr_scheduler = torch.optim.lr_scheduler.StepLR(
-                    self.optimizer,
-                    step_size=self.cfg.learning_rate_epochs_drop,
-                    gamma=self.cfg.learning_rate_drop_factor,
-                )
-
-                def lr_step(loss: float):
-                    lr_scheduler.step()
-            case 'ReduceLROnPlateau':
-                # Step down by a factor every epoc w.r.t. to change in loss between patience epocs.
-                lr_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-                    self.optimizer,
-                    factor=self.cfg.learning_rate_drop_factor,
-                    patience=self.cfg.learning_rate_epochs_drop,
-                )
-
-                def lr_step(loss: float):
-                    lr_scheduler.step(loss)
-            case _:
-                raise ValueError(
-                    f'learning_rate_strategy unsupported: {self.cfg.learning_rate_strategy}'
-                )
-        return lr_scheduler, lr_step
+        return create_lr_scheduler(
+            self.optimizer,
+            self.cfg,
+            default_step_size=10,
+            default_gamma=self.cfg.learning_rate_drop_factor,
+            default_patience=self.cfg.learning_rate_epochs_drop,
+            default_factor=self.cfg.learning_rate_drop_factor,
+            default_min_lr=0.0,
+        )
 
     def train_and_validate(self):
         """Train and validate the model.
@@ -421,53 +381,77 @@ class BaseTrainer(object):
         if self.cfg.log_tensorboard:
             self.experiment_logger.stop_tb()
 
-    def _get_start_epoch_number(self):
-        if self.cfg.is_continue_training:
-            if self.cfg.continue_from_epoch is not None:
-                epoch = self.cfg.continue_from_epoch
-            else:
-                weight_path = [
-                    x
-                    for x in sorted(
-                        list(self.cfg.run_dir.glob('model_epoch*.pt'))
-                    )
-                ][-1]
-                epoch = weight_path.name[-6:-3]
-        else:
-            epoch = 0
-        return int(epoch)
-
-    def _restore_training_state(self):
+    def _get_start_epoch_number(self) -> int:
+        if not self.cfg.is_continue_training:
+            return 0
         if self.cfg.continue_from_epoch is not None:
-            epoch = f'{self.cfg.continue_from_epoch:03d}'
-            weight_path = self.cfg.base_run_dir / f'model_epoch{epoch}.pt'
-        else:
-            weight_path = [
-                x
-                for x in sorted(
-                    list(self.cfg.base_run_dir.glob('model_epoch*.pt'))
-                )
-            ][-1]
-            epoch = weight_path.name[-6:-3]
+            return int(self.cfg.continue_from_epoch)
+        epoch, _, _ = resolve_checkpoint(self.cfg.run_dir, label='run_dir')
+        return epoch
 
-        optimizer_path = (
-            self.cfg.base_run_dir / f'optimizer_state_epoch{epoch}.pt'
+    def _resolve_resume_checkpoint(self) -> tuple[int, Path, Path]:
+        """Return ``(epoch, weight_path, optimizer_path)`` for resume."""
+        return resolve_checkpoint(
+            self.cfg.base_run_dir,
+            epoch=self.cfg.continue_from_epoch,
+            label='base_run_dir',
         )
 
-        LOGGER.info('Continue training from epoch %d', int(epoch))
-        self._load_model_weights(weight_path)
+    def _restore_model_weights(
+        self,
+        *,
+        epoch: int | None = None,
+        weight_path: Path | None = None,
+    ) -> None:
+        """Restore resumed model weights before applying freeze masks."""
+        if epoch is None or weight_path is None:
+            epoch, weight_path, _ = self._resolve_resume_checkpoint()
+        LOGGER.info('Continue training from epoch %d', epoch)
+        newly_init, dropped = self._load_model_weights(
+            weight_path, allow_new_embeddings=self.cfg.is_finetuning
+        )
+        if newly_init or dropped:
+            details: list[str] = []
+            if newly_init:
+                added_str = ', '.join(
+                    f'{grp}.{prod}' for grp, prod in sorted(newly_init)
+                )
+                details.append(f'Added: [{added_str}]')
+            if dropped:
+                removed_str = ', '.join(
+                    f'{grp}.{prod}' for grp, prod in sorted(dropped)
+                )
+                details.append(f'Removed: [{removed_str}]')
+            raise ValueError(
+                'Cannot add or remove product embeddings when continuing '
+                'training from a checkpoint (optimizer state would not '
+                'match). Start a new finetune run instead. '
+                f"{'; '.join(details)}."
+            )
+
+    def _restore_optimizer_state(
+        self, *, optimizer_path: Path | None = None
+    ) -> None:
+        """Restore resumed optimizer state after optimizer construction."""
+        if optimizer_path is None:
+            _, _, optimizer_path = self._resolve_resume_checkpoint()
         self.optimizer.load_state_dict(
             safe_torch_load(optimizer_path, map_location=self.device)
         )
 
-    def _load_model_weights(self, checkpoint_path: Path | str) -> None:
-        """Loads model state_dict while handling torch.compile prefixes."""
-        state_dict = safe_torch_load(checkpoint_path, map_location=self.device)
-        state_dict = {
-            k.removeprefix('_orig_mod.'): v for k, v in state_dict.items()
-        }
-        target_model = getattr(self.model, '_orig_mod', self.model)
-        target_model.load_state_dict(state_dict)
+    def _load_model_weights(
+        self,
+        checkpoint_path: Path | str,
+        *,
+        allow_new_embeddings: bool = False,
+    ) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+        """Load the model state_dict while handling torch.compile prefixes."""
+        return load_model_weights(
+            self.model,
+            checkpoint_path,
+            self.device,
+            allow_new_embeddings=allow_new_embeddings,
+        )
 
     def _save_weights_and_optimizer(self, epoch: int):
         weight_path = self.cfg.run_dir / f'model_epoch{epoch:03d}.pt'
@@ -497,23 +481,20 @@ class BaseTrainer(object):
         # Iterate in batches over training set
         nan_count = 0
         gradient_norms = []
-        for i, data in enumerate(pbar):
-            for key in data.keys():
-                if key.startswith('x_d'):
-                    data[key] = {
-                        k: v.to(self.device) for k, v in data[key].items()
-                    }
-                elif not key.startswith('date'):
-                    data[key] = data[key].to(self.device)
+        for i, batch in enumerate(pbar):
+            move_batch_to_device(batch, self.device)
 
-            if self._input_dropout is not None:
-                data = self._input_dropout(data)
+            model_input = (
+                self._input_dropout(batch)
+                if self._input_dropout is not None
+                else batch
+            )
 
             with autocast(
                 self.device.type, enabled=(self.device.type == 'cuda')
             ):
                 # apply possible pre-processing to the batch before the forward pass
-                data = self.model.pre_model_hook(data, is_train=True)
+                data = self.model.pre_model_hook(model_input, is_train=True)
 
                 # get predictions
                 predictions = self.model(data)
@@ -589,29 +570,7 @@ class BaseTrainer(object):
         torch.manual_seed(self.cfg.seed)
 
     def _set_device(self):
-        if self.cfg.device is not None:
-            if self.cfg.device.startswith('cuda'):
-                gpu_id = int(self.cfg.device.split(':')[-1])
-                if gpu_id >= torch.cuda.device_count():
-                    raise RuntimeError(
-                        f'This machine does not have GPU #{gpu_id} '
-                    )
-                else:
-                    self.device = torch.device(self.cfg.device)
-            elif self.cfg.device == 'mps':
-                if torch.backends.mps.is_available():
-                    self.device = torch.device('mps')
-                else:
-                    raise RuntimeError('MPS device is not available.')
-            else:
-                self.device = torch.device('cpu')
-        else:
-            if torch.cuda.is_available():
-                self.device = torch.device('cuda:0')
-            elif torch.backends.mps.is_available():
-                self.device = torch.device('mps')
-            else:
-                self.device = torch.device('cpu')
+        self.device = resolve_device(self.cfg.device)
         LOGGER.info(f'### Device {self.device} will be used for training')
 
     def _create_folder_structure(self):

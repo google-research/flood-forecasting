@@ -11,9 +11,9 @@ Regression
 ^^^^^^^^^^
 :py:class:`openhydronet.model.modelzoo.head.Regression` provides a single layer *regression* head, that includes different activation options for the output.
 
-CMAL
-^^^^
-:py:class:`openhydronet.model.modelzoo.head.CMAL` implements a *Countable Mixture of Asymmetric Laplacians* head. That is, a mixture density network with asymmetric Laplace distributions as components.
+CMAL & CMAL Deterministic
+^^^^^^^^^^^^^^^^^^^^^^^^^
+:py:class:`openhydronet.model.modelzoo.head.CMAL` implements a *Countable Mixture of Asymmetric Laplacians* head -- a mixture density network with asymmetric Laplace distributions as components. Setting ``head: cmal`` draws ``n_samples`` Monte Carlo realizations during evaluation, whereas ``head: cmal_deterministic`` uses the same CMAL parameters to produce 10 deterministic summary points (the analytical mixture mean at index ``0`` followed by quantiles ``0.1`` through ``0.9`` via :py:mod:`openhydronet.model.utils.cmal_deterministic`).
 
 Model Classes
 -------------
@@ -46,10 +46,12 @@ Mean-Embedding-Forecast-LSTM
 model that uses separate embedding networks for hindcast and forecast inputs. It aggregates these inputs
 using masked means before passing them into respective LSTMs for the hindcast and forecast periods.
 
-This is the current production model, as of December 2025, for the `Google FloodHub <https://sites.research.google/floods/>`__. 
+This replicates the 2025 generation of `Google FloodHub <https://sites.research.google/floods/>`__ (a former operational model superseded by a newer release).
 It is described in detail in [Gauch2025]_.
 
 **Missing-input dropout.** Because dynamic inputs are aggregated through masked mean embeddings, this model sets ``supports_missing_inputs = True`` and can be trained with ``nan_sequence_probability`` and ``nan_streak_probability`` (:py:mod:`openhydronet.model.training.input_dropout`).
+
+**Local-input fine-tuning.** This model supports attaching new local dynamic products (in ``hindcast_inputs`` / ``forecast_inputs``) and local static attribute groups (in ``local_static_attributes``) when fine-tuning a pretrained global checkpoint. Newly added dynamic product embeddings and zero-initialized residual ``local_static_embeddings_fc`` modules are automatically initialized on top of the pretrained checkpoint weights, while ``finetune_modules`` controls which product embeddings or core submodules are unfrozen. See ``pretrained-models/Pretrained-Models-README.md`` for an end-to-end example.
 
 **Data assimilation.** This is the only model that supports gradient-based data assimilation
 (:py:mod:`openhydronet.model.evaluation.assimilation`). At evaluation/inference time with
