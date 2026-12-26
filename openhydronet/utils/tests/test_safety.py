@@ -732,7 +732,12 @@ def test_raise_for_status_redacted_scrubs_attached_response() -> None:
     assert err.response.history == []
     assert err.response.headers.get('Content-Type') == 'application/json'
     assert 'set-cookie' not in {k.lower() for k in err.response.headers}
-    assert err.response.content is None
+    assert err.response.content == b''
+    assert err.response.text == ''
+    assert list(err.response.iter_content()) == []
+    err.response.close()
+    with err.response as scoped:
+        assert scoped is err.response
     # Original response object is not mutated.
     assert resp.url == pinned_url
     assert resp.request is not None
@@ -761,3 +766,8 @@ def test_assert_not_system_directory(tmp_path: Path) -> None:
         _symlink_or_skip(sym_etc, Path('/etc'))
         with pytest.raises(ValueError, match='system directory'):
             safety.assert_not_system_directory(sym_etc / 'sub', label='store')
+    with (
+        mock.patch.object(Path, 'resolve', side_effect=OSError('loop')),
+        pytest.raises(ValueError, match='Cannot resolve store'),
+    ):
+        safety.assert_not_system_directory(real_dir, label='store')

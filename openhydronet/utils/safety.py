@@ -257,12 +257,11 @@ def assert_not_system_directory(
     ``..`` segments or symlinked ancestor directories.
     """
     raw = Path(path).expanduser()
-    resolved: Path | None = None
-    with contextlib.suppress(OSError, RuntimeError):
+    try:
         resolved = raw.resolve()
-    candidates = (
-        (raw,) if resolved is None or resolved == raw else (raw, resolved)
-    )
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f'Cannot resolve {label}: {raw}') from exc
+    candidates = (raw,) if resolved == raw else (raw, resolved)
     subtrees = _system_subtrees()
     exact_unsafe = _exact_unsafe_roots()
     for candidate in candidates:
@@ -698,6 +697,8 @@ def _raise_for_status_redacted(resp: requests.Response, safe_url: str) -> None:
             scrubbed_response.url = safe_url
             scrubbed_response.request = None
             scrubbed_response.history = []
+            scrubbed_response._content = b''  # noqa: SLF001
+            scrubbed_response._content_consumed = True  # noqa: SLF001
         redacted = requests.HTTPError(
             f'HTTP {resp.status_code} Error for url: {safe_url}',
             response=scrubbed_response,
