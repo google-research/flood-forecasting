@@ -35,12 +35,13 @@ from typing import TYPE_CHECKING, Any
 
 from openhydronet.maas.config import parse_finite_float
 from openhydronet.utils.file_paths import (
-    atomic_write_json as _oh_atomic_write_json,
-)
-from openhydronet.utils.file_paths import (
+    WINDOWS_RESERVED_NAMES,
     atomic_write_path,
     is_dangerous_root,
     sanitize_json_value,
+)
+from openhydronet.utils.file_paths import (
+    atomic_write_json as _oh_atomic_write_json,
 )
 from openhydronet.utils.safety import (
     assert_no_symlink_components,
@@ -50,10 +51,12 @@ from openhydronet.utils.safety import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AbstractSet, Callable, Iterator
+    from collections.abc import Callable, Iterator
+    from collections.abc import Set as AbstractSet
 
 DEFAULT_MAX_READ_BYTES: int = 64 * 1024 * 1024
 _DEFAULT_MAX_JSON_DEPTH: int = 32
+_MAX_FILENAME_TOKEN_LEN: int = 120
 _ASCII_PRINTABLE_MIN: int = 32
 _ASCII_DEL: int = 127
 _ZARR_FORMAT_V2: int = 2
@@ -407,14 +410,29 @@ def normalize_user_key(username: str | None, *, default: str = 'guest') -> str:
 
 
 def sanitize_filename_token(raw: str, *, fallback: str = 'basin') -> str:
-    """Sanitize ``raw`` into a collision-free alphanumeric filename stem."""
+    """Sanitize ``raw`` into a collision-free ASCII filename stem."""
     text = str(raw).strip()
-    cleaned = ''.join(ch for ch in text if ch.isalnum() or ch in ('_', '-'))
+    cleaned = ''.join(
+        ch for ch in text if (ch.isascii() and ch.isalnum()) or ch in ('_', '-')
+    )
     stem = cleaned or fallback
-    if cleaned == text and text:
+    base = stem.split('.', 1)[0].lower()
+    needs_suffix = (
+        not text
+        or cleaned != text
+        or len(stem) > _MAX_FILENAME_TOKEN_LEN
+        or stem in ('.', '..')
+        or stem.startswith('.')
+        or base in WINDOWS_RESERVED_NAMES
+    )
+    if not needs_suffix:
         return stem
     digest = hashlib.sha256(text.encode('utf-8')).hexdigest()[:8]
-    return f'{stem}_{digest}'
+    max_stem = _MAX_FILENAME_TOKEN_LEN - len(digest) - 1
+    truncated = stem[:max_stem].lstrip('.') or fallback[:max_stem]
+    if not truncated or truncated.startswith('.'):
+        truncated = 'basin'
+    return f'{truncated}_{digest}'
 
 
 __all__ = [

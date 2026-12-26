@@ -26,6 +26,7 @@ from unittest import mock
 
 import pytest
 
+from frontend import _common as frontend_common
 from frontend import config as frontend_config
 from frontend import profile_manager
 from frontend.profile_manager import (
@@ -779,6 +780,85 @@ class ProfileManagerTest(unittest.TestCase):
                 p['username'] != 'junction_user'
                 for p in self.pm.list_profiles()
             )
+
+    def test_sanitize_filename_token_ascii_length_and_reserved(self) -> None:
+        """Verify ASCII-only, length-capped, and Windows-safe tokens."""
+        fn = frontend_common.sanitize_filename_token
+        assert fn('basin_01-a') == 'basin_01-a'
+        for reserved in ('CON', 'con', 'NUL', 'PRN', 'AUX', 'COM1', 'LPT9'):
+            tok = fn(reserved)
+            assert tok != reserved
+            assert tok.isascii()
+            assert tok.split('.', 1)[0].lower() != reserved.lower()
+            assert fn(reserved) == tok
+        for dot_name in ('.', '..', '.hidden', ''):
+            tok = fn(dot_name)
+            assert not tok.startswith('.')
+            assert tok.isascii()
+        assert fn('café') != 'café'
+        assert fn('café').isascii()
+        long_tok = fn('a' * 200)
+        assert len(long_tok) <= 120
+        assert long_tok == fn('a' * 200)
+        assert long_tok != fn('a' * 199 + 'b')
+
+    def test_init_rejects_symlink_ancestors_and_non_creating_getters(
+        self,
+    ) -> None:
+        """Verify symlinked ancestors fail and create=False leaves no dirs."""
+        real_parent = Path(self.temp_dir.name) / 'real_parent'
+        real_parent.mkdir()
+        sym_parent = Path(self.temp_dir.name) / 'sym_parent'
+        self._make_symlink(sym_parent, real_parent, target_is_directory=True)
+        with pytest.raises(ValueError, match='traverse a symlink'):
+            ProfileManager(profiles_dir=sym_parent / 'profiles')
+        with pytest.raises(ValueError, match='traverse a symlink'):
+            ProfileManager(
+                profiles_dir=self.profiles_root,
+                global_models_dir=sym_parent / 'global',
+            )
+
+        ghost_dir = self.profiles_root / 'ghost_ro'
+        assert not ghost_dir.exists()
+        assert self.pm.get_models_dir('ghost_ro', create=False) == (
+            ghost_dir / 'models'
+        )
+        assert self.pm.get_model_runs_dir('ghost_ro', create=False) == (
+            ghost_dir / 'models' / 'runs'
+        )
+        assert self.pm.get_polygons_dir('ghost_ro', create=False) == (
+            ghost_dir / 'polygons'
+        )
+        assert self.pm.get_forecasts_dir('ghost_ro', 'b1', create=False) == (
+            ghost_dir / 'forecasts' / 'b1'
+        )
+        assert self.pm.load_watersheds('ghost_ro', create=False) == []
+        assert not ghost_dir.exists()
+
+    def test_global_model_symlinks_restricted_to_repo_pretrained(self) -> None:
+        """Verify escaping global-model symlinks are skipped and replaced."""
+        fake_repo = Path(self.temp_dir.name) / 'repo_models'
+        repo_m = fake_repo / 'model_ok'
+        repo_m.mkdir(parents=True)
+        (repo_m / 'config.yml').write_text('model: lstm\n', encoding='utf-8')
+        outside = Path(self.temp_dir.name) / 'outside_model'
+        outside.mkdir(parents=True)
+        (outside / 'config.yml').write_text('model: lstm\n', encoding='utf-8')
+
+        global_dir = self.pm.get_global_models_dir()
+        ok_link = global_dir / 'model_ok'
+        evil_link = global_dir / 'model_evil'
+        self._make_symlink(ok_link, outside, target_is_directory=True)
+        self._make_symlink(evil_link, outside, target_is_directory=True)
+
+        with mock.patch.object(
+            profile_manager, 'REPO_PRETRAINED_MODELS_DIR', fake_repo
+        ):
+            assert self.pm.list_global_models() == []
+            profile_manager._sync_pretrained_model_links(global_dir)  # noqa: SLF001
+            assert ok_link.resolve() == repo_m.resolve()
+            listed = self.pm.list_global_models()
+            assert [m['run_id'] for m in listed] == ['model_ok']
 
 
 if __name__ == '__main__':

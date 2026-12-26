@@ -1148,6 +1148,52 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         )
         assert re_renamed['properties']['name'] == 'Recovered Name'
 
+    def test_prune_zarr_store_non_dimension_basin_coord(self) -> None:
+        """Verify pruning works when basin coord is a non-dimension coord."""
+        self.pm.login_profile('nondim_user')
+        p_dir = self.pm.get_profile_dir('nondim_user')
+        z_path = self.pm.get_dynamics_zarr_path('nondim_user', 'ERA5_LAND')
+        dates = pd.date_range('2024-01-01', periods=3, freq='D')
+        xr.Dataset(
+            {'precip': (('station', 'date'), np.ones((2, 3), dtype='float32'))},
+            coords={
+                'basin': ('station', ['b1', 'b2']),
+                'date': dates,
+            },
+        ).to_zarr(z_path, mode='w', zarr_format=2, consolidated=True)
+
+        self.pm._prune_zarr_store(z_path, p_dir, {'b2'})  # noqa: SLF001
+        with xr.open_zarr(
+            z_path, consolidated=True, decode_timedelta=False
+        ) as ds_after:
+            assert list(ds_after.coords['basin'].to_numpy()) == ['b2']
+            assert ds_after.sizes['station'] == 1
+
+    def test_inspect_zarr_store_locks_cache_miss(self) -> None:
+        """Verify cache-miss inspect acquires zarr_path_lock outside cache."""
+        self.pm.login_profile('lock_user')
+        p_dir = self.pm.get_profile_dir('lock_user')
+        z_path = self.pm.get_dynamics_zarr_path('lock_user', 'ERA5_LAND')
+        xr.Dataset(
+            {'precip': (('basin',), np.array([1.0], dtype='float32'))},
+            coords={'basin': ['b1']},
+        ).to_zarr(z_path, mode='w', zarr_format=2, consolidated=True)
+        acquired: list[tuple[Path, bool]] = []
+        real_lock = pm.zarr_path_lock
+
+        def _spy_lock(path: Path) -> object:
+            acquired.append(
+                (path, pm._ZARR_INSPECT_LOCK.locked())  # noqa: SLF001
+            )
+            return real_lock(path)
+
+        with mock.patch.object(pm, 'zarr_path_lock', side_effect=_spy_lock):
+            meta = self.pm.inspect_zarr_store(z_path, p_dir)
+            assert meta['basins'] == ['b1']
+            assert acquired == [(z_path, False)]
+            self.pm.inspect_zarr_store(z_path, p_dir)
+            assert len(acquired) == 1
+
 
 if __name__ == '__main__':
     unittest.main()

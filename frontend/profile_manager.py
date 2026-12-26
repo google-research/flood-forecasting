@@ -79,6 +79,7 @@ from openhydronet.utils.file_paths import (
     validate_safe_path_segment,
 )
 from openhydronet.utils.safety import (
+    assert_no_symlink_components,
     is_link_or_junction,
 )
 from openhydronet.utils.safety import (
@@ -86,7 +87,8 @@ from openhydronet.utils.safety import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AbstractSet, Sequence
+    from collections.abc import Sequence
+    from collections.abc import Set as AbstractSet
 
 logger = logging.getLogger(__name__)
 
@@ -215,12 +217,15 @@ def _safe_child(
     return child
 
 
-def _ensure_safe_subdir(base: Path, rel_path: str) -> Path:
-    """Provision each segment of ``rel_path`` under ``base`` without links."""
+def _ensure_safe_subdir(
+    base: Path, rel_path: str, *, create: bool = True
+) -> Path:
+    """Return ``base / rel_path`` verified non-symlink (optionally create)."""
     cur = base
     for part in rel_path.split('/'):
         cur = _safe_child(cur, part, label='subdir', validate=False)
-        cur.mkdir(exist_ok=True)
+        if create:
+            cur.mkdir(exist_ok=True)
     return cur
 
 
@@ -873,6 +878,18 @@ def _store_section(
     }
 
 
+def _is_within_pretrained_models(entry: Path) -> bool:
+    """Return True if ``entry`` exists and resolves inside repo models."""
+    try:
+        if not entry.exists() or not REPO_PRETRAINED_MODELS_DIR.is_dir():
+            return False
+        repo_root = REPO_PRETRAINED_MODELS_DIR.resolve()
+        resolved = entry.resolve()
+    except OSError:
+        return False
+    return resolved != repo_root and resolved.is_relative_to(repo_root)
+
+
 def _sync_pretrained_model_links(global_dir: Path) -> None:
     """Link repo pretrained model directories into ``global_dir`` safely."""
     for entry in sorted(REPO_PRETRAINED_MODELS_DIR.iterdir()):
@@ -892,13 +909,15 @@ def _sync_pretrained_model_links(global_dir: Path) -> None:
             continue
         link = global_dir / safe_name
         if is_link_or_junction(link):
-            if link.exists():
+            if _is_within_pretrained_models(link):
                 continue
             try:
                 link.unlink(missing_ok=True)
             except OSError as exc:
                 logger.debug(
-                    'Failed to remove dangling model link %s: %s', link, exc
+                    'Failed to remove dangling/escaping model link %s: %s',
+                    link,
+                    exc,
                 )
                 continue
         elif link.exists():
@@ -1129,19 +1148,25 @@ class ProfileManager:
         global_models_dir: Path | str | None = None,
     ) -> None:
         """Initialize the profile manager rooted at ``profiles_dir``."""
-        resolved_profiles = Path(profiles_dir or PROFILES_DIR)
-        if is_dangerous_root(resolved_profiles) or is_link_or_junction(
-            resolved_profiles
-        ):
+        raw_profiles = Path(profiles_dir or PROFILES_DIR)
+        if is_dangerous_root(raw_profiles):
+            raise ValueError(f'Invalid profiles_dir: {raw_profiles}')
+        resolved_profiles = assert_no_symlink_components(
+            raw_profiles, label='profiles_dir'
+        )
+        if is_dangerous_root(resolved_profiles):
             raise ValueError(f'Invalid profiles_dir: {resolved_profiles}')
         self.profiles_dir = resolved_profiles
         self.profiles_dir.mkdir(parents=True, exist_ok=True)
 
         if global_models_dir is not None:
-            resolved_global = Path(global_models_dir)
-            if is_dangerous_root(resolved_global) or is_link_or_junction(
-                resolved_global
-            ):
+            raw_global = Path(global_models_dir)
+            if is_dangerous_root(raw_global):
+                raise ValueError(f'Invalid global_models_dir: {raw_global}')
+            resolved_global = assert_no_symlink_components(
+                raw_global, label='global_models_dir'
+            )
+            if is_dangerous_root(resolved_global):
                 raise ValueError(
                     f'Invalid global_models_dir: {resolved_global}'
                 )
@@ -1170,21 +1195,33 @@ class ProfileManager:
             return self._active_username
         return _sanitize_username(username)
 
-    def _sub(self, username: str | None, rel_path: str) -> Path:
-        """Return a validated profile subdirectory, creating it if absent."""
+    def _sub(
+        self, username: str | None, rel_path: str, *, create: bool = True
+    ) -> Path:
+        """Return a validated profile subdirectory, optionally creating it."""
         with self._lock:
-            return _ensure_safe_subdir(self.get_profile_dir(username), rel_path)
+            return _ensure_safe_subdir(
+                self.get_profile_dir(username, create=create),
+                rel_path,
+                create=create,
+            )
 
     def _product_dir(
-        self, username: str | None, rel_root: str, product: str
+        self,
+        username: str | None,
+        rel_root: str,
+        product: str,
+        *,
+        create: bool = True,
     ) -> Path:
         """Return a validated per-product directory under ``rel_root``."""
         prod_dir = _safe_child(
-            self._sub(username, rel_root),
+            self._sub(username, rel_root, create=create),
             _normalize_product(product),
             label='product',
         )
-        prod_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            prod_dir.mkdir(parents=True, exist_ok=True)
         return prod_dir
 
     def clear_guest_data(self) -> None:
@@ -1280,121 +1317,187 @@ class ProfileManager:
 
     # --- Legacy & 13-Category Directory Accessors ---
 
-    def get_polygons_dir(self, username: str | None = None) -> Path:
+    def get_polygons_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return the polygons directory for a profile."""
-        return self._sub(username, 'polygons')
+        return self._sub(username, 'polygons', create=create)
 
-    def get_attributes_dir(self, username: str | None = None) -> Path:
+    def get_attributes_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return the attributes directory for a profile."""
-        return self._sub(username, 'attributes')
+        return self._sub(username, 'attributes', create=create)
 
-    def get_historical_dir(self, username: str | None = None) -> Path:
+    def get_historical_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return the historical weather directory for a profile."""
-        return self._sub(username, 'historical')
+        return self._sub(username, 'historical', create=create)
 
-    def get_forecast_dir(self, username: str | None = None) -> Path:
+    def get_forecast_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return the forecast weather directory for a profile."""
-        return self._sub(username, 'forecast')
+        return self._sub(username, 'forecast', create=create)
 
     get_realtime_dir = get_forecast_dir
     get_archives_dir = get_historical_dir
 
-    def get_catchments_dir(self, username: str | None = None) -> Path:
+    def get_catchments_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return the catchments directory for a profile."""
-        return self._sub(username, 'catchments')
+        return self._sub(username, 'catchments', create=create)
 
-    def get_catchment_shapes_dir(self, username: str | None = None) -> Path:
+    def get_catchment_shapes_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return ``catchments/shapes`` for per-basin GeoJSONs."""
-        return self._sub(username, 'catchments/shapes')
+        return self._sub(username, 'catchments/shapes', create=create)
 
-    def get_zonal_weights_dir(self, username: str | None = None) -> Path:
+    def get_zonal_weights_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return ``catchments/zonal_weights``."""
-        return self._sub(username, 'catchments/zonal_weights')
+        return self._sub(username, 'catchments/zonal_weights', create=create)
 
-    def get_basin_lists_dir(self, username: str | None = None) -> Path:
+    def get_basin_lists_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return ``catchments/basin_lists`` for basin split lists."""
-        return self._sub(username, 'catchments/basin_lists')
+        return self._sub(username, 'catchments/basin_lists', create=create)
 
-    def get_statics_dir(self, username: str | None = None) -> Path:
+    def get_statics_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return the statics directory for Caravan static attributes."""
-        return self._sub(username, 'statics')
+        return self._sub(username, 'statics', create=create)
 
-    def get_caravan_attributes_dir(self, username: str | None = None) -> Path:
+    def get_caravan_attributes_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return ``statics/caravan_csv``."""
-        return self._sub(username, 'statics/caravan_csv')
+        return self._sub(username, 'statics/caravan_csv', create=create)
 
-    def get_statics_zarr_path(self, username: str | None = None) -> Path:
+    def get_statics_zarr_path(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return the consolidated static attributes Zarr store path."""
-        return self.get_statics_dir(username) / ATTRIBUTES_ZARR_NAME
+        return (
+            self.get_statics_dir(username, create=create) / ATTRIBUTES_ZARR_NAME
+        )
 
     def get_dynamics_dir(
-        self, username: str | None = None, product: str | None = None
+        self,
+        username: str | None = None,
+        product: str | None = None,
+        *,
+        create: bool = True,
     ) -> Path:
         """Return the historical dynamics directory, optionally by product."""
         if product is None:
-            return self._sub(username, 'dynamics')
-        return self._product_dir(username, 'dynamics', product)
+            return self._sub(username, 'dynamics', create=create)
+        return self._product_dir(username, 'dynamics', product, create=create)
 
     def get_dynamics_zarr_path(
-        self, username: str | None = None, product: str = 'ERA5_LAND'
+        self,
+        username: str | None = None,
+        product: str = 'ERA5_LAND',
+        *,
+        create: bool = True,
     ) -> Path:
         """Return the historical dynamics Zarr path for a product."""
         return (
-            self._product_dir(username, 'dynamics', product)
+            self._product_dir(username, 'dynamics', product, create=create)
             / TIMESERIES_ZARR_NAME
         )
 
-    def get_realtime_dir_v2(self, username: str | None = None) -> Path:
+    def get_realtime_dir_v2(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return the 13-category v2 ``realtime/`` directory tree."""
-        return self._sub(username, 'realtime')
+        return self._sub(username, 'realtime', create=create)
 
-    def get_realtime_dynamics_dir(self, username: str | None = None) -> Path:
+    def get_realtime_dynamics_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return ``realtime/dynamics``."""
-        return self._sub(username, 'realtime/dynamics')
+        return self._sub(username, 'realtime/dynamics', create=create)
 
     def get_realtime_dynamics_zarr_path(
-        self, username: str | None = None, product: str = 'HRES'
+        self,
+        username: str | None = None,
+        product: str = 'HRES',
+        *,
+        create: bool = True,
     ) -> Path:
         """Return the real-time operational dynamics Zarr path for a product."""
         return (
-            self._product_dir(username, 'realtime/dynamics', product)
+            self._product_dir(
+                username, 'realtime/dynamics', product, create=create
+            )
             / TIMESERIES_ZARR_NAME
         )
 
-    def get_targets_dir(self, username: str | None = None) -> Path:
+    def get_targets_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return the targets directory for historical streamflow data."""
-        return self._sub(username, 'targets')
+        return self._sub(username, 'targets', create=create)
 
-    def get_targets_zarr_path(self, username: str | None = None) -> Path:
+    def get_targets_zarr_path(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return the historical target streamflow Zarr store path."""
-        return self.get_targets_dir(username) / STREAMFLOW_ZARR_NAME
-
-    def get_return_periods_path(self, username: str | None = None) -> Path:
-        """Return the return period flood thresholds JSON path."""
-        return self.get_targets_dir(username) / 'return_periods.json'
-
-    def get_assimilation_dir(self, username: str | None = None) -> Path:
-        """Return the assimilation directory for real-time DA states."""
-        return self._sub(username, 'assimilation')
-
-    def get_assimilation_zarr_path(self, username: str | None = None) -> Path:
-        """Return the real-time assimilation streamflow Zarr store path."""
         return (
-            self.get_assimilation_dir(username) / STREAMFLOW_REALTIME_ZARR_NAME
+            self.get_targets_dir(username, create=create) / STREAMFLOW_ZARR_NAME
         )
 
-    def get_da_states_dir(self, username: str | None = None) -> Path:
-        """Return ``assimilation/da_states``."""
-        return self._sub(username, 'assimilation/da_states')
+    def get_return_periods_path(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
+        """Return the return period flood thresholds JSON path."""
+        return (
+            self.get_targets_dir(username, create=create)
+            / 'return_periods.json'
+        )
 
-    def get_models_dir(self, username: str | None = None) -> Path:
+    def get_assimilation_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
+        """Return the assimilation directory for real-time DA states."""
+        return self._sub(username, 'assimilation', create=create)
+
+    def get_assimilation_zarr_path(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
+        """Return the real-time assimilation streamflow Zarr store path."""
+        return (
+            self.get_assimilation_dir(username, create=create)
+            / STREAMFLOW_REALTIME_ZARR_NAME
+        )
+
+    def get_da_states_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
+        """Return ``assimilation/da_states``."""
+        return self._sub(username, 'assimilation/da_states', create=create)
+
+    def get_models_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return the user's models directory in their account."""
-        return self._sub(username, 'models')
+        return self._sub(username, 'models', create=create)
 
     get_user_models_dir = get_models_dir
 
     def get_user_model_dir(
-        self, model_slug: str, username: str | None = None
+        self,
+        model_slug: str,
+        username: str | None = None,
+        *,
+        create: bool = True,
     ) -> Path:
         """Return the individual model directory inside a user's account."""
         if (
@@ -1410,7 +1513,9 @@ class ProfileManager:
         if not clean or clean.lower() in _RESERVED_MODEL_SUBDIRS:
             raise ValueError(f'Invalid user model identifier: {model_slug!r}')
         return _safe_child(
-            self.get_models_dir(username), clean, label='model_slug'
+            self.get_models_dir(username, create=create),
+            clean,
+            label='model_slug',
         )
 
     def _uses_repo_pretrained_models(self, gdir: Path) -> bool:
@@ -1421,7 +1526,7 @@ class ProfileManager:
             and REPO_PRETRAINED_MODELS_DIR.is_dir()
         )
 
-    def get_global_models_dir(self) -> Path:
+    def get_global_models_dir(self, *, create: bool = True) -> Path:
         """Return the shared global models directory available to all users.
 
         When rooted at the default ``PROFILES_DIR`` and ``SHARED_MODELS_DIR``,
@@ -1431,37 +1536,50 @@ class ProfileManager:
             gdir = self.global_models_dir
             if is_link_or_junction(gdir) or is_dangerous_root(gdir):
                 raise ValueError(f'Invalid global models dir: {gdir}')
-            gdir.mkdir(parents=True, exist_ok=True)
-            if self._uses_repo_pretrained_models(gdir):
-                _sync_pretrained_model_links(gdir)
+            if create:
+                gdir.mkdir(parents=True, exist_ok=True)
+                if self._uses_repo_pretrained_models(gdir):
+                    _sync_pretrained_model_links(gdir)
             return gdir
 
-    def get_hot_start_dir(self, username: str | None = None) -> Path:
+    def get_hot_start_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return ``models/hot_start`` for LSTM states."""
-        return self._sub(username, 'models/hot_start')
+        return self._sub(username, 'models/hot_start', create=create)
 
     get_model_states_dir = get_hot_start_dir
 
-    def get_model_runs_dir(self, username: str | None = None) -> Path:
+    def get_model_runs_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return ``models/runs`` for OpenHydroNet run folders."""
-        return self._sub(username, 'models/runs')
+        return self._sub(username, 'models/runs', create=create)
 
     def get_forecasts_dir(
-        self, username: str | None = None, basin_id: str | None = None
+        self,
+        username: str | None = None,
+        basin_id: str | None = None,
+        *,
+        create: bool = True,
     ) -> Path:
         """Return the forecasts directory, optionally scoped to ``basin_id``."""
-        base = self._sub(username, 'forecasts')
+        base = self._sub(username, 'forecasts', create=create)
         if basin_id is None:
             return base
         b_dir = _safe_child(base, str(basin_id).strip(), label='basin_id')
-        _safe_child(b_dir, 'history', label='history', validate=False).mkdir(
-            parents=True, exist_ok=True
+        hist_dir = _safe_child(
+            b_dir, 'history', label='history', validate=False
         )
+        if create:
+            hist_dir.mkdir(parents=True, exist_ok=True)
         return b_dir
 
-    def get_jobs_dir(self, username: str | None = None) -> Path:
+    def get_jobs_dir(
+        self, username: str | None = None, *, create: bool = True
+    ) -> Path:
         """Return the jobs directory for persistent background job states."""
-        return self._sub(username, 'jobs')
+        return self._sub(username, 'jobs', create=create)
 
     # --- Profile Lifecycle & Watershed Persistence ---
 
@@ -1574,22 +1692,33 @@ class ProfileManager:
             return profiles
 
     def load_watersheds(
-        self, username: str | None = None
+        self, username: str | None = None, *, create: bool = True
     ) -> list[dict[str, Any]]:
         """Load saved GeoJSON watershed features for a profile."""
         with self._lock:
             user = self._resolve_username(username)
-            ws_file = self.get_polygons_dir(user) / 'watersheds.json'
-            root_ws = self.get_profile_dir(user) / 'watersheds.json'
-            if not is_link_or_junction(root_ws) and root_ws.exists():
+            p_dir = self.get_profile_dir(user, create=create)
+            if not create and not p_dir.is_dir():
+                return []
+            ws_file = (
+                self.get_polygons_dir(user, create=create) / 'watersheds.json'
+            )
+            root_ws = p_dir / 'watersheds.json'
+            if create and not is_link_or_junction(root_ws) and root_ws.exists():
                 if not ws_file.exists() and not is_link_or_junction(ws_file):
                     root_ws.replace(ws_file)
                 else:
                     root_ws.unlink(missing_ok=True)
-            for cand in (
-                ws_file,
-                self.get_catchments_dir(user) / 'watersheds.geojson',
-            ):
+            catchments_ws = (
+                self.get_catchments_dir(user, create=create)
+                / 'watersheds.geojson'
+            )
+            candidates = (
+                (ws_file, catchments_ws)
+                if create
+                else (ws_file, root_ws, catchments_ws)
+            )
+            for cand in candidates:
                 data = _read_optional_json(cand, 'watershed file')
                 if isinstance(data, (dict, list)):
                     normalized = _normalize_loaded_features(data)
@@ -1780,10 +1909,16 @@ class ProfileManager:
                     decode_timedelta=False,
                 ) as ds:
                     b_key = next(
-                        (k for k in _BASIN_COORD_KEYS if k in ds.coords), None
+                        (
+                            k
+                            for k in _BASIN_COORD_KEYS
+                            if k in ds.coords and ds.coords[k].ndim == 1
+                        ),
+                        None,
                     )
                     if b_key is None:
                         return
+                    b_dim = ds.coords[b_key].dims[0]
                     basins = [
                         decode_coord(b) for b in ds.coords[b_key].to_numpy()
                     ]
@@ -1792,7 +1927,7 @@ class ProfileManager:
                         return
                     existing_chunks = _extract_existing_chunks(ds)
                     ds_filtered = (
-                        ds.isel({b_key: mask}).load() if mask.any() else None
+                        ds.isel({b_dim: mask}).load() if mask.any() else None
                     )
             except _ZARR_IO_ERRORS as exc:
                 logger.warning('Failed to read Zarr store %s: %s', z_path, exc)
@@ -1922,6 +2057,27 @@ class ProfileManager:
 
     # --- Zarr Inspection & Account Inventory ---
 
+    @staticmethod
+    def _lookup_zarr_inspect_cache(
+        cache_sig: tuple[str, int, int, int],
+        zarr_path: Path,
+        rel_path: str,
+        default_category: str,
+    ) -> dict[str, Any] | None:
+        """Return a copied cached entry when ``cache_sig`` matches."""
+        if cache_sig[1] <= 0:
+            return None
+        with _ZARR_INSPECT_LOCK:
+            entry = _ZARR_INSPECT_CACHE.get(cache_sig[0])
+            if entry is not None and entry[0] == cache_sig:
+                return {
+                    **copy.deepcopy(entry[1]),
+                    'rel_path': rel_path,
+                    'path': str(zarr_path),
+                    'category': default_category,
+                }
+        return None
+
     def inspect_zarr_store(
         self,
         zarr_path: Path,
@@ -1935,56 +2091,57 @@ class ProfileManager:
             else zarr_path.name
         )
         cache_sig = zarr_cache_signature(zarr_path)
-        resolved_key = cache_sig[0]
-        if cache_sig[1] > 0:
-            with _ZARR_INSPECT_LOCK:
-                entry = _ZARR_INSPECT_CACHE.get(resolved_key)
-                if entry is not None and entry[0] == cache_sig:
-                    return {
-                        **copy.deepcopy(entry[1]),
-                        'rel_path': rel_path,
-                        'path': str(zarr_path),
-                        'category': default_category,
-                    }
-
-        mtime_iso = ''
-        with contextlib.suppress(OSError):
-            if not is_link_or_junction(zarr_path) and zarr_path.exists():
-                mtime_iso = datetime.fromtimestamp(
-                    zarr_path.stat().st_mtime, tz=UTC
-                ).isoformat()
-        meta = _empty_zarr_meta(
-            zarr_path,
-            rel_path,
-            default_category,
-            walk_dir_bytes(zarr_path),
-            mtime_iso,
+        cached = self._lookup_zarr_inspect_cache(
+            cache_sig, zarr_path, rel_path, default_category
         )
-        exists, _, open_consolidated = probe_local_zarr(zarr_path)
-        if not exists:
-            return meta
-        try:
-            with xr.open_zarr(
-                zarr_path,
-                consolidated=open_consolidated,
-                decode_timedelta=False,
-            ) as ds:
-                _populate_zarr_ds_meta(ds, zarr_path, meta)
-        except _ZARR_IO_ERRORS as exc:
-            logger.warning(
-                'Failed to inspect Zarr store %s: %s', zarr_path, exc
-            )
-            return meta
+        if cached is not None:
+            return cached
 
-        if cache_sig[1] > 0:
-            with _ZARR_INSPECT_LOCK:
-                lru_set(
-                    _ZARR_INSPECT_CACHE,
-                    resolved_key,
-                    (cache_sig, copy.deepcopy(meta)),
-                    _MAX_ZARR_INSPECT_CACHE,
+        with zarr_path_lock(zarr_path):
+            cache_sig = zarr_cache_signature(zarr_path)
+            cached = self._lookup_zarr_inspect_cache(
+                cache_sig, zarr_path, rel_path, default_category
+            )
+            if cached is not None:
+                return cached
+            mtime_iso = ''
+            with contextlib.suppress(OSError):
+                if not is_link_or_junction(zarr_path) and zarr_path.exists():
+                    mtime_iso = datetime.fromtimestamp(
+                        zarr_path.stat().st_mtime, tz=UTC
+                    ).isoformat()
+            meta = _empty_zarr_meta(
+                zarr_path,
+                rel_path,
+                default_category,
+                walk_dir_bytes(zarr_path),
+                mtime_iso,
+            )
+            exists, _, open_consolidated = probe_local_zarr(zarr_path)
+            if not exists:
+                return meta
+            try:
+                with xr.open_zarr(
+                    zarr_path,
+                    consolidated=open_consolidated,
+                    decode_timedelta=False,
+                ) as ds:
+                    _populate_zarr_ds_meta(ds, zarr_path, meta)
+            except _ZARR_IO_ERRORS as exc:
+                logger.warning(
+                    'Failed to inspect Zarr store %s: %s', zarr_path, exc
                 )
-        return meta
+                return meta
+
+            if cache_sig[1] > 0:
+                with _ZARR_INSPECT_LOCK:
+                    lru_set(
+                        _ZARR_INSPECT_CACHE,
+                        cache_sig[0],
+                        (cache_sig, copy.deepcopy(meta)),
+                        _MAX_ZARR_INSPECT_CACHE,
+                    )
+            return meta
 
     def _summarize_polygons(
         self, user: str, p_dir: Path
@@ -2139,6 +2296,11 @@ class ProfileManager:
             if not root.is_dir():
                 continue
             for entry in sorted(root.iterdir()):
+                if is_link_or_junction(entry) and (
+                    root == REPO_PRETRAINED_MODELS_DIR
+                    or not _is_within_pretrained_models(entry)
+                ):
+                    continue
                 if not _is_populated_model_dir(entry):
                     continue
                 info = _inspect_model_dir_summary(entry, root, is_global=True)
@@ -2152,7 +2314,7 @@ class ProfileManager:
         return models
 
     def _iter_user_model_entries(
-        self, user: str
+        self, user: str, *, create: bool = True
     ) -> list[tuple[Path, dict[str, Any]]]:
         """Return deduplicated ``(model_dir, meta)`` pairs for ``user``."""
         global_keys: set[str] = set()
@@ -2162,8 +2324,8 @@ class ProfileManager:
         seen: set[str] = set()
         entries: list[tuple[Path, dict[str, Any]]] = []
         for root_dir in (
-            self.get_models_dir(user),
-            self.get_model_runs_dir(user),
+            self.get_models_dir(user, create=create),
+            self.get_model_runs_dir(user, create=create),
         ):
             if not root_dir.is_dir():
                 continue
@@ -2180,22 +2342,31 @@ class ProfileManager:
                     entries.append((c_dir, meta))
         return entries
 
-    def iter_user_model_dirs(self, username: str | None = None) -> list[Path]:
+    def iter_user_model_dirs(
+        self, username: str | None = None, *, create: bool = True
+    ) -> list[Path]:
         """Return unique user model directories deduplicated by (slug, id)."""
         with self._lock:
             user = self._resolve_username(username)
-            return [c_dir for c_dir, _ in self._iter_user_model_entries(user)]
+            return [
+                c_dir
+                for c_dir, _ in self._iter_user_model_entries(
+                    user, create=create
+                )
+            ]
 
     def list_user_models(
-        self, username: str | None = None
+        self, username: str | None = None, *, create: bool = True
     ) -> list[dict[str, Any]]:
         """List unique tuned or trained models in ``username``'s account."""
         with self._lock:
             user = self._resolve_username(username)
-            p_dir = self.get_profile_dir(user)
+            p_dir = self.get_profile_dir(user, create=create)
             return [
                 _inspect_model_dir_summary(m, p_dir, is_global=False, meta=meta)
-                for m, meta in self._iter_user_model_entries(user)
+                for m, meta in self._iter_user_model_entries(
+                    user, create=create
+                )
             ]
 
     def _build_basin_coverage_matrix(

@@ -294,9 +294,10 @@ class ConfigPolicyTest(unittest.TestCase):
                 assert getattr(frontend_config, attr) is None
 
         assert 'gs://open-multimet-public/' in format_gcs_uri_config_hint('CPC')
-        assert 'gs://open-multimet-public/' in format_gcs_uri_config_hint(
-            'HRES'
-        )
+        hres_hint = format_gcs_uri_config_hint('HRES')
+        assert 'gs://open-multimet-public/' in hres_hint
+        assert 'pending ECMWF redistribution clearance' in hres_hint
+        assert 'open_data/wb2' in hres_hint
         era5_hint = format_gcs_uri_config_hint('era5-land')
         assert 'OPENHYDRONET_ERA5_ARCHIVE_URI' in era5_hint
         assert 'gs://' in era5_hint

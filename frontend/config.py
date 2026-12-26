@@ -74,6 +74,8 @@ _GCS_URI_HINT_SPECS: dict[str, tuple[str, str | None]] = {
         'OPENHYDRONET_IMERG_ARCHIVE_URI',
         PUBLIC_ARCHIVE_URI_HINTS['IMERG'],
     ),
+    # Staged pending ECMWF redistribution clearance; 0.25-deg CC-BY-4.0
+    # available via open_data/wb2.
     'HRES': (
         'OPENHYDRONET_HRES_ARCHIVE_URI',
         PUBLIC_ARCHIVE_URI_HINTS['HRES'],
@@ -96,6 +98,12 @@ def format_gcs_uri_config_hint(dataset_key: str) -> str:
         return 'Set the corresponding OPENHYDRONET_*_URI env var explicitly.'
     env_var, example_uri = spec
     if example_uri:
+        if normalized == 'HRES':
+            return (
+                f'Set {env_var} explicitly (e.g. {example_uri}; '
+                'staged pending ECMWF redistribution clearance; '
+                '0.25-deg CC-BY-4.0 available via open_data/wb2).'
+            )
         return f'Set {env_var} explicitly (e.g. {example_uri}).'
     return f'Set {env_var} explicitly to your archive URI.'
 
