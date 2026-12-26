@@ -541,3 +541,64 @@ class TestHttpEarthdataAndCpcUtilities:
         with xr.open_dataset(nc_path, decode_timedelta=False) as ds:
             parsed = cpc_utils.validate_psl_cpc_dataset(ds, nc_path)
             assert list(parsed) == list(dates)
+
+    def test_earthdata_backslash_and_redirect_validated_before_fetch(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Verify backslash URLs rejected and redirects checked before GET."""
+        assert (
+            http_utils._is_allowed_earthdata_url(  # noqa: SLF001
+                r'https://urs.earthdata.nasa.gov\@evil.example/data'
+            )
+            is False
+        )
+
+        seen_calls: list[tuple[str, dict[str, object]]] = []
+        closed_redirects: list[bool] = []
+
+        class _RedirectResp(_FakeHTTPResponse):
+            def close(self) -> None:
+                closed_redirects.append(True)
+
+        def fake_get_downgrade(url: str, **kwargs: object) -> _FakeHTTPResponse:
+            seen_calls.append((url, kwargs))
+            return _RedirectResp(
+                status_code=302,
+                headers={'Location': 'http://insecure.example.com/file.nc'},
+                url=url,
+            )
+
+        monkeypatch.setattr(http_utils.requests, 'get', fake_get_downgrade)
+        with pytest.raises(ValueError, match='Plain HTTP URL rejected'):
+            http_utils.download_http_file(
+                'https://example.com/start.nc', tmp_path / 'out.nc', min_bytes=1
+            )
+        assert len(seen_calls) == 1
+        assert seen_calls[0][1].get('allow_redirects') is False
+        assert closed_redirects == [True]
+
+        hop_calls: list[tuple[str, dict[str, object]]] = []
+
+        def fake_get_xorigin(url: str, **kwargs: object) -> _FakeHTTPResponse:
+            hop_calls.append((url, kwargs))
+            if url == 'https://origin-a.example/file':
+                return _RedirectResp(
+                    status_code=302,
+                    headers={'Location': 'https://origin-b.example/file'},
+                    url=url,
+                )
+            return _FakeHTTPResponse(status_code=200, chunks=[b'ok'], url=url)
+
+        monkeypatch.setattr(http_utils.requests, 'get', fake_get_xorigin)
+        assert (
+            http_utils.check_http_url_exists(
+                'https://origin-a.example/file',
+                headers={'Authorization': 'Bearer tok', 'X-Keep': '1'},
+            )
+            is True
+        )
+        assert len(hop_calls) == 2
+        second_headers = hop_calls[1][1].get('headers')
+        assert isinstance(second_headers, dict)
+        assert 'Authorization' not in second_headers
+        assert second_headers.get('X-Keep') == '1'

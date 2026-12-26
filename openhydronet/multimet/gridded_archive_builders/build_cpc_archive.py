@@ -145,7 +145,7 @@ def _compute_required_cache_end(  # noqa: PLR0913 - flat explicit kwargs
             and year == reference_date.year - 1
             and 0 <= int((reference_date - year_end).days) <= max_lag_days
         ):
-            return reference_date
+            return min(reference_date, year_end)
         return year_end
     if year >= reference_date.year and end_date is None:
         return reference_date

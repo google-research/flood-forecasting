@@ -582,8 +582,8 @@ def test_hres_source_validation_and_routing() -> None:
         data_dir='gs://example-bucket/hres_0p1.zarr', source='archive'
     )
     assert ext_arch.source == 'archive'
-    assert ext_arch.lats.shape == (1801,)
-    assert ext_arch.lons.shape == (3600,)
+    assert ext_arch.lats is None
+    assert ext_arch.lons is None
 
     ext_pub = HRESExtractor(source='public')
     assert ext_pub.source == 'public'
@@ -965,3 +965,44 @@ def test_hres_open_data_prefix_and_bounded_index_reader() -> None:
             fs=_FakeOpenFS(b'x' * 32),  # type: ignore[arg-type]
             max_bytes=16,
         )
+
+
+def test_hres_wb2_close_partial_6h_and_lead_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify pruned WB2 closes parent, 6h needs 4 steps, bad leads raise."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        hres as hres_mod,
+    )
+
+    closed = {'count': 0}
+    raw_ds = xr.Dataset(
+        {
+            '2m_temperature': (['x'], [280.0]),
+            'unused_3d': (['x'], [1.0]),
+        }
+    )
+    raw_ds.set_close(lambda: closed.__setitem__('count', closed['count'] + 1))
+    monkeypatch.setattr(xr, 'open_zarr', lambda *_a, **_k: raw_ds)
+    with hres_mod.open_wb2_hres_dataset('wb2_local.zarr') as pruned:
+        assert list(pruned.data_vars) == ['2m_temperature']
+    assert closed['count'] == 1
+
+    # Partial 6-hourly day (only 3 of 4 steps) returns None.
+    partial = hres_mod._select_wb2_tp(  # noqa: SLF001
+        np.ones((1, 3), dtype=np.float32),
+        np.zeros((1, 3), dtype=np.float32),
+        np.array([6.0, 12.0, 18.0]),
+        'total_precipitation_6hr',
+        1,
+    )
+    assert partial is None
+
+    ext = HRESExtractor(source='open_data')
+    basins = gpd.GeoDataFrame(
+        {'geometry': [box(5.0, 50.0, 5.5, 50.5)]},
+        index=pd.Index(['b1'], name='basin'),
+        crs='EPSG:4326',
+    )
+    with pytest.raises(ValueError, match='Unsupported lead_steps'):
+        ext.extract_day('2025-03-04', basins, lead_steps=[12, 36])

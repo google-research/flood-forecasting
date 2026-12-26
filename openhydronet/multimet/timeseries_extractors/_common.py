@@ -388,9 +388,12 @@ def resolve_weights_cache_path(
     if weights_cache is None:
         return None
     cache_path = Path(weights_cache)
+    is_dir_target = cache_path.is_dir() or (
+        not cache_path.exists() and cache_path.suffix.lower() != '.npz'
+    )
     return (
         cache_path / f'weights_{prod_name.lower()}.npz'
-        if cache_path.is_dir()
+        if is_dir_target
         else cache_path
     )
 

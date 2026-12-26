@@ -298,8 +298,26 @@ def test_dask_multi_file_basins(
         assert np.all(~np.isnan(ds['cpc_precipitation'].to_numpy()))
 
 
-def test_dask_store_exists_and_overwrite_fsspec(tmp_path: pathlib.Path) -> None:
+def test_dask_store_exists_and_overwrite_fsspec(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify check_zarr_store_exists and remove_store_path locally/remote."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        zarr_writer,
+    )
+    from openhydronet.multimet.utils import storage  # noqa: PLC0415
+
+    orig_resolve = storage.resolve_zarr_target
+
+    def _resolve_with_memory(target: str) -> tuple[str, bool]:
+        if target.startswith('memory://'):
+            return target, True
+        return orig_resolve(target)
+
+    monkeypatch.setattr(storage, 'resolve_zarr_target', _resolve_with_memory)
+    monkeypatch.setattr(
+        zarr_writer, 'resolve_zarr_target', _resolve_with_memory
+    )
     local_store = tmp_path / 'local_test.zarr'
     assert not check_zarr_store_exists(local_store)
     local_store.mkdir()
@@ -1299,3 +1317,43 @@ def test_runners_and_realtime_close_extractors_and_archive_handles(
         pd.Timestamp('2020-01-01'),
     )
     assert events == ['extractor_closed']
+
+
+def test_init_dask_client_cleans_up_on_worker_setup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify init_dask_client closes client, cluster, and scratch on error."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        dask_runner,
+    )
+
+    events: list[str] = []
+    created_dir: list[pathlib.Path] = []
+
+    class _FakeCluster:
+        def __init__(self, **kwargs: object) -> None:
+            created_dir.append(pathlib.Path(str(kwargs['local_directory'])))
+
+        def close(self, **_kwargs: object) -> None:
+            events.append('cluster_closed')
+
+    class _FakeClient:
+        def __init__(self, cluster: _FakeCluster) -> None:
+            self.cluster = cluster
+
+        def run(self, *_args: object, **_kwargs: object) -> None:
+            raise KeyboardInterrupt('abort setup')
+
+        def close(self, **_kwargs: object) -> None:
+            events.append('client_closed')
+
+    monkeypatch.setattr(dask_runner, '_get_active_global_client', lambda: None)
+    monkeypatch.setattr(dask_runner.distributed, 'LocalCluster', _FakeCluster)
+    monkeypatch.setattr(dask_runner.distributed, 'Client', _FakeClient)
+
+    with pytest.raises(KeyboardInterrupt, match='abort setup'):
+        dask_runner.init_dask_client(num_workers=1)
+
+    assert events == ['client_closed', 'cluster_closed']
+    assert len(created_dir) == 1
+    assert not created_dir[0].exists()

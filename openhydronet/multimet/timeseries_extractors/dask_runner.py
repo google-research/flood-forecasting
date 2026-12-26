@@ -32,7 +32,9 @@ import logging
 import os
 import sys
 import tempfile
+import threading
 import time
+import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -100,9 +102,12 @@ _HRES_WB2_UNAVAILABLE_BANDS: tuple[str, ...] = (
 )
 _HRES_OPEN_DATA_RADIATION_START_DATE = pd.Timestamp('2024-03-06')
 
-# Map LocalCluster instances to their managed scratch TemporaryDirectory so
-# ``dask-scratch-space/`` is never leaked in the caller's working directory.
-_CLUSTER_SCRATCH_DIRS: dict[int, tempfile.TemporaryDirectory[str]] = {}
+# Map LocalCluster instances to their managed scratch finalizers so
+# ``dask-scratch-space/`` is never leaked and ``id()`` reuse cannot collide.
+_CLUSTER_SCRATCH_LOCK = threading.Lock()
+_CLUSTER_SCRATCH_FINALIZERS: weakref.WeakKeyDictionary[
+    Any, weakref.finalize[Any, Any]
+] = weakref.WeakKeyDictionary()
 
 
 def _get_active_global_client() -> distributed.Client | None:
@@ -123,9 +128,13 @@ def _close_dask_client(dask_client: distributed.Client) -> None:
             try:
                 cluster_obj.close(timeout=5)
             finally:
-                scratch_dir = _CLUSTER_SCRATCH_DIRS.pop(id(cluster_obj), None)
-                if scratch_dir is not None:
-                    scratch_dir.cleanup()
+                finalizer: weakref.finalize[Any, Any] | None = None
+                with _CLUSTER_SCRATCH_LOCK, contextlib.suppress(TypeError):
+                    finalizer = _CLUSTER_SCRATCH_FINALIZERS.pop(
+                        cluster_obj, None
+                    )
+                if finalizer is not None:
+                    finalizer()
 
 
 def _resolve_memory_limit(
@@ -190,6 +199,21 @@ def init_dask_client(
         n_threads,
         mem_str,
     )
+
+    def _setup_worker(root_path: str) -> None:
+        import sys as _sys  # noqa: PLC0415 - remote worker setup
+        import warnings as _warnings  # noqa: PLC0415 - remote worker setup
+
+        if root_path not in _sys.path:
+            _sys.path.insert(0, root_path)
+        _warnings.filterwarnings('ignore', category=FutureWarning)
+        _warnings.filterwarnings(
+            'ignore', category=UserWarning, module=r'zarr.*'
+        )
+
+    cluster: distributed.LocalCluster | None = None
+    client: distributed.Client | None = None
+    finalizer: weakref.finalize[Any, Any] | None = None
     try:
         cluster = distributed.LocalCluster(
             n_workers=n_workers,
@@ -204,25 +228,26 @@ def init_dask_client(
                 'MULTIMET_DASK_WORKER': '1',
             },
         )
-    except Exception:
-        scratch_dir.cleanup()
+        finalizer = weakref.finalize(cluster, scratch_dir.cleanup)
+        with _CLUSTER_SCRATCH_LOCK:
+            _CLUSTER_SCRATCH_FINALIZERS[cluster] = finalizer
+        client = distributed.Client(cluster)
+        client.run(_setup_worker, repo_root)
+    except BaseException:
+        if client is not None:
+            with contextlib.suppress(Exception):
+                client.close(timeout=5)
+        if cluster is not None:
+            with _CLUSTER_SCRATCH_LOCK:
+                _CLUSTER_SCRATCH_FINALIZERS.pop(cluster, None)
+            with contextlib.suppress(Exception):
+                cluster.close(timeout=5)
+        if finalizer is not None:
+            finalizer()
+        else:
+            scratch_dir.cleanup()
         raise
 
-    _CLUSTER_SCRATCH_DIRS[id(cluster)] = scratch_dir
-    client = distributed.Client(cluster)
-
-    def _setup_worker(root_path: str) -> None:
-        import sys as _sys  # noqa: PLC0415 - remote worker setup
-        import warnings as _warnings  # noqa: PLC0415 - remote worker setup
-
-        if root_path not in _sys.path:
-            _sys.path.insert(0, root_path)
-        _warnings.filterwarnings('ignore', category=FutureWarning)
-        _warnings.filterwarnings(
-            'ignore', category=UserWarning, module=r'zarr.*'
-        )
-
-    client.run(_setup_worker, repo_root)
     return client
 
 

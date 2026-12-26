@@ -287,20 +287,22 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> Any:  # noqa: ANN401 - lazy exports
-    """Lazily resolve extractor exports and submodules on first access."""
-    if name in _SUBMODULES:
-        module = importlib.import_module(f'{__name__}.{name}')
-        globals()[name] = module
-        return module
-    module_path = _LAZY_SYMBOLS.get(name)
-    if module_path is not None:
-        module = importlib.import_module(module_path)
-        value = getattr(module, name)
-        globals()[name] = value
-        return value
-    msg = f'module {__name__!r} has no attribute {name!r}'
-    raise AttributeError(msg)
+if not TYPE_CHECKING:
+
+    def __getattr__(name: str) -> Any:  # noqa: ANN401 - lazy exports
+        """Lazily resolve extractor exports and submodules on first access."""
+        if name in _SUBMODULES:
+            module = importlib.import_module(f'{__name__}.{name}')
+            globals()[name] = module
+            return module
+        module_path = _LAZY_SYMBOLS.get(name)
+        if module_path is not None:
+            module = importlib.import_module(module_path)
+            value = getattr(module, name)
+            globals()[name] = value
+            return value
+        msg = f'module {__name__!r} has no attribute {name!r}'
+        raise AttributeError(msg)
 
 
 def __dir__() -> list[str]:

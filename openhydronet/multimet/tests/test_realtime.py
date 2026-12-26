@@ -1340,3 +1340,33 @@ def test_realtime_fetch_overwrite_replaces_larger_store(
             captured_dates[0]
         )
         np.testing.assert_allclose(ds_out['cpc_precipitation'].to_numpy(), 99.0)
+
+
+def test_realtime_fetcher_closes_only_owned_dynamical_loaders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify close() closes created loaders and preserves caller-owned ones."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        realtime as rt_mod,
+    )
+
+    closed: list[str] = []
+
+    class _FakeLoader:
+        def __init__(self, dataset_id: str) -> None:
+            self.dataset_id = dataset_id
+
+        def close(self) -> None:
+            closed.append(self.dataset_id)
+
+    external = _FakeLoader('caller-owned')
+    monkeypatch.setattr(rt_mod, 'DynamicalDataLoader', _FakeLoader)
+    with RealtimeForcingFetcher(
+        tmp_path / 'owned_loaders',
+        dynamical_loaders={'GFS': external},  # type: ignore[dict-item]
+    ) as fetcher:
+        assert fetcher._get_dynamical_loader('GFS', 'unused') is external  # noqa: SLF001
+        owned = fetcher._get_dynamical_loader('AIFS', 'aifs-ds')  # noqa: SLF001
+        assert owned.dataset_id == 'aifs-ds'
+
+    assert closed == ['aifs-ds']

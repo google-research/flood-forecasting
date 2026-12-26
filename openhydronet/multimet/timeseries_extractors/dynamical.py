@@ -564,6 +564,7 @@ class DynamicalDataLoader:
 
     def open(self) -> xr.Dataset:
         """Open the dataset via ``dynamical_catalog`` and inspect schema."""
+        opened_here = False
         if self._ds is None:
             if dynamical_catalog is None:
                 raise ImportError(
@@ -572,7 +573,13 @@ class DynamicalDataLoader:
                 )
             self._ds = dynamical_catalog.open(self.dataset_id)
             self._owns_ds = True
-        self._analyze_schema()
+            opened_here = True
+        try:
+            self._analyze_schema()
+        except BaseException:
+            if opened_here:
+                self.close()
+            raise
         return self._ds
 
     def close(self) -> None:
@@ -889,7 +896,12 @@ class _DynamicalBaseExtractor(BaseExtractor):
         )
         self.lats: np.ndarray | None = None
         self.lons: np.ndarray | None = None
-        self._init_coords()
+        try:
+            self._init_coords()
+        except BaseException:
+            if self._owns_loader:
+                self.close()
+            raise
 
     def _init_coords(self) -> None:
         """Populate cached 1D lat/lon coordinate arrays from the loader."""
@@ -1340,9 +1352,8 @@ def _compute_daily_step_weights(  # noqa: PLR0913
     else:
         w_trapz = np.array([], dtype=np.float32)
 
-    reset_idx = step_idx[
-        np.isclose(lead_sec[step_idx] % _SECONDS_PER_6H, 0.0, atol=1.0)
-    ]
+    rem = lead_sec[step_idx] % _SECONDS_PER_6H
+    reset_idx = step_idx[np.minimum(rem, _SECONDS_PER_6H - rem) <= 1.0]
     if needs_6h_reset and len(reset_idx) != _RESET_STEPS_PER_DAY:
         return None
 

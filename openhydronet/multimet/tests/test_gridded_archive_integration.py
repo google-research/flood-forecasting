@@ -40,6 +40,7 @@ from openhydronet.multimet.tests.conftest import (
     PSL_LONS,
     write_synthetic_imerg_nc4,
 )
+from openhydronet.multimet.utils.storage import open_zarr_store
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -48,8 +49,8 @@ pytestmark = pytest.mark.integration
 
 
 def open_store(path: str) -> xr.Dataset:
-    """Load a local Zarr store with consolidated metadata fully into memory."""
-    with xr.open_zarr(path, consolidated=True) as store:
+    """Load a local Zarr store fully into memory."""
+    with open_zarr_store(path) as store:
         return store.load()
 
 

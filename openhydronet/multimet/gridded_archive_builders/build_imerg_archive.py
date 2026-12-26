@@ -647,9 +647,12 @@ def build_imerg_archive(  # noqa: PLR0913 - flat explicit public API kwargs
         source_type = 'local'
     if source_type == 'local' and not local_dir:
         raise ValueError('--local-dir must be provided when --source=local.')
-    if extend_archive and overwrite:
+    if overwrite and (extend_archive or in_place):
+        flag = '--extend-archive' if extend_archive else '--in-place'
+        raise ValueError(f'{flag} and --overwrite cannot be used together.')
+    if in_place and extend_archive:
         raise ValueError(
-            '--extend-archive and --overwrite cannot be used together.'
+            '--in-place and --extend-archive cannot be used together.'
         )
 
     start_ts, end_ts, reference_ts = _parse_and_validate_imerg_dates(
@@ -695,7 +698,7 @@ def build_imerg_archive(  # noqa: PLR0913 - flat explicit public API kwargs
                     token=earthdata_token,
                     netrc_path=netrc_path,
                     cleanup_cache=cleanup_cache,
-                    force_download=(extend_archive or in_place or store_exists),
+                    force_download=(extend_archive or in_place),
                 )
             )
 
