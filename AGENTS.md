@@ -31,8 +31,8 @@ applications and benchmark harnesses:
   - `openhydronet.maas` — Models-as-a-Service (MaaS) unified fetcher for
     external global river forecasts (Google FloodHub, Copernicus GloFAS,
     GEOGLOWS ECMWF).
-  - `openhydronet.utils` — Shared path, HTTP, and security helpers (`safety`,
-    `file_paths`, `http`).
+  - `openhydronet.utils` — Shared path, HTTP, locking, and security helpers
+    (`safety`, `file_paths`, `http`, `locks`).
 - **`frontend/`** *(repository-only; excluded from PyPI wheel/sdist)* — Local
   interactive web server (`python -m frontend.server`, optional extra
   `.[frontend]`).
@@ -132,11 +132,31 @@ Do not violate these invariants when modifying or extending the codebase:
      Cold-Start before Hot-Start.
    - **Option A causal onset precision:** In
      `openhydronet.return_periods.forecast_evaluation`, `causal=True` is the
-     default. A lead-`L` (`L >= 1`) forecast for valid day `t_sim` is issued on
-     day `t_sim - L` and must strictly precede an observed flood onset on
-     `t_obs` (`t_sim - L <= t_obs - 1`), bounding the late-forecast tolerance
-     to `c = min(window_days, max(0, L - 1))` while allowing full early warning
-     up to `window_days`.
+     default for `evaluate_forecast_return_periods`. A lead-`L` (`L >= 1`)
+     forecast for valid day `t_sim` is issued on day `t_sim - L` and must
+     strictly precede an observed flood onset on `t_obs`
+     (`t_sim - L <= t_obs - 1`), bounding the late-forecast tolerance to
+     `c = min(window_days, max(0, L - 1))` while allowing full early warning up
+     to `window_days`. In `compute_precision_recall_f1_single_rp`, passing
+     `lead_day` enables this mode and defaults `late_window_days` to `c` when
+     omitted:
+     - **Pre-onset filtering:** Simulated up-crossings whose in-bounds issue
+       day `t_sim - L` falls while `obs[t_sim - L] >= obs_thresh` (already
+       flooding) or non-finite are excluded from precision (neither hit nor
+       false alarm).
+     - **Onset-to-onset matching:** Events are raw upward threshold crossings
+       (no dead-band; interior `NaN` gaps do not split an exceedance).
+       Remaining pre-onset simulated crossings must match an observed **onset**
+       (up-crossing) in `[t_sim - c, t_sim + window_days]`. Observed onsets are
+       still evaluated for recall against simulated exceedances in
+       `[t_obs - window_days, t_obs + c]`, so missed onsets remain penalized in
+       recall and F1.
+     - **Boundary-predecessor `NaN` non-evaluability:** In causal onset mode,
+       if a simulated crossing's precision window left boundary
+       `lo = max(0, t_sim - c)` has `lo > 0`, `obs[lo] >= obs_thresh`, and a
+       non-finite predecessor `obs[lo - 1]`, that crossing is marked
+       non-evaluable and excluded from precision (any non-finite day inside
+       `[lo, t_sim + window_days]` also excludes the crossing from precision).
 
 7. **Explicit-URI policy (zero silent cloud fallbacks):**
    - Never silently fall back at runtime to `gs://open-multimet-public/` or any
@@ -151,7 +171,8 @@ Do not violate these invariants when modifying or extending the codebase:
      indexing, transposition, or weight-normalization bugs.
 
 9. **Security & open-source hygiene:**
-   - Use `openhydronet.utils.safety` for SSRF defense and IP pinning
+   - Use `openhydronet.utils.safety` (shared across `openhydronet` and
+     `frontend`) for SSRF defense and IP pinning
      (`validate_public_https_url`, `resolve_public_https_ips`), symlink and
      NTFS-junction rejection (`is_link_or_junction`,
      `assert_no_symlink_components`, `validate_safe_directory`), and
@@ -175,8 +196,10 @@ Run these from the repository root (Python 3.12 with `pip install -e ".[dev,docs
 pytest -m "not gpu and not canary"
 
 # Linting and formatting (Ruff: line-length=80, single quotes, LF endings)
-ruff check
-ruff format --check
+# Matches .github/workflows/pytest-ci.yml (legacy openhydronet/model uses a reduced rule set)
+ruff check --select E9,F63,F7,F82,S602,S605 openhydronet benchmarks frontend
+ruff check openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks frontend docs/tools
+ruff format --check openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks frontend docs/tools
 
 # Sphinx documentation build (warnings treated as errors)
 SPHINXOPTS="-W" make -C docs html

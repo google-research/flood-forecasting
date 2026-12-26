@@ -4,39 +4,39 @@
 
 ## Core Documentation
 
-- [README.md](https://github.com/google-research/flood-forecasting/blob/main/README.md): Project overview, installation, quickstart, and architecture summary.
-- [AGENTS.md](https://github.com/google-research/flood-forecasting/blob/main/AGENTS.md): Repository layout, 14 CLI scripts, scientific invariants, and dev commands for AI coding agents.
+- [README.md](https://github.com/google-research/flood-forecasting/blob/main/README.md): Project overview, install, quickstart, and architecture.
+- [AGENTS.md](https://github.com/google-research/flood-forecasting/blob/main/AGENTS.md): Layout, 14 CLIs, invariants, and agent dev commands.
 - [CHANGELOG.md](https://github.com/google-research/flood-forecasting/blob/main/CHANGELOG.md): Release history and v2 migration notes.
-- [TUTORIAL.md](https://github.com/google-research/flood-forecasting/blob/main/TUTORIAL.md): End-to-end walkthrough for training and evaluating flood forecasting models.
-- [NOTICE](https://github.com/google-research/flood-forecasting/blob/main/NOTICE): Third-party dataset licenses, attributions, and usage terms.
+- [TUTORIAL.md](https://github.com/google-research/flood-forecasting/blob/main/TUTORIAL.md): End-to-end CLI and Python API walkthrough.
+- [NOTICE](https://github.com/google-research/flood-forecasting/blob/main/NOTICE): Third-party dataset licenses and attributions.
 
 ## Usage Guides
 
-- [benchmarks.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/benchmarks.rst): Canonical benchmark suite for verifying parity against Caravan, HydroATLAS, and USGS Bulletin 17C.
-- [catchment_delineation.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/catchment_delineation.rst): Delineating watershed polygons and drainage areas from 90 m D8 flow-direction grids.
-- [config.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/config.rst): Complete reference of YAML configuration arguments for training and evaluation.
-- [frontend.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/frontend.rst): Repo-only local web platform for weather viewing, MaaS comparison, delineation, fine-tuning, and forecasting.
-- [gridded_archives.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/gridded_archives.rst): Building and extending daily NOAA CPC and NASA GPM IMERG V07 gridded Zarr archives.
-- [maas.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/maas.rst): Fetching and aligning river discharge forecasts from FloodHub, GloFAS, and GEOGLOWS.
-- [migration.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/migration.rst): Usage guide: v1 to v2 Migration Guide.
-- [models.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/models.rst): Overview of forecasting model architectures in the OpenHydroNet model zoo.
-- [multimet_extractor.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/multimet_extractor.rst): Extracting basin-averaged daily meteorological forcings into Caravan-MultiMet Zarr stores.
+- [benchmarks.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/benchmarks.rst): Parity benchmarks (Caravan, HydroATLAS, Bulletin 17C).
+- [catchment_delineation.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/catchment_delineation.rst): 90 m D8 watershed delineation guide.
+- [config.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/config.rst): YAML configuration reference for training and eval.
+- [frontend.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/frontend.rst): Repo-only local web UI (weather, MaaS, forecasting).
+- [gridded_archives.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/gridded_archives.rst): Building NOAA CPC and NASA IMERG V07 Zarrs.
+- [maas.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/maas.rst): FloodHub, GloFAS, and GEOGLOWS forecast fetchers.
+- [migration.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/migration.rst): Upgrading from googlehydrology v1 to v2.0.0.
+- [models.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/models.rst): Forecasting architectures in the OpenHydroNet zoo.
+- [multimet_extractor.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/multimet_extractor.rst): Extracting daily basin MultiMet Zarr stores.
 - [quickstart.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/quickstart.rst): Installation and first-run guide for OpenHydroNet.
-- [return_periods.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/return_periods.rst): USGS Bulletin 17C return-period quantiles and causal flood-event forecast evaluation.
-- [static_extractor.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/static_extractor.rst): Computing 216 Caravan static catchment attributes from HydroATLAS and ERA5-Land.
+- [return_periods.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/return_periods.rst): Bulletin 17C quantiles and causal flood eval.
+- [static_extractor.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/static_extractor.rst): 216 Caravan static catchment attributes.
 
 ## Example Configurations
 
 - [camels-multimet-handoff-forecast-lstm-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/camels-multimet-handoff-forecast-lstm-config.yml): CAMELS-US MultiMet configuration using HandoffForecastLSTM.
-- [camels-multimet-mean-embedding-forecast-lstm-assimilation-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/camels-multimet-mean-embedding-forecast-lstm-assimilation-config.yml): CAMELS-US MultiMet MeanEmbeddingForecastLSTM with streamflow data assimilation.
+- [camels-multimet-mean-embedding-forecast-lstm-assimilation-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/camels-multimet-mean-embedding-forecast-lstm-assimilation-config.yml): CAMELS-US MultiMet MeanEmbeddingForecastLSTM with assimilation.
 - [camels-multimet-mean-embedding-forecast-lstm-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/camels-multimet-mean-embedding-forecast-lstm-config.yml): CAMELS-US MultiMet configuration using MeanEmbeddingForecastLSTM.
-- [finetune-input-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/finetune-input-config.yml): Example configuration for fine-tuning a pretrained model on custom inputs.
-- [finetune-target-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/finetune-target-config.yml): Example configuration for fine-tuning a pretrained model on custom targets.
-- [floodhub-settings-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/floodhub-settings-config.yml): Reference configuration matching former FloodHub multi-source training settings.
-- [handoff-forecast-lstm-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/handoff-forecast-lstm-config.yml): Minimal configuration for HandoffForecastLSTM.
-- [template_hot_start_config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/template_hot_start_config.yml): Template configuration for incremental Hot-Start forecasting from saved LSTM states.
+- [finetune-input-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/finetune-input-config.yml): Fine-tune a pretrained model on new inputs.
+- [finetune-target-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/finetune-target-config.yml): Fine-tune a model on custom targets.
+- [floodhub-settings-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/floodhub-settings-config.yml): Former FloodHub multi-source settings.
+- [handoff-forecast-lstm-config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/handoff-forecast-lstm-config.yml): Minimal HandoffForecastLSTM config.
+- [template_hot_start_config.yml](https://github.com/google-research/flood-forecasting/blob/main/example-configs/template_hot_start_config.yml): Incremental Hot-Start state template.
 
 ## Repository-Only Tools
 
-- [frontend/README.md](https://github.com/google-research/flood-forecasting/blob/main/frontend/README.md): Local interactive web UI (python -m frontend.server) architecture, tabs, and environment variables.
-- [benchmarks/README.md](https://github.com/google-research/flood-forecasting/blob/main/benchmarks/README.md): Repo-only benchmark harnesses (python -m benchmarks.<module>) and evaluation methodology.
+- [frontend/README.md](https://github.com/google-research/flood-forecasting/blob/main/frontend/README.md): Repo-only web UI (python -m frontend.server).
+- [benchmarks/README.md](https://github.com/google-research/flood-forecasting/blob/main/benchmarks/README.md): Repo-only benchmark harnesses and methodology.

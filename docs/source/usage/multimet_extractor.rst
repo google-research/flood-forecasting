@@ -53,14 +53,13 @@ Use ``extract-multimet`` to extract one or more products over a date range (``YY
    extract-multimet \
      --basins-path /path/to/basins.geojson \
      --output-dir /tmp/multimet_extracted \
-     --products CPC,ERA5_LAND,IMERG,HRES \
+     --products CPC,ERA5_LAND,IMERG \
      --start-date 2022-01-01 \
      --end-date 2022-01-05 \
      --source archive \
      --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
      --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
-     --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
-     --archive-store HRES=gs://open-multimet-public/gridded-data-archives/HRES/daily_surface.zarr
+     --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr
 
 2. Command-Line: Parallel Dask Extraction (``extract-multimet-dask``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -72,25 +71,26 @@ For multi-year historical backfills across many watersheds, use ``extract-multim
    extract-multimet-dask \
      --basins-path /path/to/basins.geojson \
      --output-dir /tmp/multimet_extracted \
-     --products CPC,ERA5_LAND,IMERG,HRES \
+     --products CPC,ERA5_LAND,IMERG \
      --start-date 2016-01-01 \
      --end-date 2023-12-31 \
      --num-workers 16 \
      --source archive \
      --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
      --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
-     --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
-     --archive-store HRES=gs://open-multimet-public/gridded-data-archives/HRES/daily_surface.zarr
+     --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr
 
 .. note::
 
    ``gs://open-multimet-public/`` hosts static read-only snapshots of ``CPC``,
    ``IMERG``, and ``ERA5_LAND`` (redistribution clearance is pending for the
-   hosted ``0.1°`` ``HRES`` staging snapshot; use ``--source open_data`` /
-   ``--source wb2`` for CC-BY-4.0 ``0.25°`` HRES); pass URIs explicitly via
-   ``--archive-store`` or use ``--source public`` / ``--source open_data`` for
-   the newest live days. See ``gs://open-multimet-public/LICENSE`` and
-   ``NOTICE`` for per-dataset attribution and license terms.
+   hosted ``0.1°`` ``HRES`` staging snapshot; to include ``HRES``, pass your
+   own ``--archive-store HRES=/path/to/hres_daily_surface.zarr`` or use
+   ``--source open_data`` / ``--source wb2`` for CC-BY-4.0 ``0.25°`` HRES).
+   Pass URIs explicitly via ``--archive-store`` or use ``--source public`` /
+   ``--source open_data`` for the newest live days. See
+   ``gs://open-multimet-public/LICENSE`` and ``NOTICE`` for per-dataset
+   attribution and license terms.
 
 3. Python API (``extract_multimet_serial`` & ``extract_multimet_dask``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -105,7 +105,7 @@ For multi-year historical backfills across many watersheds, use ``extract-multim
    stores = extract_multimet_serial(
        basins='/path/to/basins.geojson',
        output_dir='/tmp/multimet_extracted',
-       products=['CPC', 'ERA5_LAND', 'IMERG', 'HRES'],
+       products=['CPC', 'ERA5_LAND', 'IMERG'],
        start_date='2022-01-01',
        end_date='2022-01-05',
        source='archive',
@@ -113,7 +113,6 @@ For multi-year historical backfills across many watersheds, use ``extract-multim
            'CPC': 'gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr',
            'ERA5_LAND': 'gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr',
            'IMERG': 'gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr',
-           'HRES': 'gs://open-multimet-public/gridded-data-archives/HRES/daily_surface.zarr',
        },
    )
 

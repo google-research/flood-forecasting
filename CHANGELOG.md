@@ -26,7 +26,7 @@ OpenHydroNet `v2.0.0` is a major release that renames the package from `googlehy
   - `openhydronet.multimet`: Catchment delineation (`catchment_delineation`), Caravan/HydroATLAS static attribute extraction (`static_extractor`), gridded daily precipitation archive builders (`gridded_archive_builders`), and area-weighted historical + real-time basin weather time-series extractors (`timeseries_extractors`).
   - `openhydronet.return_periods`: USGS Bulletin 17C flood frequency analysis (`MultipleGrubbsBeckTester`, `GEMAFitter`, `ReturnPeriodCalculator`) and causal multi-lead flood-event forecast evaluation (`evaluate_forecast_return_periods`).
   - `openhydronet.maas`: Models-as-a-Service (MaaS) client unifying live and historical river discharge (`m³/s`) forecasts and return-period thresholds across Google FloodHub, Copernicus GloFAS v4, and GEOGLOWS ECMWF v2.
-  - `openhydronet.utils`: Shared file-path, atomic-write, and utility helpers.
+  - `openhydronet.utils`: Shared file-path, HTTP, locking, atomic-write, and safety helpers (`openhydronet.utils.safety`, shared across `openhydronet` and `frontend`).
 - **14 Registered CLI Entry Points (`pyproject.toml`):**
   - Modeling: `openhydronet-run`, `openhydronet-schedule-runs`
   - Catchment delineation & hydrography: `delineate-catchment`, `download-hydrography`, `download-merit-d8-tiles`, `slice-continental-dems`

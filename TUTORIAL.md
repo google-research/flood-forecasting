@@ -75,7 +75,7 @@ If all commands print help messages, your installation is ready.
 
 ### 1.3 Credentials and API Keys (Optional)
 
-Pre-extracted Caravan-MultiMet training forcings are publicly readable at `gs://caravan-multimet/v1.1`, and hosted gridded archive snapshots (`CPC`, `IMERG`, `ERA5_LAND`, `HRES`) plus HydroATLAS static-attribute tables live at `gs://open-multimet-public/` (pass URIs explicitly via CLI flags; runtime tools never use implicit bucket defaults). You only need credentials for three optional upstream services:
+Pre-extracted Caravan-MultiMet training forcings are publicly readable at `gs://caravan-multimet/v1.1`, and publicly cleared gridded archive snapshots (`CPC`, `IMERG`, `ERA5_LAND`) plus HydroATLAS static-attribute tables live at `gs://open-multimet-public/` (the hosted `0.1°` `HRES` snapshot in `gs://open-multimet-public/` is staged pending ECMWF redistribution clearance, while `0.25°` ECMWF Open Data is CC-BY-4.0; pass URIs explicitly via CLI flags — runtime tools never use implicit bucket defaults). You only need credentials for three optional upstream services:
 
 | Data Source | When You Need It | How to Set It Up |
 | :--- | :--- | :--- |
@@ -153,7 +153,7 @@ Below is a summary of the command-line tools installed by `pip install --no-deps
 | | `download-hydrography` | Download upstream hydrography datasets (CC-BY-4.0 RiverATLAS v1.0, HydroSHEDS D8 GeoTIFFs, GEOGLOWS v2, etc.). |
 | | `download-merit-d8-tiles` | Download `5° × 5°` MERIT-Hydro 90 m flow-direction tiles from Earth Engine. |
 | | `slice-continental-dems` | Slice raw HydroSHEDS or MERIT GeoTIFFs into `5° × 5°` `.npy` D8 tiles. |
-| **Static Attributes** | `extract-caravan-static` | Extract ~210 Caravan/HydroATLAS static attributes for a polygon file. |
+| **Static Attributes** | `extract-caravan-static` | Extract 216 Caravan/HydroATLAS static attributes for a polygon file. |
 | | `extract-caravan-static-batch` | Extract Caravan static attributes across multiple dataset folders or files. |
 | **Gridded Weather Archives** | `build-cpc-archive` | Build or update a global NOAA CPC daily precipitation Zarr archive. |
 | | `build-imerg-archive` | Build or update a global NASA IMERG V07 daily precipitation Zarr archive. |
@@ -245,7 +245,7 @@ from openhydronet.multimet.catchment_delineation import (
 delineator = DemDelineator(
     tiles_dir=Path("/path/to/hydrosheds_tiles_5deg"),
 )
-feature = delineator.delineate_point(
+feature = delineator.delineate(
     lat=38.85,
     lon=-121.05,
     catchment_id="my_basin_01",
@@ -270,7 +270,7 @@ hybrid_feature = delineate_hybrid(
 
 ### 2.2 Step 2: Static Catchment Attributes (`openhydronet.multimet.static_extractor`)
 
-Hydrological models use static catchment attributes (drainage area, elevation, slope, soil clay fraction, forest cover, and long-term climate indices) to learn how different landscapes respond to rain. OpenHydroNet extracts ~210 Caravan attributes by combining **HydroATLAS Level 12** sub-basin properties (`196` attributes) with **ERA5-Land** climate indices (`14` attributes). Obtain `BasinATLAS_v10.gdb` directly from [hydrosheds.org](https://www.hydrosheds.org/hydroatlas).
+Hydrological models use static catchment attributes (drainage area, elevation, slope, soil clay fraction, forest cover, and long-term climate indices) to learn how different landscapes respond to rain. OpenHydroNet extracts `216` Caravan-compatible attributes by combining **HydroATLAS Level 12** sub-basin properties (`195` attributes), **ERA5-Land** climate indices (`18` attributes: `14` stored indices plus `4` `*_FAO_PM` aliases), and `3` derived attributes (`210` attributes are benchmarked against published Caravan `ref_*` columns). Obtain `BasinATLAS_v10.gdb` directly from [hydrosheds.org](https://www.hydrosheds.org/hydroatlas).
 
 #### CLI Commands
 
@@ -330,7 +330,7 @@ extractor = StaticAttributesExtractor(
     gridded_era5_uri="/path/to/ERA5_LAND/daily_surface.zarr",
 )
 
-# Extract ~210 Caravan + HydroATLAS attributes to a DataFrame and CSV
+# Extract 216 Caravan/HydroATLAS static attributes to a DataFrame and CSV
 df = extractor.extract_attributes_from_file(
     input_path="my_basin_01.geojson",
     output_csv_path="my_basin_01_static.csv",
@@ -419,14 +419,13 @@ Supported `--products`:
 extract-multimet \
   --basins-path my_basin_01.geojson \
   --output-dir ./multimet_extracted \
-  --products CPC,ERA5_LAND,IMERG,HRES \
+  --products CPC,ERA5_LAND,IMERG \
   --start-date 2020-01-01 \
   --end-date 2023-12-31 \
   --source archive \
   --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
   --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
   --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
-  --archive-store HRES=gs://open-multimet-public/gridded-data-archives/HRES/daily_surface.zarr \
   --id-column gauge_id
 ```
 
@@ -436,18 +435,19 @@ extract-multimet \
 extract-multimet-dask \
   --basins-path all_basins.geojson \
   --output-dir ./multimet_extracted \
-  --products CPC,ERA5_LAND,IMERG,HRES \
+  --products CPC,ERA5_LAND,IMERG \
   --start-date 2015-01-01 \
   --end-date 2023-12-31 \
   --source archive \
   --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
   --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
   --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
-  --archive-store HRES=gs://open-multimet-public/gridded-data-archives/HRES/daily_surface.zarr \
   --num-workers 8 \
   --memory-limit 8GB \
   --id-column gauge_id
 ```
+
+*(To include `HRES`, pass your own local archive via `--archive-store HRES=/path/to/hres_daily_surface.zarr`, or use CC-BY-4.0 `0.25°` forecasts with `--source open_data` / `--source wb2`; the hosted `0.1°` `HRES` snapshot in `gs://open-multimet-public/` is staged pending ECMWF redistribution clearance.)*
 
 #### Real-Time Extraction for Operational Forecasting (`multimet-realtime`)
 

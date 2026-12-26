@@ -47,12 +47,13 @@ jobs:
           assert len(sdists) == 1, sdists
           with tarfile.open(sdists[0], 'r:gz') as tf:
               sdist_names = tf.getnames()
-          assert not any(
-              '/frontend/' in n
-              or n.endswith('/frontend')
-              or n.startswith('frontend/')
-              for n in sdist_names
-          ), 'repo-only frontend/ must not be packaged in sdist'
+          for repo_only in ('frontend', 'benchmarks'):
+              assert not any(
+                  f'/{repo_only}/' in n
+                  or n.endswith(f'/{repo_only}')
+                  or n.startswith(f'{repo_only}/')
+                  for n in sdist_names
+              ), f'repo-only {repo_only}/ must not be packaged in sdist'
           wheels = glob.glob('dist/*.whl')
           assert len(wheels) == 1, wheels
           with zipfile.ZipFile(wheels[0]) as zf:
@@ -62,9 +63,10 @@ jobs:
           assert 'openhydronet/py.typed' in names, 'py.typed missing'
           assert 'openhydronet/multimet/static_extractor/attribute_schema.csv' in names, 'attribute_schema.csv missing'
           assert 'openhydronet/multimet/timeseries_extractors/product_metadata.json' in names, 'product_metadata.json missing'
-          assert not any(n.startswith('benchmarks/') for n in names), 'repo-only benchmarks/ must not be packaged in wheel'
-          assert not any(n.startswith('frontend/') for n in names), 'repo-only frontend/ must not be packaged in wheel'
-          bad = [n for n in names if '/tests/' in n or 'static_extractor/data' in n]
+          assert 'openhydronet/return_periods/bulletin17b_kn_table.csv' in names, 'bulletin17b_kn_table.csv missing'
+          for repo_only in ('benchmarks', 'frontend', 'docs'):
+              assert not any(n.startswith(f'{repo_only}/') for n in names), f'repo-only {repo_only}/ must not be packaged in wheel'
+          bad = [n for n in names if '/tests/' in n or 'static_extractor/data' in n or 'docs/tools/' in n]
           assert not bad, f'unexpected wheel entries: {bad}'
           "
       - name: Install built wheel
@@ -77,6 +79,7 @@ jobs:
           import importlib.util
           for mod in ('openhydronet.maas', 'openhydronet.model', 'openhydronet.multimet', 'openhydronet.return_periods', 'openhydronet.utils'):
               assert importlib.util.find_spec(mod) is not None, f'missing {mod}'
-          assert importlib.util.find_spec('frontend') is None, 'repo-only frontend must not be importable after wheel install'
+          for repo_only in ('frontend', 'benchmarks'):
+              assert importlib.util.find_spec(repo_only) is None, f'repo-only {repo_only} must not be importable after wheel install'
           "
           which openhydronet-run openhydronet-schedule-runs delineate-catchment download-hydrography download-merit-d8-tiles slice-continental-dems extract-caravan-static extract-caravan-static-batch build-cpc-archive build-imerg-archive extract-multimet extract-multimet-dask multimet-realtime fetch-maas-forecast

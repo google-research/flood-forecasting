@@ -70,7 +70,9 @@ New v2 subpackages live directly under ``openhydronet``:
   flood-event forecast evaluation)
 * ``openhydronet.maas`` (Models-as-a-Service clients for Google FloodHub,
   Copernicus GloFAS v4, and GEOGLOWS ECMWF v2)
-* ``openhydronet.utils`` (shared path and atomic-write utilities)
+* ``openhydronet.utils`` (shared path, HTTP, locking, atomic-write, and safety
+  utilities, including ``openhydronet.utils.safety`` shared across
+  ``openhydronet`` and ``frontend``)
 
 3. CLI Command Changes
 ----------------------
