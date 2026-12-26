@@ -36,7 +36,6 @@ import logging
 import math
 import os
 import re
-import shutil
 import tempfile
 import threading
 import time
@@ -116,6 +115,7 @@ from openhydronet.utils.safety import (
     assert_no_symlink_components,
     is_link_or_junction,
     open_nofollow_regular_fd,
+    safe_rmtree,
 )
 
 if TYPE_CHECKING:
@@ -155,6 +155,10 @@ def _get_scaler_params(
 ) -> tuple[float, float]:
     """Return validated finite ``(center, scale)`` with ``scale > 0``."""
     scaler_ds = scaler.scaler
+    if scaler_ds is None:
+        raise KeyError(
+            f"{kind.capitalize()} '{var_name}' is missing from scaler dataset."
+        )
     var_key = (
         _resolve_var_in_ds(scaler_ds, var_name) if allow_alias else var_name
     )
@@ -580,9 +584,13 @@ def _is_compatible_summary_var(
         return False
     if 'ensemble_member' in da.dims or lower.endswith('_ensemble'):
         return False
+    if 'date' not in da.dims:
+        return False
     eff_ndim = (
         da.ndim - 1 if (has_basin_dim and 'basin' in da.dims) else da.ndim
     )
+    if eff_ndim == _NDIM_2D and 'lead_time' not in da.dims:
+        return False
     return eff_ndim <= _NDIM_2D
 
 
@@ -700,6 +708,7 @@ _DA_PROGRESS: ProgressStore[str] = ProgressStore(
 _DA_PROGRESS_BY_USER = _DA_PROGRESS.by_user
 _DA_SESSION_LOCK = threading.Lock()
 _DA_SESSIONS_BY_KEY: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+_DA_SESSION_GEN: int = 0
 # Most recent (user, basin, model, issue date) Variational DA sessions kept
 # in memory for Continue / branch-from-step; the oldest is evicted first.
 _MAX_DA_SESSIONS = 16
@@ -718,8 +727,10 @@ def _prune_da_sessions(
     catchment_ids: Iterable[str] | None = None,
 ) -> None:
     """Evict cached Variational DA sessions matching ``user_key``/basins."""
+    global _DA_SESSION_GEN  # noqa: PLW0603
     target_cids = None if catchment_ids is None else set(catchment_ids)
     with _DA_SESSION_LOCK:
+        _DA_SESSION_GEN += 1
         if user_key is None and target_cids is None:
             _DA_SESSIONS_BY_KEY.clear()
             return
@@ -819,13 +830,16 @@ def get_state_file_path(
     username: str | None,
     catchment_id: str,
     model_id: str = _DEFAULT_MODEL_ID,
+    *,
+    create: bool = True,
 ) -> Path:
     """Return the canonical ``.npz`` state file path for a catchment."""
     pm = profile_manager.get_profile_manager()
     safe_cid = sanitize_filename_token(catchment_id)
     safe_mid = sanitize_filename_token(model_id)
     return (
-        pm.get_model_states_dir(username) / f'{safe_cid}_{safe_mid}_state.npz'
+        pm.get_model_states_dir(username, create=create)
+        / f'{safe_cid}_{safe_mid}_state.npz'
     )
 
 
@@ -835,7 +849,9 @@ def inspect_saved_state(
     model_id: str = _DEFAULT_MODEL_ID,
 ) -> dict[str, Any]:
     """Read metadata (including ``date``) from a saved ``.npz`` state file."""
-    state_path = get_state_file_path(username, catchment_id, model_id=model_id)
+    state_path = get_state_file_path(
+        username, catchment_id, model_id=model_id, create=False
+    )
     empty: dict[str, Any] = {
         'exists': False,
         'state_path': str(state_path),
@@ -851,18 +867,26 @@ def inspect_saved_state(
     try:
         resolved = assert_no_symlink_components(state_path, label='state file')
         fd = open_nofollow_regular_fd(resolved)
-        with (
-            os.fdopen(fd, 'rb') as fh,
-            np.load(fh, allow_pickle=False) as data,
-        ):
-            files = set(data.files)
-            state_date = str(data['date'].item()) if 'date' in files else None
-            h_key = (
-                'h_n'
-                if 'h_n' in files
-                else ('h_hindcast' if 'h_hindcast' in files else None)
-            )
-            h_shape = list(data[h_key].shape) if h_key is not None else None
+        try:
+            fh = os.fdopen(fd, 'rb')
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            loaded = np.load(fh, allow_pickle=False)
+            if not isinstance(loaded, np.lib.npyio.NpzFile):
+                return empty
+            with loaded as data:
+                files = set(data.files)
+                state_date = (
+                    str(data['date'].item()) if 'date' in files else None
+                )
+                h_key = (
+                    'h_n'
+                    if 'h_n' in files
+                    else ('h_hindcast' if 'h_hindcast' in files else None)
+                )
+                h_shape = list(data[h_key].shape) if h_key is not None else None
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
         logger.warning(
             'Ignoring unreadable or corrupt saved state file %s: %s',
@@ -885,13 +909,20 @@ def get_daily_forecast_cache_path(
     username: str | None,
     catchment_id: str,
     model_id: str = _DEFAULT_MODEL_ID,
+    *,
+    create: bool = True,
 ) -> Path:
     """Return the per-basin cached daily forecast JSON path."""
     pm = profile_manager.get_profile_manager()
     safe_cid = sanitize_filename_token(catchment_id)
     safe_mid = sanitize_filename_token(model_id)
-    cache_dir = pm.get_profile_dir(username) / 'forecasts' / 'daily_cache'
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = (
+        pm.get_profile_dir(username, create=create)
+        / 'forecasts'
+        / 'daily_cache'
+    )
+    if create:
+        cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir / f'{safe_cid}_{safe_mid}_forecast.json'
 
 
@@ -906,7 +937,10 @@ def load_cached_daily_forecast(  # noqa: PLR0911
     if not catchment_id:
         return None
     cache_path = get_daily_forecast_cache_path(
-        username=username, catchment_id=catchment_id, model_id=model_id
+        username=username,
+        catchment_id=catchment_id,
+        model_id=model_id,
+        create=False,
     )
     if (
         is_link_or_junction(cache_path)
@@ -1046,11 +1080,14 @@ class _CsvValidationError(ValueError):
 def get_assimilation_csv_path(
     username: str | None,
     catchment_id: str,
+    *,
+    create: bool = True,
 ) -> Path:
     """Return the per-basin uploaded real-time streamflow CSV path."""
     pm = profile_manager.get_profile_manager()
-    uploads_dir = pm.get_assimilation_dir(username) / 'uploads'
-    uploads_dir.mkdir(parents=True, exist_ok=True)
+    uploads_dir = pm.get_assimilation_dir(username, create=create) / 'uploads'
+    if create:
+        uploads_dir.mkdir(parents=True, exist_ok=True)
     return uploads_dir / f'{sanitize_filename_token(catchment_id)}.csv'
 
 
@@ -1208,7 +1245,12 @@ def _sync_assimilation_zarr_from_uploads(username: str | None) -> Path | None:
                 resolved_z = assert_no_symlink_components(
                     zarr_path, label='assimilation Zarr'
                 )
-                shutil.rmtree(resolved_z)
+                safe_rmtree(
+                    resolved_z,
+                    root=pm.get_assimilation_dir(username, create=False),
+                    direct_child_only=True,
+                    label='assimilation Zarr',
+                )
                 profile_manager.invalidate_zarr_inspect_cache(resolved_z)
             return None
 
@@ -1256,7 +1298,7 @@ def _load_points_from_zarr(
 ) -> list[dict[str, Any]]:
     """Read uploaded streamflow points from Zarr store fallback."""
     pm = profile_manager.get_profile_manager()
-    zarr_path = pm.get_assimilation_zarr_path(username)
+    zarr_path = pm.get_assimilation_zarr_path(username, create=False)
     if is_link_or_junction(zarr_path) or not is_zarr_dir(zarr_path):
         return []
     with validate_and_open_zarr(zarr_path) as ds:
@@ -1309,7 +1351,7 @@ def load_realtime_streamflow_series(
     if not catchment_id:
         return []
     cid_clean = str(catchment_id).strip()
-    csv_path = get_assimilation_csv_path(username, cid_clean)
+    csv_path = get_assimilation_csv_path(username, cid_clean, create=False)
     parsed = _read_uploaded_csv_points(
         csv_path,
         expected_catchment_id=cid_clean,
@@ -1810,7 +1852,7 @@ def load_basin_return_periods(
     if not catchment_id:
         return {}
     pm = profile_manager.get_profile_manager()
-    rp_path = pm.get_return_periods_path(username)
+    rp_path = pm.get_return_periods_path(username, create=False)
     if (
         not is_link_or_junction(rp_path)
         and rp_path.is_file()
@@ -1853,8 +1895,8 @@ def _discover_zarr_stores(username: str | None) -> dict[str, Path]:
     pm = profile_manager.get_profile_manager()
     stores: dict[str, Path] = {}
     for base_dir in (
-        pm.get_realtime_dynamics_dir(username),
-        pm.get_dynamics_dir(username),
+        pm.get_realtime_dynamics_dir(username, create=False),
+        pm.get_dynamics_dir(username, create=False),
     ):
         if not base_dir.exists() or is_link_or_junction(base_dir):
             continue
@@ -2644,7 +2686,9 @@ def _build_catchments_status_map(  # noqa: PLR0913
     issue_date_str = format_date_str(t0)
 
     all_known_ids = list(selected_ids)
-    for feat in profile_manager.get_profile_manager().load_watersheds(username):
+    for feat in profile_manager.get_profile_manager().load_watersheds(
+        username, create=False
+    ):
         props = feat.get('properties', {})
         cid = str(props.get('catchment_id') or feat.get('id') or '').strip()
         if cid and cid not in all_known_ids:
@@ -3187,10 +3231,11 @@ class _TrackedTqdm(_ORIG_TQDM_CLASS):  # type: ignore[misc]
             self._oh_emit(int(self.n or 0), event='bar_init')
 
     def _oh_emit(self, current_val: int, *, event: str = 'bar_step') -> None:
-        check_current_job_cancelled()
         handler = getattr(self, '_oh_handler', None)
         if handler is None:
             return
+        if event != 'bar_close':
+            check_current_job_cancelled()
         total_val = int(self.total) if getattr(self, 'total', None) else 0
         start_t = float(getattr(self, 'start_t', time.time()))
         handler(
@@ -3219,12 +3264,14 @@ class _TrackedTqdm(_ORIG_TQDM_CLASS):  # type: ignore[misc]
         return res
 
     def close(self) -> None:
-        if getattr(self, '_oh_handler', None) is not None and not getattr(
-            self, '_oh_closed', False
-        ):
-            self._oh_closed = True
-            self._oh_emit(int(self.n or 0), event='bar_close')
-        super().close()
+        try:
+            if getattr(self, '_oh_handler', None) is not None and not getattr(
+                self, '_oh_closed', False
+            ):
+                self._oh_closed = True
+                self._oh_emit(int(self.n or 0), event='bar_close')
+        finally:
+            super().close()
 
 
 @contextlib.contextmanager
@@ -3560,11 +3607,18 @@ def _apply_step_progress_event(
         )
 
 
-def _handle_fetch_progress_event(user_key: str, ev: dict[str, Any]) -> None:
+def _handle_fetch_progress_event(
+    user_key: str,
+    ev: dict[str, Any],
+    *,
+    cancel_ev: threading.Event | None = None,
+) -> None:
     """Process a single progress event from ``RealtimeForcingFetcher``."""
     event_type = str(ev.get('event') or '')
 
     def _apply(state: dict[str, Any]) -> None:
+        if cancel_ev is not None and cancel_ev.is_set():
+            raise RealtimeFetchCancelledError('Download stopped by user.')
         if event_type in (
             'init',
             'product_start',
@@ -3601,7 +3655,9 @@ def _handle_fetch_progress_event(user_key: str, ev: dict[str, Any]) -> None:
             _invalidate_zarr_caches(user_key)
         _recompute_overall_fetch_progress(state)
 
-    _FETCH_PROGRESS.update(user_key, _apply)
+    updated = _FETCH_PROGRESS.update(user_key, _apply)
+    if not updated and cancel_ev is not None and cancel_ev.is_set():
+        raise RealtimeFetchCancelledError('Download stopped by user.')
 
 
 def _get_fetch_progress(
@@ -3736,6 +3792,7 @@ def _execute_tracked_multimet_fetch(  # noqa: PLR0913
     norm_ref_date: str | None,
     products: list[str] | None,
     overwrite: bool,
+    entry_cancel_gen: int | None = None,
 ) -> mm_realtime.RealtimeFetchResult:
     """Run ``fetch_realtime_multimet`` with live per-product progress hooks."""
     resolved_enums = _resolve_product_enums(products)
@@ -3744,7 +3801,11 @@ def _execute_tracked_multimet_fetch(  # noqa: PLR0913
         if resolved_enums
         else list(mm_realtime.DEFAULT_REALTIME_PRODUCTS)
     )
-    cancel_ev = _FETCH_PROGRESS.new_cancel_event(user_key)
+    cancel_ev = _FETCH_PROGRESS.claim_cancel_event(
+        user_key, expected_gen=entry_cancel_gen
+    )
+    if cancel_ev is None:
+        raise RealtimeFetchCancelledError('Download stopped by user.')
     _init_user_fetch_progress(
         user_key=user_key,
         target_ids=target_ids,
@@ -3754,9 +3815,7 @@ def _execute_tracked_multimet_fetch(  # noqa: PLR0913
     )
 
     def _on_progress(ev: dict[str, Any]) -> None:
-        if cancel_ev.is_set():
-            raise RealtimeFetchCancelledError('Download stopped by user.')
-        _handle_fetch_progress_event(user_key, ev)
+        _handle_fetch_progress_event(user_key, ev, cancel_ev=cancel_ev)
 
     def _mark_error(state: dict[str, Any], err_text: str) -> None:
         state.update(
@@ -3920,6 +3979,7 @@ def fetch_realtime_forcing_for_catchment(  # noqa: PLR0913
     eff_lookback = (
         int(spinup_days) if norm_mode == 'coldstart' else hotstart_lookback
     )
+    entry_cancel_gen = _FETCH_PROGRESS.cancel_generation(user_key)
     try:
         with _user_fetch_lock(user_key):
             summary = _execute_tracked_multimet_fetch(
@@ -3932,6 +3992,7 @@ def fetch_realtime_forcing_for_catchment(  # noqa: PLR0913
                 norm_ref_date=norm_ref_date,
                 products=products,
                 overwrite=bool(overwrite),
+                entry_cancel_gen=entry_cancel_gen,
             )
     except RealtimeFetchCancelledError:
         status_payload = get_realtime_status(
@@ -3964,14 +4025,39 @@ def fetch_realtime_forcing_for_catchment(  # noqa: PLR0913
     return status_payload
 
 
+def _model_bundle_cache_key(target_dir: Path) -> str:
+    """Return a cache key including config/checkpoint mtime_ns and name."""
+    resolved = target_dir.resolve()
+    cfg_path = resolved / 'config.yml'
+    cfg_mtime = 0
+    if not is_link_or_junction(cfg_path):
+        with contextlib.suppress(OSError):
+            cfg_mtime = cfg_path.stat().st_mtime_ns
+    ckpt_name = ''
+    ckpt_mtime = 0
+    with contextlib.suppress(FileNotFoundError, OSError, ValueError):
+        _, ckpt_path, _ = resolve_checkpoint(resolved, label='model run_dir')
+        if not is_link_or_junction(ckpt_path):
+            ckpt_name = ckpt_path.name
+            ckpt_mtime = ckpt_path.stat().st_mtime_ns
+    return f'{resolved}\x00{cfg_mtime}\x00{ckpt_name}\x00{ckpt_mtime}'
+
+
 def evict_forecast_model_cache(run_dir: Path | None = None) -> None:
-    """Evict cached forecast model bundle(s) when a model is saved."""
+    """Evict cached forecast model bundle(s) and DA sessions on save."""
     with _MODEL_CACHE_LOCK:
         if run_dir is None:
             _MODEL_CACHE.clear()
-            return
-        cache_key = str(run_dir.resolve())
-        _MODEL_CACHE.pop(cache_key, None)
+        else:
+            resolved_str = str(run_dir.resolve())
+            prefix = f'{resolved_str}\x00'
+            for key in [
+                k
+                for k in _MODEL_CACHE
+                if k == resolved_str or k.startswith(prefix)
+            ]:
+                _MODEL_CACHE.pop(key, None)
+    _prune_da_sessions()
 
 
 def _load_forecast_model_bundle(
@@ -4000,7 +4086,7 @@ def _load_forecast_model_bundle(
         username=username,
         run_dir=run_dir,
     )
-    cache_key = str(target_dir.resolve())
+    cache_key = _model_bundle_cache_key(target_dir)
     with _MODEL_CACHE_LOCK:
         cached = _MODEL_CACHE.get(cache_key)
         if cached is not None:
@@ -4598,25 +4684,38 @@ def _load_saved_state_arrays(
         state_path, label='state file'
     )
     fd = open_nofollow_regular_fd(resolved_state)
-    with os.fdopen(fd, 'rb') as fh, np.load(fh, allow_pickle=False) as st_npz:
-        files = set(st_npz.files)
-        state_date_str = str(st_npz['date'].item()) if 'date' in files else ''
-        h_hind = (
-            st_npz['h_hindcast'] if 'h_hindcast' in files else st_npz['h_n']
-        ).copy()
-        c_hind = (
-            st_npz['c_hindcast'] if 'c_hindcast' in files else st_npz['c_n']
-        ).copy()
-        h_fore = (
-            st_npz['h_forecast'].copy()
-            if 'h_forecast' in files
-            else h_hind.copy()
-        )
-        c_fore = (
-            st_npz['c_forecast'].copy()
-            if 'c_forecast' in files
-            else c_hind.copy()
-        )
+    try:
+        fh = os.fdopen(fd, 'rb')
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        loaded = np.load(fh, allow_pickle=False)
+        if not isinstance(loaded, np.lib.npyio.NpzFile):
+            raise TypeError(
+                f'Saved state file is not a valid .npz archive: {state_path}'
+            )
+        with loaded as st_npz:
+            files = set(st_npz.files)
+            state_date_str = (
+                str(st_npz['date'].item()) if 'date' in files else ''
+            )
+            h_hind = (
+                st_npz['h_hindcast'] if 'h_hindcast' in files else st_npz['h_n']
+            ).copy()
+            c_hind = (
+                st_npz['c_hindcast'] if 'c_hindcast' in files else st_npz['c_n']
+            ).copy()
+            h_fore = (
+                st_npz['h_forecast'].copy()
+                if 'h_forecast' in files
+                else h_hind.copy()
+            )
+            c_fore = (
+                st_npz['c_forecast'].copy()
+                if 'c_forecast' in files
+                else c_hind.copy()
+            )
     return state_date_str, {
         'h_hindcast': h_hind,
         'c_hindcast': c_hind,
@@ -6544,6 +6643,7 @@ class _VariationalInputs:
     seq_len: int
     lead_time: int
     params: VariationalDAParams
+    session_gen: int = 0
 
 
 def _build_variational_step_context(
@@ -7056,19 +7156,20 @@ def _execute_variational_locked(
         stop_reason=eff_stop,
     )
     with _DA_SESSION_LOCK:
-        lru_set(
-            _DA_SESSIONS_BY_KEY,
-            inp.session_key,
-            {
-                'current_step': cur_step,
-                'current_embeddings': _clone_embs(cur_embs),
-                'step_embeddings': step_embs_map,
-                'step_edits': step_edits_map,
-                'history': history_list,
-                'updated_at': time.time(),
-            },
-            _MAX_DA_SESSIONS,
-        )
+        if inp.session_gen == _DA_SESSION_GEN:
+            lru_set(
+                _DA_SESSIONS_BY_KEY,
+                inp.session_key,
+                {
+                    'current_step': cur_step,
+                    'current_embeddings': _clone_embs(cur_embs),
+                    'step_embeddings': step_embs_map,
+                    'step_edits': step_edits_map,
+                    'history': history_list,
+                    'updated_at': time.time(),
+                },
+                _MAX_DA_SESSIONS,
+            )
     return _build_variational_result(
         applied=True,
         cid_str=inp.cid_str,
@@ -7127,6 +7228,8 @@ def run_variational_assimilation_for_basin(  # noqa: PLR0913
 
     with _user_da_lock(user_key):
         try:
+            with _DA_SESSION_LOCK:
+                session_gen = _DA_SESSION_GEN
             t0 = resolve_issue_date(
                 username=username,
                 catchment_id=cid_str,
@@ -7210,6 +7313,7 @@ def run_variational_assimilation_for_basin(  # noqa: PLR0913
                     seq_len=seq_len,
                     lead_time=lead_time,
                     params=params,
+                    session_gen=session_gen,
                 ),
                 cancel_ev,
             )
@@ -7242,9 +7346,17 @@ def _resolve_nudging_baseline_series(  # noqa: PLR0913
         return fc_in, hc_in, eff_issue, None, None
 
     effective_model_id = _resolve_effective_model_id(model_id, model_run_dir)
+    req_issue = (
+        str(issue_date).strip()
+        if issue_date is not None
+        and str(issue_date).strip().lower() != 'latest'
+        else None
+    )
     source = load_cached_daily_forecast(
         username, catchment_id, effective_model_id
     )
+    if req_issue and source and source.get('issue_date') != req_issue:
+        source = None
     if not (source and source.get('forecast')):
         source = None
         with contextlib.suppress(ValueError, FileNotFoundError, KeyError):
@@ -7308,6 +7420,42 @@ def _resolve_nudging_issue_date(
     return None
 
 
+def _load_optional_static_attrs_map(
+    pm: profile_manager.ProfileManager,
+    username: str | None,
+    catchment_id: str,
+) -> dict[str, Any]:
+    """Load merged static attributes from Zarr and CSVs without mkdir."""
+    merged: dict[str, Any] = {}
+    statics_zarr = pm.get_statics_zarr_path(username, create=False)
+    if not is_link_or_junction(statics_zarr) and is_zarr_dir(statics_zarr):
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            loaded = load_caravan_attributes(
+                data_dir=pm.get_statics_dir(username, create=False)
+            )
+            try:
+                row = _lookup_row_in_df(
+                    _to_attr_dataframe(loaded), catchment_id
+                )
+                if row is not None:
+                    merged.update(row.to_dict())
+            finally:
+                close_fn = getattr(loaded, 'close', None)
+                if callable(close_fn):
+                    close_fn()
+    merged.update(
+        read_profile_static_csv_attributes(
+            [
+                pm.get_caravan_attributes_dir(username, create=False),
+                pm.get_attributes_dir(username, create=False),
+            ],
+            catchment_id,
+            numeric_only=True,
+        )
+    )
+    return merged
+
+
 def _lookup_optional_basin_area_km2(
     username: str | None, catchment_id: str
 ) -> float | None:
@@ -7315,13 +7463,8 @@ def _lookup_optional_basin_area_km2(
     return resolve_basin_area_km2(
         username,
         catchment_id,
-        fallback_loader=lambda: read_profile_static_csv_attributes(
-            [
-                pm.get_caravan_attributes_dir(username),
-                pm.get_attributes_dir(username),
-            ],
-            catchment_id,
-            numeric_only=True,
+        fallback_loader=lambda: _load_optional_static_attrs_map(
+            pm, username, catchment_id
         ),
         allow_missing=True,
         include_extended_keys=True,

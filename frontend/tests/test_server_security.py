@@ -32,6 +32,7 @@ from unittest import mock
 
 import pytest
 
+from frontend import _model_catalog as mc
 from frontend import jobs as jobs_mod
 from frontend import profile_manager as pm_mod
 from frontend import server as server_mod
@@ -166,12 +167,11 @@ class ServerSecurityTest(unittest.TestCase):
             'access-control-allow-headers', ''
         )
 
-        # Valid loopback origins are echoed verbatim.
+        # Valid loopback origins on the exact bound port are echoed verbatim.
         for allowed in (
-            'http://localhost:8080',
-            'http://127.0.0.1:8080',
-            'http://[::1]:8080',
-            'https://localhost',
+            f'http://localhost:{self.port}',
+            f'http://127.0.0.1:{self.port}',
+            f'http://[::1]:{self.port}',
         ):
             st, hdrs, _ = self._raw_request(
                 'GET', '/api/datasets', headers={'Origin': allowed}
@@ -180,8 +180,12 @@ class ServerSecurityTest(unittest.TestCase):
             assert hdrs.get('access-control-allow-origin') == allowed
             assert 'Origin' in hdrs.get('vary', '')
 
-        # Spoofed/malformed origins must NEVER receive ACAO.
+        # Cross-port loopback, spoofed, and malformed origins never get ACAO.
+        wrong_port = self.port + 1 if self.port < 65535 else self.port - 1
         for disallowed in (
+            f'http://localhost:{wrong_port}',
+            f'http://127.0.0.1:{wrong_port}',
+            'https://localhost',
             'http://localhost.evil.com',
             'http://127.0.0.1.evil.com',
             'https://evil.example',
@@ -440,6 +444,9 @@ class ServerSecurityTest(unittest.TestCase):
             ('0.0.0.0', 0),  # noqa: S104
             OpenHydroNetHandler,
         )
+        ext_server.allowed_hosts = frozenset(  # type: ignore[attr-defined]
+            {'192.168.1.50', 'hydro.example.com'}
+        )
         ext_port = ext_server.server_port
         ext_thread = threading.Thread(
             target=ext_server.serve_forever, daemon=True
@@ -549,6 +556,18 @@ class ServerSecurityTest(unittest.TestCase):
                     },
                 )
                 == 415
+            )
+            # Un-allowlisted Host header is rejected with 403.
+            assert (
+                _ext_request(
+                    '/api/watersheds/clear',
+                    headers={
+                        'Host': 'unlisted.example.com',
+                        'Origin': 'https://unlisted.example.com',
+                        'Content-Type': 'application/json',
+                    },
+                )
+                == 403
             )
         finally:
             ext_server.shutdown()
@@ -871,6 +890,137 @@ class ServerSecurityTest(unittest.TestCase):
         for route in ('/api/weather/historical', '/api/attributes/extract'):
             st, _, _ = self._json_post(route, {'basin_ids': 'basin_1'})
             assert st == 400, route
+
+    def test_round2_hardening_host_csrf_ghost_headers_and_progress(
+        self,
+    ) -> None:
+        """Verify R2 hardening across CORS/CSRF, ghost GETs, & headers."""
+        # Cross-port loopback POST is blocked with 403.
+        wrong_port = self.port + 1 if self.port < 65535 else self.port - 1
+        st_cp, _, _ = self._json_post(
+            '/api/watersheds/clear',
+            {},
+            headers={'Origin': f'http://localhost:{wrong_port}'},
+        )
+        assert st_cp == 403
+
+        # Duplicate Host header returns 400.
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        try:
+            conn.putrequest('GET', '/api/datasets', skip_host=True)
+            conn.putheader('Host', f'127.0.0.1:{self.port}')
+            conn.putheader('Host', f'localhost:{self.port}')
+            conn.endheaders()
+            assert conn.getresponse().status == 400
+        finally:
+            conn.close()
+
+        # CSP includes form-action 'self'.
+        _, hdrs, _ = self._raw_request('GET', '/api/datasets')
+        assert "form-action 'self'" in hdrs.get('content-security-policy', '')
+
+        # POST /api/weather/forecast rejects bad basin_ids just like historical.
+        st_bi, _, _ = self._json_post(
+            '/api/weather/forecast', {'basin_ids': 'b1'}
+        )
+        assert st_bi == 400
+
+        # epochs > 500 rejected on assimilate & finetune run.
+        st_ep1, _, _ = self._json_post(
+            '/api/forecast/assimilate', {'catchment_id': 'b1', 'epochs': 501}
+        )
+        assert st_ep1 == 400
+        st_ep2, _, _ = self._json_post(
+            '/api/finetune/run', {'basin_id': 'b1', 'epochs': 501}
+        )
+        assert st_ep2 == 400
+
+        # _sanitize_error_message redacts paths and secrets.
+        redacted = server_mod._sanitize_error_message(  # noqa: SLF001
+            r'C:/secret/a.py \\srv\share\b /cns/x api_key=abc '
+            'Bearer tok123 https://u:p@example.com/r'
+        )
+        for leaked in ('secret', 'share', 'cns', 'abc', 'tok123', 'u:p'):
+            assert leaked not in redacted
+
+        # Ghost user hitting finetune/forecast GETs stays nonexistent (404).
+        profiles_root = pm_mod.get_profile_manager().profiles_dir
+        ghost = 'ghost_r2_user'
+        for path in (
+            f'/api/finetune/models?username={ghost}',
+            f'/api/finetune/run-progress?username={ghost}&basin_id=b1',
+            f'/api/forecast/status?username={ghost}',
+            f'/api/forecast/fetch-progress?username={ghost}',
+        ):
+            self._raw_request('GET', path)
+            assert not (profiles_root / ghost).exists(), path
+        st_cur, _, _ = self._raw_request(
+            'GET', f'/api/profile/current?username={ghost}'
+        )
+        assert st_cur == 404
+        assert not (profiles_root / ghost).exists()
+
+    def test_round2_wildcard_host_split_ratio_and_progress_store(self) -> None:
+        """Verify wildcard Host rejection, split_ratio=None, ProgressStore."""
+        # Wildcard 0.0.0.0 without allowed_hosts rejects arbitrary Host.
+        wc = ThreadingHTTPServer(('0.0.0.0', 0), OpenHydroNetHandler)  # noqa: S104
+        wc_thread = threading.Thread(target=wc.serve_forever, daemon=True)
+        wc_thread.start()
+        try:
+            c2 = http.client.HTTPConnection('127.0.0.1', wc.server_port)
+            try:
+                c2.putrequest('GET', '/api/datasets', skip_host=True)
+                c2.putheader('Host', 'evil.example.com')
+                c2.endheaders()
+                assert c2.getresponse().status == 403
+            finally:
+                c2.close()
+        finally:
+            wc.shutdown()
+            wc.server_close()
+
+        # POST /api/finetune/run omits split_ratio -> defaults to None.
+        captured: dict[str, Any] = {}
+
+        def _fake_run(**kw: Any) -> dict[str, Any]:  # noqa: ANN401
+            captured.update(kw)
+            return {'status': 'ok'}
+
+        with mock.patch.object(server_mod, 'run_finetune_epochs', _fake_run):
+            st_sr, _, _ = self._json_post(
+                '/api/finetune/run', {'basin_id': 'b1', 'epochs': 1}
+            )
+        assert st_sr == 200
+        assert captured['split_ratio'] is None
+
+        # ProgressStore: active_only gating, LRU refresh, active eviction, pop.
+        store: mc.ProgressStore[str] = mc.ProgressStore(2, with_cancel=True)
+        ev_a = store.new_cancel_event('a')
+        store.set('a', {'active': False})
+        store.cancel('a', active_only=True)
+        assert not ev_a.is_set()
+        store.set('a', {'active': True})
+        store.set('b', {'active': False})
+        store.set('c', {'active': False})
+        assert 'a' in store.by_user
+        assert 'b' not in store.by_user
+        assert store.cancel_events is not None
+        assert 'b' not in store.cancel_events
+        store.pop('a')
+        assert 'a' not in store.cancel_events
+        store.new_cancel_event('z')
+        store.set('z', {'active': False})
+        store.clear_matching(lambda k: k == 'z')
+        assert 'z' not in store.cancel_events
+
+        # resolve_basin_area_km2 forwards include_extended_keys to fallback.
+        assert mc.resolve_basin_area_km2(
+            'guest',
+            'unknown_b',
+            fallback_attrs={'AREA': 42.5},
+            allow_missing=True,
+            include_extended_keys=True,
+        ) == pytest.approx(42.5)
 
 
 if __name__ == '__main__':

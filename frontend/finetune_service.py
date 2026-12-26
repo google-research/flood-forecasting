@@ -23,6 +23,7 @@ import hashlib
 import io
 import logging
 import math
+import os
 import re
 import shutil
 import threading
@@ -304,7 +305,10 @@ _FINETUNE_INPUT_PRODUCT_SPECS: tuple[_ProductSpec, ...] = (
         'hindcast',
         'era5|era5_land|era5land',
         'ERA5_LAND|ERA5',
-        p='era5land_total_precipitation_sum|era5_total_precipitation|total_precipitation_sum',
+        p=(
+            'era5land_total_precipitation_sum|era5land_total_precipitation|'
+            'era5_total_precipitation|total_precipitation_sum'
+        ),
         t='era5land_temperature_2m|era5_temperature_2m|temperature_2m',
         prio=6,
     ),
@@ -720,15 +724,19 @@ def _validate_positive_int(
     )
 
 
-def _session_root(username: str, basin_id: str, model_id: str) -> Path:
-    profile_dir = get_profile_manager().get_profile_dir(username)
+def _session_root(
+    username: str, basin_id: str, model_id: str, *, create: bool = True
+) -> Path:
+    profile_dir = get_profile_manager().get_profile_dir(username, create=create)
     safe_basin = _require_safe_id(basin_id, 'basin_id')
     safe_model = _require_safe_id(model_id, 'model_id')
     return profile_dir / 'finetune_workspace' / safe_basin / safe_model
 
 
-def _basin_data_root(username: str, basin_id: str) -> Path:
-    profile_dir = get_profile_manager().get_profile_dir(username)
+def _basin_data_root(
+    username: str, basin_id: str, *, create: bool = True
+) -> Path:
+    profile_dir = get_profile_manager().get_profile_dir(username, create=create)
     safe_basin = _require_safe_id(basin_id, 'basin_id')
     return profile_dir / 'finetune_data' / safe_basin
 
@@ -937,7 +945,11 @@ def _inspect_model_from_run_dir(
         'default_batch_size': int(cfg.batch_size or 32),
         'seq_length': int(cfg.seq_length),
         'lead_time': int(cfg.lead_time),
-        'forecast_overlap': int(cfg.forecast_overlap or cfg.seq_length),
+        'forecast_overlap': (
+            int(cfg.forecast_overlap)
+            if cfg.forecast_overlap is not None
+            else int(cfg.seq_length)
+        ),
         'predict_last_n': int(cfg.predict_last_n or cfg.lead_time),
         'hidden_size': int(cfg.hidden_size),
         'total_parameters': int(sum(p.numel() for p in model.parameters())),
@@ -1769,9 +1781,9 @@ def _profile_dynamics_dirs(username: str) -> tuple[Path, ...]:
     return tuple(
         dict.fromkeys(
             (
-                pm.get_realtime_dir(username) / 'dynamics',
-                pm.get_realtime_dynamics_dir(username),
-                pm.get_dynamics_dir(username),
+                pm.get_realtime_dir(username, create=False) / 'dynamics',
+                pm.get_realtime_dynamics_dir(username, create=False),
+                pm.get_dynamics_dir(username, create=False),
             )
         )
     )
@@ -1780,10 +1792,13 @@ def _profile_dynamics_dirs(username: str) -> tuple[Path, ...]:
 def _iter_product_zarrs(
     username: str, folders: Sequence[str]
 ) -> Iterator[tuple[str, Path]]:
-    for base_dir in _profile_dynamics_dirs(username):
-        if is_link_or_junction(base_dir) or not base_dir.is_dir():
-            continue
-        for folder in folders:
+    dirs = [
+        base_dir
+        for base_dir in _profile_dynamics_dirs(username)
+        if not is_link_or_junction(base_dir) and base_dir.is_dir()
+    ]
+    for folder in folders:
+        for base_dir in dirs:
             zpath = base_dir / folder / 'timeseries.zarr'
             if is_zarr_dir(zpath) and not is_link_or_junction(zpath):
                 yield folder, zpath
@@ -1895,7 +1910,7 @@ def _attach_overlapping_realtime_forcing(
 
 
 def _load_raw_uploaded_arrays(username: str, basin_id: str) -> _LoadedArrays:
-    raw_dir = _basin_data_root(username, basin_id) / 'raw_arrays'
+    raw_dir = _basin_data_root(username, basin_id, create=False) / 'raw_arrays'
     loaded: _LoadedArrays = {}
     if not raw_dir.is_dir() or is_link_or_junction(raw_dir):
         return loaded
@@ -2102,13 +2117,13 @@ def _load_profile_static_attributes_for_basin(
     """Load real static attributes for ``basin_id`` from the user profile."""
     pm = get_profile_manager()
     found = _read_statics_zarr_for_basin(
-        pm.get_statics_zarr_path(username), basin_id
+        pm.get_statics_zarr_path(username, create=False), basin_id
     )
     found.update(
         read_profile_static_csv_attributes(
             (
-                pm.get_caravan_attributes_dir(username),
-                pm.get_attributes_dir(username),
+                pm.get_caravan_attributes_dir(username, create=False),
+                pm.get_attributes_dir(username, create=False),
             ),
             basin_id,
             numeric_only=True,
@@ -2140,7 +2155,7 @@ def list_user_clipped_basins(username: str) -> list[dict[str, object]]:
     """Return clipped/delineated watersheds in the user's account."""
     basins: list[dict[str, object]] = []
     seen: set[str] = set()
-    for feat in get_profile_manager().load_watersheds(username):
+    for feat in get_profile_manager().load_watersheds(username, create=False):
         if not isinstance(feat, dict):
             continue
         raw_props = feat.get('properties')
@@ -2631,7 +2646,23 @@ def _evaluate_dataset_predictions(
             output = model(xs)
             loss_val, _ = ctx.loss_obj(output, xs)
             forecast_slice = model.point_prediction(output)[:, -lead_time:, 0]
-            batch_n = int(forecast_slice.shape[0])
+            fallback_n = int(forecast_slice.shape[0])
+            gt_keys = getattr(ctx.loss_obj, '_ground_truth_keys', None) or (
+                'y',
+                'y_forecast',
+            )
+            pred_n = int(getattr(ctx.loss_obj, '_predict_last_n', 0) or 0)
+            target_n = 0
+            saw_target = False
+            for key in gt_keys:
+                val = xs.get(key)
+                if isinstance(val, torch.Tensor):
+                    saw_target = True
+                    sliced = (
+                        val[:, -pred_n:] if pred_n > 0 and val.ndim > 1 else val
+                    )
+                    target_n += int(torch.isfinite(sliced).sum().item())
+            batch_n = target_n if saw_target else fallback_n
             if torch.isfinite(loss_val) and batch_n > 0:
                 loss_sum += float(loss_val.item()) * batch_n
                 loss_count += batch_n
@@ -3074,7 +3105,7 @@ def _compute_baseline_cache_signature(
 ) -> str:
     username, basin_id, model_id = target
     upload_meta = _read_json_dict(
-        _basin_data_root(username, basin_id) / 'upload_meta.json'
+        _basin_data_root(username, basin_id, create=False) / 'upload_meta.json'
     )
     up_stamps = [
         str(upload_meta[k].get('uploaded_at', ''))
@@ -3377,12 +3408,25 @@ def _prepare_finetune_run_config(  # noqa: PLR0913
         global_dyn_dir, base_cfg
     )
     base_has_local_weights = _checkpoint_has_local_forcing(base_ckpt)
-    include_local = (resolved_forcing_mode != 'global_only') or (
+    model_cls = get_model_class(base_cfg.model)
+    supports_local_forcing = 'shared_embeddings_fc' in getattr(
+        model_cls, 'dynamic_embedding_modules', ()
+    )
+    want_local = (resolved_forcing_mode != 'global_only') or (
         not has_native_global
     )
     if is_baseline_eval and has_native_global and not base_has_local_weights:
         # Exclude untrained local_forcing from pretrained Epoch 0 baseline.
+        want_local = False
+    if want_local and not supports_local_forcing:
+        if resolved_forcing_mode == 'local_only' or not has_native_global:
+            raise ValueError(
+                f'Model architecture {base_cfg.model!r} does not support '
+                'local forcing inputs.'
+            )
         include_local = False
+    else:
+        include_local = want_local
 
     if include_local and not is_baseline_eval:
         _validate_uploaded_forecast_leads(loaded, lead_time)
@@ -3695,7 +3739,7 @@ def get_finetune_workspace_status(
     lead_val = int(str(selected_model['lead_time']))
     selected_model_id = str(selected_model['model_id'])
     upload_meta = _read_json_dict(
-        _basin_data_root(username, basin_id) / 'upload_meta.json'
+        _basin_data_root(username, basin_id, create=False) / 'upload_meta.json'
     )
     raw_uploaded = _load_raw_uploaded_arrays(username, basin_id)
     (
@@ -3707,7 +3751,9 @@ def get_finetune_workspace_status(
         username, basin_id, selected_model, raw_uploaded
     )
     has_local_forcing = 'precip' in raw_uploaded and 'temp' in raw_uploaded
-    sess_dir = _session_root(username, basin_id, selected_model_id)
+    sess_dir = _session_root(
+        username, basin_id, selected_model_id, create=False
+    )
     session_state = _read_json_dict(sess_dir / 'session_state.json')
     resolved_forcing_mode = _resolve_forcing_mode(
         forcing_mode or _saved_forcing_mode(session_state),
@@ -3908,8 +3954,15 @@ def _build_finetune_config(  # noqa: PLR0913
             'validation_end_date',
         )
     }
+    base_dict = base_cfg.as_dict()
+    raw_overlap = base_dict.get('forecast_overlap')
+    eff_overlap = (
+        eff_seq
+        if raw_overlap is None
+        else max(0, min(eff_seq, int(raw_overlap)))
+    )
     cfg_dict: dict[str, object] = {
-        **base_cfg.as_dict(),
+        **base_dict,
         **part_dates,
         'is_finetuning': True,
         'base_run_dir': str(base_run_dir),
@@ -3919,7 +3972,7 @@ def _build_finetune_config(  # noqa: PLR0913
         'num_workers': 0,
         'lazy_load': False,
         'seq_length': eff_seq,
-        'forecast_overlap': eff_seq,
+        'forecast_overlap': eff_overlap,
         'lead_time': lead_time,
         'predict_last_n': min(
             eff_seq, int(base_cfg.predict_last_n or lead_time)
@@ -3943,6 +3996,13 @@ def _build_finetune_config(  # noqa: PLR0913
         ),
     }
     model_cls = get_model_class(base_cfg.model)
+    if include_local_forcing and 'shared_embeddings_fc' not in getattr(
+        model_cls, 'dynamic_embedding_modules', ()
+    ):
+        raise ValueError(
+            f'Model architecture {base_cfg.model!r} does not support '
+            'local forcing inputs.'
+        )
     if 'masked_mean' in getattr(
         model_cls, 'supported_nan_handling_methods', ()
     ):
@@ -3961,7 +4021,15 @@ def _build_finetune_config(  # noqa: PLR0913
             str(cfg_dict.get('learning_rate_drop_factor') or 0.5)
         )
     for field in ('hindcast_inputs', 'forecast_inputs'):
-        grouped = _input_groups(cfg_dict.get(field))
+        raw_field = cfg_dict.get(field)
+        if (
+            not include_local_forcing
+            and isinstance(raw_field, list)
+            and all(isinstance(item, str) for item in raw_field)
+        ):
+            cfg_dict[field] = list(raw_field)
+            continue
+        grouped = _input_groups(raw_field)
         if include_local_forcing:
             grouped['local_forcing'] = list(_LOCAL_FORCING_VARS)
         else:
@@ -4898,7 +4966,20 @@ def _stage_and_swap_saved_model(  # noqa: PLR0913
             run_slug,
             preserve_local_forcing=has_local_weights,
         )
-        shutil.copytree(scaler_src, stage_dir / 'scaler.zarr')
+        safe_scaler_src = assert_no_symlink_components(
+            scaler_src, label='scaler directory'
+        )
+        for walk_root, walk_dirs, walk_files in os.walk(
+            safe_scaler_src, followlinks=False
+        ):
+            root_path = Path(walk_root)
+            for name in (*walk_dirs, *walk_files):
+                entry = root_path / name
+                if is_link_or_junction(entry):
+                    raise ValueError(
+                        f'Refusing symlink inside scaler directory: {entry}'
+                    )
+        shutil.copytree(safe_scaler_src, stage_dir / 'scaler.zarr')
         meta_payload = {
             **meta_seed,
             'forecast_products': fc_prods,
@@ -4909,7 +4990,13 @@ def _stage_and_swap_saved_model(  # noqa: PLR0913
         atomic_swap_directory(stage_dir, target_dir, lock_path=target_dir)
     finally:
         if stage_dir.exists() and not is_link_or_junction(stage_dir):
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            with contextlib.suppress(OSError, ValueError):
+                safe_rmtree(
+                    stage_dir,
+                    root=target_dir.parent,
+                    direct_child_only=True,
+                    label='model staging directory',
+                )
     return meta_payload
 
 
@@ -4977,12 +5064,24 @@ def save_finetune_checkpoint_to_inventory(
             base_ckpt, sess_dir, epoch_val
         )
         sess_state = _read_json_dict(sess_dir / 'session_state.json')
+        base_meta_mode = (
+            str(read_model_meta(base_run_dir).get('forcing_mode') or '').strip()
+            if epoch_val == 0 and has_local_weights
+            else ''
+        )
         saved_forcing_mode = (
             'global_only'
             if epoch_val == 0 and not has_local_weights
-            else str(
-                sess_state.get('forcing_mode')
-                or ('global_and_local' if has_local_weights else 'global_only')
+            else (
+                base_meta_mode
+                or str(
+                    sess_state.get('forcing_mode')
+                    or (
+                        'global_and_local'
+                        if has_local_weights
+                        else 'global_only'
+                    )
+                )
             )
         )
         source_cfg_path = assert_no_symlink_components(

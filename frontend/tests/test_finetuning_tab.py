@@ -1582,8 +1582,60 @@ class FineTuneServiceUnitTests(unittest.TestCase):
             bs_val=8,
             include_local_forcing=False,
         )
-        assert list(ft_cfg.hindcast_inputs) == ['era5_land']
-        assert list(ft_cfg.forecast_inputs) == ['era5_land']
+        assert list(ft_cfg.hindcast_inputs) == [
+            'era5_land_total_precipitation_sum'
+        ]
+        assert list(ft_cfg.forecast_inputs) == [
+            'era5_land_total_precipitation_sum'
+        ]
+        assert ft_cfg.forecast_overlap == 7
+
+        # Interleaved flat list order and forecast_overlap=0 are preserved;
+        # include_local_forcing=True is rejected on HandoffForecastLSTM.
+        interleaved = ['era5_precip', 'cpc_precip', 'era5_temp']
+        cfg_zero = Config(
+            {
+                **base_cfg.as_dict(),
+                'forecast_overlap': 0,
+                'hindcast_inputs': list(interleaved),
+                'forecast_inputs': list(interleaved),
+            },
+            dev_mode=True,
+        )
+        ft_zero = finetune_service._build_finetune_config(  # noqa: SLF001
+            cfg_zero,
+            base_run_dir=root,
+            run_dir=root / 'run_z',
+            zarr_root=root / 'zarr',
+            global_dyn_dir=root / 'global',
+            attr_path=root / 'attr.zarr',
+            partition=partition,
+            lead_time=3,
+            lr_val=1e-3,
+            loss_val='MSE',
+            lr_strat_val='ConstantLR',
+            bs_val=8,
+            include_local_forcing=False,
+        )
+        assert ft_zero.hindcast_inputs == interleaved
+        assert ft_zero.forecast_inputs == interleaved
+        assert ft_zero.forecast_overlap == 0
+        with pytest.raises(ValueError, match='local forcing'):
+            finetune_service._build_finetune_config(  # noqa: SLF001
+                cfg_zero,
+                base_run_dir=root,
+                run_dir=root / 'run_bad',
+                zarr_root=root / 'zarr',
+                global_dyn_dir=root / 'global',
+                attr_path=root / 'attr.zarr',
+                partition=partition,
+                lead_time=3,
+                lr_val=1e-3,
+                loss_val='MSE',
+                lr_strat_val='ConstantLR',
+                bs_val=8,
+                include_local_forcing=True,
+            )
 
         # HandoffForecastLSTM has no shared_embeddings_fc (grp_mod is None).
         dummy_ds = xr.Dataset(
@@ -1632,6 +1684,29 @@ class FineTuneServiceUnitTests(unittest.TestCase):
         assert finetune_service._default_finetune_modules_for_model(info) == [  # noqa: SLF001
             'forecast_head'
         ]
+
+        # _iter_product_zarrs prioritizes folder order ahead of base dir order,
+        # and ERA5_LAND includes era5land_total_precipitation.
+        era5_spec = next(
+            s
+            for s in finetune_service._FINETUNE_INPUT_PRODUCT_SPECS  # noqa: SLF001
+            if s.product == 'ERA5_LAND'
+        )
+        assert 'era5land_total_precipitation' in era5_spec.precip_vars
+        rt_cpc = (
+            pm.get_realtime_dynamics_dir(TEST_USER) / 'CPC' / 'timeseries.zarr'
+        )
+        hist_hres = pm.get_dynamics_dir(TEST_USER) / 'HRES' / 'timeseries.zarr'
+        for zp in (rt_cpc, hist_hres):
+            zp.mkdir(parents=True, exist_ok=True)
+            (zp / '.zgroup').write_text('{"zarr_format": 2}', encoding='utf-8')
+        ordered = [
+            folder
+            for folder, _ in finetune_service._iter_product_zarrs(  # noqa: SLF001
+                TEST_USER, ('HRES', 'CPC')
+            )
+        ]
+        assert ordered.index('HRES') < ordered.index('CPC')
 
 
 @pytest.mark.integration

@@ -2965,27 +2965,50 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
     }
 
     function apiPostJson(url, body, u, opts) {
-      return fetch(url, { method: 'POST', headers: apiHeaders(u, true), body: JSON.stringify(body), ...opts });
+      const mergedHeaders = { ...apiHeaders(u, true), ...(opts && opts.headers ? opts.headers : {}) };
+      return fetch(url, { method: 'POST', ...opts, headers: mergedHeaders, body: JSON.stringify(body) });
     }
 
     function pollBackgroundJob(jobId, cbs, intervalMs = 2000) {
+      let stopped = false;
+      let inFlight = false;
+      const stop = () => {
+        if (stopped) return;
+        stopped = true;
+        clearInterval(timer);
+      };
       const timer = setInterval(async () => {
+        if (stopped || inFlight) return;
+        inFlight = true;
         try {
           const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, cbs.fetchOpts);
+          if (stopped) return;
+          if (resp.status === 400 || resp.status === 404 || resp.status === 410) {
+            let errBody = {};
+            try { errBody = await resp.json(); } catch (_) {}
+            stop();
+            const failedJob = { status: 'failed', error: errBody.error || errBody.message || `HTTP ${resp.status}`, http_status: resp.status };
+            if (cbs.onDone) cbs.onDone(failedJob);
+            if (cbs.onFailed) cbs.onFailed(failedJob);
+            return;
+          }
           if (!resp.ok) return;
           const job = await resp.json();
+          if (stopped) return;
           if (job.status === 'completed' || job.status === 'cancelled' || job.status === 'failed') {
-            clearInterval(timer);
+            stop();
             if (cbs.onDone) cbs.onDone(job);
             if (job.status === 'completed' && cbs.onCompleted) cbs.onCompleted(job);
             else if (job.status === 'cancelled' && cbs.onCancelled) cbs.onCancelled(job);
             else if (job.status === 'failed' && cbs.onFailed) cbs.onFailed(job);
           }
         } catch (err) {
-          console.error(cbs.errorLabel || 'Job polling error:', err);
+          if (!stopped) console.error(cbs.errorLabel || 'Job polling error:', err);
+        } finally {
+          inFlight = false;
         }
       }, intervalMs);
-      return timer;
+      return { timer, cancel: stop };
     }
 
     function prepareHiDpiCanvas(canvas, minW = 220, minH = 120, fallbackW = 256, fallbackH = 142) {
@@ -3049,10 +3072,38 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
     };
     let loadedWatershedsUsername = null;
 
+    let profileRefreshInFlight = false;
+
     async function fetchCurrentProfile(options = {}) {
       try {
         const resp = await fetch('/api/profile/current', { cache: 'no-store' });
-        if (!resp.ok) return;
+        if (!resp.ok) {
+          let errData = {};
+          try { errData = await resp.json(); } catch (_) {}
+          if (resp.status === 404 && errData.code === 'account_not_found' && !options._fallbackTried) {
+            let available = [];
+            try {
+              const listResp = await fetch('/api/profile/list', { cache: 'no-store' });
+              if (listResp.ok) {
+                const listData = await listResp.json();
+                available = listData.profiles || [];
+              }
+            } catch (_) {}
+            activeProfileInfo = { username: 'guest', display_name: 'Guest User', email: '', is_guest: true };
+            updateProfileHeaderUI();
+            updateProfileModalUI(available);
+            if (!options.skipAccountSummary && typeof loadAccountSummary === 'function') {
+              loadAccountSummary('guest');
+            }
+            if (typeof refreshModelInventoryDropdowns === 'function') {
+              refreshModelInventoryDropdowns('guest');
+            }
+            if (loadedWatershedsUsername !== 'guest') {
+              await loadWatershedsFromServer(loadedWatershedsUsername === null);
+            }
+          }
+          return;
+        }
         const data = await resp.json();
         activeProfileInfo = data.profile || { username: 'guest', is_guest: true };
         updateProfileHeaderUI();
@@ -3803,7 +3854,21 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           cache: 'no-store',
           headers: apiHeaders(u)
         });
-        if (!resp.ok) return;
+        if (!resp.ok) {
+          if (resp.status === 404 && u !== 'guest' && !profileRefreshInFlight) {
+            let errBody = {};
+            try { errBody = await resp.json(); } catch (_) {}
+            if (errBody.code === 'account_not_found' && typeof fetchCurrentProfile === 'function') {
+              profileRefreshInFlight = true;
+              try {
+                await fetchCurrentProfile({ _fallbackTried: false });
+              } finally {
+                profileRefreshInFlight = false;
+              }
+            }
+          }
+          return;
+        }
         const summary = await resp.json();
         const currentActive = (activeProfileInfo && activeProfileInfo.username) || 'guest';
         if (seq !== accountSummaryRequestSeq || (summary && summary.username && summary.username !== currentActive)) {
@@ -5852,7 +5917,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
     async function stopActiveHistoricalJob() {
       const targetJobId = activeHistJobId;
       if (currentHistJobPollInterval) {
-        clearInterval(currentHistJobPollInterval);
+        currentHistJobPollInterval.cancel();
         currentHistJobPollInterval = null;
       }
       activeHistJobId = null;
@@ -5905,7 +5970,10 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       lucide.createIcons();
 
       const resetHistUi = () => {
-        currentHistJobPollInterval = null;
+        if (currentHistJobPollInterval) {
+          currentHistJobPollInterval.cancel();
+          currentHistJobPollInterval = null;
+        }
         activeHistJobId = null;
         if (stopBtn) stopBtn.classList.add('hidden');
         btn.disabled = false;
@@ -5956,10 +6024,16 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         btn.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i> Processing in Background...`;
         lucide.createIcons();
 
-        if (currentHistJobPollInterval) clearInterval(currentHistJobPollInterval);
+        if (currentHistJobPollInterval) currentHistJobPollInterval.cancel();
+        let histCallbackCurrent = false;
         currentHistJobPollInterval = pollBackgroundJob(jobId, {
-          onDone: resetHistUi,
+          onDone: () => {
+            histCallbackCurrent = activeHistJobId === jobId;
+            if (!histCallbackCurrent) return;
+            resetHistUi();
+          },
           onCompleted: (jData) => {
+            if (!histCallbackCurrent) return;
             const r = jData.result || {};
             document.getElementById('histPath').innerText = r.master_zarr_rel_path || r.zarr_rel_path || r.master_zarr_path;
             document.getElementById('histBasinCount').innerText = r.batch
@@ -5985,9 +6059,11 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
             }
           },
           onCancelled: () => {
+            if (!histCallbackCurrent) return;
             document.getElementById('histBasinCount').innerText = '⏹ Download stopped by user.';
           },
           onFailed: (jData) => {
+            if (!histCallbackCurrent) return;
             alert(`Historical extraction job failed: ${jData.error || 'Unknown error'}`);
             document.getElementById('histBasinCount').innerText = `✗ Failed: ${jData.error || 'Error'}`;
           }
@@ -6040,7 +6116,10 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       lucide.createIcons();
 
       const resetForecastBtn = () => {
-        currentForecastJobPollInterval = null;
+        if (currentForecastJobPollInterval) {
+          currentForecastJobPollInterval.cancel();
+          currentForecastJobPollInterval = null;
+        }
         activeForecastJobId = null;
         btn.disabled = false;
         btn.innerHTML = `<i data-lucide="cloud-rain" class="w-4 h-4"></i> Extract Real-Time Weather Forecasts (Zarr)`;
@@ -6073,11 +6152,23 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
             btn.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i> Processing in Background...`;
             lucide.createIcons();
 
-            if (currentForecastJobPollInterval) clearInterval(currentForecastJobPollInterval);
-            currentForecastJobPollInterval = pollBackgroundJob(res.job_id, {
-              onDone: resetForecastBtn,
-              onCompleted: (jobData) => displayForecastResults(jobData.result || {}, scope),
-              onFailed: (jobData) => alert('Forecast extraction failed: ' + (jobData.error || 'Unknown error')),
+            const fcJobId = res.job_id;
+            let fcCallbackCurrent = false;
+            if (currentForecastJobPollInterval) currentForecastJobPollInterval.cancel();
+            currentForecastJobPollInterval = pollBackgroundJob(fcJobId, {
+              onDone: () => {
+                fcCallbackCurrent = activeForecastJobId === fcJobId;
+                if (!fcCallbackCurrent) return;
+                resetForecastBtn();
+              },
+              onCompleted: (jobData) => {
+                if (!fcCallbackCurrent) return;
+                displayForecastResults(jobData.result || {}, scope);
+              },
+              onFailed: (jobData) => {
+                if (!fcCallbackCurrent) return;
+                alert('Forecast extraction failed: ' + (jobData.error || 'Unknown error'));
+              },
               errorLabel: 'Forecast job poll error:'
             });
             return;
@@ -8008,7 +8099,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
 
     function pollWeatherRefreshJob(jobId, modelKey, tick = 0) {
       if (!activeWeatherRefreshJobId || activeWeatherRefreshJobId !== jobId) return;
-      fetch(`/api/jobs/${jobId}`, { cache: 'no-store' })
+      fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { cache: 'no-store' })
         .then(async (res) => {
           let job = {};
           try { job = await res.json(); } catch (_) {}
@@ -8658,7 +8749,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       const info = weatherInfo();
       // tile_version changes when the server's tile maths changes; tiles are cached for a day.
       const version = [WEATHER_TILE_STYLE_VERSION, (info && info.tile_version) || '0', (info && info.init_time) || 'unsynced'].join('-');
-      return `/api/weather/tiles/${activeWeatherModel}/${activeWeatherVar}/${currentWeatherStep}/{z}/{x}/{y}.png?v=${encodeURIComponent(version)}`;
+      return `/api/weather/tiles/${encodeURIComponent(activeWeatherModel)}/${encodeURIComponent(activeWeatherVar)}/${encodeURIComponent(currentWeatherStep)}/{z}/{x}/{y}.png?v=${encodeURIComponent(version)}`;
     }
 
     function loadWeatherRadarUrl() {
@@ -8668,15 +8759,25 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           const frames = (data && data.radar && data.radar.past) || [];
           const last = frames[frames.length - 1];
           if (!last) throw new Error('no radar frames');
+          if (data.host !== 'https://tilecache.rainviewer.com') {
+            throw new Error('disallowed radar host');
+          }
+          if (typeof last.path === 'string' && last.path) {
+            if (!/^\/[A-Za-z0-9/_-]+$/.test(last.path)) {
+              throw new Error('invalid radar path');
+            }
+          } else if (!Number.isFinite(Number(last.time))) {
+            throw new Error('invalid radar timestamp');
+          }
           weatherRadarTime = new Date(last.time * 1000);
-          const host = (data && data.host) || 'https://tilecache.rainviewer.com';
+          const host = data.host;
           // RainViewer addresses frames by "path" now; the old /v2/radar/<time>/ URLs return 410.
-          const base = last.path ? `${host}${last.path}` : `${host}/v2/radar/${last.time}`;
+          const base = last.path ? `${host}${last.path}` : `${host}/v2/radar/${encodeURIComponent(String(last.time))}`;
           updateWeatherStatus();
           updateWeatherTimelineUI();
           return `${base}/256/{z}/{x}/{y}/2/1_1.png`;
         })
-        .catch(() => `/api/weather/tiles/${activeWeatherModel}/precipitation/${currentWeatherStep}/{z}/{x}/{y}.png`);
+        .catch(() => `/api/weather/tiles/${encodeURIComponent(activeWeatherModel)}/precipitation/${encodeURIComponent(currentWeatherStep)}/{z}/{x}/{y}.png`);
     }
 
     // Forecast layers are drawn from whole-world animation frames on a canvas (zIndex 300, where the
@@ -18731,8 +18832,17 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         await apiPostJson('/api/jobs/cancel', { cancel_all: true }, u);
       } catch (_) {}
 
+      if (currentHistJobPollInterval) {
+        currentHistJobPollInterval.cancel();
+        currentHistJobPollInterval = null;
+      }
+      if (currentForecastJobPollInterval) {
+        currentForecastJobPollInterval.cancel();
+        currentForecastJobPollInterval = null;
+      }
       activeWeatherRefreshJobId = null;
       activeHistJobId = null;
+      activeForecastJobId = null;
       serverDetectedDownloadActive = false;
       serverDetectedActiveTabs['tab-weather'] = false;
       serverDetectedActiveTabs['tab-training'] = false;

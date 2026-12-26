@@ -30,7 +30,6 @@ import pandas as pd
 from frontend import profile_manager
 from frontend._common import (
     finite_float,
-    lru_set,
     normalize_user_key,
     read_json_nofollow,
     read_text_nofollow,
@@ -109,6 +108,30 @@ def _unpack_pretrained(
         return mid, label, Path(entry['run_dir']), entry
     mid, label, run_dir = entry
     return str(mid).strip(), str(label).strip(), Path(run_dir), None
+
+
+def _resolve_allowed_global_model_dir(entry: Path) -> Path | None:
+    """Resolve a global model dir, permitting only repo-pretrained symlinks."""
+    if is_link_or_junction(entry):
+        repo_dir = profile_manager.REPO_PRETRAINED_MODELS_DIR
+        try:
+            if not entry.exists() or not repo_dir.is_dir():
+                return None
+            repo_root = repo_dir.resolve()
+            resolved = entry.resolve()
+        except OSError:
+            return None
+        is_allowed = (
+            resolved != repo_root
+            and resolved.is_relative_to(repo_root)
+            and resolved.is_dir()
+        )
+        return resolved if is_allowed else None
+    try:
+        resolved = assert_no_symlink_components(entry, label='global model_id')
+    except ValueError:
+        return None
+    return resolved if resolved.is_dir() else None
 
 
 def _is_valid_model_dir(run_dir: Path) -> bool:
@@ -213,9 +236,11 @@ def _resolve_user_model_dir(  # noqa: PLR0913
     except ValueError as exc:
         raise ValueError(f'Invalid user model_id: {raw_model_id!r}') from exc
     for base_root in (
-        pm.get_models_dir(user_key),
-        pm.get_model_runs_dir(user_key),
+        pm.get_models_dir(user_key, create=False),
+        pm.get_model_runs_dir(user_key, create=False),
     ):
+        if is_link_or_junction(base_root) or not base_root.is_dir():
+            continue
         for seg in segments:
             resolved = resolve_safe_model_subdir(
                 base_root, seg, label='user model_id'
@@ -246,6 +271,44 @@ def _resolve_optional_match(
         require_checkpoint=require_checkpoint,
     ):
         return match
+    return None
+
+
+def _resolve_global_model_match(
+    global_dir: Path,
+    clean_id: str,
+    *,
+    require_config: bool,
+    require_checkpoint: bool,
+) -> Path | None:
+    """Resolve a global model by dir name or ``model_meta.json`` ID."""
+    if is_link_or_junction(global_dir) or not global_dir.is_dir():
+        return None
+    direct = global_dir / clean_id
+    if direct.exists() or is_link_or_junction(direct):
+        resolved = _resolve_allowed_global_model_dir(direct)
+        if resolved is None:
+            raise ValueError(f'Invalid global model_id: {clean_id!r}')
+        if _matches_model_requirements(
+            resolved,
+            require_config=require_config,
+            require_checkpoint=require_checkpoint,
+        ):
+            return resolved
+    for entry in sorted(global_dir.iterdir()):
+        if entry.name.startswith('.'):
+            continue
+        resolved = _resolve_allowed_global_model_dir(entry)
+        if resolved is None:
+            continue
+        meta = read_model_meta(resolved)
+        gid = str(meta.get('model_id') or meta.get('id') or '').strip()
+        if gid == clean_id and _matches_model_requirements(
+            resolved,
+            require_config=require_config,
+            require_checkpoint=require_checkpoint,
+        ):
+            return resolved
     return None
 
 
@@ -297,23 +360,46 @@ def resolve_model_run_dir(  # noqa: PLR0913
         )
 
     validate_safe_path_segment(clean_id, label='model_id')
-    roots = [
-        (manager.get_global_models_dir(), 'global model_id'),
-    ]
     if include_pretrained_root:
-        roots.insert(0, (DEFAULT_PRETRAINED_MODELS_DIR, 'pretrained model_id'))
-    for root, label in roots:
         match = _resolve_optional_match(
-            root,
+            DEFAULT_PRETRAINED_MODELS_DIR,
             clean_id,
-            label=label,
+            label='pretrained model_id',
             require_config=require_config,
             require_checkpoint=require_checkpoint,
         )
         if match is not None:
             return match
+    global_match = _resolve_global_model_match(
+        manager.get_global_models_dir(create=False),
+        clean_id,
+        require_config=require_config,
+        require_checkpoint=require_checkpoint,
+    )
+    if global_match is not None:
+        return global_match
 
     raise FileNotFoundError(f'Unknown {not_found_label}: {clean_id!r}')
+
+
+def _iter_global_model_entries(
+    global_dir: Path, seen_ids: set[str]
+) -> Iterator[CatalogModelDir]:
+    if not global_dir.is_dir() or is_link_or_junction(global_dir):
+        return
+    for g_dir in sorted(global_dir.iterdir()):
+        if g_dir.name.startswith('.'):
+            continue
+        resolved_g = _resolve_allowed_global_model_dir(g_dir)
+        if resolved_g is None or not _is_valid_model_dir(resolved_g):
+            continue
+        meta = read_model_meta(resolved_g)
+        gid = str(meta.get('model_id') or meta.get('id') or g_dir.name).strip()
+        if gid.lower() in seen_ids or g_dir.name.lower() in seen_ids:
+            continue
+        seen_ids.update((gid.lower(), g_dir.name.lower()))
+        label = model_label_from_meta(meta, f'Global Model: {g_dir.name}')
+        yield CatalogModelDir(gid, 'global', resolved_g, meta, label)
 
 
 def iter_catalog_model_dirs(
@@ -332,23 +418,12 @@ def iter_catalog_model_dirs(
         yield CatalogModelDir(mid, 'pretrained', run_dir, {}, label, entry_map)
 
     manager = _get_pm(pm)
-    global_dir = manager.get_global_models_dir()
-    if global_dir.is_dir() and not is_link_or_junction(global_dir):
-        for g_dir in sorted(global_dir.iterdir()):
-            if g_dir.name.startswith('.') or not _is_valid_model_dir(g_dir):
-                continue
-            meta = read_model_meta(g_dir)
-            gid = str(
-                meta.get('model_id') or meta.get('id') or g_dir.name
-            ).strip()
-            if gid.lower() in seen_ids or g_dir.name.lower() in seen_ids:
-                continue
-            seen_ids.update((gid.lower(), g_dir.name.lower()))
-            label = model_label_from_meta(meta, f'Global Model: {g_dir.name}')
-            yield CatalogModelDir(gid, 'global', g_dir, meta, label)
+    yield from _iter_global_model_entries(
+        manager.get_global_models_dir(), seen_ids
+    )
 
     user_key = _resolve_user(username, manager)
-    for u_dir in manager.iter_user_model_dirs(user_key):
+    for u_dir in manager.iter_user_model_dirs(user_key, create=False):
         if not _is_valid_model_dir(u_dir):
             continue
         slug = u_dir.name
@@ -472,6 +547,29 @@ def extract_area_from_props(
     return None
 
 
+def _find_watershed_area_km2(
+    manager: ProfileManager,
+    username: str | None,
+    clean_id: str,
+    *,
+    strict: bool,
+    include_extended_keys: bool,
+) -> float | None:
+    for feat in manager.load_watersheds(username, create=False):
+        props = feat.get('properties') if isinstance(feat, Mapping) else None
+        if not isinstance(props, Mapping):
+            continue
+        cid = str(props.get('catchment_id') or feat.get('id') or '').strip()
+        if cid == clean_id:
+            return extract_area_from_props(
+                props,
+                clean_id,
+                strict=strict,
+                include_extended_keys=include_extended_keys,
+            )
+    return None
+
+
 @overload
 def resolve_basin_area_km2(
     username: str | None,
@@ -496,29 +594,6 @@ def resolve_basin_area_km2(
     include_extended_keys: bool = False,
     pm: ProfileManager | None = None,
 ) -> float | None: ...
-
-
-def _find_watershed_area_km2(
-    manager: ProfileManager,
-    username: str | None,
-    clean_id: str,
-    *,
-    strict: bool,
-    include_extended_keys: bool,
-) -> float | None:
-    for feat in manager.load_watersheds(username):
-        props = feat.get('properties') if isinstance(feat, Mapping) else None
-        if not isinstance(props, Mapping):
-            continue
-        cid = str(props.get('catchment_id') or feat.get('id') or '').strip()
-        if cid == clean_id:
-            return extract_area_from_props(
-                props,
-                clean_id,
-                strict=strict,
-                include_extended_keys=include_extended_keys,
-            )
-    return None
 
 
 def resolve_basin_area_km2(  # noqa: PLR0913
@@ -553,6 +628,15 @@ def resolve_basin_area_km2(  # noqa: PLR0913
         if fallback_attrs is not None
         else (fallback_loader() if fallback_loader is not None else {})
     )
+    if isinstance(attrs, Mapping):
+        fallback_val = extract_area_from_props(
+            attrs,
+            clean_id,
+            strict=not allow_missing,
+            include_extended_keys=include_extended_keys,
+        )
+        if fallback_val is not None:
+            return fallback_val
     if not allow_missing:
         return validate_positive_area_km2(attrs, basin_id=clean_id)
     with contextlib.suppress(ValueError):
@@ -569,20 +653,65 @@ class ProgressStore[K]:
         self.cancel_events: dict[K, threading.Event] | None = (
             {} if with_cancel else None
         )
+        self._cancel_gens: dict[K, int] = {}
         self.max_entries = max_entries
+
+    def _evict_state_victim_locked(self) -> None:
+        while self.by_user and len(self.by_user) >= self.max_entries:
+            victim = next(
+                (k for k, v in self.by_user.items() if not v.get('active')),
+                next(iter(self.by_user)),
+            )
+            self.by_user.pop(victim, None)
+            if self.cancel_events is not None:
+                self.cancel_events.pop(victim, None)
+
+    def _set_state_locked(self, key: K, state: dict[str, Any]) -> None:
+        self.by_user.pop(key, None)
+        self._evict_state_victim_locked()
+        if self.max_entries > 0:
+            self.by_user[key] = state
+        if self.cancel_events is not None and key in self.cancel_events:
+            self.cancel_events[key] = self.cancel_events.pop(key)
+
+    def _set_cancel_locked(self, key: K, ev: threading.Event) -> None:
+        assert self.cancel_events is not None  # noqa: S101
+        self.cancel_events.pop(key, None)
+        while (
+            self.cancel_events and len(self.cancel_events) >= self.max_entries
+        ):
+            victim = next(
+                (
+                    k
+                    for k in self.cancel_events
+                    if not (
+                        (st := self.by_user.get(k)) is not None
+                        and st.get('active')
+                    )
+                ),
+                next(iter(self.cancel_events)),
+            )
+            self.cancel_events.pop(victim, None)
+        if self.max_entries > 0:
+            self.cancel_events[key] = ev
 
     def set(self, key: K, state: dict[str, Any]) -> dict[str, Any]:
         """Store or refresh ``state`` for ``key`` under the store lock."""
         with self.lock:
-            lru_set(self.by_user, key, state, self.max_entries)
+            self._set_state_locked(key, state)
         return state
 
     def merge(self, key: K, fields: Mapping[str, Any]) -> dict[str, Any]:
         """Merge ``fields`` into ``key``'s state and refresh LRU order."""
         with self.lock:
             merged = {**self.by_user.get(key, {}), **fields}
-            lru_set(self.by_user, key, merged, self.max_entries)
+            self._set_state_locked(key, merged)
         return merged
+
+    def cancel_generation(self, key: K) -> int:
+        """Return monotonic cancel counter for ``key``."""
+        with self.lock:
+            return self._cancel_gens.get(key, 0)
 
     def new_cancel_event(self, key: K) -> threading.Event:
         """Create and register a fresh ``threading.Event`` for ``key``."""
@@ -590,15 +719,34 @@ class ProgressStore[K]:
             raise RuntimeError('ProgressStore was created without cancellation')
         ev = threading.Event()
         with self.lock:
-            lru_set(self.cancel_events, key, ev, self.max_entries)
+            self._set_cancel_locked(key, ev)
+        return ev
+
+    def claim_cancel_event(
+        self, key: K, *, expected_gen: int | None = None
+    ) -> threading.Event | None:
+        """Atomically register a fresh event unless cancel gen changed."""
+        if self.cancel_events is None:
+            raise RuntimeError('ProgressStore was created without cancellation')
+        ev = threading.Event()
+        with self.lock:
+            if (
+                expected_gen is not None
+                and self._cancel_gens.get(key, 0) != expected_gen
+            ):
+                return None
+            self._set_cancel_locked(key, ev)
         return ev
 
     def update(self, key: K, fn: Callable[[dict[str, Any]], None]) -> bool:
-        """Apply ``fn`` in-place to ``key``'s state if present."""
+        """Apply ``fn`` in-place to ``key``'s state and refresh LRU order."""
         with self.lock:
             state = self.by_user.get(key)
             if state is None:
                 return False
+            self.by_user[key] = self.by_user.pop(key)
+            if self.cancel_events is not None and key in self.cancel_events:
+                self.cancel_events[key] = self.cancel_events.pop(key)
             fn(state)
             return True
 
@@ -647,25 +795,30 @@ class ProgressStore[K]:
     ) -> bool:
         """Signal cancellation for ``key`` and return whether it was active."""
         with self.lock:
-            if self.cancel_events is not None:
+            state = self.by_user.get(key)
+            was_active = bool(state is not None and state.get('active'))
+            should_signal = was_active or not active_only
+            if should_signal:
+                self._cancel_gens[key] = self._cancel_gens.get(key, 0) + 1
+            if self.cancel_events is not None and should_signal:
                 ev = self.cancel_events.get(key)
                 if ev is None and create_event_if_missing:
                     ev = threading.Event()
-                    lru_set(self.cancel_events, key, ev, self.max_entries)
+                    self._set_cancel_locked(key, ev)
                 if ev is not None:
                     ev.set()
-            state = self.by_user.get(key)
-            was_active = bool(state is not None and state.get('active'))
             if state is None:
                 if on_missing is not None:
-                    lru_set(self.by_user, key, on_missing(), self.max_entries)
-            elif (was_active or not active_only) and on_state is not None:
+                    self._set_state_locked(key, on_missing())
+            elif should_signal and on_state is not None:
                 on_state(state)
             return was_active
 
     def pop(self, key: K) -> dict[str, Any] | None:
-        """Remove and return ``key``'s state if present."""
+        """Remove and return ``key``'s state (and cancel event) if present."""
         with self.lock:
+            if self.cancel_events is not None:
+                self.cancel_events.pop(key, None)
             return self.by_user.pop(key, None)
 
     def clear_matching(self, predicate: Callable[[K], bool]) -> int:
@@ -674,6 +827,11 @@ class ProgressStore[K]:
             stale = [k for k in self.by_user if predicate(k)]
             for k in stale:
                 self.by_user.pop(k, None)
+                if self.cancel_events is not None:
+                    self.cancel_events.pop(k, None)
+            if self.cancel_events is not None:
+                for k in [k for k in self.cancel_events if predicate(k)]:
+                    self.cancel_events.pop(k, None)
             return len(stale)
 
 

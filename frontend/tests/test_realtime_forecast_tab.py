@@ -3985,6 +3985,32 @@ class RealtimeForecastTabTest(unittest.TestCase):
             is realtime_forecast_service._DA_PROGRESS.by_user  # noqa: SLF001
         )
 
+        # _TrackedTqdm skips cancel check when handler is None or on bar_close,
+        # and inspect_saved_state rejects a raw .npy array file.
+        with mock.patch.object(
+            realtime_forecast_service,
+            'check_current_job_cancelled',
+            side_effect=RuntimeError('must not trigger'),
+        ):
+            realtime_forecast_service._FETCH_THREAD_LOCAL.progress_handler = (  # noqa: SLF001
+                None
+            )
+            bar = realtime_forecast_service._TrackedTqdm(total=1, disable=True)  # noqa: SLF001
+            bar.update(1)
+            bar.close()
+
+            bar2 = realtime_forecast_service._TrackedTqdm(total=1, disable=True)  # noqa: SLF001
+            bar2._oh_handler = lambda _ev: None  # noqa: SLF001
+            bar2.close()
+
+        # evict_forecast_model_cache prunes DA sessions & bumps _DA_SESSION_GEN.
+        rfs = realtime_forecast_service
+        gen_before = rfs._DA_SESSION_GEN  # noqa: SLF001
+        rfs._DA_SESSIONS_BY_KEY[('u', 'b', 'm', '2026-01-01')] = {'x': 1}  # noqa: SLF001
+        rfs.evict_forecast_model_cache()
+        assert gen_before < rfs._DA_SESSION_GEN  # noqa: SLF001
+        assert not rfs._DA_SESSIONS_BY_KEY  # noqa: SLF001
+
 
 if __name__ == '__main__':
     unittest.main()

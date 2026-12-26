@@ -147,12 +147,12 @@ from openhydronet.multimet.static_extractor import (
 from openhydronet.utils.safety import (
     assert_no_symlink_components,
     is_link_or_junction,
+    open_pinned_https_stream,
     read_nofollow_regular_bytes,
-    validate_public_https_url,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from frontend.dem_tile_server import DemTileServer
@@ -165,10 +165,30 @@ _INT_RE = re.compile(r'^[+-]?\d+$')
 _FLOAT_RE = re.compile(r'^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$')
 _USERNAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$')
 _ABS_PATH_RE = re.compile(
-    r'(?:[A-Za-z]:\\[^\s\'"]+|'
+    r'(?:[A-Za-z]:[\\/][^\s\'"]+|'
+    r'\\\\[^\s\\\'"]+\\[^\s\'"]+|'
     r'/(?:tmp|var|etc|home|Users|private|usr|opt|root|google|mnt|srv|'
-    r'proc|sys|dev|Volumes)/[^\s\'"]*)'
+    r'proc|sys|dev|Volumes|run|data|scratch|app|cns|System|Library|'
+    r'Applications)/[^\s\'"]*)'
 )
+_SECRET_KV_RE = re.compile(
+    r'(\b(?:api_?key|token|access_token)\s*=\s*)([^\s&,\'"#;]+)',
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r'(\bBearer\s+)([^\s\'"#;]+)', re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r'(://)([^\s/@:\'"]+:[^\s/@\'"]+@)')
+_SINGLE_VALUE_HEADERS: tuple[str, ...] = (
+    'Host',
+    'Origin',
+    'Referer',
+    'Content-Length',
+    'Transfer-Encoding',
+)
+_WILDCARD_BIND_HOSTS: frozenset[str] = frozenset({'', '0.0.0.0', '::'})  # noqa: S104
+_SERVER_ADDR_MIN_LEN = 2
+_MAX_GEOJSON_DEPTH = 32
+_MAX_EPOCHS = 500
+_ALLOWED_HOSTS_ENV = 'OPENHYDRONET_ALLOWED_HOSTS'
 
 _GZIP_MIN_BYTES = 1024
 _MAX_POST_BODY_BYTES = 16 * 1024 * 1024
@@ -240,7 +260,8 @@ _CONTENT_SECURITY_POLICY = (
     "connect-src 'self'; "
     "frame-ancestors 'none'; "
     "object-src 'none'; "
-    "base-uri 'self'"
+    "base-uri 'self'; "
+    "form-action 'self'"
 )
 _MODEL_RUN_DIR_REJECT_MSG = (
     'model_run_dir is not accepted over HTTP; pass model_id instead.'
@@ -654,10 +675,13 @@ def _validate_username(raw: object) -> str:
 
 
 def _sanitize_error_message(exc: BaseException | str) -> str:
-    """Sanitize a client-facing error message so host paths are redacted."""
+    """Sanitize a client-facing error message so host paths/secrets redact."""
     msg = str(exc).strip()
     if not msg:
         return 'Invalid request.'
+    msg = _URL_USERINFO_RE.sub(r'\1***@', msg)
+    msg = _BEARER_RE.sub(r'\1***', msg)
+    msg = _SECRET_KV_RE.sub(r'\1***', msg)
     return _ABS_PATH_RE.sub('<path>', msg)
 
 
@@ -675,7 +699,13 @@ def _sanitize_job_record(job: dict[str, Any]) -> dict[str, Any]:
 
 def _existing_profile_dir(pm: ProfileManager, user: str) -> Path | None:
     """Return ``user``'s profile directory only if it already exists."""
-    p_dir = pm.get_profile_dir(user, create=False)
+    try:
+        raw = pm.profiles_dir / user
+        if is_link_or_junction(raw):
+            return None
+        p_dir = pm.get_profile_dir(user, create=False)
+    except ValueError:
+        return None
     return (
         p_dir if (not is_link_or_junction(p_dir) and p_dir.is_dir()) else None
     )
@@ -687,7 +717,7 @@ def _load_watersheds_readonly(
     """Load saved watersheds for ``user`` without creating missing dirs."""
     if _existing_profile_dir(pm, user) is None:
         return []
-    return pm.load_watersheds(username=user)
+    return pm.load_watersheds(username=user, create=False)
 
 
 def _safe_disposition_filename(name: str) -> str:
@@ -796,10 +826,17 @@ def _parse_http_url_origin(
     return parsed.scheme, host.lower(), effective_port
 
 
-def _is_loopback_http_url(raw: str, *, strict_origin: bool) -> bool:
+def _is_loopback_http_url(
+    raw: str,
+    *,
+    strict_origin: bool,
+    expected_port: int | None = None,
+) -> bool:
     """Validate an `http(s)` loopback Origin (strict) or Referer URL."""
     parsed = _parse_http_url_origin(raw, strict_origin=strict_origin)
-    return parsed is not None and parsed[1] in _LOOPBACK_HOSTS
+    if parsed is None or parsed[1] not in _LOOPBACK_HOSTS:
+        return False
+    return expected_port is None or parsed[2] == expected_port
 
 
 def _is_same_host_http_url(
@@ -933,8 +970,13 @@ def _count_geometry_vertices(
     remaining: int,
     *,
     feature_budget: list[int] | None = None,
+    _depth: int = 0,
 ) -> int:
     """Count total vertices across a GeoJSON geometry or collection."""
+    if _depth > _MAX_GEOJSON_DEPTH:
+        raise ValueError(
+            f'GeoJSON nesting exceeds maximum depth ({_MAX_GEOJSON_DEPTH}).'
+        )
     if not isinstance(geom_dict, dict):
         return 0
     gtype = geom_dict.get('type')
@@ -945,14 +987,20 @@ def _count_geometry_vertices(
         total = 0
         for feat in feats:
             total += _count_geometry_vertices(
-                feat, remaining - total, feature_budget=feature_budget
+                feat,
+                remaining - total,
+                feature_budget=feature_budget,
+                _depth=_depth + 1,
             )
         return total
     if gtype == 'Feature' or (
         'geometry' in geom_dict and 'coordinates' not in geom_dict
     ):
         return _count_geometry_vertices(
-            geom_dict.get('geometry'), remaining, feature_budget=feature_budget
+            geom_dict.get('geometry'),
+            remaining,
+            feature_budget=feature_budget,
+            _depth=_depth + 1,
         )
     if gtype == 'GeometryCollection':
         geoms = geom_dict.get('geometries')
@@ -961,7 +1009,10 @@ def _count_geometry_vertices(
         total = 0
         for sub in geoms:
             total += _count_geometry_vertices(
-                sub, remaining - total, feature_budget=feature_budget
+                sub,
+                remaining - total,
+                feature_budget=feature_budget,
+                _depth=_depth + 1,
             )
         return total
     if 'coordinates' in geom_dict:
@@ -1159,6 +1210,7 @@ class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
     block_on_close = False
+    allowed_hosts: tuple[str, ...] | None = None
 
 
 class OpenHydroNetHandler(BaseHTTPRequestHandler):
@@ -1180,9 +1232,10 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
         vary_accept_encoding: bool = False,
     ) -> None:
         """Write strict loopback CORS headers and `Vary` onto the response."""
-        origin = self.headers.get('Origin')
+        origins = self.headers.get_all('Origin') or []
+        origin = origins[0] if len(origins) == 1 else None
         if origin is not None and _is_loopback_http_url(
-            origin, strict_origin=True
+            origin, strict_origin=True, expected_port=self._bound_port()
         ):
             self.send_header('Access-Control-Allow-Origin', origin)
         vary = 'Origin, Accept-Encoding' if vary_accept_encoding else 'Origin'
@@ -1280,10 +1333,58 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
             else ''
         )
 
+    def _bound_port(self) -> int | None:
+        """Return the listening port of the server socket, if known."""
+        addr = getattr(self.server, 'server_address', None)
+        if (
+            isinstance(addr, tuple)
+            and len(addr) >= _SERVER_ADDR_MIN_LEN
+            and isinstance(addr[1], int)
+            and addr[1] > 0
+        ):
+            return addr[1]
+        return None
+
+    def _allowed_hosts(self) -> frozenset[str]:
+        """Return lowercased allowed ``Host`` hostnames for this server."""
+        bound_host = self._bound_host()
+        explicit = getattr(self.server, 'allowed_hosts', None)
+        if explicit is not None:
+            return frozenset(
+                h.strip().strip('[]').lower()
+                for h in explicit
+                if isinstance(h, str) and h.strip()
+            )
+        env_raw = os.environ.get(_ALLOWED_HOSTS_ENV, '').strip()
+        if env_raw:
+            return frozenset(
+                h.strip().strip('[]').lower()
+                for h in env_raw.split(',')
+                if h.strip()
+            )
+        if (
+            bound_host in _LOOPBACK_BIND_HOSTS
+            or bound_host in _WILDCARD_BIND_HOSTS
+        ):
+            return _LOOPBACK_HOSTS
+        return frozenset({bound_host.strip('[]')})
+
+    def _reject_duplicate_headers(self) -> bool:
+        """Reject duplicate security-sensitive headers with HTTP 400."""
+        for name in _SINGLE_VALUE_HEADERS:
+            values = self.headers.get_all(name)
+            if values and len(values) > 1:
+                self._send_error(
+                    f'Duplicate {name} header is not allowed.',
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return False
+        return True
+
     def _validate_host_header(self) -> bool:
-        """Reject non-loopback `Host` headers when bound to loopback."""
-        if self._bound_host() not in _LOOPBACK_BIND_HOSTS:
-            return True
+        """Reject duplicate, missing, or disallowed `Host` headers."""
+        if not self._reject_duplicate_headers():
+            return False
         raw_host = self.headers.get('Host')
         if not raw_host:
             self._send_error(
@@ -1291,7 +1392,7 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
             )
             return False
         parsed_host = _parse_host_header(raw_host)
-        if parsed_host is None or parsed_host[0] not in _LOOPBACK_HOSTS:
+        if parsed_host is None or parsed_host[0] not in self._allowed_hosts():
             self._send_error(
                 'Forbidden Host header.', status=HTTPStatus.FORBIDDEN
             )
@@ -1310,13 +1411,16 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
             )
             return False
         is_loopback = self._bound_host() in _LOOPBACK_BIND_HOSTS
+        bound_port = self._bound_port()
         raw_host = self.headers.get('Host')
         for header, strict in (('Origin', True), ('Referer', False)):
             value = self.headers.get(header)
             if value is None:
                 continue
             allowed = (
-                _is_loopback_http_url(value, strict_origin=strict)
+                _is_loopback_http_url(
+                    value, strict_origin=strict, expected_port=bound_port
+                )
                 if is_loopback
                 else _is_same_host_http_url(
                     value, raw_host, strict_origin=strict
@@ -1385,6 +1489,7 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
             UnicodeDecodeError,
             json.JSONDecodeError,
             ValueError,
+            RecursionError,
         ) as exc:
             self._send_error(
                 f'Invalid JSON request body: {_sanitize_error_message(exc)}',
@@ -1640,9 +1745,12 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
     def _require_profile_exists_for_read(
         self, pm: ProfileManager, user: str
     ) -> bool:
-        """Return True if ``user`` is guest or already has a profile dir."""
-        if user == _GUEST_USERNAME or _existing_profile_dir(pm, user):
-            return True
+        """Return True if ``user`` is guest or has a created account."""
+        try:
+            if pm.account_exists(user):
+                return True
+        except ValueError:
+            pass
         self._send_account_not_found(user)
         return False
 
@@ -1784,20 +1892,14 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
         self._send_json(get_catchment_weather_summary(matched_ws, step, model))
 
     def _get_weather_radar_times(self, _query: dict[str, list[str]]) -> None:
-        url = validate_public_https_url(
-            RAINVIEWER_MAPS_URL,
-            label='RainViewer maps URL',
-            resolve_dns=False,
-        )
         try:
-            with requests.get(
-                url,
+            with open_pinned_https_stream(
+                RAINVIEWER_MAPS_URL,
                 headers={'User-Agent': 'OpenHydroNet/1.0'},
                 timeout=_RADAR_FETCH_TIMEOUT_S,
-                allow_redirects=False,
-                stream=True,
+                max_redirects=0,
+                label='RainViewer maps URL',
             ) as resp:
-                resp.raise_for_status()
                 chunks: list[bytes] = []
                 total = 0
                 for chunk in resp.iter_content(chunk_size=_RADAR_CHUNK_BYTES):
@@ -1816,7 +1918,7 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                 status=HTTPStatus.GATEWAY_TIMEOUT,
             )
             return
-        except requests.RequestException:
+        except (ValueError, OSError, requests.RequestException):
             logger.warning(
                 'Failed to fetch RainViewer radar times', exc_info=True
             )
@@ -1827,7 +1929,7 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
             return
         try:
             data = json.loads(raw.decode('utf-8'))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             self._send_error(
                 'Invalid JSON from upstream radar service.',
                 status=HTTPStatus.BAD_GATEWAY,
@@ -1981,7 +2083,10 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
         user = self._get_request_username()
         raw_basin_id = _q_opt_str(query, 'basin_id', 'catchment_id') or ''
         basin_id = self._resolve_finetune_basin_id(user, raw_basin_id)
-        self._send_json(get_finetune_run_progress(user, basin_id))
+        model_id = _q_opt_str(query, 'model_id')
+        self._send_json(
+            get_finetune_run_progress(user, basin_id, model_id=model_id)
+        )
 
     def _resolve_forecast_query_catchments(
         self,
@@ -2126,7 +2231,7 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                 (p_dir / 'polygons').is_dir()
                 or (p_dir / 'watersheds.json').is_file()
             )
-            and pm.load_watersheds(user)
+            and _load_watersheds_readonly(pm, user)
         )
         archives = [
             *self._collect_zarr_archives(
@@ -3230,7 +3335,7 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                 or data.get('batch')
             ),
             mode='forecast',
-            id_keys=('catchment_ids',),
+            id_keys=('catchment_ids', 'basin_ids'),
             messages=(
                 (
                     'No watershed polygons found in user profile to extract '
@@ -3688,7 +3793,9 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                     _DEFAULT_DA_LR,
                     aliases=('learning_rate',),
                 ),
-                epochs=_parse_body_num(data, 'epochs', int, _DEFAULT_DA_EPOCHS),
+                epochs=_parse_body_num(
+                    data, 'epochs', int, _DEFAULT_DA_EPOCHS, max_val=_MAX_EPOCHS
+                ),
                 loss=str(data.get('loss') or 'MSE').strip(),
                 assimilation_components=data.get('assimilation_components'),
                 clip_gradient_norm=_parse_body_num(
@@ -3803,7 +3910,12 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                 basin_id=basin_id,
                 model_id=model_id,
                 epochs=_parse_body_num(
-                    data, 'epochs', int, _DEFAULT_FINETUNE_EPOCHS, min_val=1
+                    data,
+                    'epochs',
+                    int,
+                    _DEFAULT_FINETUNE_EPOCHS,
+                    min_val=1,
+                    max_val=_MAX_EPOCHS,
                 ),
                 learning_rate=_parse_body_num(data, 'learning_rate', float),
                 loss=str(loss) if loss else None,
@@ -3812,9 +3924,7 @@ class OpenHydroNetHandler(BaseHTTPRequestHandler):
                 ),
                 batch_size=_parse_body_num(data, 'batch_size', int, min_val=1),
                 finetune_modules=data.get('finetune_modules'),
-                split_ratio=_parse_body_num(
-                    data, 'split_ratio', float, _DEFAULT_FINETUNE_SPLIT_RATIO
-                ),
+                split_ratio=_parse_body_num(data, 'split_ratio', float),
                 forcing_mode=str(data.get('forcing_mode') or '').strip()
                 or None,
             )
@@ -4040,7 +4150,12 @@ def _start_maas_warmup() -> None:
     ).start()
 
 
-def run_server(port: int = _DEFAULT_PORT, host: str = _DEFAULT_HOST) -> None:
+def run_server(
+    port: int = _DEFAULT_PORT,
+    host: str = _DEFAULT_HOST,
+    *,
+    allowed_hosts: Sequence[str] | None = None,
+) -> None:
     """Start the multi-threaded OpenHydroNet HTTP server with clean shutdown."""
     if host.strip().lower() not in _LOOPBACK_BIND_HOSTS:
         logger.warning(
@@ -4055,6 +4170,8 @@ def run_server(port: int = _DEFAULT_PORT, host: str = _DEFAULT_HOST) -> None:
     start_background_sync(on_finished=reload_weather_if_changed)
 
     httpd = _ReuseThreadingHTTPServer((host, port), OpenHydroNetHandler)
+    if allowed_hosts is not None:
+        httpd.allowed_hosts = tuple(allowed_hosts)
     url = _format_server_url(host, httpd.server_port)
     logger.info('OpenHydroNet Web Server listening at %s', url)
     try:
@@ -4124,6 +4241,15 @@ def main(argv: list[str] | None = None) -> None:
         default=_DEFAULT_HOST,
         help='Host address to bind to',
     )
+    parser.add_argument(
+        '--allowed-hosts',
+        type=str,
+        default=None,
+        help=(
+            'Comma-separated list of allowed Host header hostnames '
+            f'(overrides ${_ALLOWED_HOSTS_ENV})'
+        ),
+    )
     args = parser.parse_args(argv)
     if args.port is None:
         try:
@@ -4134,7 +4260,13 @@ def main(argv: list[str] | None = None) -> None:
         port = args.port
         if not (_MIN_PORT <= port <= _MAX_PORT):
             parser.error(f'--port must be between {_MIN_PORT} and {_MAX_PORT}.')
-    run_server(port=port, host=args.host)
+    if args.allowed_hosts is not None:
+        parsed_allowed = [
+            h.strip() for h in args.allowed_hosts.split(',') if h.strip()
+        ]
+        run_server(port=port, host=args.host, allowed_hosts=parsed_allowed)
+    else:
+        run_server(port=port, host=args.host)
 
 
 if __name__ == '__main__':
