@@ -75,8 +75,8 @@ jobs:
           python -c "import openhydronet; print(openhydronet.__version__)"
           python -c "
           import importlib.util
-          for mod in ('openhydronet.maas', 'openhydronet.model', 'openhydronet.multimet', 'openhydronet.utils'):
+          for mod in ('openhydronet.maas', 'openhydronet.model', 'openhydronet.multimet', 'openhydronet.return_periods', 'openhydronet.utils'):
               assert importlib.util.find_spec(mod) is not None, f'missing {mod}'
           assert importlib.util.find_spec('frontend') is None, 'repo-only frontend must not be importable after wheel install'
           "
-          which openhydronet-run openhydronet-schedule-runs delineate-catchment download-merit-d8-tiles slice-continental-dems extract-caravan-static extract-caravan-static-batch build-cpc-archive build-imerg-archive extract-multimet extract-multimet-dask multimet-realtime fetch-maas-forecast
+          which openhydronet-run openhydronet-schedule-runs delineate-catchment download-hydrography download-merit-d8-tiles slice-continental-dems extract-caravan-static extract-caravan-static-batch build-cpc-archive build-imerg-archive extract-multimet extract-multimet-dask multimet-realtime fetch-maas-forecast

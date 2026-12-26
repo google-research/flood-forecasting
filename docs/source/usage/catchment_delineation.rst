@@ -10,7 +10,7 @@ Overview
 
 To extract weather forcing data (MultiMet) or static catchment attributes (Caravan) for a new streamflow gauge, you first need the **polygon boundary** of the land area that drains into that gauge.
 
-Given the latitude and longitude of a river gauge, ``delineate-catchment`` supports 90-meter (3-arc-second) D8 flow-direction maps (HydroSHEDS 90m and MERIT-Hydro 90m) as well as optional vector and hybrid hydrography modes (HydroBASINS / HydroRIVERS / MERIT-Basins). In D8 raster mode, it produces a polygon in three steps:
+Given the latitude and longitude of a river gauge, ``delineate-catchment`` supports 90-meter (3-arc-second) D8 flow-direction maps (HydroSHEDS 90m and MERIT-Hydro 90m) as well as optional vector and hybrid hydrography modes (CC-BY-4.0 RiverATLAS v1.0 / HydroRIVERS / HydroBASINS / MERIT-Basins). In D8 raster mode, it produces a polygon in three steps:
 
 1. **Snaps to the river channel:** Gauge coordinates recorded by water agencies are often a few hundred meters away from the center of the river on a digital map. The tool searches nearby 90-meter grid cells (about ``1.1 km`` by default) to place the point directly on the river channel. If you also know the approximate drainage area of the gauge (``--expected-area`` or ``--area-col``), the tool searches up to ``7.2 km`` around the point to find the specific river channel matching that area.
 2. **Traces upstream water flow:** Each 90-meter pixel in a flow-direction map records which of its 8 neighboring pixels water flows into. Starting from the snapped river point, the tool follows water flow backward (upstream) through every pixel that drains into the gauge. If a large river crosses from one 5°×5° map tile into neighboring tiles, the tool loads those tiles automatically so rivers are never cut off at tile borders.
@@ -23,6 +23,7 @@ Data Requirements
 Before running ``delineate-catchment`` in ``dem`` or ``hybrid`` mode, you need a folder (local or on Google Cloud Storage ``gs://``) containing 90-meter (3-arc-second) D8 flow-direction map tiles saved as 5°×5° NumPy (``.npy``) files (such as ``n35w090.npy``).
 
 * **If you already have a folder or GCS bucket of 5°×5° .npy tiles:** Pass that folder directly with ``--tiles-dir /path/to/tiles_5deg`` (or ``--gcs-uri gs://... --cache-dir /tmp/tile_cache``).
+* **If you need to download upstream hydrography datasets:** Run ``download-hydrography --list`` to inspect supported datasets and license terms (including CC-BY-4.0 RiverATLAS v1.0, HydroSHEDS v1 90 m D8 flow-direction GeoTIFFs, GEOGLOWS v2, and local archive installers for MERIT-Basins / GloFAS v4). For HydroSHEDS v1 90 m D8 tiles, download the continental GeoTIFFs with ``download-hydrography --dataset hydrosheds-dir-3s ...`` and then slice them into 5°×5° ``.npy`` tiles with ``slice-continental-dems``.
 * **If you are starting from raw HydroSHEDS or MERIT GeoTIFF files:** Run the registered ``slice-continental-dems`` CLI once to slice continental ``.tif`` files into 5°×5° ``.npy`` tiles:
 
 .. code-block:: bash
@@ -262,7 +263,7 @@ Map Tile, Dataset, Vector & River Snapping Options
 -  ``--tiles-dir`` *(path or gs:// URI, default: None)*: Folder containing the 5°×5° ``.npy`` flow-direction tiles. Required for ``dem`` and ``hybrid`` modes unless ``--gcs-uri`` is provided. If you pass a ``gs://`` URI to ``--tiles-dir``, you must also specify ``--cache-dir``.
 -  ``--gcs-uri`` *(gs:// URI, default: None)*: Google Cloud Storage folder containing the 5°×5° ``.npy`` flow-direction tiles. Must be paired with ``--cache-dir``.
 -  ``--cache-dir`` *(local path, default: None)*: Local folder where tiles downloaded from Google Cloud Storage are saved. Required whenever ``--gcs-uri`` is used or when ``--tiles-dir`` points to a ``gs://`` path.
--  ``--hydrorivers-shp`` *(path, default: None)*: Explicit path to ``HydroRIVERS_v10.shp`` (for HydroSHEDS ``hybrid`` and vector modes).
+-  ``--riveratlas-path``, ``--hydrorivers-shp`` *(path, default: None)*: Explicit path to CC-BY-4.0 RiverATLAS v1.0 (``.gpkg``, ``.geoparquet``, ``.parquet``, ``.gdb``, ``.shp``, or directory of regional shapefiles) or ``HydroRIVERS_v10.shp`` (for HydroSHEDS ``hybrid`` and vector modes).
 -  ``--hydrobasins-dir`` *(path, default: None)*: Explicit directory containing HydroBASINS Level 12 shapefiles (for HydroSHEDS ``ridgeline``, ``exact_pour_point``, and ``unit_catchment`` modes).
 -  ``--merit-rivers-dir`` *(path, default: None)*: Explicit directory containing MERIT-Basins ``riv_pfaf_*.shp`` files (for MERIT-Hydro ``hybrid`` and vector modes).
 -  ``--merit-catchments-dir`` *(path, default: None)*: Explicit directory containing MERIT-Basins ``cat_pfaf_*.shp`` files (for MERIT-Hydro ``ridgeline``, ``exact_pour_point``, and ``unit_catchment`` modes).

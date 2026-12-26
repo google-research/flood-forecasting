@@ -12,14 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Vector hydrography I/O for HydroRIVERS, HydroBASINS, and MERIT-Basins."""
+"""Vector hydrography I/O for RiverATLAS, HydroRIVERS, and MERIT-Basins."""
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -42,6 +43,43 @@ _BBOX_COORDS_LEN: int = 4
 _MIN_COMID_LEN: int = 2
 _MAX_LON_DEG: float = 180.0
 _MIN_LON_DEG: float = -180.0
+
+RIVERATLAS_FILENAMES: tuple[str, ...] = (
+    'RiverATLAS_v10.gpkg',
+    'RiverATLAS_v10.geoparquet',
+    'RiverATLAS_v10.parquet',
+    'RiverATLAS_v10.shp',
+    'RiverATLAS_v10.gdb',
+)
+HYDRORIVERS_FILENAME: str = 'HydroRIVERS_v10.shp'
+RIVERATLAS_PREFERRED_NAMES: tuple[str, ...] = (
+    *RIVERATLAS_FILENAMES,
+    HYDRORIVERS_FILENAME,
+)
+RIVERATLAS_REGIONAL_GLOBS: tuple[str, ...] = (
+    'RiverATLAS_v10*.shp',
+    'HydroRIVERS_v10*.shp',
+)
+PARQUET_VECTOR_SUFFIXES: frozenset[str] = frozenset({'.parquet', '.geoparquet'})
+SUPPORTED_VECTOR_FILE_SUFFIXES: frozenset[str] = frozenset(
+    {'.shp', '.gpkg', '.parquet', '.geoparquet'}
+)
+RIVERATLAS_NESTED_GLOBS: tuple[str, ...] = (
+    'RiverATLAS_v10*.gpkg',
+    'RiverATLAS_Data_v10*.gpkg',
+    'RiverATLAS_v10*.geoparquet',
+    'RiverATLAS_v10*.parquet',
+    'RiverATLAS_v10*.gdb',
+    'RiverATLAS_Data_v10*.gdb',
+)
+
+
+class VectorSource(NamedTuple):
+    """Resolved vector file/container, optional spatial bounds, and layer."""
+
+    path: Path
+    bounds: tuple[float, float, float, float] | None = None
+    layer: str | None = None
 
 
 @dataclass(frozen=True)
@@ -153,17 +191,104 @@ def split_antimeridian_bbox(
     return (bbox,)
 
 
-def read_raw_layer(
+def extract_parquet_geom_col(schema: object, schema_set: set[str]) -> str:
+    """Return the primary geometry column name from GeoParquet metadata."""
+    geom_col = 'geometry'
+    metadata = getattr(schema, 'metadata', None)
+    if metadata and b'geo' in metadata:
+        try:
+            geo_meta = json.loads(metadata[b'geo'].decode('utf-8'))
+            primary = geo_meta.get('primary_column')
+            if isinstance(primary, str) and primary in schema_set:
+                geom_col = primary
+        except (ValueError, UnicodeDecodeError):
+            pass
+    return geom_col
+
+
+def _read_parquet_layer(
+    path: Path,
+    *,
+    bbox: tuple[float, float, float, float] | None = None,
+    columns: Sequence[str] | None = None,
+    read_geometry: bool = True,
+) -> tuple[dict[str, np.ndarray], np.ndarray | None]:
+    """Read raw attribute columns and optional WKB geometries from Parquet."""
+    import geopandas as gpd  # noqa: PLC0415
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
+    schema = pq.read_schema(path)
+    schema_names = list(schema.names)
+    schema_set = set(schema_names)
+    geom_col = extract_parquet_geom_col(schema, schema_set)
+
+    if columns is not None:
+        avail_cols = [
+            c
+            for c in dict.fromkeys(columns)
+            if c in schema_set and c != geom_col
+        ]
+    else:
+        avail_cols = [c for c in schema_names if c != geom_col]
+
+    if not read_geometry and bbox is None:
+        table = pq.read_table(path, columns=avail_cols)
+        cols = {c: table[c].to_numpy(zero_copy_only=False) for c in avail_cols}
+        return cols, None
+
+    read_cols = (
+        [*avail_cols, geom_col] if geom_col in schema_set else avail_cols
+    )
+    if bbox is not None:
+        try:
+            gdf = gpd.read_parquet(path, columns=read_cols, bbox=bbox)
+        except ValueError:
+            gdf = gpd.read_parquet(path, columns=read_cols)
+        if len(gdf) > 0:
+            geom_arr = gdf.geometry.to_numpy()
+            mask = gdf.geometry.notna().to_numpy() & shapely.intersects(
+                geom_arr, shapely.box(*bbox)
+            )
+            gdf = gdf.loc[mask]
+    else:
+        gdf = gpd.read_parquet(path, columns=read_cols)
+
+    if len(gdf) == 0:
+        if read_geometry:
+            return {}, None
+        return {c: np.empty(0) for c in avail_cols}, None
+
+    cols = {c: gdf[c].to_numpy() for c in avail_cols}
+    wkb = shapely.to_wkb(gdf.geometry.to_numpy()) if read_geometry else None
+    return cols, wkb
+
+
+def read_raw_layer(  # noqa: PLR0913
     path: str | Path,
     *,
+    layer: str | None = None,
     bbox: tuple[float, float, float, float] | None = None,
     where: str | None = None,
     columns: Sequence[str] | None = None,
     read_geometry: bool = True,
 ) -> tuple[dict[str, np.ndarray], np.ndarray | None]:
-    """Read raw attribute columns and optional WKB geometries via pyogrio."""
+    """Read raw attribute columns and optional WKB geometries."""
+    path_obj = Path(path)
+    if path_obj.suffix.lower() in PARQUET_VECTOR_SUFFIXES:
+        if where is not None:
+            raise NotImplementedError(
+                'SQL where= filtering is not supported for '
+                'Parquet/GeoParquet sources.'
+            )
+        return _read_parquet_layer(
+            path_obj,
+            bbox=bbox,
+            columns=columns,
+            read_geometry=read_geometry,
+        )
     meta, _, wkb, field_arrays = pyogrio.raw.read(
-        str(path),
+        str(path_obj),
+        layer=layer,
         bbox=bbox,
         where=where,
         columns=list(columns) if columns is not None else None,
@@ -226,12 +351,17 @@ def discover_partitions(
         (
             matches
             for d in candidates
-            if d.is_dir() and (matches := sorted(d.glob(glob_pattern)))
+            if d.is_dir()
+            and (
+                matches := sorted(
+                    p for p in d.glob(glob_pattern) if p.is_file()
+                )
+            )
         ),
         [],
     )
     if not shp_paths:
-        all_m = sorted(base_dir.rglob(glob_pattern))
+        all_m = sorted(p for p in base_dir.rglob(glob_pattern) if p.is_file())
         shp_paths = [p for p in all_m if 'pfaf_level_02' in p.parts] or all_m
 
     partitions: list[Partition] = []
@@ -334,15 +464,143 @@ def _extract_reach_extra(
     return extra
 
 
+def is_readable_vector_source(path: Path) -> bool:
+    """Return True for a supported vector file or non-empty `.gdb` directory."""
+    if path.is_file():
+        return path.suffix.lower() in SUPPORTED_VECTOR_FILE_SUFFIXES
+    if path.is_dir() and path.suffix.lower() == '.gdb':
+        return any(path.glob('*.gdbtable'))
+    return False
+
+
+def list_river_layers(
+    path: Path, *, required_id_col: str = 'HYRIV_ID'
+) -> list[tuple[str | None, tuple[float, float, float, float] | None]]:
+    """Return ``(layer_name, bounds)`` with ``required_id_col``."""
+    suffix = path.suffix.lower()
+    if suffix in PARQUET_VECTOR_SUFFIXES:
+        import pyarrow.parquet as pq  # noqa: PLC0415
+
+        has_col = required_id_col in pq.read_schema(path).names
+        return [(None, None)] if has_col else []
+    if suffix in ('.gdb', '.gpkg'):
+        matched: list[
+            tuple[str | None, tuple[float, float, float, float] | None]
+        ] = []
+        for layer_info in pyogrio.list_layers(str(path)):
+            if layer_info[1] is None:
+                continue
+            name = str(layer_info[0])
+            info = pyogrio.read_info(str(path), layer=name)
+            if info.get(
+                'geometry_type'
+            ) is not None and required_id_col in info.get('fields', ()):
+                matched.append(
+                    (name, _parse_valid_bounds(info.get('total_bounds')))
+                )
+        return matched
+    return [
+        (
+            None,
+            _parse_valid_bounds(
+                pyogrio.read_info(str(path)).get('total_bounds')
+            ),
+        )
+    ]
+
+
+def _expand_vector_source(
+    path: Path,
+    *,
+    required_id_col: str = 'HYRIV_ID',
+    fallback_bounds: tuple[float, float, float, float] | None = None,
+) -> list[VectorSource]:
+    """Expand a vector file or container into one or more `VectorSource`s."""
+    suffix = path.suffix.lower()
+    if suffix in ('.gdb', '.gpkg'):
+        layers = list_river_layers(path, required_id_col=required_id_col)
+        if not layers:
+            raise ValueError(
+                f'No layer containing {required_id_col!r} found in {path}'
+            )
+        return [
+            VectorSource(path, bounds or fallback_bounds, layer)
+            for layer, bounds in layers
+        ]
+    return [VectorSource(path, fallback_bounds, None)]
+
+
+def _resolve_nested_riveratlas_sources(resolved: Path) -> list[VectorSource]:
+    """Return expanded nested RiverATLAS containers under `resolved`, if any."""
+    for pattern in RIVERATLAS_NESTED_GLOBS:
+        nested = [
+            src
+            for p in sorted(resolved.rglob(pattern))
+            if is_readable_vector_source(p)
+            for src in _expand_vector_source(p)
+        ]
+        if nested:
+            return nested
+    return []
+
+
+def resolve_hydrorivers_sources(path: str | Path) -> list[VectorSource]:
+    """Resolve a HydroRIVERS or CC-BY-4.0 RiverATLAS v1.0 vector source."""
+    resolved = Path(path).expanduser().resolve()
+    if is_readable_vector_source(resolved):
+        return _expand_vector_source(resolved)
+    if not resolved.is_dir() or resolved.suffix.lower() == '.gdb':
+        raise FileNotFoundError(
+            f'RiverATLAS / HydroRIVERS source does not exist: {resolved}'
+        )
+    for names, nested_ok, pat in (
+        (RIVERATLAS_FILENAMES, True, RIVERATLAS_REGIONAL_GLOBS[0]),
+        ((HYDRORIVERS_FILENAME,), False, RIVERATLAS_REGIONAL_GLOBS[1]),
+    ):
+        for name in names:
+            if is_readable_vector_source(cand := resolved / name):
+                return _expand_vector_source(cand)
+        if nested_ok and (
+            nested := _resolve_nested_riveratlas_sources(resolved)
+        ):
+            return nested
+        if parts := discover_partitions(resolved, pat):
+            return [VectorSource(p.path, p.bounds, None) for p in parts]
+    raise FileNotFoundError(
+        f'No RiverATLAS v1.0 or HydroRIVERS v1.0 files found in {resolved}'
+    )
+
+
+def _passes_parquet_filters(
+    orders_col: np.ndarray | None,
+    areas_col: np.ndarray | None,
+    idx: int,
+    min_stream_order: int | None,
+    min_upstream_area_km2: float | None,
+) -> bool:
+    """Return True if row ``idx`` passes order/area thresholds (nulls fail)."""
+    if min_stream_order is not None:
+        if orders_col is None or is_null_value(orders_col[idx]):
+            return False
+        if int(orders_col[idx]) < int(min_stream_order):
+            return False
+    if min_upstream_area_km2 is not None:
+        if areas_col is None or is_null_value(areas_col[idx]):
+            return False
+        if float(areas_col[idx]) < float(min_upstream_area_km2):
+            return False
+    return True
+
+
 def _read_reaches(
-    sources: Sequence[tuple[Path, tuple[float, float, float, float] | None]],
+    sources: Sequence[VectorSource],
     schema: _ReachSchema,
     *,
     bbox: tuple[float, float, float, float] | None = None,
     min_stream_order: int | None = None,
     min_upstream_area_km2: float | None = None,
 ) -> list[Reach]:
-    """Read normalized Reach records across one or more shapefile sources."""
+    """Read normalized Reach records across one or more vector sources."""
     from openhydronet.multimet.catchment_delineation.hydrography import (  # noqa: PLC0415
         Reach,
     )
@@ -351,14 +609,23 @@ def _read_reaches(
     where_clause = _build_where_clause(
         schema, min_stream_order, min_upstream_area_km2
     )
+    req_cols = [
+        schema.id_col,
+        schema.order_col,
+        schema.area_col,
+        schema.next_down_col,
+        schema.length_col,
+        *(spec.col_name for spec in schema.extras),
+    ]
     reaches: list[Reach] = []
     seen_ids: set[int] = set()
 
-    for shp_path, part_bounds in sources:
-        if not shp_path.is_file():
+    for shp_path, part_bounds, layer in sources:
+        if not is_readable_vector_source(shp_path):
             raise FileNotFoundError(
                 f'{schema.missing_label} does not exist: {shp_path}'
             )
+        is_parquet = shp_path.suffix.lower() in PARQUET_VECTOR_SUFFIXES
         for sub_bbox in sub_bboxes:
             if (
                 sub_bbox is not None
@@ -367,7 +634,11 @@ def _read_reaches(
             ):
                 continue
             cols, wkb = read_raw_layer(
-                shp_path, bbox=sub_bbox, where=where_clause
+                shp_path,
+                layer=layer,
+                bbox=sub_bbox,
+                where=None if is_parquet else where_clause,
+                columns=req_cols,
             )
             if wkb is None:
                 continue
@@ -380,6 +651,14 @@ def _read_reaches(
 
             for i, geom in enumerate(geoms):
                 if geom is None or geom.is_empty or is_null_value(ids_col[i]):
+                    continue
+                if is_parquet and not _passes_parquet_filters(
+                    orders_col,
+                    areas_col,
+                    i,
+                    min_stream_order,
+                    min_upstream_area_km2,
+                ):
                     continue
                 rid = int(ids_col[i])
                 if rid in seen_ids:
@@ -404,16 +683,20 @@ def _read_reaches(
 
 
 def read_hydrorivers(
-    shp_path: str | Path,
+    shp_path: str | Path | Sequence[VectorSource],
     *,
     bbox: tuple[float, float, float, float] | None = None,
     min_stream_order: int | None = None,
     min_upstream_area_km2: float | None = None,
 ) -> list[Reach]:
-    """Read HydroRIVERS reaches using vectorized pyogrio.raw.read + shapely."""
-    resolved = Path(shp_path).expanduser().resolve()
+    """Read HydroRIVERS or RiverATLAS v1.0 reaches via pyogrio/geopandas."""
+    sources: Sequence[VectorSource] = (
+        resolve_hydrorivers_sources(shp_path)
+        if isinstance(shp_path, (str, Path))
+        else shp_path
+    )
     return _read_reaches(
-        [(resolved, None)],
+        sources,
         _HYDRORIVERS_SCHEMA,
         bbox=bbox,
         min_stream_order=min_stream_order,
@@ -435,7 +718,7 @@ def read_merit_basins_rivers(
         else partitions_or_dir
     )
     return _read_reaches(
-        [(part.path, part.bounds) for part in partitions],
+        [VectorSource(part.path, part.bounds, None) for part in partitions],
         _MERIT_RIVERS_SCHEMA,
         bbox=bbox,
         min_stream_order=min_stream_order,
