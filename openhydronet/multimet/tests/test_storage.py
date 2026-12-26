@@ -23,6 +23,7 @@ import os
 import sys
 import tempfile
 import types
+import warnings
 from pathlib import Path, PureWindowsPath
 
 import aiohttp
@@ -81,14 +82,17 @@ class TestTargetResolution:
                 ('gs://example-bucket/daily.zarr', True),
             ),
             ('s3://bucket/x.zarr', ('s3://bucket/x.zarr', True)),
-            ('az://c/x.zarr', ('az://c/x.zarr', True)),
+            ('gcs://bucket/x.zarr', ('gcs://bucket/x.zarr', True)),
             ('/data/out/daily.zarr', ('/data/out/daily.zarr', False)),
             ('./daily.zarr', ('./daily.zarr', False)),
             ('../daily.zarr', ('../daily.zarr', False)),
             ('daily.zarr', ('daily.zarr', False)),
             ('output/daily.zarr', ('output/daily.zarr', False)),
             ('~/daily.zarr', ('~/daily.zarr', False)),
-            ('file:///data/daily.zarr', ('/data/daily.zarr', False)),
+            (
+                'file:///data/daily.zarr',
+                (os.path.normpath('/data/daily.zarr'), False),
+            ),
             (
                 r'C:\Users\runneradmin\AppData\Local\Temp\pytest-0\daily.zarr',
                 (
@@ -119,6 +123,78 @@ class TestTargetResolution:
         assert is_remote_target(r'C:\data\daily.zarr') is False
         with pytest.raises(ValueError, match='non-empty'):
             resolve_zarr_target('')
+
+    @pytest.mark.parametrize(
+        'bad_target',
+        [
+            'simplecache::gs://bucket/x.zarr',
+            'memory::/tmp/x.zarr',
+            'gs://bad::host/x.zarr',
+            's3://bucket/x.zarr::file:///etc/passwd',
+            'https://[2606:4700::1]a::b/x.zarr',
+        ],
+    )
+    def test_rejects_fsspec_chaining(self, bad_target: str) -> None:
+        """Verify fsspec '::' protocol chaining is rejected."""
+        with pytest.raises(ValueError, match='::'):
+            resolve_zarr_target(bad_target)
+
+    @pytest.mark.parametrize(
+        'bad_target',
+        [
+            'az://c/x.zarr',
+            'http://example.com/x.zarr',
+            'memory://x.zarr',
+            'zip://x.zarr',
+            'ftp://example.com/x.zarr',
+        ],
+    )
+    def test_rejects_disallowed_schemes(self, bad_target: str) -> None:
+        """Verify URI schemes outside the allowlist are rejected."""
+        with pytest.raises(ValueError, match='Unsupported Zarr target scheme'):
+            resolve_zarr_target(bad_target)
+
+    def test_file_uri_decoding_and_host_rejection(self) -> None:
+        """Verify file:// decodes percent-escapes and rejects remote hosts."""
+        assert resolve_zarr_target('file:///data/my%20store/daily.zarr') == (
+            os.path.normpath('/data/my store/daily.zarr'),
+            False,
+        )
+        assert resolve_zarr_target('file://localhost/data/daily.zarr') == (
+            os.path.normpath('/data/daily.zarr'),
+            False,
+        )
+        for bad_file in (
+            'file://evil.example/share/daily.zarr',
+            'file://user@localhost/data/daily.zarr',
+            'file://localhost:80/data/daily.zarr',
+            'file:///data/daily.zarr?x=1',
+            'file://',
+        ):
+            with pytest.raises(ValueError, match='file://'):
+                resolve_zarr_target(bad_file)
+
+    def test_https_target_validation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify https:// allows public IPv6/hosts and rejects private IPs."""
+        assert resolve_zarr_target('https://[2606:4700::1]/daily.zarr') == (
+            'https://[2606:4700::1]/daily.zarr',
+            True,
+        )
+        with pytest.raises(ValueError, match='public IP'):
+            resolve_zarr_target('https://[::1]/daily.zarr')
+        with pytest.raises(ValueError, match='public IP'):
+            resolve_zarr_target('https://127.0.0.1/daily.zarr')
+        monkeypatch.setattr(
+            storage,
+            'validate_public_https_url',
+            lambda url, **_kw: url,
+        )
+        assert resolve_zarr_target('https://example.com/daily.zarr') == (
+            'https://example.com/daily.zarr',
+            True,
+        )
 
 
 class TestCFTimeCoordinateParsing:
@@ -192,6 +268,64 @@ class TestZarrStorageAndResume:
         with storage.open_zarr_store(target) as opened:
             assert opened.attrs['custom_attr'] == 'kept_on_consolidate'
             assert opened.attrs['title'] == 'new title'
+
+    def test_write_zarr_v3_avoids_consolidated_warning_and_v2_consolidates(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify v3 skips consolidated=True while v2 retains .zmetadata."""
+        ds1 = xr.Dataset(
+            {'v': (['time'], [1.0])},
+            coords={'time': [pd.Timestamp('2025-01-01')]},
+        )
+        ds2 = xr.Dataset(
+            {'v': (['time'], [2.0])},
+            coords={'time': [pd.Timestamp('2025-01-02')]},
+        )
+        v3_target = str(tmp_path / 'v3.zarr')
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            storage.write_dataset_batch_to_zarr(
+                ds1, v3_target, is_initial_write=True, consolidated=True
+            )
+            storage.write_dataset_batch_to_zarr(
+                ds2, v3_target, is_initial_write=False, consolidated=True
+            )
+        assert not [
+            w for w in caught if type(w.message).__name__ == 'ZarrUserWarning'
+        ]
+        assert storage.inspect_zarr_store(v3_target)[1:4] == (
+            False,
+            True,
+            False,
+        )
+
+        v2_target = str(tmp_path / 'v2.zarr')
+        ds1.to_zarr(v2_target, mode='w', zarr_format=2, consolidated=True)
+        root = zarr.open_group(v2_target, mode='r+')
+        root.attrs['kept'] = 'yes'
+        storage.write_dataset_batch_to_zarr(
+            ds2, v2_target, is_initial_write=False, consolidated=True
+        )
+        assert storage.inspect_zarr_store(v2_target)[1:4] == (False, True, True)
+        with xr.open_zarr(v2_target, consolidated=True) as opened:
+            assert opened.attrs['kept'] == 'yes'
+            assert len(opened['time']) == 2
+
+    def test_inspect_zarr_store_overwrite_refuses_symlink(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify overwrite=True uses safe_rmtree and refuses symlinks."""
+        victim = tmp_path / 'victim.zarr'
+        victim.mkdir()
+        (victim / '.zgroup').write_text('{"zarr_format": 2}', encoding='utf-8')
+        sentinel = victim / 'keep.txt'
+        sentinel.write_text('precious', encoding='utf-8')
+        link = tmp_path / 'link.zarr'
+        link.symlink_to(victim, target_is_directory=True)
+
+        with pytest.raises(ValueError, match='symlink'):
+            storage.inspect_zarr_store(str(link), overwrite=True)
+        assert sentinel.read_text(encoding='utf-8') == 'precious'
 
     def test_non_axis_zero_time_chunk_order(self, tmp_path: Path) -> None:
         """Verify time_chunk_size applies to the time axis even when axis!=0."""

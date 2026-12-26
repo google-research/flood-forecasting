@@ -957,27 +957,32 @@ class ERA5GriddedExtractor:
             self.zarr_uri = validate_gcs_uri(self.zarr_uri)
             configure_gcp_project()
         logger.info('Opening gridded ERA5 Zarr store at: %s', self.zarr_uri)
-        self._ds = zarr.open_group(self.zarr_uri, mode='r')
+        ds = zarr.open_group(self.zarr_uri, mode='r')
         try:
-            lat_key, lon_key = find_lat_lon_dims(self._ds)
-        except ValueError as err:
-            raise KeyError(
-                f'Latitude/Longitude coordinates not found in {self.zarr_uri}'
-            ) from err
+            try:
+                lat_key, lon_key = find_lat_lon_dims(ds)
+            except ValueError as err:
+                raise KeyError(
+                    f'Latitude/Longitude coordinates not found in '
+                    f'{self.zarr_uri}'
+                ) from err
+            lats = np.asarray(ds[lat_key][:], dtype=np.float64)
+            lons = np.asarray(ds[lon_key][:], dtype=np.float64)
+        except BaseException:
+            close_fn = getattr(ds, 'close', None) or getattr(
+                getattr(ds, 'store', None), 'close', None
+            )
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+            raise
 
-        self._lats = np.asarray(self._ds[lat_key][:], dtype=np.float64)
-        self._lons = np.asarray(self._ds[lon_key][:], dtype=np.float64)
-        self._dlat = (
-            abs(float(self._lats[1] - self._lats[0]))
-            if len(self._lats) > 1
-            else 0.1
-        )
-        self._dlon = (
-            abs(float(self._lons[1] - self._lons[0]))
-            if len(self._lons) > 1
-            else 0.1
-        )
-        return self._ds
+        self._lats = lats
+        self._lons = lons
+        self._dlat = abs(float(lats[1] - lats[0])) if len(lats) > 1 else 0.1
+        self._dlon = abs(float(lons[1] - lons[0])) if len(lons) > 1 else 0.1
+        self._ds = ds
+        return ds
 
     def compute_zonal_weights(
         self,

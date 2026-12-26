@@ -51,6 +51,7 @@ from openhydronet.multimet.static_extractor.config import (
 )
 from openhydronet.multimet.utils.climate import (
     compute_caravan_climate_metrics_2d,
+    normalize_era5_pet_sign,
 )
 from openhydronet.multimet.utils.gcs import is_gcs_path, validate_gcs_uri
 from openhydronet.utils.file_paths import atomic_write_path
@@ -68,6 +69,23 @@ CARAVAN_PUBLIC_COLLECTIONS: Final[tuple[str, ...]] = (
     'caravan-extensions',
     'caravan-original',
 )
+
+
+_MOISTURE_INDEX_KEYS: Final[frozenset[str]] = frozenset(
+    {'moisture_index', 'moisture_index_FAO_PM', 'moisture_index_ERA5_LAND'}
+)
+_SEASONALITY_KEYS: Final[frozenset[str]] = frozenset(
+    {'seasonality', 'seasonality_FAO_PM', 'seasonality_ERA5_LAND'}
+)
+
+
+def _clamp_knoben_metric(key: str, value: float) -> float:
+    """Clamp Knoben moisture_index* to [-1, 1] and seasonality* to [0, 2]."""
+    if key in _MOISTURE_INDEX_KEYS:
+        return min(max(value, -1.0), 1.0)
+    if key in _SEASONALITY_KEYS:
+        return min(max(value, 0.0), 2.0)
+    return value
 
 
 def compute_climate_metrics_2d(  # noqa: PLR0913 - vectorized table API
@@ -90,7 +108,7 @@ def compute_climate_metrics_2d(  # noqa: PLR0913 - vectorized table API
         dates,
         prcp,
         t2m_c,
-        pet_era5=pev_native,
+        pet_era5=normalize_era5_pet_sign(pev_native),
         pet_fao=pet_fao,
         baseline_years=baseline_years,
         round_decimals=round_decimals,
@@ -148,7 +166,9 @@ def round_jsonl_climate_records(
             norm_rec[key] = (
                 None
                 if not np.isfinite(resolved)
-                else round(float(resolved), round_decimals)
+                else round(
+                    _clamp_knoben_metric(key, float(resolved)), round_decimals
+                )
             )
         out_lines.append(json.dumps(norm_rec))
     return out_lines
