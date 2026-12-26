@@ -3323,6 +3323,73 @@ def _default_hyperparams(
     )
 
 
+def _load_and_rebuild_forcing_inputs(
+    target: tuple[str, str],
+    lead_time: int,
+    forcing_mode: str,
+    raw_uploaded: _LoadedArrays,
+    rt_pair: tuple[_RtResult | None, _RtResult | None],
+) -> _LoadedArrays:
+    """Load forcing arrays for ``forcing_mode`` and rebuild local Zarr."""
+    username, basin_id = target
+    loaded = _load_uploaded_arrays(
+        username,
+        basin_id,
+        target_lead_time=lead_time,
+        forcing_mode=forcing_mode,
+        raw_uploaded=raw_uploaded,
+        precomputed_rt=rt_pair,
+    )
+    if (
+        _rebuild_local_zarr_stores(
+            username,
+            basin_id,
+            target_lead_time=lead_time,
+            forcing_mode=forcing_mode,
+            preloaded=loaded,
+        )
+        is None
+    ):
+        raise ValueError(
+            'Streamflow and input forcing data (global archive or uploaded '
+            'local precipitation/temperature CSVs) are required before '
+            'fine-tuning. Extract global forcings for this catchment or '
+            'upload local CSVs.'
+        )
+    return loaded
+
+
+def _resolve_common_dates_and_partition(
+    loaded: Mapping[str, _DateMatrix],
+    base_cfg: Config,
+    *,
+    split_ratio: float | None,
+    partition_override: dict[str, object] | None,
+) -> tuple[pd.DatetimeIndex, dict[str, object]]:
+    """Resolve ``common_dates`` and the train/validation partition mapping."""
+    if partition_override is not None:
+        partition = dict(partition_override)
+        return (
+            pd.date_range(
+                str(partition['record_start_date']),
+                str(partition['record_end_date']),
+                freq='D',
+            ),
+            partition,
+        )
+    lead_time = int(base_cfg.lead_time)
+    start_d, end_d = _common_date_bounds(loaded)
+    common_dates = pd.date_range(start_d, end_d, freq='D')
+    partition = compute_partition_dates(
+        common_dates,
+        base_seq_length=int(base_cfg.seq_length),
+        lead_time=lead_time,
+        split_ratio=0.7 if split_ratio is None else split_ratio,
+        predict_last_n=int(base_cfg.predict_last_n or lead_time),
+    )
+    return common_dates, partition
+
+
 def _prepare_finetune_run_config(  # noqa: PLR0913
     username: str,
     basin_id: str,
@@ -3356,48 +3423,19 @@ def _prepare_finetune_run_config(  # noqa: PLR0913
         has_global_forcing=rt_p is not None and rt_t is not None,
     )
 
-    loaded = _load_uploaded_arrays(
-        username,
-        basin_id,
-        target_lead_time=lead_time,
-        forcing_mode=resolved_forcing_mode,
-        raw_uploaded=raw_uploaded,
-        precomputed_rt=(rt_p, rt_t),
+    loaded = _load_and_rebuild_forcing_inputs(
+        (username, basin_id),
+        lead_time,
+        resolved_forcing_mode,
+        raw_uploaded,
+        (rt_p, rt_t),
     )
-    if (
-        _rebuild_local_zarr_stores(
-            username,
-            basin_id,
-            target_lead_time=lead_time,
-            forcing_mode=resolved_forcing_mode,
-            preloaded=loaded,
-        )
-        is None
-    ):
-        raise ValueError(
-            'Streamflow and input forcing data (global archive or uploaded '
-            'local precipitation/temperature CSVs) are required before '
-            'fine-tuning. Extract global forcings for this catchment or '
-            'upload local CSVs.'
-        )
-
-    if partition_override is not None:
-        partition = dict(partition_override)
-        common_dates = pd.date_range(
-            str(partition['record_start_date']),
-            str(partition['record_end_date']),
-            freq='D',
-        )
-    else:
-        start_d, end_d = _common_date_bounds(loaded)
-        common_dates = pd.date_range(start_d, end_d, freq='D')
-        partition = compute_partition_dates(
-            common_dates,
-            base_seq_length=int(base_cfg.seq_length),
-            lead_time=lead_time,
-            split_ratio=0.7 if split_ratio is None else split_ratio,
-            predict_last_n=int(base_cfg.predict_last_n or lead_time),
-        )
+    common_dates, partition = _resolve_common_dates_and_partition(
+        loaded,
+        base_cfg,
+        split_ratio=split_ratio,
+        partition_override=partition_override,
+    )
 
     zarr_root = _basin_data_root(username, basin_id) / 'zarr_store'
     use_global = resolved_forcing_mode != 'local_only'
@@ -3426,6 +3464,37 @@ def _prepare_finetune_run_config(  # noqa: PLR0913
             )
         include_local = False
         resolved_forcing_mode = 'global_only'
+        loaded = _load_and_rebuild_forcing_inputs(
+            (username, basin_id),
+            lead_time,
+            'global_only',
+            raw_uploaded,
+            (rt_p, rt_t),
+        )
+        if partition_override is None:
+            new_dates, partition = _resolve_common_dates_and_partition(
+                loaded,
+                base_cfg,
+                split_ratio=split_ratio,
+                partition_override=None,
+            )
+            if not new_dates.equals(common_dates):
+                common_dates = new_dates
+                global_dyn_dir, attr_path = _prepare_finetune_zarr_stores(
+                    username,
+                    base_cfg,
+                    basin_id,
+                    common_dates,
+                    use_global_data=True,
+                )
+                has_native_global = _has_native_global_inputs(
+                    global_dyn_dir, base_cfg
+                )
+                if not has_native_global:
+                    raise ValueError(
+                        f'Model architecture {base_cfg.model!r} does not '
+                        'support local forcing inputs.'
+                    )
     else:
         include_local = want_local
 

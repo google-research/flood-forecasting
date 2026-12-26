@@ -655,7 +655,7 @@ class ProgressStore[K]:
         )
         self._cancel_gens: dict[K, int] = {}
         self._cancel_seq: int = 0
-        self._cancel_floor: int = 0
+        self._pending_cancel_counts: dict[K, int] = {}
         self.max_entries = max_entries
 
     def _evict_state_victim_locked(self) -> None:
@@ -710,31 +710,49 @@ class ProgressStore[K]:
             self._set_state_locked(key, merged)
         return merged
 
-    def _cancel_gen_for_locked(self, key: K) -> int:
-        gen = self._cancel_gens.get(key)
-        return self._cancel_floor if gen is None else gen
+    def _trim_cancel_gens_locked(self) -> None:
+        limit = max(self.max_entries, 0)
+        if len(self._cancel_gens) <= limit:
+            return
+        for victim in list(self._cancel_gens):
+            if len(self._cancel_gens) <= limit:
+                break
+            if victim not in self._pending_cancel_counts:
+                del self._cancel_gens[victim]
 
     def _bump_cancel_gen_locked(self, key: K) -> None:
         self._cancel_seq += 1
-        if self.max_entries <= 0:
-            self._cancel_floor = self._cancel_seq
+        if self.max_entries <= 0 and key not in self._pending_cancel_counts:
             return
         self._cancel_gens.pop(key, None)
-        while len(self._cancel_gens) >= self.max_entries:
-            victim = next(iter(self._cancel_gens))
-            evicted = self._cancel_gens.pop(victim)
-            self._cancel_floor = max(self._cancel_floor, evicted)
         self._cancel_gens[key] = self._cancel_seq
+        self._trim_cancel_gens_locked()
 
-    def _drop_cancel_gen_locked(self, key: K) -> None:
-        evicted = self._cancel_gens.pop(key, None)
-        if evicted is not None:
-            self._cancel_floor = max(self._cancel_floor, evicted)
+    @contextlib.contextmanager
+    def track_cancel_generation(self, key: K) -> Iterator[int]:
+        """Yield ``key``'s cancel generation while pinning it from eviction."""
+        with self.lock:
+            self._pending_cancel_counts[key] = (
+                self._pending_cancel_counts.get(key, 0) + 1
+            )
+            gen = self._cancel_gens.get(key, 0)
+            if key in self._cancel_gens:
+                self._cancel_gens[key] = self._cancel_gens.pop(key)
+        try:
+            yield gen
+        finally:
+            with self.lock:
+                remaining = self._pending_cancel_counts.get(key, 0) - 1
+                if remaining > 0:
+                    self._pending_cancel_counts[key] = remaining
+                else:
+                    self._pending_cancel_counts.pop(key, None)
+                self._trim_cancel_gens_locked()
 
     def cancel_generation(self, key: K) -> int:
         """Return monotonic cancel counter for ``key``."""
         with self.lock:
-            return self._cancel_gen_for_locked(key)
+            return self._cancel_gens.get(key, 0)
 
     def new_cancel_event(self, key: K) -> threading.Event:
         """Create and register a fresh ``threading.Event`` for ``key``."""
@@ -759,7 +777,7 @@ class ProgressStore[K]:
         with self.lock:
             if (
                 expected_gen is not None
-                and self._cancel_gen_for_locked(key) != expected_gen
+                and self._cancel_gens.get(key, 0) != expected_gen
             ):
                 return None
             if initial_state is not None:
@@ -848,7 +866,6 @@ class ProgressStore[K]:
         with self.lock:
             if self.cancel_events is not None:
                 self.cancel_events.pop(key, None)
-            self._drop_cancel_gen_locked(key)
             return self.by_user.pop(key, None)
 
     def clear_matching(self, predicate: Callable[[K], bool]) -> int:
@@ -859,12 +876,9 @@ class ProgressStore[K]:
                 self.by_user.pop(k, None)
                 if self.cancel_events is not None:
                     self.cancel_events.pop(k, None)
-                self._drop_cancel_gen_locked(k)
             if self.cancel_events is not None:
                 for k in [k for k in self.cancel_events if predicate(k)]:
                     self.cancel_events.pop(k, None)
-            for k in [k for k in self._cancel_gens if predicate(k)]:
-                self._drop_cancel_gen_locked(k)
             return len(stale)
 
 

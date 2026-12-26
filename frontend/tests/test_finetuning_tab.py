@@ -1708,6 +1708,161 @@ class FineTuneServiceUnitTests(unittest.TestCase):
         ]
         assert ordered.index('HRES') < ordered.index('CPC')
 
+    def test_downgrade_to_global_only_reloads_forcing_and_digest(self) -> None:
+        """Downgrade reloads global forcing, Zarr stores, dates, and digest."""
+        user = 'test_ft_downgrade_user'
+        _populate_test_watershed_and_attrs(user)
+        _seed_hermetic_user_model(user)
+        finetune_service.clear_finetune_data(user, TEST_BASIN)
+
+        dates = pd.date_range('2021-01-01', periods=DEFAULT_TEST_DAYS, freq='D')
+        shape = (len(dates), EXPECTED_LEAD_TIME)
+        raw_uploaded = {
+            'precip': (dates, np.full(shape, 1.0, dtype=np.float32)),
+            'temp': (dates, np.full(shape, 2.0, dtype=np.float32)),
+            'streamflow': (dates, np.full((len(dates), 1), 0.5, np.float32)),
+        }
+        rt_p = (dates, np.full(shape, 9.0, dtype=np.float32), 'ERA5')
+        rt_t = (dates, np.full(shape, 15.0, dtype=np.float32), 'ERA5')
+
+        class _NoLocalModel:
+            dynamic_embedding_modules = ()
+
+        def _prep(
+            rt_pair: dict[str, object],
+            mode: str | None,
+            *,
+            has_global: object = True,
+        ) -> tuple[object, list[pd.DatetimeIndex]]:
+            seen_dates: list[pd.DatetimeIndex] = []
+            with tempfile.TemporaryDirectory(prefix='r4_dg_') as tmp_run:
+                tmp = Path(tmp_run)
+                with (
+                    mock.patch.object(
+                        finetune_service,
+                        '_load_raw_uploaded_arrays',
+                        return_value=raw_uploaded,
+                    ),
+                    mock.patch.object(
+                        finetune_service,
+                        '_extract_realtime_forcing_pair',
+                        return_value=rt_pair,
+                    ),
+                    mock.patch.object(
+                        finetune_service,
+                        'get_model_class',
+                        return_value=_NoLocalModel,
+                    ),
+                    mock.patch.object(
+                        finetune_service,
+                        '_prepare_finetune_zarr_stores',
+                        side_effect=lambda _u, _c, _b, d, **_kw: (
+                            seen_dates.append(d)
+                            or (tmp / 'gdyn', tmp / 'attr.zarr')
+                        ),
+                    ),
+                    mock.patch.object(
+                        finetune_service,
+                        '_has_native_global_inputs',
+                        **{'side_effect': has_global}
+                        if isinstance(has_global, list)
+                        else {'return_value': has_global},
+                    ),
+                    mock.patch.object(
+                        finetune_service,
+                        '_build_finetune_config',
+                        return_value=mock.MagicMock(),
+                    ),
+                    mock.patch.object(
+                        finetune_service, '_prepare_leak_free_scaler'
+                    ),
+                ):
+                    bundle = finetune_service._prepare_finetune_run_config(  # noqa: SLF001
+                        user, TEST_BASIN, SYNTH_MODEL_ID, tmp, forcing_mode=mode
+                    )
+            return bundle, seen_dates
+
+        rt_both = {'precip': rt_p, 'temp': rt_t}
+        go_bundle, _ = _prep(rt_both, 'global_only')
+        statics = finetune_service._load_profile_static_attributes_for_basin(  # noqa: SLF001
+            user, TEST_BASIN
+        )
+        stale_digest = finetune_service._compute_input_data_digest(  # noqa: SLF001
+            'global_only', raw_uploaded, statics
+        )
+        ws_loaded = finetune_service._load_uploaded_arrays(  # noqa: SLF001
+            user,
+            TEST_BASIN,
+            target_lead_time=EXPECTED_LEAD_TIME,
+            forcing_mode='global_only',
+            raw_uploaded=raw_uploaded,
+            precomputed_rt=(rt_p, rt_t),
+        )
+        local_zarr = (
+            finetune_service._basin_data_root(user, TEST_BASIN)  # noqa: SLF001
+            / 'zarr_store'
+            / 'local_dyn'
+            / 'LOCAL_FORCING'
+            / 'timeseries.zarr'
+        )
+        for req_mode in ('global_and_local', None):
+            bundle, _ = _prep(rt_both, req_mode)
+            assert bundle.include_local is False
+            assert bundle.resolved_forcing_mode == 'global_only'
+            assert bundle.input_data_digest == go_bundle.input_data_digest
+            assert bundle.input_data_digest != stale_digest
+            with xr.open_zarr(local_zarr, decode_timedelta=False) as ds_loc:
+                assert np.allclose(ds_loc['local_precipitation'].to_numpy(), 9)
+            state = {
+                'forcing_mode': 'global_only',
+                'input_data_digest': bundle.input_data_digest,
+                'epoch_history': [{'epoch': 1}],
+            }
+            with mock.patch.object(
+                finetune_service, '_wipe_session_artifacts'
+            ) as wipe_mock:
+                out = finetune_service._reset_stale_session_if_digest_changed(  # noqa: SLF001
+                    (user, TEST_BASIN, SYNTH_MODEL_ID),
+                    state,
+                    'global_only',
+                    ws_loaded,
+                    target_lead_time=EXPECTED_LEAD_TIME,
+                )
+            wipe_mock.assert_not_called()
+            assert out == state
+
+        # Shifted global dates refresh partition and global Zarr stores.
+        rt_dates = dates[10:]
+        rt_shifted = {
+            'precip': (
+                rt_dates,
+                np.full((len(rt_dates), EXPECTED_LEAD_TIME), 9.0, np.float32),
+                'ERA5',
+            ),
+            'temp': (
+                rt_dates,
+                np.full((len(rt_dates), EXPECTED_LEAD_TIME), 15.0, np.float32),
+                'ERA5',
+            ),
+        }
+        go_sh, _ = _prep(rt_shifted, 'global_only')
+        dg_sh, seen = _prep(rt_shifted, 'global_and_local')
+        assert dg_sh.common_dates.equals(rt_dates)
+        assert dg_sh.partition == go_sh.partition
+        assert dg_sh.input_data_digest == go_sh.input_data_digest
+        assert len(seen) == 2
+        assert seen[0].equals(dates)
+        assert seen[1].equals(rt_dates)
+        with pytest.raises(ValueError, match='does not support local forcing'):
+            _prep(rt_shifted, 'global_and_local', has_global=[True, False])
+
+        # Missing rt_p with has_native_global=True matches global_only error.
+        for req_mode in ('global_only', 'global_and_local'):
+            with pytest.raises(
+                ValueError, match='Streamflow and input forcing data'
+            ):
+                _prep({'precip': None, 'temp': rt_t}, req_mode)
+
 
 @pytest.mark.integration
 class FineTuneWorkflowIntegrationTests(unittest.TestCase):

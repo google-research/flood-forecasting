@@ -1209,6 +1209,51 @@ class ServerSecurityTest(unittest.TestCase):
         assert store.cancel_events is not None
         assert len(store.cancel_events) <= 8
 
+    def test_progress_store_cancel_generation_pinning(self) -> None:
+        """Unrelated pops/evictions never cancel; pinned keys survive."""
+        s: mc.ProgressStore[str] = mc.ProgressStore(8, with_cancel=True)
+        s.cancel('B')
+        gen_a = s.cancel_generation('A')
+        s.pop('B')
+        assert s.claim_cancel_event('A', expected_gen=gen_a) is not None
+        s.cancel('C')
+        gen_a2 = s.cancel_generation('A')
+        s.clear_matching(lambda k: k == 'C')
+        assert s.claim_cancel_event('A', expected_gen=gen_a2) is not None
+
+        with s.track_cancel_generation('A') as pinned_gen:
+            s.cancel('A')
+            for i in range(200):
+                s.cancel(f'u{i}')
+            assert s.claim_cancel_event('A', expected_gen=pinned_gen) is None
+        assert len(s._cancel_gens) <= s.max_entries  # noqa: SLF001
+
+        with s.track_cancel_generation('A') as clean_gen:
+            for i in range(200):
+                s.cancel(f'v{i}')
+            assert s.claim_cancel_event('A', expected_gen=clean_gen) is not None
+        assert len(s._cancel_gens) <= s.max_entries  # noqa: SLF001
+
+        # Nested trackers preserve pin until outer exits, incl. prior gen & 0.
+        s.cancel('A')
+        with s.track_cancel_generation('A') as outer_gen:
+            with s.track_cancel_generation('A'):
+                for i in range(50):
+                    s.cancel(f'w{i}')
+            for i in range(50):
+                s.cancel(f'x{i}')
+            assert s.claim_cancel_event('A', expected_gen=outer_gen) is not None
+        assert len(s._cancel_gens) <= s.max_entries  # noqa: SLF001
+        assert not s._pending_cancel_counts  # noqa: SLF001
+
+        zero: mc.ProgressStore[str] = mc.ProgressStore(0, with_cancel=True)
+        zero.cancel('unpinned')
+        assert not zero._cancel_gens  # noqa: SLF001
+        with zero.track_cancel_generation('p') as zgen:
+            zero.cancel('p')
+            assert zero.claim_cancel_event('p', expected_gen=zgen) is None
+        assert not zero._cancel_gens  # noqa: SLF001
+
         # index.html JS guards: loadWeatherRadarUrl, pollBackgroundJob, stopAll.
 
     def _assert_round3_index_html_guards(self) -> None:

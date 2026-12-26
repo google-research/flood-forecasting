@@ -3633,7 +3633,9 @@ def _handle_fetch_progress_event(
     should_check_cancel = event_type != 'bar_close' and cancel_ev is not None
 
     def _apply(state: dict[str, Any]) -> None:
-        if should_check_cancel and cancel_ev is not None and cancel_ev.is_set():
+        if cancel_ev is not None and cancel_ev.is_set():
+            if not should_check_cancel:
+                return
             raise RealtimeFetchCancelledError('Download stopped by user.')
         if event_type in (
             'init',
@@ -4002,9 +4004,13 @@ def fetch_realtime_forcing_for_catchment(  # noqa: PLR0913
     eff_lookback = (
         int(spinup_days) if norm_mode == 'coldstart' else hotstart_lookback
     )
-    entry_cancel_gen = _FETCH_PROGRESS.cancel_generation(user_key)
     try:
-        with _user_fetch_lock(user_key):
+        with (
+            _FETCH_PROGRESS.track_cancel_generation(
+                user_key
+            ) as entry_cancel_gen,
+            _user_fetch_lock(user_key),
+        ):
             summary = _execute_tracked_multimet_fetch(
                 user_key=user_key,
                 target_ids=target_ids,

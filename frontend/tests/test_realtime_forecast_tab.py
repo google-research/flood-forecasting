@@ -4034,8 +4034,22 @@ class RealtimeForecastTabTest(unittest.TestCase):
             'r3_bar_user', ['b1'], 'coldstart', ['ERA5_LAND'], 1
         )
         try:
+            rfs._FETCH_PROGRESS.update(  # noqa: SLF001
+                'r3_bar_user',
+                lambda st: st.update(
+                    current_product='ERA5_LAND',
+                    status='cancelling',
+                    message='Cancelling...',
+                ),
+            )
+            before_bar_close = rfs._FETCH_PROGRESS.snapshot('r3_bar_user', {})  # noqa: SLF001
             rfs._handle_fetch_progress_event(  # noqa: SLF001
-                'r3_bar_user', {'event': 'bar_close'}, cancel_ev=cancel_ev
+                'r3_bar_user',
+                {'event': 'bar_close', 'current': 1, 'total': 1},
+                cancel_ev=cancel_ev,
+            )
+            assert (
+                rfs._FETCH_PROGRESS.by_user['r3_bar_user'] == before_bar_close  # noqa: SLF001
             )
             with pytest.raises(rfs.RealtimeFetchCancelledError):
                 rfs._handle_fetch_progress_event(  # noqa: SLF001
