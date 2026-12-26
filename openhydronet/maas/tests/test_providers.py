@@ -31,6 +31,7 @@ import tempfile
 import time
 import tracemalloc
 import urllib.parse
+import warnings
 import zlib
 from datetime import UTC, datetime
 from pathlib import Path
@@ -2033,6 +2034,11 @@ def test_geoglows_symlink_cache_dir_bad_coords_and_rp_periods(
         ('non_positive', np.array([-2, 0, 1]), np.ones((1, 3))),
         ('non_integral', np.array([1.5, 2.5, 5.5]), np.ones((1, 3))),
         ('huge_float', np.array([2.0, 1e16]), np.ones((1, 2))),
+        (
+            'huge_float32',
+            np.array([2.0, 1e10], dtype=np.float32),
+            np.ones((1, 2)),
+        ),
     ]
     for name, periods, vals in bad_cases:
         npz_path = tmp_path / f'bad_{name}.npz'
@@ -2046,6 +2052,19 @@ def test_geoglows_symlink_cache_dir_bad_coords_and_rp_periods(
             gg_mod._load_geoglows_rp_table(npz_path)  # noqa: SLF001
         with pytest.raises(ValueError, match='return_periods'):
             gg_mod._load_geoglows_rp_table(npz_path)  # noqa: SLF001
+
+    f16_path = tmp_path / 'ok_float16.npz'
+    np.savez(
+        f16_path,
+        river_id=np.array([_RIVER_ID], dtype=np.int64),
+        return_periods=np.array([2, 5, 10], dtype=np.float16),
+        gumbel_daily=np.ones((1, 3), dtype=np.float32),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        loaded_f16 = gg_mod._load_geoglows_rp_table(f16_path)  # noqa: SLF001
+    assert loaded_f16 is not None
+    assert loaded_f16['return_periods'].tolist() == [2.0, 5.0, 10.0]
 
     # 4. fetch_return_periods treats OverflowError from local lookup as corrupt.
     ov_cache = tmp_path / 'ov_cache'
