@@ -978,7 +978,11 @@ def test_request_bounded_prechecks_deadline_clamp_status_and_redirects(
         )
         == b'data'
     )
-    assert 'Authorization' not in sess.get.call_args_list[1].kwargs['headers']
+    hop2_headers = sess.get.call_args_list[1].kwargs['headers']
+    assert {k: hop2_headers[k] for k in ('Authorization', 'Cookie')} == {
+        'Authorization': None,
+        'Cookie': None,
+    }
     assert closed == 4
 
     sess.get.reset_mock()
@@ -1000,3 +1004,133 @@ def test_request_bounded_prechecks_deadline_clamp_status_and_redirects(
         http_utils.request_bounded(
             sess, 'https://api.example.com/start', allow_redirects=True
         )
+
+
+class _RecordingAdapter(BaseAdapter):
+    """Minimal adapter recording prepared requests and returning canned hops."""
+
+    def __init__(self, responses: list[tuple[int, dict[str, str]]]) -> None:
+        super().__init__()
+        self._responses = list(responses)
+        self.sent: list[requests.PreparedRequest] = []
+
+    def send(  # noqa: PLR0913, PLR0917
+        self,
+        request: requests.PreparedRequest,
+        stream: bool = False,  # noqa: FBT001, FBT002
+        timeout: float | tuple[float, float] | tuple[float, None] | None = None,
+        verify: bool | str = True,  # noqa: FBT001, FBT002
+        cert: bytes | str | tuple[bytes | str, bytes | str] | None = None,
+        proxies: dict[str, str] | None = None,  # type: ignore[override]
+    ) -> requests.Response:
+        del stream, timeout, verify, cert, proxies
+        self.sent.append(request)
+        status, hdrs = self._responses.pop(0)
+        resp = requests.Response()
+        resp.request = request
+        resp.status_code = status
+        resp.url = request.url or ''
+        resp.headers.update(hdrs)
+        resp.raw = io.BytesIO(b'ok' if status == 200 else b'')
+        return resp
+
+    def close(self) -> None:
+        return None
+
+
+@pytest.mark.unit
+def test_request_bounded_strips_session_auth_and_headers_cross_origin() -> None:
+    """Cross-origin redirects drop session/per-call creds even on A->B->A."""
+    adapter = _RecordingAdapter(
+        [
+            (302, {'Location': 'https://b.example.com/step2'}),
+            (302, {'Location': 'https://a.example.com/back'}),
+            (200, {}),
+        ]
+    )
+    with requests.Session() as sess:
+        sess.trust_env = False
+        sess.mount('https://', adapter)
+        sess.headers.update(
+            {
+                'authorization': 'Bearer sess-tok',
+                'PROXY-AUTHORIZATION': 'Basic sess-proxy',
+                'Cookie': 'sid=secret',
+                'X-Keep': 'session-val',
+            }
+        )
+        sess.auth = ('alice', 's3cr3t')
+        body = http_utils.request_bounded(
+            sess,
+            'https://a.example.com/start',
+            allow_redirects=True,
+            allowed_hosts={'a.example.com', 'b.example.com'},
+            headers={'Authorization': 'Bearer req-tok', 'X-Req': '1'},
+        )
+    assert body == b'ok'
+    assert len(adapter.sent) == 3
+    assert adapter.sent[0].headers['Authorization'] == 'Basic YWxpY2U6czNjcjN0'
+    for hop_req in adapter.sent[1:]:
+        lowered = {k.lower(): v for k, v in hop_req.headers.items()}
+        assert 'authorization' not in lowered
+        assert 'proxy-authorization' not in lowered
+        assert 'cookie' not in lowered
+        assert lowered['x-keep'] == 'session-val'
+        assert lowered['x-req'] == '1'
+
+
+@pytest.mark.unit
+def test_request_bounded_same_origin_keeps_creds_and_omits_auth_kwarg() -> None:
+    """Same-origin redirects keep credentials and skip the ``auth`` kwarg."""
+    calls: list[dict[str, Any]] = []
+    resps = [
+        _stub_resp(
+            url='https://a.example.com/1',
+            status_code=302,
+            headers={'Location': 'https://a.example.com/2'},
+            content=b'',
+            raise_for_status=lambda: None,
+            close=lambda: None,
+        ),
+        _stub_resp(
+            url='https://a.example.com/2',
+            status_code=200,
+            headers={},
+            content=b'done',
+            raise_for_status=lambda: None,
+            close=lambda: None,
+        ),
+    ]
+
+    class _StrictSession:
+        def get(  # noqa: PLR0913
+            self,
+            url: str,
+            *,
+            params: object,
+            headers: object,
+            timeout: object,
+            stream: bool,
+            allow_redirects: bool,
+        ) -> object:
+            calls.append(
+                {
+                    'url': url,
+                    'params': params,
+                    'headers': headers,
+                    'timeout': timeout,
+                    'stream': stream,
+                    'allow_redirects': allow_redirects,
+                }
+            )
+            return resps.pop(0)
+
+    out = http_utils.request_bounded(
+        _StrictSession(),  # type: ignore[arg-type]
+        'https://a.example.com/1',
+        allow_redirects=True,
+        headers={'Authorization': 'Bearer same'},
+    )
+    assert out == b'done'
+    assert len(calls) == 2
+    assert calls[1]['headers'] == {'Authorization': 'Bearer same'}

@@ -615,3 +615,84 @@ def test_open_pinned_https_stream_pins_redirects_and_strips_query() -> None:
             pass
         assert 'secret=xyz' not in str(loop_exc.value)
         assert 'frag' not in str(loop_exc.value)
+
+
+@pytest.mark.unit
+def test_open_pinned_https_stream_ssl_no_retry_and_redacts_errors() -> None:
+    """SSLError does not fail over; RequestExceptions keep type & redact URL."""
+    raw_url = 'https://example.com/data?token=topsecret#frag'
+    pinned_leak = 'https://93.184.216.34/data?token=topsecret'
+    leaky_req = requests.Request('GET', pinned_leak).prepare()
+
+    # SSLError must not retry across remaining IPs.
+    attempts: list[str] = []
+
+    def _ssl_fail(
+        self: requests.Session, url: str, **kwargs: object
+    ) -> requests.Response:
+        del self, kwargs
+        attempts.append(url)
+        raise requests.exceptions.SSLError(
+            f'cert mismatch for {pinned_leak}', request=leaky_req
+        )
+
+    with (
+        mock.patch.object(
+            safety,
+            'resolve_public_https_ips',
+            return_value=(raw_url, ('93.184.216.34', '198.51.100.10')),
+        ),
+        mock.patch.object(requests.Session, 'get', new=_ssl_fail),
+        pytest.raises(requests.exceptions.SSLError) as ssl_exc,
+        safety.open_pinned_https_stream(raw_url),
+    ):
+        pass
+    assert attempts == [pinned_leak]
+    assert 'topsecret' not in str(ssl_exc.value)
+    assert '93.184.216.34' not in str(ssl_exc.value)
+    assert ssl_exc.value.__cause__ is None
+    assert ssl_exc.value.request is None
+
+    # ConnectTimeout, ReadTimeout, and custom RequestException keep semantics.
+    for exc_cls in (
+        requests.ConnectTimeout,
+        requests.ReadTimeout,
+        requests.ConnectionError,
+    ):
+        with (
+            mock.patch.object(
+                safety,
+                'resolve_public_https_ips',
+                return_value=(raw_url, ('93.184.216.34',)),
+            ),
+            mock.patch.object(
+                requests.Session,
+                'get',
+                side_effect=exc_cls(f'boom {pinned_leak}', request=leaky_req),
+            ),
+            pytest.raises(exc_cls) as err_info,
+            safety.open_pinned_https_stream(raw_url),
+        ):
+            pass
+        assert type(err_info.value) is exc_cls
+        assert 'https://example.com/data' in str(err_info.value)
+        assert 'topsecret' not in str(err_info.value)
+        assert '93.184.216.34' not in str(err_info.value)
+        assert err_info.value.__cause__ is None
+        assert err_info.value.request is None
+    assert issubclass(requests.ConnectTimeout, requests.Timeout)
+
+
+@pytest.mark.unit
+def test_open_pinned_https_stream_redacts_mixed_quote_query() -> None:
+    """Validation errors strip queries containing both quote characters."""
+    bad_url = 'http://example.com/path?tok=a\'b"c#sec'
+    with (
+        pytest.raises(ValueError, match='must use https://') as exc_info,
+        safety.open_pinned_https_stream(bad_url),
+    ):
+        pass
+    msg = str(exc_info.value)
+    assert 'tok=' not in msg
+    assert 'sec' not in msg
+    assert 'http://example.com/path' in msg

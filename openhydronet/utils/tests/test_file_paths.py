@@ -391,6 +391,44 @@ def test_sanitize_json_cycles_decimal_numpy_time_overflow_and_keys() -> None:
 
 
 @pytest.mark.unit
+def test_sanitize_json_numpy_temporal_arrays_and_object_cycles() -> None:
+    """Temporal ndarrays become strings/None; self-referential arrays fail."""
+    payload = {
+        'dt_1d': np.array(['2025-01-01', 'NaT'], dtype='datetime64[D]'),
+        'dt_ns': np.array(
+            [['2025-01-01T00:00:00.000000001']], dtype='datetime64[ns]'
+        ),
+        'dt_0d': np.array('2025-06-15', dtype='datetime64[D]'),
+        'dt_0d_nat': np.array('NaT', dtype='datetime64[ns]'),
+        'td_1d': np.array([2, 'NaT'], dtype='timedelta64[D]'),
+        'dt_empty': np.empty((0, 2), dtype='datetime64[D]'),
+    }
+    sanitized = file_paths.sanitize_json_value(payload)
+    assert sanitized == {
+        'dt_1d': ['2025-01-01', None],
+        'dt_ns': [['2025-01-01T00:00:00.000000001']],
+        'dt_0d': '2025-06-15',
+        'dt_0d_nat': None,
+        'td_1d': ['2 days', None],
+        'dt_empty': [],
+    }
+    assert (
+        json.loads(file_paths.dumps_strict_json(payload, sanitize=True))
+        == sanitized
+    )
+
+    arr_0d = np.empty((), dtype=object)
+    arr_0d[()] = arr_0d
+    with pytest.raises(ValueError, match='Circular reference'):
+        file_paths.sanitize_json_value(arr_0d)
+
+    arr_1d = np.empty(1, dtype=object)
+    arr_1d[0] = arr_1d
+    with pytest.raises(ValueError, match='Circular reference'):
+        file_paths.sanitize_json_value(arr_1d)
+
+
+@pytest.mark.unit
 def test_resolve_atomic_write_mode_strips_special_bits_and_missing_home(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

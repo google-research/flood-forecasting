@@ -50,6 +50,40 @@ _REDIRECT_STATUS_MAX: int = 400
 _SENSITIVE_REDIRECT_HEADERS: frozenset[str] = frozenset(
     {'authorization', 'proxy-authorization', 'cookie'}
 )
+_SENSITIVE_REDIRECT_HEADER_SUPPRESSIONS: dict[str, None] = {
+    'Authorization': None,
+    'Proxy-Authorization': None,
+    'Cookie': None,
+}
+
+
+def noop_auth(
+    request: requests.PreparedRequest,
+) -> requests.PreparedRequest:
+    """Return ``request`` unchanged, overriding ``session.auth`` and netrc."""
+    return request
+
+
+def suppress_redirect_credentials(
+    headers: Mapping[str, str | None] | None,
+) -> dict[str, str | None]:
+    """Strip sensitive headers and set ``None`` sentinels for ``requests``.
+
+    Dropping a key alone allows ``requests.Session`` to fall back to
+    ``session.headers``; setting canonical keys to ``None`` causes
+    ``requests`` to delete matching session headers regardless of casing.
+    """
+    cleaned: dict[str, str | None] = (
+        {
+            k: v
+            for k, v in headers.items()
+            if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
+        }
+        if headers
+        else {}
+    )
+    cleaned.update(_SENSITIVE_REDIRECT_HEADER_SUPPRESSIONS)
+    return cleaned
 
 
 def _validate_positive_int(value: object, *, label: str) -> int:
@@ -800,13 +834,17 @@ def request_bounded(  # noqa: PLR0913
         getattr(session, '_disable_redirects', False)
     )
     hop_params = params
-    hop_headers: Mapping[str, str] | None = headers
+    hop_headers: Mapping[str, str | None] | None = headers
+    origin_changed = False
     total_attempts = max_redirects + 1 if follow else 1
 
     for hop in range(total_attempts):
         hop_timeout = _clamp_timeout_to_deadline(
             timeout, deadline_val, timeout_msg
         )
+        req_kwargs: dict[str, Any] = {}
+        if origin_changed:
+            req_kwargs['auth'] = noop_auth
         resp = session.get(
             current_url,
             params=hop_params,
@@ -814,6 +852,7 @@ def request_bounded(  # noqa: PLR0913
             timeout=hop_timeout,
             stream=True,
             allow_redirects=False,
+            **req_kwargs,
         )
         try:
             status_code = getattr(resp, 'status_code', None)
@@ -837,14 +876,12 @@ def request_bounded(  # noqa: PLR0913
                     require_https=require_https,
                     normalized_hosts=normalized_hosts,
                 )
-                if hop_headers and _url_origin(next_url) != _url_origin(
+                if not origin_changed and _url_origin(next_url) != _url_origin(
                     current_url
                 ):
-                    hop_headers = {
-                        k: v
-                        for k, v in hop_headers.items()
-                        if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
-                    }
+                    origin_changed = True
+                if origin_changed:
+                    hop_headers = suppress_redirect_credentials(hop_headers)
                 current_url = next_url
                 hop_params = None
                 continue
@@ -880,10 +917,12 @@ __all__ = [
     'ThreadLocalSessionMixin',
     'build_http_session',
     'close_response',
+    'noop_auth',
     'read_bounded_bytes',
     'read_bounded_json',
     'request_bounded',
     'sanitize_secret_text',
+    'suppress_redirect_credentials',
     'validate_https_url',
     'validate_https_url_for_credentials',
     'validate_response_urls',

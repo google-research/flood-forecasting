@@ -251,6 +251,24 @@ def _is_numpy_temporal(obj: object) -> bool:
     )
 
 
+def _is_numpy_temporal_array(obj: object) -> bool:
+    """Return True if ``obj`` is a NumPy datetime64/timedelta64 array."""
+    dtype = getattr(obj, 'dtype', None)
+    return (
+        _is_numpy_object(obj)
+        and getattr(dtype, 'kind', None) in ('M', 'm')
+        and getattr(obj, 'shape', None) is not None
+    )
+
+
+def _sanitize_numpy_temporal_array(obj: Any) -> Any:  # noqa: ANN401
+    """Convert a NumPy temporal array to strings (``NaT`` -> ``None``)."""
+    if obj.shape == ():
+        text = str(obj[()])
+        return None if text == 'NaT' else text
+    return [_sanitize_numpy_temporal_array(item) for item in obj]
+
+
 def _sanitize_scalar(obj: Any, seen: set[int]) -> Any:  # noqa: ANN401
     """Convert scalar, path, Decimal, or NumPy values to strict JSON types."""
     if isinstance(obj, PurePath):
@@ -262,15 +280,25 @@ def _sanitize_scalar(obj: Any, seen: set[int]) -> Any:  # noqa: ANN401
         return int(obj)
     if isinstance(obj, (Decimal, numbers.Real)):
         return _to_finite_float(obj)
-    if _is_numpy_object(obj) and callable(getattr(obj, 'tolist', None)):
+    if _is_numpy_object(obj):
+        return _sanitize_numpy_container(obj, seen)
+    return obj
+
+
+def _sanitize_numpy_container(obj: Any, seen: set[int]) -> Any:  # noqa: ANN401
+    """Convert a NumPy array or scalar with ``tolist()`` to JSON types."""
+    if _is_numpy_temporal_array(obj):
+        return _sanitize_numpy_temporal_array(obj)
+    if callable(getattr(obj, 'tolist', None)):
         obj_id = id(obj)
         if obj_id in seen:
             raise ValueError('Circular reference detected')
         seen.add(obj_id)
         try:
             converted = obj.tolist()
-            if converted is not obj:
-                return _sanitize_json_value(converted, seen)
+            if converted is obj:
+                raise ValueError('Circular reference detected')
+            return _sanitize_json_value(converted, seen)
         finally:
             seen.discard(obj_id)
     return obj

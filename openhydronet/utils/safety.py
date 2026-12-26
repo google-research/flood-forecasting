@@ -26,7 +26,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Literal, overload, override
+from typing import TYPE_CHECKING, Literal, NoReturn, overload, override
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
@@ -538,9 +538,23 @@ def _strip_url_query_fragment(url: str) -> str:
 def _sanitize_url_in_message(msg: str, raw_url: str) -> str:
     """Replace ``raw_url`` (and its query/fragment) with a redacted URL."""
     safe = _strip_url_query_fragment(raw_url)
-    if safe != raw_url:
-        return msg.replace(raw_url, safe).replace(raw_url.strip(' '), safe)
-    return msg
+    if safe == raw_url:
+        return msg
+    stripped = raw_url.strip(' ')
+    candidates = (raw_url, stripped) if stripped != raw_url else (raw_url,)
+    variants: set[str] = set()
+    for candidate in candidates:
+        if not candidate:
+            continue
+        variants.add(candidate)
+        variants.add(repr(candidate)[1:-1])
+        bs = candidate.replace('\\', '\\\\')
+        variants.add(bs.replace("'", "\\'"))
+        variants.add(bs.replace('"', '\\"'))
+    sanitized = msg
+    for variant in sorted(variants, key=len, reverse=True):
+        sanitized = sanitized.replace(variant, safe)
+    return sanitized
 
 
 class PinnedHTTPSAdapter(HTTPAdapter):
@@ -602,6 +616,8 @@ def _request_pinned_ips(
                 allow_redirects=False,
                 timeout=timeout,
             )
+        except requests.exceptions.SSLError:
+            raise
         except requests.ConnectionError as exc:
             last_exc = exc
     if last_exc is not None:
@@ -644,11 +660,39 @@ def _raise_for_status_redacted(resp: requests.Response, safe_url: str) -> None:
     try:
         resp.raise_for_status()
     except requests.HTTPError as exc:
-        raise requests.HTTPError(
+        redacted = requests.HTTPError(
             f'HTTP {resp.status_code} Error for url: {safe_url}',
             response=exc.response,
-            request=exc.request,
-        ) from None
+        )
+        redacted.request = None
+        raise redacted from None
+
+
+def _reraise_redacted_request_error(
+    exc: requests.RequestException, safe_url: str
+) -> NoReturn:
+    """Re-raise ``exc`` preserving its class without leaking URL details."""
+    if isinstance(exc, requests.exceptions.SSLError):
+        message = f'TLS/SSL error for {safe_url}'
+    elif isinstance(exc, requests.Timeout):
+        message = f'Request timed out for {safe_url}'
+    elif isinstance(exc, requests.ConnectionError):
+        message = f'Connection error for {safe_url}'
+    else:
+        message = f'HTTP request error for {safe_url}'
+    exc_type = type(exc)
+    if exc_type is not requests.RequestException and issubclass(
+        exc_type, requests.RequestException
+    ):
+        try:
+            redacted = exc_type(message)
+        except TypeError:
+            redacted = requests.RequestException(message)
+    else:
+        redacted = requests.RequestException(message)
+    redacted.request = None
+    redacted.response = None
+    raise redacted from None
 
 
 @contextlib.contextmanager
@@ -702,11 +746,8 @@ def open_pinned_https_stream(  # noqa: PLR0913
                     headers=hop_headers,
                     timeout=timeout,
                 )
-            except requests.ConnectionError as exc:
-                raise requests.ConnectionError(
-                    f'Connection error for {safe_current}',
-                    request=exc.request,
-                ) from None
+            except requests.RequestException as exc:
+                _reraise_redacted_request_error(exc, safe_current)
             stack.callback(resp.close)
             if resp.status_code in _REDIRECT_STATUSES:
                 loc = _get_header_ci(resp.headers, 'Location')
