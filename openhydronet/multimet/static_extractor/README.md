@@ -57,7 +57,7 @@ For reference dataset requirements, `--no-download` Parquet layouts, `hybas` JSO
 
 ## Third-Party Data Licenses
 
-OpenHydroNet does not bundle or redistribute third-party HydroATLAS, HydroSHEDS, SoilGrids, or Copernicus ERA5-Land datasets (aside from a tiny 5-basin unit-test fixture under `tests/test_data/`). Obtain raw datasets directly from their upstream providers and comply with their license terms (see [`openhydronet/multimet/README.md`](../README.md) for full attribution details):
+OpenHydroNet does not bundle or redistribute third-party HydroATLAS, HydroSHEDS, SoilGrids, or Copernicus ERA5-Land datasets (aside from a tiny 5-basin unit-test fixture under `openhydronet/multimet/tests/test_data/`). Obtain raw datasets directly from their upstream providers and comply with their license terms (see [`openhydronet/multimet/README.md`](../README.md) for full attribution details):
 
 - **HydroATLAS** (Linke et al., 2019): **CC BY 4.0** (scientific, educational, and commercial use permitted with attribution).
 - **HydroSHEDS / HydroBASINS / HydroRIVERS** (Lehner et al., 2008; Lehner & Grill, 2013): Freely available for scientific, educational, and commercial use under the HydroSHEDS License Agreement (and CC BY 4.0 for newer v2 products), with redistribution of raw datasets subject to the dataset terms at [hydrosheds.org](https://www.hydrosheds.org/).
