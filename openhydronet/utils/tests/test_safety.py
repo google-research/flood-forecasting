@@ -54,11 +54,16 @@ def test_validate_safe_directory_helpful_message_and_system_subtrees() -> None:
         ):
             safety.validate_safe_directory(user_root, label='--output-dir')
 
-    with pytest.raises(ValueError, match='system directory'):
-        safety.validate_safe_directory(Path('/usr/share/foo'), label='out')
-    if sys.platform != 'win32':
+    if sys.platform == 'win32':
+        sysroot = os.environ.get('SYSTEMROOT', r'C:\Windows')
         with pytest.raises(ValueError, match='system directory'):
-            safety.validate_safe_directory(Path('/etc/foo'), label='out')
+            safety.validate_safe_directory(
+                Path(sysroot) / 'System32', label='out'
+            )
+    else:
+        for sys_path in (Path('/usr/share/foo'), Path('/etc/foo')):
+            with pytest.raises(ValueError, match='system directory'):
+                safety.validate_safe_directory(sys_path, label='out')
 
 
 @pytest.mark.unit
@@ -69,6 +74,9 @@ def test_rejects_windows_drive_relative_paths(
 
     class _FakeWinPath(PureWindowsPath):
         def expanduser(self) -> _FakeWinPath:
+            return self
+
+        def resolve(self) -> _FakeWinPath:
             return self
 
     monkeypatch.setattr(safety, 'Path', _FakeWinPath)
