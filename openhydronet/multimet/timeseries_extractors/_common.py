@@ -63,15 +63,17 @@ _STEP_EPS = 1e-9
 _WEIGHT_EPS = 1e-12
 _COVERAGE_TOL = 1e-6
 _MIN_SPACING_COORDS = 2
-_FULL_CIRCLE_GAP_FACTOR = 1.5
+_FULL_CIRCLE_GAP_FACTOR = 2.5
 _HALF_CIRCLE_DEG = 180.0
 _FULL_CIRCLE_DEG = 360.0
 
 
 def infer_coord_step(
-    coords: np.ndarray, *, circular: bool = False
+    coords: np.ndarray | None, *, circular: bool = False
 ) -> float | None:
     """Return positive 1D grid spacing in degrees, or ``None`` if < 2 points."""
+    if coords is None:
+        return None
     arr = np.asarray(coords, dtype=np.float64)
     if arr.size < _MIN_SPACING_COORDS:
         return None
@@ -330,9 +332,10 @@ def _lon_interior_mask(
     gaps[-1] = _FULL_CIRCLE_DEG - (wrapped_sub[-1] - wrapped_sub[0])
     max_idx = int(np.argmax(gaps))
     max_gap = float(gaps[max_idx])
-    if step is not None and max_gap <= max(
-        _FULL_CIRCLE_GAP_FACTOR * step, atol
-    ):
+    if (
+        step is not None
+        and max_gap <= max(_FULL_CIRCLE_GAP_FACTOR * step, atol)
+    ) or int(np.sum(np.isclose(gaps, max_gap, atol=atol))) > 1:
         return np.ones(lons.shape, dtype=bool)
     # The single largest circular gap is the exterior of a regional domain.
     gap_start = float(wrapped_sub[max_idx])
@@ -678,12 +681,22 @@ def load_or_build_cached_weights(  # noqa: PLR0913 - explicit weight options
     else:
         target_lats, target_lons = ext_lats, ext_lons
 
+    cell_res_lat = infer_coord_step(ext_lats, circular=False)
+    cell_res_lon = infer_coord_step(ext_lons, circular=True)
+    if archive_coords is not None:
+        cell_res_lat = cell_res_lat or infer_coord_step(
+            getattr(extractor, 'lats', None), circular=False
+        )
+        cell_res_lon = cell_res_lon or infer_coord_step(
+            getattr(extractor, 'lons', None), circular=True
+        )
+
     weights = ZonalWeightMatrix.from_geodataframe(
         basins_gdf,
         target_lats,
         target_lons,
-        cell_res_lat=infer_coord_step(ext_lats, circular=False),
-        cell_res_lon=infer_coord_step(ext_lons, circular=True),
+        cell_res_lat=cell_res_lat,
+        cell_res_lon=cell_res_lon,
         num_workers=w_workers,
     )
     if prod_weights_path is not None and not prod_weights_path.exists():
