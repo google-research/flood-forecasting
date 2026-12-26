@@ -18,6 +18,7 @@ If you are working with your own watersheds, the :doc:`static attribute extracto
 The :doc:`return period calculator guide <usage/return_periods>` explains how to compute USGS Bulletin 17C flood frequency curves, low-outlier thresholds, return-period discharge quantiles, and causal flood-event forecast evaluation metrics.
 The :doc:`Models-as-a-Service (MaaS) flood forecast fetcher guide <usage/maas>` explains how to query, align, and compare operational river forecasts across Google FloodHub, Copernicus GloFAS v4, and GEOGLOWS ECMWF v2.
 The :doc:`canonical benchmark suite guide <usage/benchmarks>` explains how to run the repository-only verification benchmarks (``python -m benchmarks.<module>``) against reference datasets.
+The :doc:`interactive web UI guide <usage/frontend>` explains how to run the repository-only local web application (``python -m frontend.server``).
 Finally, the :doc:`API docs <api/openhydronet>` show in-depth information on all modules, classes, and functions within OpenHydroNet.
 
 You might also be interested in our `team's webpage <https://sites.research.google/gr/floodforecasting/>`_.
@@ -34,6 +35,7 @@ You might also be interested in our `team's webpage <https://sites.research.goog
    usage/return_periods
    usage/maas
    usage/benchmarks
+   usage/frontend
    usage/models
    tutorial/tutorial
    usage/config

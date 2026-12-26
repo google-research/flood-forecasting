@@ -1,0 +1,4305 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""HTTP server for OpenHydroNet using standard library `http.server`."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import gzip
+import json
+import logging
+import math
+import mimetypes
+import os
+import re
+import threading
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, ClassVar, overload
+
+import numpy as np
+import requests
+from shapely.errors import GEOSException
+from shapely.geometry import mapping, shape
+from shapely.ops import unary_union
+
+from frontend._common import (
+    DEFAULT_MAX_READ_BYTES,
+    KeyedLockPool,
+    atomic_write_json,
+    has_control_chars,
+    read_text_nofollow,
+)
+from frontend.config import (
+    HISTORICAL_MASTER_ZARR_NAME,
+    HYDRO_DATASETS,
+    RAINVIEWER_MAPS_URL,
+    STATIC_DIR,
+    resolve_hydro_dataset_id,
+)
+from frontend.delineator import HydroDelineator
+from frontend.finetune_service import (
+    clear_finetune_data,
+    get_finetune_run_progress,
+    get_finetune_workspace_status,
+    list_finetune_models,
+    reset_finetune_session,
+    run_finetune_epochs,
+    save_finetune_checkpoint_to_inventory,
+    upload_finetune_csv,
+)
+from frontend.forecast_zarr import (
+    ForecastZarrExtractor,
+    reset_dynamical_cache,
+)
+from frontend.historical_zarr import HistoricalZarrExtractor
+from frontend.jobs import get_job_manager, reset_job_manager
+from frontend.maas_engine import (
+    fetch_floodhub_gauges_bbox,
+    get_maas_fetcher,
+    get_maas_watershed_polygon,
+    get_unified_maas_forecast,
+    shutdown_maas_engine,
+)
+from frontend.maas_live_status import shutdown_live_status_executor
+from frontend.maas_networks import get_model_network
+from frontend.profile_manager import (
+    find_zarr_dirs,
+    get_profile_manager,
+    is_valid_watershed_name,
+    scan_profile_files,
+)
+from frontend.realtime_forecast_service import (
+    cancel_realtime_fetch,
+    cancel_variational_assimilation,
+    clear_realtime_streamflow_csv,
+    evict_forecast_model_cache,
+    fetch_realtime_for_basin,
+    get_realtime_fetch_progress,
+    get_realtime_run_progress,
+    get_variational_assimilation_progress,
+    inspect_realtime_stores_for_basin,
+    is_valid_issue_date_str,
+    list_forecast_models,
+    run_data_assimilation_for_basin,
+    run_hydrological_model_for_basin,
+    upload_realtime_streamflow_csv,
+    validate_streamflow_csv_request,
+)
+from frontend.river_indexer import (
+    HydroRiverNetwork,
+    get_river_indexer,
+    reset_river_indexer_caches,
+)
+from frontend.static_attributes import (
+    ATTRIBUTE_REGISTRY,
+    build_attribute_card_payload,
+    build_map_layer_geojson,
+    build_schema_payload,
+    card_payload_from_cache_entry,
+    get_attributes_extractor,
+    sanitize_for_json,
+)
+from frontend.weather_engine import (
+    SUPPORTED_MODELS,
+    SUPPORTED_VARIABLES,
+    generate_raster_tile,
+    generate_weather_frame,
+    get_catchment_weather_summary,
+    get_frame_index,
+    get_sync_status,
+    get_weather_models_info,
+    get_weather_probe,
+    get_wind_vectors,
+)
+from frontend.weather_engine import (
+    reload_if_changed as reload_weather_if_changed,
+)
+from frontend.weather_sources import list_weather_sources
+from frontend.weather_sync import (
+    run_sync_subprocess,
+    start_background_sync,
+    stop_background_sync,
+)
+from frontend.weather_viewer.tiles import FRAME_VARIABLES
+from openhydronet.maas.glofas import (
+    DEFAULT_GLOFAS_REFERENCE,
+    GLOFAS_REFERENCE_FIELDS,
+)
+from openhydronet.multimet.static_extractor import (
+    UnsupportedHydroATLASLevelError,
+)
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    is_link_or_junction,
+    open_pinned_https_stream,
+    read_nofollow_regular_bytes,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from pathlib import Path
+
+    from frontend.dem_tile_server import DemTileServer
+    from frontend.profile_manager import ProfileManager
+    from openhydronet.multimet.static_extractor import StaticAttributesExtractor
+
+logger = logging.getLogger(__name__)
+
+_INT_RE = re.compile(r'^[+-]?\d+$')
+_FLOAT_RE = re.compile(r'^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$')
+_USERNAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$')
+_ABS_PATH_RE = re.compile(
+    r'(?:(?<![A-Za-z0-9+.-])[A-Za-z]:[\\/][^\s\'"]+|'
+    r'\\\\[^\s\\\'"]+\\[^\s\'"]+|'
+    r'/(?:tmp|var|etc|home|Users|private|usr|opt|root|google|mnt|srv|'
+    r'proc|sys|dev|Volumes|run|data|scratch|app|cns|System|Library|'
+    r'Applications)/[^\s\'"]*)'
+)
+_SECRET_KV_RE = re.compile(
+    r'(\b(?:api_?key|access_token|refresh_token|client_secret|'
+    r'secret|passwd|password|token)\s*=\s*[\'"]?)([^\s&,\'"#;]+)',
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r'(\b(?:Bearer|Basic)\s+)([^\s\'"#;]+)', re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r'(://)([^\s/@\'"]+@)')
+_SINGLE_VALUE_HEADERS: tuple[str, ...] = (
+    'Host',
+    'Origin',
+    'Referer',
+    'Sec-Fetch-Site',
+    'Content-Type',
+    'Content-Length',
+    'Transfer-Encoding',
+    'X-User-Profile',
+)
+_WILDCARD_BIND_HOSTS: frozenset[str] = frozenset({'', '0.0.0.0', '::'})  # noqa: S104
+_SERVER_ADDR_MIN_LEN = 2
+_MAX_GEOJSON_DEPTH = 32
+_MAX_EPOCHS = 500
+_ALLOWED_HOSTS_ENV = 'OPENHYDRONET_ALLOWED_HOSTS'
+
+_GZIP_MIN_BYTES = 1024
+_MAX_POST_BODY_BYTES = 16 * 1024 * 1024
+_MAX_RADAR_RESPONSE_BYTES = 1024 * 1024
+_RADAR_CHUNK_BYTES = 64 * 1024
+_RADAR_FETCH_TIMEOUT_S = 5.0
+_REQUEST_SOCKET_TIMEOUT_S = 30.0
+_BG_FETCH_JOIN_TIMEOUT_S = 1.5
+
+_DEFAULT_PORT = 8080
+_DEFAULT_HOST = '127.0.0.1'
+_MIN_PORT = 1
+_MAX_PORT = 65535
+_HTTP_DEFAULT_PORT = 80
+_HTTPS_DEFAULT_PORT = 443
+_GUEST_USERNAME = 'guest'
+_DEFAULT_MODEL_ID = 'google-floodhub-settings-110-epochs'
+
+_BBOX_LEN = 4
+_COORD_PAIR_MIN_LEN = 2
+_JOBS_ID_PARTS = 3
+_DEM_TILE_PARTS = 3
+_WEATHER_FRAME_PARTS = 6
+_WEATHER_TILE_MIN_PARTS = 9
+_MAX_LAT = 90.0
+_MAX_LON = 180.0
+_DEFAULT_ATTR_ZOOM = 7
+_DEFAULT_RIVERS_ZOOM = 7
+_DEFAULT_MAAS_ZOOM = 6
+_DEFAULT_WIND_SUBSAMPLE = 2
+_DEFAULT_LOOKBACK_DAYS = 14
+_MIN_LOOKBACK_DAYS = 1
+_MAX_LOOKBACK_DAYS = 18250
+_DEFAULT_FORECAST_HORIZON_DAYS = 10
+_MAX_FORECAST_HORIZON_DAYS = 15
+_HOURS_PER_DAY = 24
+_DEFAULT_FINETUNE_LEAD_TIME = 7
+_DEFAULT_FINETUNE_EPOCHS = 5
+_DEFAULT_FINETUNE_SPLIT_RATIO = 0.7
+_DEFAULT_DA_RHO = 0.65
+_DEFAULT_DA_ALPHA = 1.0
+_DEFAULT_DA_VAR_WINDOW = 14
+_DEFAULT_DA_NUDGE_WINDOW = 1
+_DEFAULT_DA_REG_WEIGHT = 0.5
+_DEFAULT_DA_LR = 0.01
+_DEFAULT_DA_EPOCHS = 5
+_DEFAULT_DA_CLIP_NORM = 1.0
+_MAX_UPLOAD_FEATURES = 500
+_MAX_UPLOAD_VERTICES = 200_000
+_FRAME_CACHE_MAX_AGE_S = 86400
+_TILE_CACHE_MAX_AGE_S = 300
+_LAT_KM_PER_DEG = 111.0
+_BYTES_PER_MIB = 1024 * 1024
+_JOBS_LIST_LIMIT = 20
+
+_LOOPBACK_HOSTS = frozenset({'localhost', '127.0.0.1', '::1'})
+_LOOPBACK_BIND_HOSTS = frozenset(
+    {'localhost', '127.0.0.1', '::1', '::ffff:127.0.0.1'}
+)
+_NO_STORE_CACHE_CONTROL = 'no-store, no-cache, must-revalidate'
+_CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com "
+    'https://unpkg.com https://cdn.jsdelivr.net; '
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com "
+    'https://unpkg.com; '
+    "font-src 'self' https://fonts.gstatic.com data:; "
+    "img-src 'self' data: blob: https:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+_MODEL_RUN_DIR_REJECT_MSG = (
+    'model_run_dir is not accepted over HTTP; pass model_id instead.'
+)
+_MISSING_FINETUNE_BASIN_MSG = (
+    'No clipped watershed found in account. Please delineate or '
+    'upload a catchment polygon first.'
+)
+_VARIATIONAL_DA_METHODS = frozenset(
+    {'variational', 'embedding', 'latent_variational', '4dvar', '4d_var'}
+)
+_FINETUNE_ERRORS: tuple[type[Exception], ...] = (
+    ValueError,
+    FileNotFoundError,
+    KeyError,
+    RuntimeError,
+    TypeError,
+)
+_DA_ERRORS: tuple[type[Exception], ...] = (
+    ValueError,
+    FileNotFoundError,
+    RuntimeError,
+)
+
+_CACHE_LOCK = threading.Lock()
+_delineators: dict[str, HydroDelineator] = {}
+_dem_tile_server: DemTileServer | None = None
+
+_USER_LOCK_POOL = KeyedLockPool()
+_REALTIME_FETCH_LOCK_POOL = KeyedLockPool()
+_USER_LOCKS = _USER_LOCK_POOL._locks  # noqa: SLF001
+_REALTIME_FETCH_LOCKS = _REALTIME_FETCH_LOCK_POOL._locks  # noqa: SLF001
+_user_lock = _USER_LOCK_POOL.get
+_realtime_fetch_lock = _REALTIME_FETCH_LOCK_POOL.get
+
+
+def _get_river_indexer(dataset: str) -> HydroRiverNetwork | None:
+    """Return a lazily initialized `HydroRiverNetwork` for `dataset`."""
+    resolved = resolve_hydro_dataset_id(dataset)
+    if resolved not in HYDRO_DATASETS:
+        return None
+    return get_river_indexer(resolved)
+
+
+def _get_delineator(dataset: str) -> HydroDelineator | None:
+    """Return a lazily initialized `HydroDelineator` for `dataset`."""
+    resolved = resolve_hydro_dataset_id(dataset)
+    if resolved not in HYDRO_DATASETS:
+        return None
+    with _CACHE_LOCK:
+        delineator = _delineators.get(resolved)
+        if delineator is None:
+            delineator = HydroDelineator(resolved)
+            _delineators[resolved] = delineator
+        return delineator
+
+
+def get_dem_tile_server() -> DemTileServer:
+    """Return the singleton `DemTileServer` instance (lazily importing PIL)."""
+    global _dem_tile_server  # noqa: PLW0603
+    with _CACHE_LOCK:
+        if _dem_tile_server is None:
+            try:
+                from frontend.dem_tile_server import (  # noqa: PLC0415
+                    DemTileServer as _DemTileServer,
+                )
+            except ImportError as exc:
+                raise ImportError(
+                    'Pillow (PIL) is required for DEM tile rendering; '
+                    'install the frontend extra (e.g. '
+                    '`pip install -e ".[frontend]"`).'
+                ) from exc
+            _dem_tile_server = _DemTileServer()
+        return _dem_tile_server
+
+
+def reset_server_caches() -> None:
+    """Reset server-level delineator, river indexer, DEM, and lock caches."""
+    global _dem_tile_server  # noqa: PLW0603
+    with _CACHE_LOCK:
+        _delineators.clear()
+        dem_srv = _dem_tile_server
+        _dem_tile_server = None
+    for pool in (_USER_LOCK_POOL, _REALTIME_FETCH_LOCK_POOL):
+        with pool._guard:  # noqa: SLF001
+            pool._locks.clear()  # noqa: SLF001
+    if dem_srv is not None:
+        with contextlib.suppress(Exception):
+            dem_srv.close()
+    reset_river_indexer_caches()
+
+
+def _parse_strict_int(value: object) -> int | None:
+    """Parse an exact integer (no bools, no fractional floats)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            return int(value)
+        return None
+    if isinstance(value, str):
+        s = value.strip()
+        if _INT_RE.fullmatch(s):
+            return int(s)
+    return None
+
+
+def _parse_float(value: object) -> float | None:
+    """Parse a finite float from a scalar or string without raising."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, str):
+        s = value.strip()
+        if _FLOAT_RE.fullmatch(s):
+            fval = float(s)
+            if math.isfinite(fval):
+                return fval
+    return None
+
+
+def _reject_non_finite(token: str) -> Any:  # noqa: ANN401
+    """Reject RFC 8259 non-standard JSON constants (`NaN`, `Infinity`)."""
+    raise ValueError(f'Non-finite JSON constant not allowed: {token}')
+
+
+def _q_str(
+    query: dict[str, list[str]],
+    key: str,
+    default: str = '',
+) -> str:
+    """Return the first stripped query value for `key`, or `default`."""
+    values = query.get(key)
+    if not values:
+        return default
+    return values[0].strip() or default
+
+
+def _q_opt_str(query: dict[str, list[str]], *keys: str) -> str | None:
+    """Return the first non-empty stripped query value across `keys`."""
+    for key in keys:
+        val = _q_str(query, key)
+        if val:
+            return val
+    return None
+
+
+def _validate_num[T: (int, float)](
+    raw: object,
+    num_type: type[T],
+    source: str,
+    key: str,
+    bounds: tuple[T | None, T | None],
+) -> T:
+    """Parse ``raw`` as ``int`` or finite ``float`` and enforce bounds."""
+    parsed, kind_label = (
+        (_parse_strict_int(raw), 'integer')
+        if num_type is int
+        else (_parse_float(raw), 'numeric')
+    )
+    if parsed is None:
+        raise ValueError(f'Invalid {kind_label} {source} {key!r}: {raw!r}')
+    val: T = parsed  # type: ignore[assignment]
+    min_val, max_val = bounds
+    if min_val is not None and val < min_val:
+        raise ValueError(f'{source.capitalize()} {key!r} must be >= {min_val}.')
+    if max_val is not None and val > max_val:
+        raise ValueError(f'{source.capitalize()} {key!r} must be <= {max_val}.')
+    return val
+
+
+@overload
+def _parse_query_num[T: (int, float)](
+    query: dict[str, list[str]],
+    key: str,
+    num_type: type[T],
+    default: T,
+    *,
+    min_val: T | None = None,
+    max_val: T | None = None,
+) -> T: ...
+
+
+@overload
+def _parse_query_num[T: (int, float)](
+    query: dict[str, list[str]],
+    key: str,
+    num_type: type[T],
+    default: None = None,
+    *,
+    min_val: T | None = None,
+    max_val: T | None = None,
+) -> T | None: ...
+
+
+def _parse_query_num[T: (int, float)](  # noqa: PLR0913
+    query: dict[str, list[str]],
+    key: str,
+    num_type: type[T],
+    default: T | None = None,
+    *,
+    min_val: T | None = None,
+    max_val: T | None = None,
+) -> T | None:
+    """Parse a bounded numeric query parameter; raise ``ValueError`` if bad."""
+    values = query.get(key)
+    if not values or not values[0].strip():
+        return default
+    return _validate_num(
+        values[0].strip(), num_type, 'parameter', key, (min_val, max_val)
+    )
+
+
+@overload
+def _parse_body_num[T: (int, float)](
+    data: dict[str, Any],
+    key: str,
+    num_type: type[T],
+    default: T,
+    *,
+    aliases: tuple[str, ...] = (),
+    min_val: T | None = None,
+    max_val: T | None = None,
+) -> T: ...
+
+
+@overload
+def _parse_body_num[T: (int, float)](
+    data: dict[str, Any],
+    key: str,
+    num_type: type[T],
+    default: None = None,
+    *,
+    aliases: tuple[str, ...] = (),
+    min_val: T | None = None,
+    max_val: T | None = None,
+) -> T | None: ...
+
+
+def _parse_body_num[T: (int, float)](  # noqa: PLR0913
+    data: dict[str, Any],
+    key: str,
+    num_type: type[T],
+    default: T | None = None,
+    *,
+    aliases: tuple[str, ...] = (),
+    min_val: T | None = None,
+    max_val: T | None = None,
+) -> T | None:
+    """Parse a bounded numeric JSON body field without clobbering zero."""
+    for candidate in (key, *aliases):
+        if candidate in data and data[candidate] is not None:
+            return _validate_num(
+                data[candidate],
+                num_type,
+                'field',
+                candidate,
+                (min_val, max_val),
+            )
+    return default
+
+
+def _opt_typed[T](
+    data: dict[str, Any],
+    keys: str | tuple[str, ...],
+    typ: type[T],
+) -> T | None:
+    """Return an optional field matching ``typ`` (first truthy for tuples)."""
+    val = (
+        data.get(keys)
+        if isinstance(keys, str)
+        else next((v for k in keys if (v := data.get(k))), None)
+    )
+    return val if isinstance(val, typ) else None
+
+
+def _opt_str_field(data: dict[str, Any], key: str) -> str | None:
+    """Return ``data[key]`` if ``None`` or ``str``; raise ``ValueError``."""
+    val = data.get(key)
+    if val is not None and not isinstance(val, str):
+        raise ValueError(f'{key!r} must be a string.')
+    return val
+
+
+def _extract_id_list(data: dict[str, Any], *keys: str) -> list[Any]:
+    """Return the first non-empty list across ``keys``, rejecting non-lists."""
+    for key in keys:
+        val = data.get(key)
+        if val is None:
+            continue
+        if not isinstance(val, list):
+            raise ValueError(f'{key!r} must be a list.')  # noqa: TRY004
+        if val:
+            return val
+    return []
+
+
+def _parse_lat_lon(
+    query: dict[str, list[str]],
+    default_lat: float,
+    default_lon: float,
+) -> tuple[float, float]:
+    """Parse bounded ``(lat, lon)`` query parameters, preserving ``0.0``."""
+    return (
+        _parse_query_num(
+            query,
+            'lat',
+            float,
+            default_lat,
+            min_val=-_MAX_LAT,
+            max_val=_MAX_LAT,
+        ),
+        _parse_query_num(
+            query,
+            'lon',
+            float,
+            default_lon,
+            min_val=-_MAX_LON,
+            max_val=_MAX_LON,
+        ),
+    )
+
+
+def _parse_bbox_query(
+    query: dict[str, list[str]],
+    default_bbox: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Parse ``(min_lon, min_lat, max_lon, max_lat)`` from bbox or scalars."""
+    bbox_param = _q_str(query, 'bbox')
+    if bbox_param:
+        parts = [p.strip() for p in bbox_param.split(',')]
+        if len(parts) != _BBOX_LEN:
+            raise ValueError(
+                'Invalid bbox parameter; expected '
+                'min_lon,min_lat,max_lon,max_lat.'
+            )
+        parsed = [_parse_float(p) for p in parts]
+        if any(v is None for v in parsed):
+            raise ValueError(
+                'Invalid bbox parameter; coordinates must be finite numbers.'
+            )
+        v0, v1, v2, v3 = (float(v) for v in parsed if v is not None)
+        return (v0, v1, v2, v3)
+    d_min_lon, d_min_lat, d_max_lon, d_max_lat = default_bbox
+    return (
+        _parse_query_num(query, 'min_lon', float, d_min_lon),
+        _parse_query_num(query, 'min_lat', float, d_min_lat),
+        _parse_query_num(query, 'max_lon', float, d_max_lon),
+        _parse_query_num(query, 'max_lat', float, d_max_lat),
+    )
+
+
+def _parse_river_and_reach_id(
+    query: dict[str, list[str]],
+    *,
+    allow_hyriv_in_river_id: bool = True,
+) -> tuple[int | None, str | None]:
+    """Parse `river_id` (int) and `reach_id` (str), routing `HYRIV_*`."""
+    river_id_str = _q_opt_str(query, 'river_id')
+    reach_id = _q_opt_str(query, 'reach_id')
+    if not river_id_str:
+        return None, reach_id
+    if allow_hyriv_in_river_id and river_id_str.upper().startswith('HYRIV_'):
+        return None, reach_id or river_id_str
+    parsed_rid = _parse_strict_int(river_id_str)
+    if parsed_rid is None:
+        raise ValueError(f'Invalid river_id: {river_id_str!r}')
+    return parsed_rid, reach_id
+
+
+def _parse_maas_reach_query(
+    query: dict[str, list[str]],
+) -> tuple[float, float, dict[str, Any]]:
+    """Parse shared coordinates and reach filters for MaaS endpoints."""
+    lat, lon = _parse_lat_lon(query, 32.756, -117.252)
+    river_id, reach_id = _parse_river_and_reach_id(query)
+    return (
+        lat,
+        lon,
+        {
+            'gauge_id': _q_opt_str(query, 'gauge_id'),
+            'river_id': river_id,
+            'reach_id': reach_id,
+            'upstream_area_km2': _parse_query_num(
+                query, 'upstream_area_km2', float
+            ),
+            'network': _q_opt_str(query, 'network'),
+        },
+    )
+
+
+def _validate_username(raw: object) -> str:
+    """Validate and normalize a request username to match `ProfileManager`."""
+    if not isinstance(raw, str):
+        raise TypeError('Username must be a string.')
+    if raw != raw.strip():
+        raise ValueError(
+            'Username must not contain leading or trailing whitespace.'
+        )
+    if not _USERNAME_RE.fullmatch(raw) or '..' in raw or raw.endswith('.'):
+        raise ValueError(
+            'Invalid username; use 1-64 characters of letters, digits, '
+            '".", "_", or "-", starting with a letter or digit and without '
+            '"..".'
+        )
+    return raw.lower()
+
+
+def _sanitize_error_message(exc: BaseException | str) -> str:
+    """Sanitize a client-facing error message so host paths/secrets redact."""
+    msg = str(exc).strip()
+    if not msg:
+        return 'Invalid request.'
+    msg = _URL_USERINFO_RE.sub(r'\1***@', msg)
+    msg = _BEARER_RE.sub(r'\1***', msg)
+    msg = _SECRET_KV_RE.sub(r'\1***', msg)
+    return _ABS_PATH_RE.sub('<path>', msg)
+
+
+def _sanitize_job_record(job: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of ``job`` with host paths redacted in error."""
+    err = job.get('error')
+    if err is None:
+        return job
+    err_str = str(err)
+    return {
+        **job,
+        'error': _sanitize_error_message(err_str) if err_str.strip() else err,
+    }
+
+
+def _existing_profile_dir(pm: ProfileManager, user: str) -> Path | None:
+    """Return ``user``'s profile directory only if it already exists."""
+    try:
+        raw = pm.profiles_dir / user
+        if is_link_or_junction(raw):
+            return None
+        p_dir = pm.get_profile_dir(user, create=False)
+    except ValueError:
+        return None
+    return (
+        p_dir if (not is_link_or_junction(p_dir) and p_dir.is_dir()) else None
+    )
+
+
+def _load_watersheds_readonly(
+    pm: ProfileManager, user: str
+) -> list[dict[str, Any]]:
+    """Load saved watersheds for ``user`` without creating missing dirs."""
+    if _existing_profile_dir(pm, user) is None:
+        return []
+    return pm.load_watersheds(username=user, create=False)
+
+
+def _safe_disposition_filename(name: str) -> str:
+    """Return a header-safe ASCII filename for `Content-Disposition`."""
+    safe = re.sub(r'[^A-Za-z0-9._-]', '_', name).strip('._')
+    return safe or 'download'
+
+
+def _format_server_url(raw_host: str, port: int) -> str:
+    """Build an HTTP server URL with IPv6 hosts properly bracketed."""
+    stripped = raw_host.strip()
+    host = (
+        'localhost'
+        if stripped in ('0.0.0.0', '::', '')  # noqa: S104
+        else stripped
+    )
+    if ':' in host and not host.startswith('['):
+        host = f'[{host}]'
+    return f'http://{host}:{port}'
+
+
+def _parse_host_header(
+    raw_host: str | None,
+) -> tuple[str, int | None] | None:
+    """Parse an HTTP `Host` header into `(lowercased_host, port)`."""
+    if not raw_host:
+        return None
+    host_str = raw_host.strip()
+    if (
+        not host_str
+        or host_str.endswith(':')
+        or any(
+            ch in host_str
+            for ch in ('/', '?', '#', '@', ' ', '\t', '\r', '\n', '\x00')
+        )
+        or has_control_chars(host_str)
+    ):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(f'http://{host_str}')
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed.hostname is None
+    ):
+        return None
+    return parsed.hostname.lower(), port
+
+
+def _parse_http_url_origin(
+    raw: str,
+    *,
+    strict_origin: bool,
+) -> tuple[str, str, int] | None:
+    """Validate an `http(s)` Origin or Referer into `(scheme, host, port)`."""
+    forbidden = (
+        ('\r', '\n', '\x00', '\t', ' ', '?', '#')
+        if strict_origin
+        else ('\r', '\n', '\x00', '\t', ' ')
+    )
+    if (
+        not raw
+        or raw != raw.strip()
+        or any(ch in raw for ch in forbidden)
+        or has_control_chars(raw)
+    ):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    has_invalid_parts = (
+        parsed.scheme not in ('http', 'https')
+        or parsed.username is not None
+        or parsed.password is not None
+        or (
+            strict_origin
+            and bool(parsed.path or parsed.query or parsed.fragment)
+        )
+    )
+    host = parsed.hostname
+    if has_invalid_parts or host is None:
+        return None
+    if strict_origin:
+        authority = raw.split('://', 1)[1]
+        if '/' in authority or '@' in authority or authority.endswith(':'):
+            return None
+    effective_port = (
+        port
+        if port is not None
+        else (
+            _HTTPS_DEFAULT_PORT
+            if parsed.scheme == 'https'
+            else _HTTP_DEFAULT_PORT
+        )
+    )
+    return parsed.scheme, host.lower(), effective_port
+
+
+def _is_loopback_http_url(
+    raw: str,
+    *,
+    strict_origin: bool,
+    expected_port: int | None = None,
+) -> bool:
+    """Validate an `http(s)` loopback Origin (strict) or Referer URL."""
+    parsed = _parse_http_url_origin(raw, strict_origin=strict_origin)
+    if parsed is None or parsed[1] not in _LOOPBACK_HOSTS:
+        return False
+    return expected_port is None or parsed[2] == expected_port
+
+
+def _is_same_host_http_url(
+    raw: str,
+    raw_host: str | None,
+    *,
+    strict_origin: bool,
+) -> bool:
+    """Return True iff `raw` is an `http(s)` URL matching `raw_host`."""
+    parsed_url = _parse_http_url_origin(raw, strict_origin=strict_origin)
+    parsed_host = _parse_host_header(raw_host)
+    if parsed_url is None or parsed_host is None:
+        return False
+    scheme, url_host, url_port = parsed_url
+    req_host, req_port = parsed_host
+    default_port = (
+        _HTTPS_DEFAULT_PORT if scheme == 'https' else _HTTP_DEFAULT_PORT
+    )
+    effective_req_port = default_port if req_port is None else req_port
+    return url_host == req_host and url_port == effective_req_port
+
+
+def _feature_catchment_id(feature: dict[str, Any]) -> str:
+    """Extract canonical catchment ID from a GeoJSON watershed feature."""
+    raw_props = feature.get('properties')
+    props = raw_props if isinstance(raw_props, dict) else {}
+    for candidate in (
+        props.get('catchment_id'),
+        props.get('basin_id'),
+        props.get('id'),
+        feature.get('id'),
+    ):
+        if candidate is not None and str(candidate).strip():
+            return str(candidate).strip()
+    return ''
+
+
+def _watersheds_by_id(
+    watersheds: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Index watershed features by canonical catchment ID."""
+    indexed: dict[str, dict[str, Any]] = {}
+    for feat in watersheds:
+        if not isinstance(feat, dict):
+            continue
+        cid = _feature_catchment_id(feat)
+        if cid:
+            indexed[cid] = feat
+    return indexed
+
+
+def _read_extracted_attributes_cache(json_cache_path: Path) -> dict[str, Any]:
+    """Read `extracted_attributes.json` safely, recovering from corruption."""
+    try:
+        raw_text = read_text_nofollow(
+            json_cache_path, missing_ok=True, label='extracted_attributes.json'
+        )
+        if not raw_text or not raw_text.strip():
+            return {}
+        cached, _ = json.JSONDecoder().raw_decode(raw_text.strip())
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        logger.warning(
+            'Ignoring corrupt attributes cache %s (%s); recovering cleanly.',
+            json_cache_path.name,
+            exc,
+        )
+        return {}
+    if not isinstance(cached, dict):
+        return {}
+    raw_by_id = cached.get('results_by_id', cached)
+    return dict(raw_by_id) if isinstance(raw_by_id, dict) else {}
+
+
+def _count_coord_vertices(
+    coords: object, remaining: int, *, _depth: int = 0
+) -> int:
+    """Count GeoJSON vertices recursively and enforce a strict vertex cap."""
+    if _depth > _MAX_GEOJSON_DEPTH:
+        raise ValueError('GeoJSON coordinates nested too deeply.')
+    if not isinstance(coords, list):
+        raise TypeError('GeoJSON coordinates must be arrays.')
+    if not coords:
+        return 0
+    first = coords[0]
+    if isinstance(first, (int, float)) and not isinstance(first, bool):
+        if len(coords) < _COORD_PAIR_MIN_LEN:
+            raise ValueError('GeoJSON position must contain at least [x, y].')
+        if any(
+            isinstance(v, bool)
+            or not isinstance(v, (int, float))
+            or not math.isfinite(float(v))
+            for v in coords[:_COORD_PAIR_MIN_LEN]
+        ):
+            raise ValueError('GeoJSON coordinates must be finite numbers.')
+        if remaining < 1:
+            raise ValueError(
+                'Uploaded GeoJSON exceeds maximum vertex count '
+                f'({_MAX_UPLOAD_VERTICES}).'
+            )
+        return 1
+    total = 0
+    for item in coords:
+        count = _count_coord_vertices(
+            item, remaining - total, _depth=_depth + 1
+        )
+        total += count
+        if total > remaining:
+            raise ValueError(
+                'Uploaded GeoJSON exceeds maximum vertex count '
+                f'({_MAX_UPLOAD_VERTICES}).'
+            )
+    return total
+
+
+def _consume_feature_collection_budget(
+    feats: object,
+    feature_budget: list[int] | None,
+) -> list[Any]:
+    """Validate `FeatureCollection.features` and decrement feature budget."""
+    if not isinstance(feats, list):
+        raise TypeError('FeatureCollection must contain features list.')
+    if feature_budget is not None:
+        feature_budget[0] -= len(feats)
+        exceeded = feature_budget[0] < 0
+    else:
+        exceeded = len(feats) > _MAX_UPLOAD_FEATURES
+    if exceeded:
+        raise ValueError(
+            'GeoJSON payload exceeds maximum feature count '
+            f'({_MAX_UPLOAD_FEATURES}).'
+        )
+    return feats
+
+
+def _count_geometry_vertices(
+    geom_dict: object,
+    remaining: int,
+    *,
+    feature_budget: list[int] | None = None,
+    _depth: int = 0,
+) -> int:
+    """Count total vertices across a GeoJSON geometry or collection."""
+    if _depth > _MAX_GEOJSON_DEPTH:
+        raise ValueError(
+            f'GeoJSON nesting exceeds maximum depth ({_MAX_GEOJSON_DEPTH}).'
+        )
+    if not isinstance(geom_dict, dict):
+        return 0
+    gtype = geom_dict.get('type')
+    if gtype == 'FeatureCollection':
+        feats = _consume_feature_collection_budget(
+            geom_dict.get('features'), feature_budget
+        )
+        total = 0
+        for feat in feats:
+            total += _count_geometry_vertices(
+                feat,
+                remaining - total,
+                feature_budget=feature_budget,
+                _depth=_depth + 1,
+            )
+        return total
+    if gtype == 'Feature' or (
+        'geometry' in geom_dict and 'coordinates' not in geom_dict
+    ):
+        return _count_geometry_vertices(
+            geom_dict.get('geometry'),
+            remaining,
+            feature_budget=feature_budget,
+            _depth=_depth + 1,
+        )
+    if gtype == 'GeometryCollection':
+        geoms = geom_dict.get('geometries')
+        if not isinstance(geoms, list):
+            raise ValueError('GeometryCollection must contain geometries list.')
+        total = 0
+        for sub in geoms:
+            total += _count_geometry_vertices(
+                sub,
+                remaining - total,
+                feature_budget=feature_budget,
+                _depth=_depth + 1,
+            )
+        return total
+    if 'coordinates' in geom_dict:
+        return _count_coord_vertices(geom_dict['coordinates'], remaining)
+    return 0
+
+
+def _validate_geojson_limits(
+    features: list[Any],
+    *,
+    label: str = 'GeoJSON payload',
+) -> None:
+    """Enforce feature-count and vertex-count caps on GeoJSON features."""
+    if len(features) > _MAX_UPLOAD_FEATURES:
+        raise ValueError(
+            f'{label} exceeds maximum feature count ({_MAX_UPLOAD_FEATURES}).'
+        )
+    remaining_vertices = _MAX_UPLOAD_VERTICES
+    feature_budget = [_MAX_UPLOAD_FEATURES - len(features)]
+    for feat in features:
+        if isinstance(feat, dict):
+            used = _count_geometry_vertices(
+                feat, remaining_vertices, feature_budget=feature_budget
+            )
+            remaining_vertices -= used
+
+
+def _validate_inline_polygon(polygon_input: object) -> None:
+    """Enforce feature and vertex caps on an inline polygon/GeoJSON payload."""
+    if isinstance(polygon_input, list):
+        _validate_geojson_limits(polygon_input, label='Polygon payload')
+        return
+    if isinstance(polygon_input, dict):
+        _count_geometry_vertices(polygon_input, _MAX_UPLOAD_VERTICES)
+
+
+def _validate_watershed_feature(
+    feat: object,
+    idx: int,
+    remaining_vertices: int,
+) -> tuple[dict[str, Any], int]:
+    """Validate one GeoJSON Feature, its vertex budget, and `area_km2`."""
+    if not isinstance(feat, dict) or feat.get('type') != 'Feature':
+        raise ValueError(f'watersheds[{idx}] is not a GeoJSON Feature object.')
+    if 'geometry' not in feat:
+        raise ValueError(f"watersheds[{idx}] is missing its 'geometry' member.")
+    geom_obj = feat.get('geometry')
+    used_vertices = 0
+    if geom_obj is not None:
+        if not isinstance(geom_obj, dict):
+            raise ValueError(
+                f'watersheds[{idx}].geometry must be a GeoJSON geometry '
+                'object or null.'
+            )
+        try:
+            used_vertices = _count_geometry_vertices(
+                geom_obj, remaining_vertices
+            )
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f'watersheds[{idx}] has invalid geometry: {exc}'
+            ) from exc
+
+    raw_props = feat.get('properties')
+    if raw_props is not None and not isinstance(raw_props, dict):
+        raise ValueError(
+            f'watersheds[{idx}].properties must be an object or null.'
+        )
+    if isinstance(raw_props, dict) and 'area_km2' in raw_props:
+        raw_area = raw_props['area_km2']
+        if raw_area is not None:
+            parsed_area = _parse_float(raw_area)
+            if parsed_area is None:
+                raise ValueError(
+                    f'watersheds[{idx}].properties.area_km2 must be a finite '
+                    'number or null.'
+                )
+            feat = {
+                **feat,
+                'properties': {**raw_props, 'area_km2': parsed_area},
+            }
+    return feat, used_vertices
+
+
+def _normalize_uploaded_feature(
+    feat: dict[str, Any],
+    idx: int,
+) -> tuple[dict[str, Any], dict[str, Any], float] | None:
+    """Normalize a user-uploaded GeoJSON feature into a Polygon feature."""
+    geom_dict = feat.get('geometry', feat)
+    if not isinstance(geom_dict, dict) or 'type' not in geom_dict:
+        return None
+    try:
+        geom = shape(geom_dict)
+    except (GEOSException, ValueError, TypeError) as exc:
+        raise ValueError(
+            f'Invalid GeoJSON geometry at feature {idx}: {exc}'
+        ) from exc
+    if geom.is_empty:
+        return None
+    if geom.geom_type not in ('Polygon', 'MultiPolygon'):
+        if geom.geom_type != 'GeometryCollection':
+            return None
+        polys = [
+            g for g in geom.geoms if g.geom_type in ('Polygon', 'MultiPolygon')
+        ]
+        if not polys:
+            return None
+        try:
+            geom = unary_union(polys)
+        except (GEOSException, ValueError) as exc:
+            raise ValueError(
+                f'Invalid GeometryCollection at feature {idx}: {exc}'
+            ) from exc
+
+    cent = geom.centroid
+    raw_props = feat.get('properties')
+    props = dict(raw_props) if isinstance(raw_props, dict) else {}
+    cid = (
+        props.get('catchment_id')
+        or props.get('gauge_id')
+        or props.get('station_id')
+        or props.get('basin_id')
+        or props.get('id')
+        or props.get('site_no')
+        or props.get('huc8')
+        or props.get('HUC8')
+        or props.get('huc10')
+        or props.get('huc12')
+        or f'user_basin_{idx + 1}'
+    )
+    name = (
+        props.get('name')
+        or props.get('station_name')
+        or props.get('basin_name')
+        or props.get('SITE_NAME')
+        or f'Watershed {idx + 1} ({cid})'
+    )
+    lon_scale = _LAT_KM_PER_DEG * float(np.cos(np.radians(cent.y)))
+    calc_area = float(geom.area * _LAT_KM_PER_DEG * lon_scale)
+    prop_area = _parse_float(props.get('area_km2'))
+    if prop_area is None:
+        prop_area = _parse_float(props.get('area'))
+    area_km2 = round(
+        prop_area if (prop_area is not None and prop_area > 0.0) else calc_area,
+        2,
+    )
+    bbox = [round(float(b), 5) for b in geom.bounds]
+    norm_f = {
+        'type': 'Feature',
+        'geometry': mapping(geom),
+        'properties': {
+            **props,
+            'catchment_id': str(cid),
+            'name': str(name),
+            'area_km2': area_km2,
+            'dataset_name': 'Custom User-Uploaded Watershed',
+            'delineation_method': 'User GeoJSON Polygon',
+            'upstream_reaches_count': 1,
+            'stream_order': props.get('stream_order', 3),
+            'outlet': {
+                'latitude': round(float(cent.y), 4),
+                'longitude': round(float(cent.x), 4),
+                'snap_distance_m': 0,
+            },
+            'bbox': bbox,
+        },
+    }
+    summary = {
+        'catchment_id': str(cid),
+        'name': str(name),
+        'area_km2': area_km2,
+        'latitude': round(float(cent.y), 4),
+        'longitude': round(float(cent.x), 4),
+        'bbox': bbox,
+    }
+    return norm_f, summary, area_km2
+
+
+def _default_lead_time_for_model(username: str, model_id: str) -> int:
+    """Return the selected fine-tune model's lead time, or the default `7`."""
+    target = model_id.strip().lower()
+    with contextlib.suppress(Exception):
+        for entry in list_finetune_models(username):
+            if str(entry.get('model_id') or '').strip().lower() == target:
+                lead = _parse_strict_int(entry.get('lead_time'))
+                if lead is not None and lead >= 1:
+                    return lead
+    return _DEFAULT_FINETUNE_LEAD_TIME
+
+
+class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
+    """Multi-threaded HTTP server with safe reuse and non-blocking shutdown."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+    block_on_close = False
+    allowed_hosts: tuple[str, ...] | None = None
+
+
+class OpenHydroNetHandler(BaseHTTPRequestHandler):
+    """HTTP request handler for OpenHydroNet JSON API and static assets."""
+
+    timeout = _REQUEST_SOCKET_TIMEOUT_S
+
+    def _send_security_headers(self) -> None:
+        """Write baseline security headers onto the current HTTP response."""
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy', _CONTENT_SECURITY_POLICY)
+
+    def _send_cors_headers(
+        self,
+        *,
+        include_methods: bool = True,
+        vary_accept_encoding: bool = False,
+    ) -> None:
+        """Write strict loopback CORS headers and `Vary` onto the response."""
+        origins = self.headers.get_all('Origin') or []
+        origin = origins[0] if len(origins) == 1 else None
+        parsed_origin = (
+            _parse_http_url_origin(origin, strict_origin=True)
+            if origin is not None
+            else None
+        )
+        bound_port = self._bound_port()
+        if (
+            origin is not None
+            and parsed_origin is not None
+            and parsed_origin[1] in _LOOPBACK_HOSTS
+            and (bound_port is None or parsed_origin[2] == bound_port)
+            and (
+                self._bound_host() in _LOOPBACK_BIND_HOSTS
+                or parsed_origin[1] in self._allowed_hosts()
+            )
+        ):
+            self.send_header('Access-Control-Allow-Origin', origin)
+        vary = 'Origin, Accept-Encoding' if vary_accept_encoding else 'Origin'
+        self.send_header('Vary', vary)
+        if include_methods:
+            self.send_header(
+                'Access-Control-Allow-Methods',
+                'GET, POST, OPTIONS',
+            )
+            self.send_header(
+                'Access-Control-Allow-Headers',
+                'Content-Type, Authorization, X-User-Profile',
+            )
+
+    def _send_bytes(  # noqa: PLR0913
+        self,
+        content: bytes,
+        *,
+        content_type: str,
+        status: int = HTTPStatus.OK,
+        include_methods: bool = False,
+        cache_control: str | None = None,
+        disposition: str | None = None,
+    ) -> None:
+        """Write a binary/text response with `Content-Length` & headers."""
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(content)))
+        if disposition:
+            self.send_header('Content-Disposition', disposition)
+        if cache_control:
+            self.send_header('Cache-Control', cache_control)
+        self._send_security_headers()
+        self._send_cors_headers(include_methods=include_methods)
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _send_tile_png(
+        self,
+        tile_bytes: bytes,
+        status: int = HTTPStatus.OK,
+        max_age: int = _TILE_CACHE_MAX_AGE_S,
+    ) -> None:
+        """Send a PNG raster tile or weather frame response with caching."""
+        self._send_bytes(
+            tile_bytes,
+            content_type='image/png',
+            status=status,
+            include_methods=False,
+            cache_control=f'public, max-age={max_age}',
+        )
+
+    def _send_json(self, data: object, status: int = HTTPStatus.OK) -> None:
+        """Serialize `data` as strict JSON (optional gzip) & write response."""
+        body = json.dumps(
+            sanitize_for_json(data),
+            allow_nan=False,
+        ).encode('utf-8')
+        accept_enc = self.headers.get('Accept-Encoding', '')
+        gzipped = 'gzip' in accept_enc and len(body) > _GZIP_MIN_BYTES
+        payload = gzip.compress(body) if gzipped else body
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        if gzipped:
+            self.send_header('Content-Encoding', 'gzip')
+        self.send_header('Content-Length', str(len(payload)))
+        self.send_header('Cache-Control', _NO_STORE_CACHE_CONTROL)
+        self._send_security_headers()
+        self._send_cors_headers(vary_accept_encoding=gzipped)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _send_error(
+        self,
+        message: str,
+        status: int = HTTPStatus.BAD_REQUEST,
+        code: str | None = None,
+    ) -> None:
+        """Send a structured JSON error payload."""
+        payload: dict[str, Any] = {
+            'error': message,
+            'message': message,
+            'status': 'error',
+        }
+        if code:
+            payload['code'] = code
+        self._send_json(payload, status=status)
+
+    def _bound_host(self) -> str:
+        """Return the lowercased bind address of the listening socket."""
+        addr = getattr(self.server, 'server_address', None)
+        return (
+            str(addr[0]).strip().lower()
+            if isinstance(addr, tuple) and len(addr) >= 1
+            else ''
+        )
+
+    def _bound_port(self) -> int | None:
+        """Return the listening port of the server socket, if known."""
+        addr = getattr(self.server, 'server_address', None)
+        if (
+            isinstance(addr, tuple)
+            and len(addr) >= _SERVER_ADDR_MIN_LEN
+            and isinstance(addr[1], int)
+            and addr[1] > 0
+        ):
+            return addr[1]
+        return None
+
+    def _allowed_hosts(self) -> frozenset[str]:
+        """Return lowercased allowed ``Host`` hostnames for this server."""
+        bound_host = self._bound_host()
+        explicit = getattr(self.server, 'allowed_hosts', None)
+        if explicit is not None:
+            return frozenset(
+                h.strip().strip('[]').lower()
+                for h in explicit
+                if isinstance(h, str) and h.strip()
+            )
+        env_raw = os.environ.get(_ALLOWED_HOSTS_ENV, '').strip()
+        if env_raw:
+            return frozenset(
+                h.strip().strip('[]').lower()
+                for h in env_raw.split(',')
+                if h.strip()
+            )
+        if (
+            bound_host in _LOOPBACK_BIND_HOSTS
+            or bound_host in _WILDCARD_BIND_HOSTS
+        ):
+            return _LOOPBACK_HOSTS
+        return frozenset({bound_host.strip('[]')})
+
+    def _reject_duplicate_headers(self) -> bool:
+        """Reject duplicate security-sensitive headers with HTTP 400."""
+        for name in _SINGLE_VALUE_HEADERS:
+            values = self.headers.get_all(name)
+            if values and len(values) > 1:
+                self._send_error(
+                    f'Duplicate {name} header is not allowed.',
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return False
+        return True
+
+    def _validate_host_header(self) -> bool:
+        """Reject duplicate, missing, or disallowed `Host` headers."""
+        if not self._reject_duplicate_headers():
+            return False
+        raw_host = self.headers.get('Host')
+        if not raw_host:
+            self._send_error(
+                'Missing Host header.', status=HTTPStatus.FORBIDDEN
+            )
+            return False
+        parsed_host = _parse_host_header(raw_host)
+        if parsed_host is None or parsed_host[0] not in self._allowed_hosts():
+            self._send_error(
+                'Forbidden Host header.', status=HTTPStatus.FORBIDDEN
+            )
+            return False
+        return True
+
+    def _validate_post_csrf(self) -> bool:
+        """Enforce CSRF protections (Sec-Fetch-Site, Origin, Referer, JSON)."""
+        sec_fetch_site = (
+            (self.headers.get('Sec-Fetch-Site') or '').strip().lower()
+        )
+        if sec_fetch_site == 'cross-site':
+            self._send_error(
+                'Cross-site POST requests are forbidden.',
+                status=HTTPStatus.FORBIDDEN,
+            )
+            return False
+        is_loopback = self._bound_host() in _LOOPBACK_BIND_HOSTS
+        bound_port = self._bound_port()
+        raw_host = self.headers.get('Host')
+        for header, strict in (('Origin', True), ('Referer', False)):
+            value = self.headers.get(header)
+            if value is None:
+                continue
+            allowed = (
+                _is_loopback_http_url(
+                    value, strict_origin=strict, expected_port=bound_port
+                )
+                if is_loopback
+                else _is_same_host_http_url(
+                    value, raw_host, strict_origin=strict
+                )
+            )
+            if not allowed:
+                self._send_error(
+                    f'Forbidden {header} header.', status=HTTPStatus.FORBIDDEN
+                )
+                return False
+        raw_ct = self.headers.get('Content-Type')
+        media_type = raw_ct.split(';', 1)[0].strip().lower() if raw_ct else ''
+        if media_type != 'application/json':
+            self._send_error(
+                'Content-Type must be application/json.',
+                status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+            )
+            return False
+        return True
+
+    def _parse_content_length(self) -> int | None:
+        """Validate `Transfer-Encoding` and `Content-Length` headers."""
+        if self.headers.get('Transfer-Encoding'):
+            self._send_error(
+                'Transfer-Encoding is not supported; send Content-Length.',
+                status=HTTPStatus.LENGTH_REQUIRED,
+            )
+            return None
+        raw_cl = self.headers.get('Content-Length')
+        if raw_cl is None or not raw_cl.strip():
+            return 0
+        parsed_cl = _parse_strict_int(raw_cl)
+        if parsed_cl is None or parsed_cl < 0:
+            self._send_error(
+                'Invalid Content-Length header.',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return None
+        if parsed_cl > _MAX_POST_BODY_BYTES:
+            self._send_error(
+                'Request body exceeds maximum allowed size.',
+                status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+            return None
+        return parsed_cl
+
+    def _read_post_json_body(self) -> dict[str, Any] | None:
+        """Read and strictly parse a bounded JSON object POST body."""
+        content_length = self._parse_content_length()
+        if content_length is None:
+            return None
+        if content_length == 0:
+            return {}
+        try:
+            raw_bytes = self.rfile.read(content_length)
+            body_text = raw_bytes.decode('utf-8').strip()
+            parsed = (
+                json.loads(body_text, parse_constant=_reject_non_finite)
+                if body_text
+                else {}
+            )
+        except (BrokenPipeError, ConnectionResetError):
+            return None
+        except (
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+            RecursionError,
+        ) as exc:
+            self._send_error(
+                f'Invalid JSON request body: {_sanitize_error_message(exc)}',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return None
+        if not isinstance(parsed, dict):
+            self._send_error(
+                'Request body must be a JSON object.',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return None
+        return parsed
+
+    def _handle_request_exception(
+        self, method: str, path: str, exc: Exception
+    ) -> None:
+        """Map domain and unexpected exceptions to sanitized HTTP responses."""
+        if isinstance(
+            exc,
+            (
+                ValueError,
+                TypeError,
+                RecursionError,
+                UnsupportedHydroATLASLevelError,
+                GEOSException,
+            ),
+        ):
+            self._send_error(
+                _sanitize_error_message(exc),
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        if isinstance(exc, (FileNotFoundError, LookupError)):
+            self._send_error(
+                _sanitize_error_message(exc),
+                status=HTTPStatus.NOT_FOUND,
+            )
+            return
+        if isinstance(exc, RuntimeError):
+            msg_lower = str(exc).lower()
+            if 'maximum pending jobs limit' in msg_lower:
+                self._send_error(
+                    'Too many background jobs queued; please retry later.',
+                    status=HTTPStatus.TOO_MANY_REQUESTS,
+                )
+                return
+            if 'jobmanager has been shut down' in msg_lower:
+                self._send_error(
+                    'Background job service is shutting down.',
+                    status=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+                return
+        logger.error('Unhandled exception in %s %s', method, path, exc_info=exc)
+        self._send_error(
+            'Internal server error',
+            status=HTTPStatus.INTERNAL_SERVER_ERROR,
+        )
+
+    def _get_request_username(
+        self,
+        data: dict[str, Any] | None = None,
+    ) -> str:
+        """Resolve & strictly validate username from body, header, or query."""
+        pm = get_profile_manager()
+        if data and 'username' in data and data['username'] is not None:
+            raw_body = data['username']
+            if raw_body != '':
+                return _validate_username(raw_body)
+        header_user = self.headers.get('X-User-Profile')
+        if header_user is not None and header_user != '':
+            return _validate_username(header_user)
+        parsed = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(parsed.query)
+        if 'username' in q and q['username'] and q['username'][0] != '':
+            return _validate_username(q['username'][0])
+        return pm.active_username
+
+    def do_OPTIONS(self) -> None:
+        """Handle CORS pre-flight requests."""
+        if not self._validate_host_header():
+            return
+        self._send_bytes(
+            b'',
+            content_type='text/plain',
+            status=HTTPStatus.OK,
+            include_methods=True,
+        )
+
+    def do_GET(self) -> None:
+        """Dispatch HTTP GET requests across JSON API and static routes."""
+        if not self._validate_host_header():
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+
+        try:
+            handler = self._GET_ROUTES.get(path)
+            if handler is not None:
+                handler(self, query)
+                return
+            if self._dispatch_prefix_get(path):
+                return
+            self._send_error('Not Found', status=HTTPStatus.NOT_FOUND)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._handle_request_exception('GET', path, exc)
+
+    def _dispatch_prefix_get(self, path: str) -> bool:
+        """Dispatch prefix-matched GET endpoints; return True if handled."""
+        if path.startswith('/api/jobs'):
+            self._get_jobs(path)
+            return True
+        if path.startswith('/api/weather/frames/'):
+            self._get_weather_frame(path)
+            return True
+        if path.startswith('/api/weather/tiles/'):
+            self._get_weather_tile(path)
+            return True
+        if path.startswith('/api/tiles/dem/'):
+            self._get_dem_tile(path)
+            return True
+        if path.startswith('/static/'):
+            self._get_static_asset(path)
+            return True
+        return False
+
+    def _get_datasets(self, _query: dict[str, list[str]]) -> None:
+        self._send_json({'datasets': list(HYDRO_DATASETS.values())})
+
+    def _get_weather_sources(self, _query: dict[str, list[str]]) -> None:
+        self._send_json({'sources': list_weather_sources()})
+
+    def _get_attributes_schema(self, _query: dict[str, list[str]]) -> None:
+        self._send_json(build_schema_payload())
+
+    def _get_attributes_map_layer(self, query: dict[str, list[str]]) -> None:
+        attribute = _q_str(query, 'attribute', 'ele_mt_sav')
+        if attribute not in ATTRIBUTE_REGISTRY:
+            self._send_error(
+                f"Unknown attribute '{attribute}'",
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        zoom = _parse_query_num(
+            query, 'zoom', int, _DEFAULT_ATTR_ZOOM, min_val=0
+        )
+        level = _parse_query_num(query, 'level', int)
+        bbox = _parse_bbox_query(query, (-90.0, 35.0, -80.0, 45.0))
+        extractor = get_attributes_extractor()
+        layer_geojson = build_map_layer_geojson(
+            extractor,
+            bbox=bbox,
+            zoom=zoom,
+            attribute=attribute,
+            level=level,
+        )
+        self._send_json(layer_geojson)
+
+    def _get_attributes_extracted(self, _query: dict[str, list[str]]) -> None:
+        user = self._get_request_username()
+        p_dir = _existing_profile_dir(get_profile_manager(), user)
+        raw_by_id: dict[str, Any] = {}
+        if p_dir is not None:
+            json_cache_path = p_dir / 'attributes' / 'extracted_attributes.json'
+            with _user_lock(user):
+                raw_by_id = _read_extracted_attributes_cache(json_cache_path)
+        results_by_id = {
+            cid: card_payload_from_cache_entry(cid, payload)
+            for cid, payload in raw_by_id.items()
+            if isinstance(payload, dict)
+        }
+        results_list = list(results_by_id.values())
+        self._send_json(
+            {
+                'status': 'success',
+                'username': user,
+                'count': len(results_list),
+                'results': results_list,
+                'results_by_id': results_by_id,
+            }
+        )
+
+    def _get_hydro_rivers(self, query: dict[str, list[str]]) -> None:
+        raw_dataset = _q_opt_str(query, 'dataset', 'dem') or 'hydroatlas'
+        network = _get_river_indexer(raw_dataset)
+        if network is None:
+            self._send_error(
+                f'Unknown hydrography dataset: {raw_dataset}',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        zoom = _parse_query_num(
+            query, 'zoom', int, _DEFAULT_RIVERS_ZOOM, min_val=0
+        )
+        min_order = _parse_query_num(query, 'min_order', int, min_val=0)
+        min_lon, min_lat, max_lon, max_lat = _parse_bbox_query(
+            query, (-180.0, -90.0, 180.0, 90.0)
+        )
+        geojson = network.get_rivers_in_bbox(
+            min_lon=min_lon,
+            min_lat=min_lat,
+            max_lon=max_lon,
+            max_lat=max_lat,
+            zoom=zoom,
+            min_stream_order=min_order,
+            prefer_cache=_q_str(query, 'lod') == 'fast',
+        )
+        self._send_json(geojson)
+
+    def _get_watersheds(self, _query: dict[str, list[str]]) -> None:
+        user = self._get_request_username()
+        features = _load_watersheds_readonly(get_profile_manager(), user)
+        self._send_json(
+            {
+                'type': 'FeatureCollection',
+                'count': len(features),
+                'features': features,
+            }
+        )
+
+    def _get_jobs(self, path: str) -> None:
+        parts = [p for p in path.split('/') if p]
+        job_mgr = get_job_manager()
+        if len(parts) == _JOBS_ID_PARTS and parts[1] == 'jobs':
+            job_id = parts[2]
+            job = job_mgr.get_job(job_id)
+            if job is None:
+                self._send_error(
+                    f"Job '{job_id}' not found",
+                    status=HTTPStatus.NOT_FOUND,
+                )
+                return
+            self._send_json(_sanitize_job_record(job))
+            return
+        if path == '/api/jobs':
+            jobs = [
+                _sanitize_job_record(j)
+                for j in job_mgr.list_jobs(limit=_JOBS_LIST_LIMIT)
+            ]
+            self._send_json({'jobs': jobs})
+            return
+        self._send_error('Not Found', status=HTTPStatus.NOT_FOUND)
+
+    def _send_account_not_found(self, user: str) -> None:
+        self._send_error(
+            f"Account '{user}' does not exist.",
+            status=HTTPStatus.NOT_FOUND,
+            code='account_not_found',
+        )
+
+    def _require_profile_exists_for_read(
+        self, pm: ProfileManager, user: str
+    ) -> bool:
+        """Return True if ``user`` is guest or has a created account."""
+        try:
+            if pm.account_exists(user):
+                return True
+        except ValueError:
+            pass
+        self._send_account_not_found(user)
+        return False
+
+    def _get_profile_current(self, _query: dict[str, list[str]]) -> None:
+        user = self._get_request_username()
+        pm = get_profile_manager()
+        if not self._require_profile_exists_for_read(pm, user):
+            return
+        self._send_json(
+            {
+                'active_username': user,
+                'profile': pm.get_profile_info(user),
+                'available_profiles': pm.list_profiles(),
+            }
+        )
+
+    def _get_profile_list(self, _query: dict[str, list[str]]) -> None:
+        pm = get_profile_manager()
+        self._send_json(
+            {
+                'active_username': pm.active_username,
+                'profiles': pm.list_profiles(),
+            }
+        )
+
+    def _get_account_summary(self, _query: dict[str, list[str]]) -> None:
+        user = self._get_request_username()
+        pm = get_profile_manager()
+        if not self._require_profile_exists_for_read(pm, user):
+            return
+        self._send_json(pm.get_account_summary(user))
+
+    def _get_forecast_info(self, _query: dict[str, list[str]]) -> None:
+        extractor = ForecastZarrExtractor()
+        self._send_json(extractor.get_latest_issue_info())
+
+    def _get_weather_models(self, _query: dict[str, list[str]]) -> None:
+        self._send_json(
+            {
+                'models': get_weather_models_info(),
+                'variables': list(SUPPORTED_VARIABLES.values()),
+                'sync': get_sync_status(),
+            }
+        )
+
+    def _get_weather_frame(self, path: str) -> None:
+        parts = path.strip('/').split('/')
+        if len(parts) != _WEATHER_FRAME_PARTS:
+            self._send_error(
+                'Expected /api/weather/frames/{model}/{variable}/{step}.png',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        model, variable, leaf = parts[3], parts[4], parts[5]
+        if model not in SUPPORTED_MODELS or variable not in FRAME_VARIABLES:
+            self._send_error(
+                f'Unsupported weather frame request: {model}/{variable}',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        if leaf == 'index.json':
+            self._send_json(get_frame_index(model, variable))
+            return
+        if not leaf.endswith('.png'):
+            self._send_error(
+                'Invalid frame path; expected {step}.png or index.json.',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        step = _parse_strict_int(leaf.removesuffix('.png'))
+        if step is None or step < 0:
+            self._send_error(
+                'Invalid frame step', status=HTTPStatus.BAD_REQUEST
+            )
+            return
+        png = generate_weather_frame(model, variable, step)
+        self._send_tile_png(png, max_age=_FRAME_CACHE_MAX_AGE_S)
+
+    def _get_weather_tile(self, path: str) -> None:
+        parts = path.strip('/').split('/')
+        if len(parts) != _WEATHER_TILE_MIN_PARTS:
+            self._send_error('Not Found', status=HTTPStatus.NOT_FOUND)
+            return
+        model, variable = parts[3], parts[4]
+        step = _parse_strict_int(parts[5])
+        z = _parse_strict_int(parts[6])
+        x = _parse_strict_int(parts[7])
+        y = _parse_strict_int(parts[8].split('.')[0])
+        if (
+            model not in SUPPORTED_MODELS
+            or variable not in SUPPORTED_VARIABLES
+            or step is None
+            or z is None
+            or x is None
+            or y is None
+        ):
+            self._send_error(
+                'Invalid weather tile parameters',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        tile_bytes = generate_raster_tile(model, variable, step, z, x, y)
+        self._send_tile_png(tile_bytes)
+
+    def _get_weather_wind_vectors(self, query: dict[str, list[str]]) -> None:
+        model = _q_str(query, 'model', 'ecmwf_ifs')
+        step = _parse_query_num(query, 'step', int, 0, min_val=0)
+        subsample = _parse_query_num(
+            query, 'subsample', int, _DEFAULT_WIND_SUBSAMPLE, min_val=1
+        )
+        self._send_json(get_wind_vectors(model, step, subsample))
+
+    def _get_weather_probe(self, query: dict[str, list[str]]) -> None:
+        lat, lon = _parse_lat_lon(query, 40.0, -86.0)
+        self._send_json(get_weather_probe(lat, lon))
+
+    def _get_weather_catchment_summary(
+        self,
+        query: dict[str, list[str]],
+    ) -> None:
+        step = _parse_query_num(query, 'step', int, 0, min_val=0)
+        watershed_id = _q_opt_str(query, 'catchment_id')
+        user = self._get_request_username()
+        user_watersheds = _load_watersheds_readonly(get_profile_manager(), user)
+        matched_ws = (
+            _watersheds_by_id(user_watersheds).get(watershed_id)
+            if watershed_id
+            else None
+        )
+        if matched_ws is None and user_watersheds:
+            matched_ws = user_watersheds[0]
+        if matched_ws is None:
+            self._send_error(
+                'No active catchment found for weather summary.',
+                status=HTTPStatus.NOT_FOUND,
+            )
+            return
+        model = _q_str(query, 'model', 'ecmwf_ifs')
+        self._send_json(get_catchment_weather_summary(matched_ws, step, model))
+
+    def _get_weather_radar_times(self, _query: dict[str, list[str]]) -> None:
+        try:
+            with open_pinned_https_stream(
+                RAINVIEWER_MAPS_URL,
+                headers={'User-Agent': 'OpenHydroNet/1.0'},
+                timeout=_RADAR_FETCH_TIMEOUT_S,
+                max_redirects=0,
+                label='RainViewer maps URL',
+            ) as resp:
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=_RADAR_CHUNK_BYTES):
+                    total += len(chunk)
+                    if total > _MAX_RADAR_RESPONSE_BYTES:
+                        self._send_error(
+                            'Upstream radar response exceeded size limit.',
+                            status=HTTPStatus.BAD_GATEWAY,
+                        )
+                        return
+                    chunks.append(chunk)
+                raw = b''.join(chunks)
+        except requests.Timeout:
+            self._send_error(
+                'Upstream radar service timed out.',
+                status=HTTPStatus.GATEWAY_TIMEOUT,
+            )
+            return
+        except (ValueError, OSError, requests.RequestException):
+            logger.warning(
+                'Failed to fetch RainViewer radar times', exc_info=True
+            )
+            self._send_error(
+                'Upstream radar service unavailable.',
+                status=HTTPStatus.BAD_GATEWAY,
+            )
+            return
+        try:
+            data = json.loads(raw.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            self._send_error(
+                'Invalid JSON from upstream radar service.',
+                status=HTTPStatus.BAD_GATEWAY,
+            )
+            return
+        self._send_json(data)
+
+    def _get_maas_models(self, _query: dict[str, list[str]]) -> None:
+        self._send_json(
+            {
+                'models': [
+                    {
+                        'id': 'floodhub',
+                        'name': 'Google FloodHub',
+                        'type': 'AI / Physics',
+                        'horizon_days': 7,
+                        'units': 'm³/s',
+                        'status': 'operational',
+                    },
+                    {
+                        'id': 'glofas',
+                        'name': 'Copernicus GloFAS',
+                        'type': '30-Day Ensemble (CEMS)',
+                        'horizon_days': 15,
+                        'units': 'm³/s',
+                        'status': 'operational',
+                    },
+                    {
+                        'id': 'geoglows',
+                        'name': 'GEOGLOWS ECMWF',
+                        'type': '15-Day 51-Member Ensemble',
+                        'horizon_days': 15,
+                        'units': 'm³/s',
+                        'status': 'operational',
+                    },
+                ]
+            }
+        )
+
+    def _get_maas_gauges(self, query: dict[str, list[str]]) -> None:
+        min_lon, min_lat, max_lon, max_lat = _parse_bbox_query(
+            query, (-118.0, 32.0, -116.0, 34.0)
+        )
+        gauges = fetch_floodhub_gauges_bbox(min_lat, min_lon, max_lat, max_lon)
+        self._send_json({'gauges': gauges, 'count': len(gauges)})
+
+    def _get_maas_network(self, query: dict[str, list[str]]) -> None:
+        model = _q_str(query, 'model', 'glofas').lower()
+        zoom = _parse_query_num(
+            query, 'zoom', int, _DEFAULT_MAAS_ZOOM, min_val=0
+        )
+        min_lon, min_lat, max_lon, max_lat = _parse_bbox_query(
+            query, (-180.0, -60.0, 180.0, 75.0)
+        )
+        refresh = _q_str(query, 'refresh', '0').lower() in ('1', 'true', 'yes')
+        self._send_json(
+            get_model_network(
+                model, min_lon, min_lat, max_lon, max_lat, zoom, refresh=refresh
+            )
+        )
+
+    def _get_maas_forecast(self, query: dict[str, list[str]]) -> None:
+        lat, lon, reach_kw = _parse_maas_reach_query(query)
+        area_min_km2 = _parse_query_num(query, 'area_min_km2', float)
+        models_str = _q_str(query, 'models', 'floodhub,glofas,geoglows')
+        requested_models = [
+            m.strip().lower() for m in models_str.split(',') if m.strip()
+        ]
+        glofas_reference = _q_str(
+            query, 'glofas_reference', DEFAULT_GLOFAS_REFERENCE
+        ).lower()
+        if glofas_reference not in GLOFAS_REFERENCE_FIELDS:
+            self._send_error(
+                'Invalid glofas_reference; expected one of '
+                f'{sorted(GLOFAS_REFERENCE_FIELDS)}',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        self._send_json(
+            get_unified_maas_forecast(
+                lat,
+                lon,
+                **reach_kw,
+                requested_models=requested_models,
+                area_min_km2=area_min_km2,
+                glofas_reference=glofas_reference,
+            )
+        )
+
+    def _get_maas_watershed(self, query: dict[str, list[str]]) -> None:
+        lat, lon = _parse_lat_lon(query, 32.756, -117.252)
+        fabric = _q_opt_str(query, 'geofabric', 'fabric') or 'hydroatlas_full'
+        gauge_id = _q_opt_str(query, 'gauge_id')
+        river_id, _ = _parse_river_and_reach_id(
+            query, allow_hyriv_in_river_id=False
+        )
+        self._send_json(
+            get_maas_watershed_polygon(
+                lat, lon, fabric=fabric, gauge_id=gauge_id, river_id=river_id
+            )
+        )
+
+    def _get_maas_reaches(self, query: dict[str, list[str]]) -> None:
+        lat, lon, reach_kw = _parse_maas_reach_query(query)
+        self._send_json(
+            get_maas_fetcher().resolve_reaches(lat, lon, **reach_kw)
+        )
+
+    def _get_finetune_models(self, _query: dict[str, list[str]]) -> None:
+        user = self._get_request_username()
+        self._send_json(
+            {
+                'models': list_finetune_models(user),
+                'forecast_models': list_forecast_models(user),
+            }
+        )
+
+    def _send_domain_call(
+        self,
+        fn: Callable[[], dict[str, Any]],
+        errors: tuple[type[Exception], ...] = _FINETUNE_ERRORS,
+    ) -> None:
+        """Execute a domain service call, mapping ``errors`` to HTTP 400."""
+        try:
+            payload = fn()
+        except errors as exc:
+            self._send_error(
+                _sanitize_error_message(exc), status=HTTPStatus.BAD_REQUEST
+            )
+            return
+        self._send_json(payload)
+
+    def _get_finetune_status(self, query: dict[str, list[str]]) -> None:
+        user = self._get_request_username()
+        raw_basin_id = _q_opt_str(query, 'basin_id', 'catchment_id') or ''
+        basin_id = self._resolve_finetune_basin_id(user, raw_basin_id)
+        model_id = _q_str(query, 'model_id', _DEFAULT_MODEL_ID)
+        split_ratio = _parse_query_num(query, 'split_ratio', float)
+        forcing_mode = _q_opt_str(query, 'forcing_mode')
+        self._send_domain_call(
+            lambda: get_finetune_workspace_status(
+                username=user,
+                basin_id=basin_id,
+                model_id=model_id,
+                split_ratio=split_ratio,
+                forcing_mode=forcing_mode,
+            )
+        )
+
+    def _get_finetune_run_progress(self, query: dict[str, list[str]]) -> None:
+        user = self._get_request_username()
+        raw_basin_id = _q_opt_str(query, 'basin_id', 'catchment_id') or ''
+        basin_id = self._resolve_finetune_basin_id(user, raw_basin_id)
+        model_id = _q_opt_str(query, 'model_id')
+        self._send_json(
+            get_finetune_run_progress(user, basin_id, model_id=model_id)
+        )
+
+    def _resolve_forecast_query_catchments(
+        self,
+        user: str,
+        query: dict[str, list[str]],
+    ) -> tuple[str | None, list[str]]:
+        """Extract single and batch catchment IDs from forecast query args."""
+        catchment_id = _q_opt_str(query, 'catchment_id', 'basin_id')
+        raw_cids = query.get('catchment_ids', []) + query.get('basin_ids', [])
+        catchment_ids = [
+            part.strip()
+            for item in raw_cids
+            if item
+            for part in str(item).split(',')
+            if part.strip()
+        ]
+        if not catchment_id and catchment_ids:
+            catchment_id = catchment_ids[0]
+        if not catchment_id:
+            ws = _load_watersheds_readonly(get_profile_manager(), user)
+            if ws:
+                catchment_id = _feature_catchment_id(ws[0]) or None
+        return catchment_id, catchment_ids
+
+    def _get_forecast_status(self, query: dict[str, list[str]]) -> None:
+        user = self._get_request_username()
+        lookback_days = _parse_query_num(
+            query,
+            'nowcast_lookback_days',
+            int,
+            _DEFAULT_LOOKBACK_DAYS,
+            min_val=_MIN_LOOKBACK_DAYS,
+            max_val=_MAX_LOOKBACK_DAYS,
+        )
+        query_upstream = _q_str(query, 'query_upstream', '1') not in (
+            '0',
+            'false',
+            'False',
+        )
+        requested_issue_date = _q_opt_str(
+            query, 'issue_date', 'requested_issue_date'
+        )
+        model_id = _q_str(query, 'model_id', _DEFAULT_MODEL_ID)
+        if not is_valid_issue_date_str(requested_issue_date):
+            self._send_error(
+                f'Invalid issue_date {requested_issue_date!r}; expected '
+                'YYYY-MM-DD.',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+
+        catchment_id, catchment_ids = self._resolve_forecast_query_catchments(
+            user, query
+        )
+        if not catchment_id:
+            self._send_json(
+                {
+                    'status': 'no_catchment',
+                    'username': user,
+                    'basin_id': None,
+                    'model_id': model_id,
+                    'available_models': list_forecast_models(user),
+                    'selected_catchment_ids': [],
+                    'catchments_status': {},
+                    'issue_date': None,
+                    'expected_state_date': None,
+                    'saved_state': {'exists': False, 'state_date': None},
+                    'is_state_from_previous_day': False,
+                    'can_fetch_hotstart': False,
+                    'can_run_coldstart': False,
+                    'can_run_hotstart': False,
+                    'coldstart_status_message': (
+                        'Select or delineate a catchment first.'
+                    ),
+                    'hotstart_status_message': (
+                        'Select or delineate a catchment first.'
+                    ),
+                    'nowcast_products': {},
+                    'forecast_products': {},
+                    'input_products': {},
+                }
+            )
+            return
+
+        payload = inspect_realtime_stores_for_basin(
+            username=user,
+            basin_id=catchment_id,
+            nowcast_lookback_days=lookback_days,
+            query_upstream_if_empty=query_upstream,
+            basin_ids=catchment_ids or None,
+            requested_issue_date=requested_issue_date,
+            model_id=model_id,
+        )
+        self._send_json(payload)
+
+    def _get_forecast_progress(
+        self,
+        query: dict[str, list[str]],
+        fetch_fn: Callable[..., dict[str, Any]],
+    ) -> None:
+        user = self._get_request_username()
+        catchment_id, catchment_ids = self._resolve_forecast_query_catchments(
+            user, query
+        )
+        self._send_json(
+            fetch_fn(
+                username=user,
+                catchment_id=catchment_id,
+                catchment_ids=catchment_ids or None,
+            )
+        )
+
+    def _get_forecast_fetch_progress(self, query: dict[str, list[str]]) -> None:
+        self._get_forecast_progress(query, get_realtime_fetch_progress)
+
+    def _get_forecast_run_progress(self, query: dict[str, list[str]]) -> None:
+        self._get_forecast_progress(query, get_realtime_run_progress)
+
+    def _get_forecast_assimilate_progress(
+        self,
+        query: dict[str, list[str]],
+    ) -> None:
+        user = self._get_request_username()
+        catchment_id = _q_opt_str(query, 'catchment_id', 'basin_id')
+        payload = get_variational_assimilation_progress(
+            username=user,
+            catchment_id=catchment_id,
+        )
+        self._send_json(payload)
+
+    def _get_archives(self, _query: dict[str, list[str]]) -> None:
+        user = self._get_request_username()
+        pm = get_profile_manager()
+        p_dir = _existing_profile_dir(pm, user)
+        if p_dir is None:
+            self._send_json({'archives': []})
+            return
+        seen: set[str] = set()
+        quoted_user = urllib.parse.quote(user, safe='')
+        has_ws = bool(
+            (
+                (p_dir / 'polygons').is_dir()
+                or (p_dir / 'watersheds.json').is_file()
+            )
+            and _load_watersheds_readonly(pm, user)
+        )
+        archives = [
+            *self._collect_zarr_archives(
+                pm,
+                p_dir,
+                ('historical', 'dynamics', 'targets', 'archives'),
+                seen,
+            ),
+            *self._collect_zarr_archives(
+                pm, p_dir, ('forecast', 'realtime'), seen, is_forecast=True
+            ),
+            *self._collect_file_archives(
+                p_dir,
+                ('attributes', 'statics'),
+                ('*.csv', '*.json', '*.parquet', '*.nc'),
+                ('attributes', 'Static Attributes'),
+                seen,
+                csv_download_url=f'/api/attributes/csv?username={quoted_user}',
+            ),
+            *self._collect_file_archives(
+                p_dir,
+                ('polygons',),
+                ('*.geojson', '*.json', '*.shp', '*.gpkg'),
+                ('polygons', 'Polygons & Boundaries'),
+                seen,
+                recursive=False,
+                skip_names=frozenset()
+                if has_ws
+                else frozenset({'watersheds.json'}),
+            ),
+        ]
+        self._send_json({'archives': archives})
+
+    @staticmethod
+    def _archive_entry(
+        path: Path,
+        cid: str,
+        archive_type: str,
+        category: str,
+        size_bytes: int,
+        **extra: object,
+    ) -> dict[str, Any]:
+        return {
+            'catchment_id': cid,
+            'name': path.name,
+            'filename': path.name,
+            'type': archive_type,
+            'category': category,
+            'size_bytes': size_bytes,
+            'size_mb': round(size_bytes / _BYTES_PER_MIB, 3),
+            **extra,
+            'path': str(path),
+        }
+
+    @classmethod
+    def _collect_zarr_archives(
+        cls,
+        pm: ProfileManager,
+        p_dir: Path,
+        rel_dirs: tuple[str, ...],
+        seen_paths: set[str],
+        *,
+        is_forecast: bool = False,
+    ) -> list[dict[str, Any]]:
+        category = 'Forecast Weather' if is_forecast else 'Historical Data'
+        items: list[dict[str, Any]] = []
+        for rel in rel_dirs:
+            base_dir = p_dir / rel
+            for item in find_zarr_dirs(base_dir):
+                if (not is_forecast and 'forecast' in item.name) or str(
+                    item
+                ) in seen_paths:
+                    continue
+                seen_paths.add(str(item))
+                meta = pm.inspect_zarr_store(
+                    item, p_dir, default_category=category
+                )
+                basins = list(meta.get('basins') or [])
+                is_master = not is_forecast and (
+                    item.name == HISTORICAL_MASTER_ZARR_NAME or len(basins) > 1
+                )
+                fallback = (
+                    item.parent.name
+                    if not is_forecast and item.parent != base_dir
+                    else item.stem
+                )
+                if is_master or (is_forecast and len(basins) > 1):
+                    prefix = 'FORECAST' if is_forecast else 'HISTORICAL'
+                    cid = f'{prefix}_{len(basins)}_BASINS'
+                else:
+                    cid = basins[0] if basins else fallback
+                entry_type = (
+                    'forecast'
+                    if is_forecast
+                    else ('master_historical' if is_master else 'historical')
+                )
+                metric = (
+                    {
+                        'lead_time_days': int(
+                            meta.get('lead_time_days')
+                            or meta.get('n_timesteps')
+                            or 0
+                        )
+                    }
+                    if is_forecast
+                    else {'n_timesteps': int(meta.get('n_timesteps') or 0)}
+                )
+                items.append(
+                    cls._archive_entry(
+                        item,
+                        cid,
+                        entry_type,
+                        category,
+                        int(meta.get('size_bytes') or 0),
+                        total_basins=len(basins),
+                        basins=basins,
+                        **metric,
+                    )
+                )
+        return items
+
+    @classmethod
+    def _collect_file_archives(  # noqa: PLR0913
+        cls,
+        p_dir: Path,
+        rel_dirs: tuple[str, ...],
+        patterns: tuple[str, ...],
+        type_and_category: tuple[str, str],
+        seen_paths: set[str],
+        *,
+        recursive: bool = True,
+        skip_names: frozenset[str] = frozenset(),
+        csv_download_url: str | None = None,
+    ) -> list[dict[str, Any]]:
+        archive_type, category = type_and_category
+        items: list[dict[str, Any]] = []
+        dirs = tuple(p_dir / rel for rel in rel_dirs)
+        for fpath, size_bytes, _meta in scan_profile_files(
+            dirs, p_dir, patterns, recursive=recursive
+        ):
+            if fpath.name in skip_names or str(fpath) in seen_paths:
+                continue
+            seen_paths.add(str(fpath))
+            extra: dict[str, object] = {}
+            if csv_download_url is not None:
+                extra['download_url'] = (
+                    csv_download_url if fpath.suffix == '.csv' else None
+                )
+            items.append(
+                cls._archive_entry(
+                    fpath,
+                    fpath.stem,
+                    archive_type,
+                    category,
+                    size_bytes,
+                    **extra,
+                )
+            )
+        return items
+
+    def _get_attributes_csv(self, _query: dict[str, list[str]]) -> None:
+        user = self._get_request_username()
+        p_dir = _existing_profile_dir(get_profile_manager(), user)
+        csv_path = (
+            None
+            if p_dir is None
+            else next(
+                (
+                    p
+                    for p in (
+                        p_dir
+                        / 'attributes'
+                        / 'caravan_hydroatlas_attributes.csv',
+                        p_dir
+                        / 'archives'
+                        / 'caravan_hydroatlas_attributes.csv',
+                    )
+                    if p.exists() or is_link_or_junction(p)
+                ),
+                None,
+            )
+        )
+        if csv_path is None:
+            self._send_error(
+                'Caravan attributes CSV has not been extracted yet.',
+                status=HTTPStatus.NOT_FOUND,
+            )
+            return
+        content = read_nofollow_regular_bytes(
+            csv_path,
+            max_bytes=DEFAULT_MAX_READ_BYTES,
+            label='caravan_hydroatlas_attributes.csv',
+        )
+        self._send_bytes(
+            content,
+            content_type='text/csv; charset=utf-8',
+            disposition='attachment; filename="attributes.csv"',
+            cache_control=_NO_STORE_CACHE_CONTROL,
+        )
+
+    def _get_dem_tile(self, path: str) -> None:
+        parts = path.removeprefix('/api/tiles/dem/').split('/')
+        if len(parts) != _DEM_TILE_PARTS or not parts[2].endswith('.png'):
+            self._send_error(
+                'Invalid tile coordinates', status=HTTPStatus.BAD_REQUEST
+            )
+            return
+        z = _parse_strict_int(parts[0])
+        x = _parse_strict_int(parts[1])
+        y = _parse_strict_int(parts[2].removesuffix('.png'))
+        if z is None or x is None or y is None:
+            self._send_error(
+                'Invalid tile coordinates', status=HTTPStatus.BAD_REQUEST
+            )
+            return
+        tile_bytes = get_dem_tile_server().render_tile(z, x, y)
+        self._send_tile_png(tile_bytes)
+
+    def _get_index_html(self, _query: dict[str, list[str]]) -> None:
+        index_path = STATIC_DIR / 'index.html'
+        try:
+            content = read_nofollow_regular_bytes(
+                index_path,
+                max_bytes=DEFAULT_MAX_READ_BYTES,
+                label='index.html',
+            )
+        except (FileNotFoundError, ValueError, OSError):
+            self._send_error('Not Found', status=HTTPStatus.NOT_FOUND)
+            return
+        self._send_bytes(
+            content,
+            content_type='text/html; charset=utf-8',
+            cache_control=_NO_STORE_CACHE_CONTROL,
+        )
+
+    def _get_static_asset(self, path: str) -> None:
+        rel_path = urllib.parse.unquote(path.removeprefix('/static/'))
+        if (
+            not rel_path
+            or '\x00' in rel_path
+            or rel_path.startswith('/')
+            or '\\' in rel_path
+        ):
+            self._send_error('Not Found', status=HTTPStatus.NOT_FOUND)
+            return
+        try:
+            static_root = assert_no_symlink_components(
+                STATIC_DIR, label='static dir'
+            )
+            resolved = assert_no_symlink_components(
+                STATIC_DIR / rel_path, label='static asset'
+            )
+            if not resolved.is_relative_to(static_root) or (
+                resolved == static_root
+            ):
+                self._send_error('Not Found', status=HTTPStatus.NOT_FOUND)
+                return
+            content = read_nofollow_regular_bytes(
+                resolved,
+                max_bytes=DEFAULT_MAX_READ_BYTES,
+                label='static asset',
+            )
+        except (FileNotFoundError, ValueError, OSError):
+            self._send_error('Not Found', status=HTTPStatus.NOT_FOUND)
+            return
+
+        mime, _ = mimetypes.guess_type(str(resolved))
+        suffix = resolved.suffix.lower()
+        if suffix in ('.csv', '.zip'):
+            content_type = (
+                'text/csv; charset=utf-8'
+                if suffix == '.csv'
+                else (mime or 'application/zip')
+            )
+            safe_name = _safe_disposition_filename(resolved.name)
+            self._send_bytes(
+                content,
+                content_type=content_type,
+                disposition=f'attachment; filename="{safe_name}"',
+            )
+            return
+        self._send_bytes(
+            content,
+            content_type=mime or 'application/octet-stream',
+        )
+
+    def do_POST(self) -> None:
+        """Dispatch HTTP POST requests across JSON API endpoints."""
+        if not self._validate_host_header():
+            return
+        if not self._validate_post_csrf():
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        handler = self._POST_ROUTES.get(path)
+        if handler is None:
+            self._send_error('Not Found', status=HTTPStatus.NOT_FOUND)
+            return
+
+        data = self._read_post_json_body()
+        if data is None:
+            return
+        try:
+            handler(self, data)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._handle_request_exception('POST', path, exc)
+
+    def _submit_or_run_job(  # noqa: PLR0913
+        self,
+        *,
+        run_async: bool,
+        job_type: str,
+        task_fn: Callable[..., dict[str, Any]],
+        task_kwargs: dict[str, Any],
+        queued_response: dict[str, Any],
+        metadata: dict[str, Any],
+    ) -> None:
+        """Submit `task_fn` to `JobManager` when async or execute inline."""
+        if run_async:
+            job_id = get_job_manager().submit_job(
+                job_type=job_type,
+                task_fn=task_fn,
+                metadata=metadata,
+                **task_kwargs,
+            )
+            self._send_json(
+                {'status': 'queued', 'job_id': job_id, **queued_response}
+            )
+            return
+        self._send_json(task_fn(**task_kwargs))
+
+    def _validate_forecast_mode(  # noqa: PLR0913
+        self,
+        *,
+        mode: str,
+        user: str,
+        catchment_id: object,
+        catchment_ids: Any,  # noqa: ANN401
+        model_id: str,
+        capability_key: str,
+        action_label: str,
+    ) -> bool:
+        """Validate `coldstart`/`hotstart` mode and hot-start readiness."""
+        norm_mode = mode.lower().strip().replace('-', '').replace('_', '')
+        if norm_mode not in ('coldstart', 'hotstart'):
+            self._send_error(
+                f"Invalid mode {mode!r}; expected 'coldstart' or 'hotstart'.",
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return False
+        if norm_mode == 'hotstart':
+            status_info = inspect_realtime_stores_for_basin(
+                username=user,
+                basin_id=str(catchment_id or ''),
+                basin_ids=catchment_ids,
+                model_id=model_id,
+            )
+            if not status_info.get(capability_key, False):
+                msg = status_info.get('hotstart_status_message', '')
+                self._send_error(
+                    f'Cannot {action_label} in Hot-Start mode: {msg}',
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return False
+        return True
+
+    def _reject_model_run_dir(self, data: dict[str, Any]) -> bool:
+        """Send HTTP 400 and return True if ``model_run_dir`` is supplied."""
+        if data.get('model_run_dir') is None:
+            return False
+        self._send_error(
+            _MODEL_RUN_DIR_REJECT_MSG, status=HTTPStatus.BAD_REQUEST
+        )
+        return True
+
+    def _finetune_context(
+        self,
+        data: dict[str, Any],
+        *,
+        missing_message: str = _MISSING_FINETUNE_BASIN_MSG,
+    ) -> tuple[str, str, str] | None:
+        """Resolve ``(user, basin_id, model_id)`` or send HTTP 400."""
+        user = self._get_request_username(data)
+        basin_id = self._resolve_finetune_basin_id(
+            user, data.get('basin_id') or data.get('catchment_id')
+        )
+        if not basin_id:
+            self._send_error(missing_message, status=HTTPStatus.BAD_REQUEST)
+            return None
+        model_id = str(data.get('model_id') or _DEFAULT_MODEL_ID).strip()
+        return user, basin_id, model_id
+
+    def _post_delineate(self, data: dict[str, Any]) -> None:
+        raw_dataset = (
+            data.get('dataset')
+            or data.get('dem')
+            or data.get('dem_id')
+            or 'hydroatlas'
+        )
+        lat = _parse_body_num(
+            data, 'latitude', float, min_val=-_MAX_LAT, max_val=_MAX_LAT
+        )
+        lon = _parse_body_num(
+            data, 'longitude', float, min_val=-_MAX_LON, max_val=_MAX_LON
+        )
+        snap_radius = _parse_body_num(
+            data, 'snap_radius_km', float, min_val=0.0
+        )
+        mode = str(data.get('mode') or 'dem_flow_direction')
+
+        if lat is None or lon is None:
+            self._send_error(
+                'Missing latitude or longitude', status=HTTPStatus.BAD_REQUEST
+            )
+            return
+
+        delineator = _get_delineator(str(raw_dataset))
+        if delineator is None:
+            self._send_error(
+                f'Unknown hydrography dataset: {raw_dataset}',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+
+        user = self._get_request_username(data)
+        pm = get_profile_manager()
+        geojson = delineator.delineate_catchment(
+            lat=lat,
+            lon=lon,
+            snap_radius_km=snap_radius,
+            mode=mode,
+        )
+        catchment_id = str(geojson['properties']['catchment_id'])
+        geojson['properties']['source'] = 'delineated'
+
+        with _user_lock(user):
+            existing_feats = pm.load_watersheds(user)
+            updated = False
+            for i, ef in enumerate(existing_feats):
+                if _feature_catchment_id(ef) == catchment_id:
+                    existing_name = (ef.get('properties') or {}).get('name')
+                    if isinstance(existing_name, str) and existing_name.strip():
+                        geojson['properties']['name'] = existing_name.strip()
+                    existing_feats[i] = geojson
+                    updated = True
+                    break
+            if not updated:
+                existing_feats.append(geojson)
+            pm.save_watersheds(existing_feats, username=user)
+        self._send_json(geojson)
+
+    def _post_watersheds_delete(self, data: dict[str, Any]) -> None:
+        user = self._get_request_username(data)
+        pm = get_profile_manager()
+        catchment_id = data.get('catchment_id')
+        if not catchment_id or not str(catchment_id).strip():
+            self._send_error(
+                'Missing catchment_id to delete', status=HTTPStatus.BAD_REQUEST
+            )
+            return
+        cid = str(catchment_id).strip()
+        with _user_lock(user):
+            existing_feats = pm.load_watersheds(user)
+            new_feats = [
+                f for f in existing_feats if _feature_catchment_id(f) != cid
+            ]
+            deleted = len(new_feats) < len(existing_feats)
+            pm.save_watersheds(new_feats, username=user)
+            if deleted:
+                with contextlib.suppress(ValueError):
+                    clear_finetune_data(username=user, basin_id=cid)
+
+        self._send_json(
+            {
+                'status': 'deleted' if deleted else 'not_found',
+                'catchment_id': cid,
+                'remaining_count': len(new_feats),
+            }
+        )
+
+    def _post_watersheds_rename(self, data: dict[str, Any]) -> None:
+        user = self._get_request_username(data)
+        pm = get_profile_manager()
+        catchment_id = data.get('catchment_id')
+        new_name = data.get('name')
+
+        if (
+            not isinstance(catchment_id, str)
+            or not catchment_id.strip()
+            or not is_valid_watershed_name(new_name)
+        ):
+            self._send_error(
+                'Missing catchment_id or valid name (1-120 printable chars)',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+
+        clean_id = catchment_id.strip()
+        clean_name = str(new_name).strip()
+
+        with _user_lock(user):
+            existing_feats = pm.load_watersheds(user)
+            if clean_id not in _watersheds_by_id(existing_feats):
+                self._send_error(
+                    'Catchment not found', status=HTTPStatus.NOT_FOUND
+                )
+                return
+            updated_feature = pm.rename_watershed(
+                clean_id,
+                clean_name,
+                username=user,
+            )
+        self._send_json(
+            {
+                'status': 'renamed',
+                'feature': sanitize_for_json(updated_feature),
+            }
+        )
+
+    def _post_watersheds_clear(self, data: dict[str, Any]) -> None:
+        user = self._get_request_username(data)
+        pm = get_profile_manager()
+        with _user_lock(user):
+            existing_ids = [
+                cid
+                for feat in pm.load_watersheds(user)
+                if (cid := _feature_catchment_id(feat))
+            ]
+            pm.save_watersheds([], username=user)
+            for cid in existing_ids:
+                with contextlib.suppress(ValueError):
+                    clear_finetune_data(username=user, basin_id=cid)
+        self._send_json({'status': 'cleared', 'remaining_count': 0})
+
+    def _send_profile_payload(
+        self,
+        pm: ProfileManager,
+        username: str,
+        profile: dict[str, Any],
+        message: str,
+        *,
+        watersheds: list[dict[str, Any]] | None = None,
+        **extra: object,
+    ) -> None:
+        feats = (
+            pm.load_watersheds(username) if watersheds is None else watersheds
+        )
+        self._send_json(
+            {
+                'status': 'success',
+                'message': message,
+                **extra,
+                'profile': profile,
+                'watersheds': feats,
+                'count': len(feats),
+                'account_summary': pm.get_account_summary(username),
+            }
+        )
+
+    def _post_profile_login(self, data: dict[str, Any]) -> None:
+        raw_username = data.get('username')
+        clean_user = (
+            _GUEST_USERNAME
+            if raw_username is None or raw_username == ''
+            else _validate_username(raw_username)
+        )
+        email = _opt_str_field(data, 'email')
+        display_name = _opt_str_field(data, 'display_name')
+        create_if_missing = bool(data.get('create_if_missing', True))
+        pm = get_profile_manager()
+        if (
+            not create_if_missing
+            and clean_user != _GUEST_USERNAME
+            and not pm.account_exists(clean_user)
+        ):
+            self._send_error(
+                f"Account '{clean_user}' does not exist. Click "
+                "'Create Account' to make a new account.",
+                status=HTTPStatus.NOT_FOUND,
+            )
+            return
+
+        prof = pm.login_profile(
+            username=clean_user,
+            email=email,
+            display_name=display_name,
+            settings=data.get('settings'),
+            create_if_missing=create_if_missing,
+        )
+        active_user = str(prof.get('username') or _GUEST_USERNAME)
+        self._send_profile_payload(
+            pm, active_user, prof, f"Logged in as '{active_user}'"
+        )
+
+    def _post_profile_create(self, data: dict[str, Any]) -> None:
+        raw_username = data.get('username')
+        pm = get_profile_manager()
+        if not isinstance(raw_username, str) or not raw_username.strip():
+            self._send_error(
+                'Please enter a username (letters, numbers, _, -, .).',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        clean_user = _validate_username(raw_username)
+        email = _opt_str_field(data, 'email')
+        display_name = _opt_str_field(data, 'display_name')
+        if clean_user == _GUEST_USERNAME:
+            self._send_error(
+                "'guest' is reserved for the guest session. "
+                'Choose another username.',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        if pm.account_exists(clean_user):
+            self._send_error(
+                f"Account '{clean_user}' already exists. Sign in instead.",
+                status=HTTPStatus.CONFLICT,
+            )
+            return
+
+        prof = pm.create_account(
+            username=clean_user, email=email, display_name=display_name
+        )
+        created_user = str(prof.get('username') or clean_user)
+        self._send_profile_payload(
+            pm,
+            created_user,
+            prof,
+            f"Created account '{created_user}'",
+            watersheds=[],
+        )
+
+    def _post_profile_delete(self, data: dict[str, Any]) -> None:
+        raw_username = data.get('username')
+        pm = get_profile_manager()
+        if not isinstance(raw_username, str) or not raw_username.strip():
+            self._send_error(
+                'Specify an account username to remove.',
+                status=HTTPStatus.BAD_REQUEST,
+                code='invalid_account',
+            )
+            return
+        try:
+            clean_user = _validate_username(raw_username)
+        except ValueError as exc:
+            self._send_error(
+                str(exc),
+                status=HTTPStatus.BAD_REQUEST,
+                code='invalid_account',
+            )
+            return
+        if clean_user == _GUEST_USERNAME:
+            self._send_error(
+                'The guest session cannot be removed.',
+                status=HTTPStatus.BAD_REQUEST,
+                code='invalid_account',
+            )
+            return
+        with _user_lock(clean_user):
+            if not pm.account_exists(clean_user):
+                self._send_account_not_found(clean_user)
+                return
+
+            removed = pm.delete_account(clean_user)
+        active = pm.active_username
+        self._send_profile_payload(
+            pm,
+            active,
+            pm.get_profile_info(active),
+            f"Removed account '{removed}'",
+            removed=removed,
+        )
+
+    def _post_profile_logout(self, _data: dict[str, Any]) -> None:
+        pm = get_profile_manager()
+        self._send_profile_payload(
+            pm,
+            _GUEST_USERNAME,
+            pm.logout_profile(),
+            'Switched to Guest profile',
+        )
+
+    def _post_profile_settings(self, data: dict[str, Any]) -> None:
+        """Merge `settings` into the requesting user's `profile.json`."""
+        user = self._get_request_username(data)
+        settings = data.get('settings')
+        if not isinstance(settings, dict):
+            self._send_error(
+                "Expected a 'settings' object mapping preference names to"
+                ' values.',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        pm = get_profile_manager()
+        if user != _GUEST_USERNAME and not pm.account_exists(user):
+            self._send_account_not_found(user)
+            return
+        prof = pm.save_settings(settings, username=user)
+        self._send_json(
+            {
+                'status': 'saved',
+                'username': prof['username'],
+                'profile': prof,
+            }
+        )
+
+    @staticmethod
+    def _parse_watersheds_payload(
+        payload: object,
+    ) -> list[dict[str, Any]] | str:
+        """Validate a `watersheds` payload into a list of GeoJSON Features."""
+        if isinstance(payload, dict):
+            if payload.get('type') != 'FeatureCollection':
+                return (
+                    "'watersheds' object must be a GeoJSON FeatureCollection."
+                )
+            payload = payload.get('features')
+        if not isinstance(payload, list):
+            return (
+                "'watersheds' must be a list of GeoJSON Features or a"
+                ' FeatureCollection.'
+            )
+        if len(payload) > _MAX_UPLOAD_FEATURES:
+            return (
+                'Watersheds payload exceeds maximum feature count '
+                f'({_MAX_UPLOAD_FEATURES}).'
+            )
+        normalized: list[dict[str, Any]] = []
+        remaining_vertices = _MAX_UPLOAD_VERTICES
+        for idx, feat in enumerate(payload):
+            try:
+                norm_feat, used = _validate_watershed_feature(
+                    feat, idx, remaining_vertices
+                )
+            except ValueError as exc:
+                return str(exc)
+            remaining_vertices -= used
+            normalized.append(norm_feat)
+        return normalized
+
+    def _post_profile_save_watersheds(self, data: dict[str, Any]) -> None:
+        """Persist the profile's watersheds and rebuild catchment artifacts."""
+        user = self._get_request_username(data)
+        pm = get_profile_manager()
+        with _user_lock(user):
+            if 'watersheds' in data:
+                parsed = self._parse_watersheds_payload(data['watersheds'])
+                if isinstance(parsed, str):
+                    self._send_error(parsed, status=HTTPStatus.BAD_REQUEST)
+                    return
+                features = parsed
+            else:
+                features = pm.load_watersheds(user)
+            pm.save_watersheds(features, username=user)
+            basin_ids = [
+                _feature_catchment_id(f) for f in pm.load_watersheds(user)
+            ]
+        self._send_json(
+            {
+                'status': 'saved',
+                'count': len(basin_ids),
+                'username': user,
+                'catchment_ids': basin_ids,
+            }
+        )
+
+    @staticmethod
+    def _extract_raw_geojson_features(polygon_data: object) -> list[Any]:
+        if isinstance(polygon_data, list):
+            return polygon_data
+        if not isinstance(polygon_data, dict):
+            return []
+        gtype = polygon_data.get('type')
+        if gtype == 'FeatureCollection':
+            features = polygon_data.get('features', [])
+            return list(features) if isinstance(features, list) else []
+        if gtype == 'Feature':
+            return [polygon_data]
+        return [
+            {
+                'type': 'Feature',
+                'geometry': polygon_data.get('geometry', polygon_data),
+                'properties': polygon_data.get('properties', {}),
+            }
+        ]
+
+    @staticmethod
+    def _merge_watershed_features(
+        existing_feats: list[dict[str, Any]],
+        new_feats: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        index_by_id = {
+            _feature_catchment_id(f): i for i, f in enumerate(existing_feats)
+        }
+        for nf in new_feats:
+            cid = _feature_catchment_id(nf)
+            if cid in index_by_id:
+                existing_feats[index_by_id[cid]] = nf
+            else:
+                index_by_id[cid] = len(existing_feats)
+                existing_feats.append(nf)
+        return existing_feats
+
+    def _post_polygons_upload(self, data: dict[str, Any]) -> None:
+        polygon_data = data.get('polygon') or data.get('geojson') or data
+        if not polygon_data:
+            self._send_error(
+                'No polygon or GeoJSON payload provided',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+
+        raw_features = self._extract_raw_geojson_features(polygon_data)
+        if not raw_features:
+            self._send_error(
+                'No features found in GeoJSON', status=HTTPStatus.BAD_REQUEST
+            )
+            return
+        _validate_geojson_limits(raw_features, label='Uploaded GeoJSON')
+
+        normalized_features: list[dict[str, Any]] = []
+        summaries: list[dict[str, Any]] = []
+        total_area = 0.0
+        for idx, feat in enumerate(raw_features):
+            if not isinstance(feat, dict):
+                continue
+            parsed_feat = _normalize_uploaded_feature(feat, idx)
+            if parsed_feat is None:
+                continue
+            norm_f, summary, area_km2 = parsed_feat
+            normalized_features.append(norm_f)
+            summaries.append(summary)
+            total_area += area_km2
+
+        if not normalized_features:
+            self._send_error(
+                'No valid Polygon / MultiPolygon features could be parsed.',
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+
+        user = self._get_request_username(data)
+        pm = get_profile_manager()
+        with _user_lock(user):
+            merged = self._merge_watershed_features(
+                pm.load_watersheds(user),
+                normalized_features,
+            )
+            pm.save_watersheds(merged, username=user)
+
+        all_minx = min(f['properties']['bbox'][0] for f in normalized_features)
+        all_miny = min(f['properties']['bbox'][1] for f in normalized_features)
+        all_maxx = max(f['properties']['bbox'][2] for f in normalized_features)
+        all_maxy = max(f['properties']['bbox'][3] for f in normalized_features)
+        self._send_json(
+            {
+                'type': 'FeatureCollection',
+                'count': len(normalized_features),
+                'total_area_km2': round(total_area, 2),
+                'bbox': [all_minx, all_miny, all_maxx, all_maxy],
+                'summary': summaries,
+                'features': normalized_features,
+            }
+        )
+
+    @staticmethod
+    def _resolve_batch_features(
+        raw_features: list[Any] | None,
+        catchment_ids: list[Any],
+        *,
+        extract_all: bool,
+        ws_by_id: dict[str, dict[str, Any]],
+        user_watersheds: list[dict[str, Any]],
+    ) -> list[Any]:
+        if raw_features:
+            _validate_geojson_limits(raw_features, label='features')
+            return list(raw_features)
+        if catchment_ids:
+            return [
+                ws_by_id[str(cid)]
+                for cid in catchment_ids
+                if str(cid) in ws_by_id
+            ]
+        return user_watersheds if extract_all else []
+
+    def _try_batch_target(  # noqa: PLR0913
+        self,
+        raw_features: list[Any] | None,
+        catchment_ids: list[Any],
+        user_ws: list[dict[str, Any]],
+        ws_by_id: dict[str, dict[str, Any]],
+        *,
+        mode: str,
+        extract_all: bool,
+        has_single_hint: bool,
+    ) -> tuple[bool, list[Any]]:
+        """Return ``(is_batch, features)`` for extraction target selection."""
+        if mode == 'forecast':
+            feats = self._resolve_batch_features(
+                raw_features,
+                catchment_ids,
+                extract_all=extract_all,
+                ws_by_id=ws_by_id,
+                user_watersheds=user_ws,
+            )
+            return (extract_all or len(feats) > 1), feats
+        is_attr = mode == 'attributes'
+        want_batch = bool(
+            extract_all
+            or catchment_ids
+            or (raw_features if is_attr or not has_single_hint else False)
+            or (is_attr and not has_single_hint and user_ws)
+        )
+        if not want_batch:
+            return False, []
+        feats = self._resolve_batch_features(
+            raw_features,
+            catchment_ids,
+            extract_all=extract_all or is_attr,
+            ws_by_id=ws_by_id,
+            user_watersheds=user_ws,
+        )
+        return True, feats
+
+    def _resolve_extraction_target(  # noqa: PLR0913
+        self,
+        data: dict[str, Any],
+        user: str,
+        *,
+        extract_all: bool,
+        mode: str,
+        messages: tuple[str, str, str],
+        id_keys: tuple[str, ...] = ('catchment_ids', 'basin_ids'),
+    ) -> tuple[bool, Any, Any] | None:
+        """Resolve batch features or single polygon/catchment for extraction."""
+        catchment_ids = _extract_id_list(data, *id_keys)
+        raw_features = data.get('features')
+        if raw_features is not None and not isinstance(raw_features, list):
+            raise ValueError("'features' must be a list of GeoJSON features.")
+        polygon = data.get('polygon') or data.get('geometry')
+        if polygon is not None:
+            _validate_inline_polygon(polygon)
+        user_ws = get_profile_manager().load_watersheds(username=user)
+        ws_by_id = _watersheds_by_id(user_ws)
+        catchment_id = data.get('catchment_id')
+        empty_batch_msg, missing_req_msg, not_found_msg = messages
+        has_hint = bool(catchment_id or (mode == 'attributes' and polygon))
+        is_batch, feats = self._try_batch_target(
+            raw_features,
+            catchment_ids,
+            user_ws,
+            ws_by_id,
+            mode=mode,
+            extract_all=extract_all,
+            has_single_hint=has_hint,
+        )
+        if is_batch:
+            if not feats:
+                self._send_error(empty_batch_msg)
+                return None
+            return True, feats, catchment_id
+        if not polygon:
+            polygon = (
+                feats[0]
+                if feats
+                else (
+                    ws_by_id.get(str(catchment_id))
+                    if catchment_id is not None
+                    else None
+                )
+            )
+        if polygon:
+            return False, polygon, catchment_id
+        if not catchment_id:
+            self._send_error(missing_req_msg)
+        else:
+            self._send_error(
+                not_found_msg.format(cid=catchment_id),
+                status=HTTPStatus.NOT_FOUND,
+            )
+        return None
+
+    def _post_weather_historical(self, data: dict[str, Any]) -> None:
+        user = self._get_request_username(data)
+        target = self._resolve_extraction_target(
+            data,
+            user,
+            extract_all=bool(data.get('all_active', False)),
+            mode='historical',
+            messages=(
+                'No basins found to extract in batch',
+                'catchment_id, catchment_ids, or polygon geometry is required',
+                (
+                    "Catchment '{cid}' not found. Please delineate a basin or "
+                    'supply polygon first.'
+                ),
+            ),
+        )
+        if target is None:
+            return
+        is_batch, payload_obj, catchment_id = target
+        weather_source = str(
+            data.get('weather_source')
+            or data.get('source')
+            or data.get('dataset')
+            or 'era5'
+        )
+        extractor = HistoricalZarrExtractor(
+            output_dir=get_profile_manager().get_historical_dir(user)
+        )
+        common_kw = {
+            'start_date': data.get('start_date'),
+            'end_date': data.get('end_date'),
+            'weather_source': weather_source,
+            'freq': str(data.get('frequency', '1D')),
+            'variables': data.get('variables'),
+        }
+        scope = (
+            {'basin_count': len(payload_obj)}
+            if is_batch
+            else {'basin_id': catchment_id}
+        )
+        label = (
+            f'{len(payload_obj)} basins.'
+            if is_batch
+            else f'basin {catchment_id}.'
+        )
+        self._submit_or_run_job(
+            run_async=bool(data.get('async')),
+            job_type=f'historical_weather_{"batch" if is_batch else "single"}',
+            task_fn=(
+                extractor.extract_and_archive_batch
+                if is_batch
+                else extractor.extract_and_archive
+            ),
+            task_kwargs=(
+                {'features': payload_obj, **common_kw}
+                if is_batch
+                else {
+                    'polygon_input': payload_obj,
+                    'basin_id': catchment_id,
+                    **common_kw,
+                }
+            ),
+            queued_response={
+                'message': f'Historical extraction job submitted for {label}',
+                'batch': is_batch,
+                'weather_source': weather_source,
+                **scope,
+            },
+            metadata={
+                'weather_source': weather_source,
+                'start_date': common_kw['start_date'],
+                'end_date': common_kw['end_date'],
+                **scope,
+            },
+        )
+
+    @staticmethod
+    def _parse_forecast_horizon_days(data: dict[str, Any]) -> int:
+        """Parse `horizon_days` or `horizon_hours` without overlap."""
+        if data.get('horizon_days') is not None:
+            return _parse_body_num(
+                data,
+                'horizon_days',
+                int,
+                _DEFAULT_FORECAST_HORIZON_DAYS,
+                min_val=1,
+                max_val=_MAX_FORECAST_HORIZON_DAYS,
+            )
+        if data.get('horizon_hours') is not None:
+            hours = _parse_body_num(
+                data,
+                'horizon_hours',
+                int,
+                _DEFAULT_FORECAST_HORIZON_DAYS * _HOURS_PER_DAY,
+                min_val=1,
+                max_val=_MAX_FORECAST_HORIZON_DAYS * _HOURS_PER_DAY,
+            )
+            return max(
+                1,
+                min(
+                    (hours + _HOURS_PER_DAY - 1) // _HOURS_PER_DAY,
+                    _MAX_FORECAST_HORIZON_DAYS,
+                ),
+            )
+        return _DEFAULT_FORECAST_HORIZON_DAYS
+
+    def _post_weather_forecast(self, data: dict[str, Any]) -> None:
+        user = self._get_request_username(data)
+        horizon_days = self._parse_forecast_horizon_days(data)
+        target = self._resolve_extraction_target(
+            data,
+            user,
+            extract_all=bool(
+                data.get('all_active')
+                or data.get('extract_all')
+                or data.get('batch')
+            ),
+            mode='forecast',
+            id_keys=('catchment_ids', 'basin_ids'),
+            messages=(
+                (
+                    'No watershed polygons found in user profile to extract '
+                    'forecast for.'
+                ),
+                'catchment_id, polygon, or features list is required',
+                "Catchment '{cid}' not found in active profile.",
+            ),
+        )
+        if target is None:
+            return
+        is_batch, payload_obj, catchment_id = target
+        extractor = ForecastZarrExtractor(
+            output_dir=get_profile_manager().get_forecast_dir(user)
+        )
+        scope = (
+            {'basin_count': len(payload_obj)}
+            if is_batch
+            else {'catchment_id': catchment_id}
+        )
+        msg = (
+            'Real-time forecast extraction job queued for '
+            f'{len(payload_obj)} basins.'
+            if is_batch
+            else (
+                'Real-time forecast extraction queued for basin '
+                f'{catchment_id}.'
+            )
+        )
+        self._submit_or_run_job(
+            run_async=bool(data.get('async')),
+            job_type=f'realtime_forecast_{"batch" if is_batch else "single"}',
+            task_fn=(
+                extractor.fetch_and_archive_batch
+                if is_batch
+                else extractor.fetch_and_archive
+            ),
+            task_kwargs=(
+                {'features': payload_obj, 'horizon_days': horizon_days}
+                if is_batch
+                else {
+                    'catchment_feature': payload_obj,
+                    'basin_id': catchment_id,
+                    'horizon_days': horizon_days,
+                }
+            ),
+            queued_response={'message': msg, 'batch': is_batch, **scope},
+            metadata={
+                'source': 'dynamical.org',
+                'horizon_days': horizon_days,
+                'username': user,
+                **scope,
+            },
+        )
+
+    def _post_attributes_extract(self, data: dict[str, Any]) -> None:
+        user = self._get_request_username(data)
+        target = self._resolve_extraction_target(
+            data,
+            user,
+            extract_all=bool(
+                data.get('all_active', False) or data.get('scope') == 'all'
+            ),
+            mode='attributes',
+            messages=(
+                (
+                    'No matching active or uploaded catchments to extract '
+                    'attributes for.'
+                ),
+                (
+                    'catchment_id, catchment_ids, features, or polygon '
+                    'geometry is required'
+                ),
+                (
+                    "Catchment '{cid}' not found. Please delineate a basin or "
+                    'upload a polygon first.'
+                ),
+            ),
+        )
+        if target is None:
+            return
+        is_batch, payload_obj, catchment_id = target
+        era5_source = str(data.get('era5_source') or 'hybas')
+        extractor = get_attributes_extractor()
+        results = (
+            extractor.extract_attributes_batch(
+                self._normalize_attribute_batch(payload_obj),
+                era5_source=era5_source,
+            )
+            if is_batch
+            else [
+                extractor.extract_attributes_for_polygon(
+                    payload_obj,
+                    catchment_id=catchment_id,
+                    era5_source=era5_source,
+                )
+            ]
+        )
+        csv_path, existing_by_id = self._persist_extracted_attributes(
+            user, get_profile_manager(), extractor, results
+        )
+        ui_results = [build_attribute_card_payload(r) for r in results]
+        ui_existing = {
+            cid: card_payload_from_cache_entry(cid, p)
+            for cid, p in existing_by_id.items()
+        }
+        response: dict[str, Any] = {
+            'status': 'success',
+            'batch': is_batch,
+            'count': len(ui_results),
+            'csv_path': str(csv_path),
+            'results': ui_results,
+            'results_by_id': ui_existing,
+        }
+        if is_batch:
+            first = ui_results[0] if ui_results else {}
+            response.update(
+                catchment_id=first.get('catchment_id'),
+                summary=first.get('summary', {}),
+                categories=first.get('categories', {}),
+                attributes=first.get('attributes', {}),
+                processed_attributes=first.get('processed_attributes', {}),
+                flat_attributes=first.get('flat_attributes', {}),
+                intersected_subbasins_count=sum(
+                    int(r.get('intersected_subbasins_count', 0))
+                    for r in ui_results
+                ),
+            )
+        else:
+            response = {**ui_results[0], **response}
+        self._send_json(response)
+
+    def _normalize_attribute_batch(
+        self,
+        target_features: list[Any],
+    ) -> list[Any]:
+        normalized: list[Any] = []
+        for idx, feat in enumerate(target_features):
+            if isinstance(feat, dict):
+                f_copy = dict(feat)
+                props = dict(f_copy.get('properties') or {})
+                if not (props.get('gauge_id') or props.get('catchment_id')):
+                    props['catchment_id'] = str(
+                        f_copy.get('id') or f'basin_{idx + 1}'
+                    )
+                f_copy['properties'] = props
+                normalized.append(f_copy)
+            else:
+                normalized.append(feat)
+        return normalized
+
+    def _persist_extracted_attributes(
+        self,
+        user: str,
+        pm: ProfileManager,
+        extractor: StaticAttributesExtractor,
+        new_results: list[Any],
+    ) -> tuple[Path, dict[str, Any]]:
+        attr_dir = pm.get_attributes_dir(user)
+        json_cache_path = attr_dir / 'extracted_attributes.json'
+        with _user_lock(user):
+            existing_by_id = _read_extracted_attributes_cache(json_cache_path)
+            for r in new_results:
+                cid = str(
+                    r.catchment_id
+                    if hasattr(r, 'catchment_id')
+                    else r.get('catchment_id', 'basin')
+                )
+                existing_by_id[cid] = (
+                    r.to_dict()
+                    if hasattr(r, 'to_dict')
+                    else dataclasses.asdict(r)
+                )
+            atomic_write_json(
+                json_cache_path,
+                sanitize_for_json({'results_by_id': existing_by_id}),
+                sanitize_non_finite=False,
+            )
+            csv_path = attr_dir / 'caravan_hydroatlas_attributes.csv'
+            all_results = list(existing_by_id.values()) or new_results
+            extractor.export_caravan_csv(all_results, csv_path)
+            caravan_csv_dir = pm.get_caravan_attributes_dir(user)
+            caravan_csv_dir.mkdir(parents=True, exist_ok=True)
+            extractor.export_caravan_csv(
+                all_results,
+                caravan_csv_dir / 'caravan_hydroatlas_attributes.csv',
+            )
+
+            master_zarr = (
+                pm.get_historical_dir(user) / HISTORICAL_MASTER_ZARR_NAME
+            )
+            if master_zarr.exists() and not is_link_or_junction(master_zarr):
+                meta = pm.inspect_zarr_store(
+                    master_zarr, pm.get_profile_dir(user)
+                )
+                basin_set = set(meta.get('basins') or ())
+                for r in new_results:
+                    cid = str(
+                        r.catchment_id
+                        if hasattr(r, 'catchment_id')
+                        else r.get('catchment_id', 'basin')
+                    )
+                    if cid in basin_set:
+                        extractor.append_attributes_to_zarr(master_zarr, cid, r)
+            return csv_path, dict(existing_by_id)
+
+    def _post_forecast_fetch_realtime(self, data: dict[str, Any]) -> None:
+        user = self._get_request_username(data)
+        catchment_id = data.get('catchment_id') or data.get('basin_id')
+        catchment_ids = data.get('catchment_ids') or data.get('basin_ids')
+        mode = str(data.get('mode', 'coldstart'))
+        reference_date = data.get('reference_date', 'latest')
+        products = data.get('products')
+        lookback_days = _parse_body_num(
+            data,
+            'lookback_days',
+            int,
+            aliases=('nowcast_lookback_days',),
+            min_val=_MIN_LOOKBACK_DAYS,
+            max_val=_MAX_LOOKBACK_DAYS,
+        )
+        overwrite = bool(data.get('overwrite', False))
+        model_id = str(data.get('model_id') or _DEFAULT_MODEL_ID).strip()
+
+        if not self._validate_forecast_mode(
+            mode=mode,
+            user=user,
+            catchment_id=catchment_id,
+            catchment_ids=catchment_ids,
+            model_id=model_id,
+            capability_key='can_fetch_hotstart',
+            action_label='fetch',
+        ):
+            return
+
+        fetch_kwargs: dict[str, Any] = {
+            'username': user,
+            'basin_id': catchment_id,
+            'basin_ids': catchment_ids,
+            'mode': mode,
+            'reference_date': reference_date,
+            'products': products,
+            'lookback_days': lookback_days,
+            'overwrite': overwrite,
+            'model_id': model_id,
+        }
+        async_poll = bool(data.get('async_poll', False))
+        if async_poll:
+            done_event = threading.Event()
+            result_box: dict[str, Any] = {}
+
+            def _bg_fetch() -> dict[str, Any]:
+                try:
+                    with _realtime_fetch_lock(user):
+                        payload = fetch_realtime_for_basin(**fetch_kwargs)
+                except Exception as exc:
+                    result_box['error'] = exc
+                    raise
+                else:
+                    result_box['payload'] = payload
+                    return payload
+                finally:
+                    done_event.set()
+
+            job_id = get_job_manager().submit_job(
+                job_type='realtime_forcing_fetch',
+                task_fn=_bg_fetch,
+                metadata={
+                    'username': user,
+                    'basin_id': catchment_id,
+                    'mode': mode,
+                    'model_id': model_id,
+                },
+            )
+            if not done_event.wait(timeout=_BG_FETCH_JOIN_TIMEOUT_S):
+                self._send_json(
+                    {
+                        'status': 'running',
+                        'async_in_progress': True,
+                        'job_id': job_id,
+                        'message': 'Real-time download started in background.',
+                    }
+                )
+                return
+            if 'error' in result_box:
+                raise result_box['error']
+            self._send_json(result_box['payload'])
+            return
+
+        with _realtime_fetch_lock(user):
+            payload = fetch_realtime_for_basin(**fetch_kwargs)
+        self._send_json(payload)
+
+    def _post_forecast_cancel_fetch(self, data: dict[str, Any]) -> None:
+        user = self._get_request_username(data)
+        payload = cancel_realtime_fetch(username=user)
+        self._send_json(payload)
+
+    def _post_jobs_cancel(self, data: dict[str, Any]) -> None:
+        user = self._get_request_username(data)
+        job_id = str(data.get('job_id') or '').strip()
+        job_mgr = get_job_manager()
+        if job_id:
+            cancelled_job = job_mgr.cancel_job(job_id)
+            if cancelled_job is None:
+                self._send_error(
+                    f'Job not found: {job_id}', status=HTTPStatus.NOT_FOUND
+                )
+                return
+            self._send_json(
+                {
+                    'status': 'cancelled',
+                    'job': _sanitize_job_record(cancelled_job),
+                    'cancelled_job_ids': [job_id],
+                }
+            )
+            return
+
+        cancelled_ids = job_mgr.cancel_all_active_jobs()
+        rt_cancel = cancel_realtime_fetch(username=user)
+        self._send_json(
+            {
+                'status': 'cancelled',
+                'cancelled_job_ids': cancelled_ids,
+                'realtime_fetch_cancelled': bool(rt_cancel.get('was_active')),
+                'message': 'Stopped all active downloads.',
+            }
+        )
+
+    def _post_forecast_run_model(self, data: dict[str, Any]) -> None:
+        if self._reject_model_run_dir(data):
+            return
+        user = self._get_request_username(data)
+        catchment_id = data.get('catchment_id') or data.get('basin_id')
+        catchment_ids = data.get('catchment_ids') or data.get('basin_ids')
+        mode = str(data.get('mode', 'coldstart'))
+        model_id = str(data.get('model_id') or _DEFAULT_MODEL_ID).strip()
+        requested_issue_date = data.get('requested_issue_date') or data.get(
+            'issue_date'
+        )
+        precip_overrides = data.get('precip_overrides')
+        temp_overrides = data.get('temp_overrides')
+        product_overrides = data.get('product_overrides')
+        is_what_if = bool(data.get('is_what_if', False))
+
+        if not self._validate_forecast_mode(
+            mode=mode,
+            user=user,
+            catchment_id=catchment_id,
+            catchment_ids=catchment_ids,
+            model_id=model_id,
+            capability_key='can_run_hotstart',
+            action_label='run model',
+        ):
+            return
+
+        payload = run_hydrological_model_for_basin(
+            username=user,
+            basin_id=catchment_id,
+            basin_ids=catchment_ids,
+            mode=mode,
+            model_id=model_id,
+            requested_issue_date=requested_issue_date,
+            precip_overrides=precip_overrides,
+            temp_overrides=temp_overrides,
+            product_overrides=product_overrides,
+            is_what_if=is_what_if,
+        )
+        self._send_json(payload)
+
+    def _post_forecast_upload_streamflow(self, data: dict[str, Any]) -> None:
+        user = self._get_request_username(data)
+        catchment_id = data.get('catchment_id') or data.get('basin_id')
+        cid_str = str(catchment_id) if catchment_id else None
+        csv_content = str(data.get('csv_content') or data.get('csv') or '')
+        filename = str(data.get('filename') or 'streamflow.csv')
+        err_msg = validate_streamflow_csv_request(csv_content, cid_str)
+        if err_msg is not None:
+            self._send_error(err_msg, status=HTTPStatus.BAD_REQUEST)
+            return
+        payload = upload_realtime_streamflow_csv(
+            username=user,
+            catchment_id=cid_str,
+            csv_content=csv_content,
+            filename=filename,
+        )
+        self._send_json(payload)
+
+    def _post_forecast_clear_streamflow(self, data: dict[str, Any]) -> None:
+        user = self._get_request_username(data)
+        catchment_id = data.get('catchment_id') or data.get('basin_id')
+        cid_str = str(catchment_id or '').strip()
+        if not cid_str:
+            self._send_error(
+                'catchment_id is required', status=HTTPStatus.BAD_REQUEST
+            )
+            return
+        payload = clear_realtime_streamflow_csv(
+            username=user,
+            catchment_id=cid_str,
+        )
+        self._send_json(payload)
+
+    def _post_forecast_assimilate(self, data: dict[str, Any]) -> None:
+        if self._reject_model_run_dir(data):
+            return
+        user = self._get_request_username(data)
+        cid_str = str(
+            data.get('catchment_id') or data.get('basin_id') or ''
+        ).strip()
+        if not cid_str:
+            self._send_error('catchment_id is required')
+            return
+        method = str(data.get('method') or 'nudging').strip()
+        is_var = method.lower().replace('-', '_') in _VARIATIONAL_DA_METHODS
+        default_win = (
+            _DEFAULT_DA_VAR_WINDOW if is_var else _DEFAULT_DA_NUDGE_WINDOW
+        )
+        issue_date = data.get('issue_date')
+        self._send_domain_call(
+            lambda: run_data_assimilation_for_basin(
+                username=user,
+                catchment_id=cid_str,
+                method=method,
+                rho=_parse_body_num(data, 'rho', float, _DEFAULT_DA_RHO),
+                alpha=_parse_body_num(data, 'alpha', float, _DEFAULT_DA_ALPHA),
+                window_days=_parse_body_num(
+                    data,
+                    'window_days',
+                    int,
+                    default_win,
+                    aliases=('assimilation_window',),
+                ),
+                issue_date=str(issue_date).strip() if issue_date else None,
+                forecast_series=_opt_typed(
+                    data, ('forecast', 'forecast_series'), list
+                ),
+                hindcast_series=_opt_typed(
+                    data, ('hindcast_tail', 'hindcast_series'), list
+                ),
+                observed_series=_opt_typed(
+                    data, ('observed_streamflow', 'observed_series'), list
+                ),
+                regularization_weight=_parse_body_num(
+                    data,
+                    'regularization_weight',
+                    float,
+                    _DEFAULT_DA_REG_WEIGHT,
+                    aliases=('bg_weight',),
+                ),
+                initial_learning_rate=_parse_body_num(
+                    data,
+                    'initial_learning_rate',
+                    float,
+                    _DEFAULT_DA_LR,
+                    aliases=('learning_rate',),
+                ),
+                epochs=_parse_body_num(
+                    data, 'epochs', int, _DEFAULT_DA_EPOCHS, max_val=_MAX_EPOCHS
+                ),
+                loss=str(data.get('loss') or 'MSE').strip(),
+                assimilation_components=data.get('assimilation_components'),
+                clip_gradient_norm=_parse_body_num(
+                    data, 'clip_gradient_norm', float, _DEFAULT_DA_CLIP_NORM
+                ),
+                early_stopping_tolerance=_parse_body_num(
+                    data, 'early_stopping_tolerance', float
+                ),
+                continue_session=bool(data.get('continue_session')),
+                reset=bool(data.get('reset')),
+                from_step=_parse_body_num(data, 'from_step', int),
+                model_id=str(data.get('model_id') or _DEFAULT_MODEL_ID).strip(),
+                precip_overrides=_opt_typed(data, 'precip_overrides', dict),
+                temp_overrides=_opt_typed(data, 'temp_overrides', dict),
+                product_overrides=_opt_typed(data, 'product_overrides', dict),
+            ),
+            errors=_DA_ERRORS,
+        )
+
+    def _post_forecast_cancel_assimilate(self, data: dict[str, Any]) -> None:
+        user = self._get_request_username(data)
+        self._send_json(cancel_variational_assimilation(username=user))
+
+    def _resolve_finetune_basin_id(
+        self, user: str, raw_basin_id: object
+    ) -> str:
+        basin_id = str(raw_basin_id or '').strip()
+        if not basin_id:
+            ws = _load_watersheds_readonly(get_profile_manager(), user)
+            if ws:
+                basin_id = _feature_catchment_id(ws[0])
+        return basin_id
+
+    def _post_finetune_upload_csv(self, data: dict[str, Any]) -> None:
+        ctx = self._finetune_context(data)
+        if ctx is None:
+            return
+        user, basin_id, model_id = ctx
+        data_type = str(data.get('data_type') or '').strip()
+        csv_content = str(data.get('csv_content') or data.get('csv') or '')
+        if not data_type or not csv_content.strip():
+            self._send_error(
+                'Both data_type and non-empty csv_content are required.'
+            )
+            return
+        filename = str(data.get('filename') or f'{data_type}.csv')
+        raw_units = data.get('units')
+        units = str(raw_units) if raw_units is not None else None
+        area_km2 = _parse_body_num(data, 'area_km2', float)
+        explicit_lead = _parse_body_num(data, 'lead_time', int, min_val=1)
+        lead_time = (
+            explicit_lead
+            if explicit_lead is not None
+            else _default_lead_time_for_model(user, model_id)
+        )
+        forcing_mode = str(data.get('forcing_mode') or '').strip() or None
+
+        def _do_upload() -> dict[str, Any]:
+            upload_info = upload_finetune_csv(
+                username=user,
+                basin_id=basin_id,
+                data_type=data_type,
+                csv_content=csv_content,
+                filename=filename,
+                units=units,
+                area_km2=area_km2,
+                target_lead_time=lead_time,
+            )
+            target_basin_id = str(upload_info.get('basin_id') or basin_id)
+            return {
+                'status': 'uploaded',
+                'upload': upload_info,
+                'workspace': get_finetune_workspace_status(
+                    username=user,
+                    basin_id=target_basin_id,
+                    model_id=model_id,
+                    forcing_mode=forcing_mode,
+                ),
+            }
+
+        self._send_domain_call(_do_upload)
+
+    def _post_finetune_clear_data(self, data: dict[str, Any]) -> None:
+        ctx = self._finetune_context(
+            data, missing_message='basin_id is required.'
+        )
+        if ctx is None:
+            return
+        user, basin_id, model_id = ctx
+
+        def _do_clear() -> dict[str, Any]:
+            clear_finetune_data(username=user, basin_id=basin_id)
+            return {
+                'status': 'cleared',
+                'workspace': get_finetune_workspace_status(
+                    username=user, basin_id=basin_id, model_id=model_id
+                ),
+            }
+
+        self._send_domain_call(_do_clear)
+
+    def _post_finetune_run(self, data: dict[str, Any]) -> None:
+        ctx = self._finetune_context(data)
+        if ctx is None:
+            return
+        user, basin_id, model_id = ctx
+        loss = data.get('loss')
+        lr_strategy = data.get('learning_rate_strategy')
+        self._send_domain_call(
+            lambda: run_finetune_epochs(
+                username=user,
+                basin_id=basin_id,
+                model_id=model_id,
+                epochs=_parse_body_num(
+                    data,
+                    'epochs',
+                    int,
+                    _DEFAULT_FINETUNE_EPOCHS,
+                    min_val=1,
+                    max_val=_MAX_EPOCHS,
+                ),
+                learning_rate=_parse_body_num(data, 'learning_rate', float),
+                loss=str(loss) if loss else None,
+                learning_rate_strategy=(
+                    str(lr_strategy) if lr_strategy else None
+                ),
+                batch_size=_parse_body_num(data, 'batch_size', int, min_val=1),
+                finetune_modules=data.get('finetune_modules'),
+                split_ratio=_parse_body_num(data, 'split_ratio', float),
+                forcing_mode=str(data.get('forcing_mode') or '').strip()
+                or None,
+            )
+        )
+
+    def _post_finetune_reset(self, data: dict[str, Any]) -> None:
+        ctx = self._finetune_context(
+            data, missing_message='basin_id is required.'
+        )
+        if ctx is None:
+            return
+        user, basin_id, model_id = ctx
+        self._send_domain_call(
+            lambda: reset_finetune_session(
+                username=user,
+                basin_id=basin_id,
+                model_id=model_id,
+                split_ratio=_parse_body_num(data, 'split_ratio', float),
+                forcing_mode=str(data.get('forcing_mode') or '').strip()
+                or None,
+            )
+        )
+
+    def _post_finetune_save_model(self, data: dict[str, Any]) -> None:
+        ctx = self._finetune_context(data)
+        if ctx is None:
+            return
+        user, basin_id, model_id = ctx
+        epoch = _parse_body_num(data, 'epoch', int, min_val=0)
+        if epoch is None:
+            self._send_error('A valid non-negative integer epoch is required.')
+            return
+        model_name = str(
+            data.get('model_name') or data.get('name') or ''
+        ).strip()
+        if not model_name:
+            self._send_error(
+                'Please provide a non-empty name for the saved model.'
+            )
+            return
+
+        def _do_save() -> dict[str, Any]:
+            result = save_finetune_checkpoint_to_inventory(
+                username=user,
+                basin_id=basin_id,
+                model_id=model_id,
+                epoch=epoch,
+                model_name=model_name,
+            )
+            evict_forecast_model_cache()
+            result['forecast_models'] = list_forecast_models(user)
+            return result
+
+        self._send_domain_call(_do_save)
+
+    def _post_weather_refresh(self, data: dict[str, Any]) -> None:
+        req_model = data.get('model')
+        req_models = data.get('models')
+        force = bool(data.get('force', False))
+        async_mode = bool(data.get('async', True))
+
+        if 'models' in data and req_models is not None:
+            if not isinstance(req_models, list) or not req_models:
+                self._send_error(
+                    "'models' must be a non-empty list of model IDs.",
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            if not all(isinstance(m, str) for m in req_models):
+                self._send_error(
+                    "Each entry in 'models' must be a string model ID.",
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            target_models = [m.strip() for m in req_models]
+        elif req_model is not None and req_model != '':
+            if not isinstance(req_model, str):
+                self._send_error(
+                    "'model' must be a string model ID.",
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            clean_model = req_model.strip()
+            target_models = (
+                list(SUPPORTED_MODELS.keys())
+                if clean_model == 'all'
+                else [clean_model]
+            )
+        else:
+            target_models = list(SUPPORTED_MODELS.keys())
+
+        for m in target_models:
+            if m not in SUPPORTED_MODELS:
+                self._send_error(
+                    f"Unsupported model '{m}'", status=HTTPStatus.BAD_REQUEST
+                )
+                return
+
+        def _sync_task() -> dict[str, Any]:
+            status = run_sync_subprocess(models=target_models, force=force)
+            reload_weather_if_changed()
+            return {
+                'sync': get_sync_status(),
+                'models': get_weather_models_info(),
+                'requested_models': target_models,
+                'result': status,
+            }
+
+        self._submit_or_run_job(
+            run_async=async_mode,
+            job_type='weather_viewer_refresh',
+            task_fn=_sync_task,
+            task_kwargs={},
+            queued_response={
+                'requested_models': target_models,
+                'message': 'Weather sync queued in background',
+            },
+            metadata={'models': target_models, 'force': force},
+        )
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        """Log HTTP access events via standard logger."""
+        logger.info('[%s] %s', self.log_date_time_string(), fmt % args)
+
+    _GET_ROUTES: ClassVar[
+        MappingProxyType[
+            str, Callable[[OpenHydroNetHandler, dict[str, list[str]]], None]
+        ]
+    ] = MappingProxyType(
+        {
+            '/api/datasets': _get_datasets,
+            '/api/weather/sources': _get_weather_sources,
+            '/api/attributes/schema': _get_attributes_schema,
+            '/api/attributes/map-layer': _get_attributes_map_layer,
+            '/api/attributes/extracted': _get_attributes_extracted,
+            '/api/hydro/rivers': _get_hydro_rivers,
+            '/api/watersheds': _get_watersheds,
+            '/api/profile/current': _get_profile_current,
+            '/api/profile/list': _get_profile_list,
+            '/api/account/summary': _get_account_summary,
+            '/api/weather/forecast/info': _get_forecast_info,
+            '/api/weather/models': _get_weather_models,
+            '/api/weather/wind-vectors': _get_weather_wind_vectors,
+            '/api/weather/probe': _get_weather_probe,
+            '/api/weather/catchment-summary': _get_weather_catchment_summary,
+            '/api/weather/radar-times': _get_weather_radar_times,
+            '/api/maas/models': _get_maas_models,
+            '/api/maas/gauges': _get_maas_gauges,
+            '/api/maas/network': _get_maas_network,
+            '/api/maas/forecast': _get_maas_forecast,
+            '/api/maas/watershed': _get_maas_watershed,
+            '/api/maas/reaches': _get_maas_reaches,
+            '/api/forecast/status': _get_forecast_status,
+            '/api/forecast/fetch-progress': _get_forecast_fetch_progress,
+            '/api/forecast/run-progress': _get_forecast_run_progress,
+            '/api/forecast/assimilate-progress': (
+                _get_forecast_assimilate_progress
+            ),
+            '/api/finetune/models': _get_finetune_models,
+            '/api/finetune/status': _get_finetune_status,
+            '/api/finetune/run-progress': _get_finetune_run_progress,
+            '/api/archives': _get_archives,
+            '/api/attributes/csv': _get_attributes_csv,
+            '/': _get_index_html,
+            '/index.html': _get_index_html,
+        }
+    )
+
+    _POST_ROUTES: ClassVar[
+        MappingProxyType[
+            str, Callable[[OpenHydroNetHandler, dict[str, Any]], None]
+        ]
+    ] = MappingProxyType(
+        {
+            '/api/delineate': _post_delineate,
+            '/api/watersheds/delete': _post_watersheds_delete,
+            '/api/watersheds/rename': _post_watersheds_rename,
+            '/api/watersheds/clear': _post_watersheds_clear,
+            '/api/profile/login': _post_profile_login,
+            '/api/profile/create': _post_profile_create,
+            '/api/profile/delete': _post_profile_delete,
+            '/api/profile/logout': _post_profile_logout,
+            '/api/profile/settings': _post_profile_settings,
+            '/api/profile/save_watersheds': _post_profile_save_watersheds,
+            '/api/polygons/upload': _post_polygons_upload,
+            '/api/weather/historical': _post_weather_historical,
+            '/api/weather/forecast': _post_weather_forecast,
+            '/api/attributes/extract': _post_attributes_extract,
+            '/api/forecast/fetch-realtime': _post_forecast_fetch_realtime,
+            '/api/forecast/cancel-fetch': _post_forecast_cancel_fetch,
+            '/api/forecast/run-model': _post_forecast_run_model,
+            '/api/forecast/upload-streamflow': _post_forecast_upload_streamflow,
+            '/api/forecast/clear-streamflow': _post_forecast_clear_streamflow,
+            '/api/forecast/assimilate': _post_forecast_assimilate,
+            '/api/forecast/cancel-assimilate': _post_forecast_cancel_assimilate,
+            '/api/finetune/upload-csv': _post_finetune_upload_csv,
+            '/api/finetune/clear-data': _post_finetune_clear_data,
+            '/api/finetune/run': _post_finetune_run,
+            '/api/finetune/reset': _post_finetune_reset,
+            '/api/finetune/save-model': _post_finetune_save_model,
+            '/api/weather/refresh': _post_weather_refresh,
+            '/api/jobs/cancel': _post_jobs_cancel,
+        }
+    )
+
+
+def _start_maas_warmup() -> None:
+    """Preload MaaS network pyramids in a background daemon thread."""
+
+    def _warmup() -> None:
+        for model_name in ('glofas', 'geoglows', 'floodhub'):
+            try:
+                get_model_network(model_name, -180.0, -85.0, 180.0, 85.0, 3)
+            except Exception:
+                logger.exception(
+                    'MaaS pyramid warmup failed for %s', model_name
+                )
+
+    threading.Thread(
+        target=_warmup,
+        name='MaaSPyramidWarmup',
+        daemon=True,
+    ).start()
+
+
+def run_server(
+    port: int = _DEFAULT_PORT,
+    host: str = _DEFAULT_HOST,
+    *,
+    allowed_hosts: Sequence[str] | None = None,
+) -> None:
+    """Start the multi-threaded OpenHydroNet HTTP server with clean shutdown."""
+    if host.strip().lower() not in _LOOPBACK_BIND_HOSTS:
+        logger.warning(
+            'WARNING: Binding OpenHydroNet Web Server to non-loopback '
+            'interface %r without authentication. Do not expose this server '
+            'directly to untrusted networks.',
+            host,
+        )
+
+    get_profile_manager().clear_guest_data()
+    _start_maas_warmup()
+    start_background_sync(on_finished=reload_weather_if_changed)
+
+    httpd = _ReuseThreadingHTTPServer((host, port), OpenHydroNetHandler)
+    if allowed_hosts is not None:
+        httpd.allowed_hosts = tuple(allowed_hosts)
+    url = _format_server_url(host, httpd.server_port)
+    logger.info('OpenHydroNet Web Server listening at %s', url)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        logger.info('Shutting down OpenHydroNet Web Server...')
+    finally:
+        for cleanup_name, cleanup_fn in (
+            ('http_server', httpd.server_close),
+            (
+                'job_manager',
+                lambda: reset_job_manager(wait=False, cancel_futures=True),
+            ),
+            ('maas_engine', shutdown_maas_engine),
+            (
+                'live_status_executor',
+                lambda: shutdown_live_status_executor(wait=False),
+            ),
+            ('weather_sync', stop_background_sync),
+            ('dynamical_cache', reset_dynamical_cache),
+            ('server_caches', reset_server_caches),
+        ):
+            try:
+                cleanup_fn()
+            except Exception:
+                logger.exception('Error shutting down %s', cleanup_name)
+
+
+def _resolve_default_port() -> int:
+    """Resolve CLI default port from `$PORT` or `_DEFAULT_PORT`."""
+    raw_port = os.environ.get('PORT', '').strip()
+    if not raw_port:
+        return _DEFAULT_PORT
+    parsed = _parse_strict_int(raw_port)
+    if parsed is None or not (_MIN_PORT <= parsed <= _MAX_PORT):
+        raise ValueError(
+            f'Invalid PORT environment variable {raw_port!r}; expected '
+            f'integer in [{_MIN_PORT}, {_MAX_PORT}].'
+        )
+    return parsed
+
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI entry point for the OpenHydroNet Web Server."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
+    )
+    parser = argparse.ArgumentParser(
+        prog='python -m frontend.server',
+        description='OpenHydroNet Web Server',
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument(
+        '--port',
+        '-p',
+        type=int,
+        default=None,
+        help=(
+            'Port to run the server on '
+            f'(overrides $PORT; fallback {_DEFAULT_PORT})'
+        ),
+    )
+    parser.add_argument(
+        '--host',
+        type=str,
+        default=_DEFAULT_HOST,
+        help='Host address to bind to',
+    )
+    parser.add_argument(
+        '--allowed-hosts',
+        type=str,
+        default=None,
+        help=(
+            'Comma-separated list of allowed Host header hostnames '
+            f'(overrides ${_ALLOWED_HOSTS_ENV})'
+        ),
+    )
+    args = parser.parse_args(argv)
+    if args.port is None:
+        try:
+            port = _resolve_default_port()
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        port = args.port
+        if not (_MIN_PORT <= port <= _MAX_PORT):
+            parser.error(f'--port must be between {_MIN_PORT} and {_MAX_PORT}.')
+    if args.allowed_hosts is not None:
+        parsed_allowed = [
+            h.strip() for h in args.allowed_hosts.split(',') if h.strip()
+        ]
+        run_server(port=port, host=args.host, allowed_hosts=parsed_allowed)
+    else:
+        run_server(port=port, host=args.host)
+
+
+if __name__ == '__main__':
+    main()
+
+__all__ = [
+    'HTTPServer',
+    'OpenHydroNetHandler',
+    'ThreadingHTTPServer',
+    'get_dem_tile_server',
+    'main',
+    'reset_server_caches',
+    'run_server',
+]
