@@ -14,6 +14,7 @@
 
 import logging
 from collections.abc import Callable, Iterable, Mapping
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -67,6 +68,32 @@ def _get_fdc(da: DataArray) -> np.ndarray:
     return np.sort(vals)[::-1]
 
 
+def _validate_and_mask(
+    obs: DataArray, sim: DataArray
+) -> tuple[DataArray, DataArray]:
+    """Validate matching 1D shapes and drop pairwise NaNs."""
+    _validate_inputs(obs, sim)
+    return _mask_valid(obs, sim)
+
+
+def _prepare_fdc(
+    obs: DataArray,
+    sim: DataArray,
+    *,
+    clamp_nonpositive: bool = False,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Validate, mask NaNs, sort descending (FDC), and optionally floor <=0."""
+    obs, sim = _validate_and_mask(obs, sim)
+    if len(obs) < 1:
+        return None
+    obs_fdc = _get_fdc(obs)
+    sim_fdc = _get_fdc(sim)
+    if clamp_nonpositive:
+        sim_fdc[sim_fdc <= 0] = 1e-6
+        obs_fdc[obs_fdc == 0] = 1e-6
+    return obs_fdc, sim_fdc
+
+
 def nse(obs: DataArray, sim: DataArray) -> float:
     r"""Calculate Nash-Sutcliffe Efficiency [#]_
 
@@ -95,18 +122,10 @@ def nse(obs: DataArray, sim: DataArray) -> float:
 
     """
 
-    # verify inputs
-    _validate_inputs(obs, sim)
-
-    # get time series with only valid observations
-    obs, sim = _mask_valid(obs, sim)
-
+    obs, sim = _validate_and_mask(obs, sim)
     denominator = ((obs - obs.mean()) ** 2).sum()
     numerator = ((sim - obs) ** 2).sum()
-
-    value = 1 - numerator / denominator
-
-    return float(value)
+    return float(1 - numerator / denominator)
 
 
 def mse(obs: DataArray, sim: DataArray) -> float:
@@ -131,12 +150,7 @@ def mse(obs: DataArray, sim: DataArray) -> float:
 
     """
 
-    # verify inputs
-    _validate_inputs(obs, sim)
-
-    # get time series with only valid observations
-    obs, sim = _mask_valid(obs, sim)
-
+    obs, sim = _validate_and_mask(obs, sim)
     return float(((sim - obs) ** 2).mean())
 
 
@@ -195,12 +209,7 @@ def alpha_nse(obs: DataArray, sim: DataArray) -> float:
 
     """
 
-    # verify inputs
-    _validate_inputs(obs, sim)
-
-    # get time series with only valid observations
-    obs, sim = _mask_valid(obs, sim)
-
+    obs, sim = _validate_and_mask(obs, sim)
     return float(sim.std() / obs.std())
 
 
@@ -234,12 +243,7 @@ def beta_nse(obs: DataArray, sim: DataArray) -> float:
         80-91.
 
     """
-    # verify inputs
-    _validate_inputs(obs, sim)
-
-    # get time series with only valid observations
-    obs, sim = _mask_valid(obs, sim)
-
+    obs, sim = _validate_and_mask(obs, sim)
     return float((sim.mean() - obs.mean()) / obs.std())
 
 
@@ -272,12 +276,7 @@ def beta_kge(obs: DataArray, sim: DataArray) -> float:
         80-91.
 
     """
-    # verify inputs
-    _validate_inputs(obs, sim)
-
-    # get time series with only valid observations
-    obs, sim = _mask_valid(obs, sim)
-
+    obs, sim = _validate_and_mask(obs, sim)
     return float(sim.mean() / obs.mean())
 
 
@@ -322,26 +321,18 @@ def kge(
     if len(weights) != 3:
         raise ValueError('Weights of the KGE must be a list of three values')
 
-    # verify inputs
-    _validate_inputs(obs, sim)
-
-    # get time series with only valid observations
-    obs, sim = _mask_valid(obs, sim)
-
+    obs, sim = _validate_and_mask(obs, sim)
     if len(obs) < 2:
         return np.nan
 
     r, _ = stats.pearsonr(obs.values, sim.values)
-
     alpha = sim.std() / obs.std()
     beta = sim.mean() / obs.mean()
-
     value = (
         weights[0] * (r - 1) ** 2
         + weights[1] * (alpha - 1) ** 2
         + weights[2] * (beta - 1) ** 2
     )
-
     return 1 - np.sqrt(float(value))
 
 
@@ -362,17 +353,10 @@ def pearsonr(obs: DataArray, sim: DataArray) -> float:
 
     """
 
-    # verify inputs
-    _validate_inputs(obs, sim)
-
-    # get time series with only valid observations
-    obs, sim = _mask_valid(obs, sim)
-
+    obs, sim = _validate_and_mask(obs, sim)
     if len(obs) < 2:
         return np.nan
-
     r, _ = stats.pearsonr(obs.values, sim.values)
-
     return float(r)
 
 
@@ -413,16 +397,12 @@ def fdc_fms(
         evaluation: Application to the NWS distributed hydrologic model, Water Resour. Res., 44, W09417,
         doi:10.1029/2007WR006716.
     """
-    # verify inputs
-    _validate_inputs(obs, sim)
-
-    # get time series with only valid observations
-    obs, sim = _mask_valid(obs, sim)
-
-    if len(obs) < 1:
+    prepared = _prepare_fdc(obs, sim, clamp_nonpositive=True)
+    if prepared is None:
         return np.nan
+    obs_fdc, sim_fdc = prepared
 
-    if any([(x <= 0) or (x >= 1) for x in [upper, lower]]):
+    if any((x <= 0) or (x >= 1) for x in (upper, lower)):
         raise ValueError('upper and lower have to be in range ]0,1[')
 
     if lower >= upper:
@@ -430,24 +410,15 @@ def fdc_fms(
             'The lower threshold has to be smaller than the upper.'
         )
 
-    lower_index = int(np.round(lower * len(obs)))
-    upper_index = int(np.round(upper * len(obs)))
-    if lower_index == upper_index or upper_index >= len(obs):
+    lower_index = int(np.round(lower * len(obs_fdc)))
+    upper_index = int(np.round(upper * len(obs_fdc)))
+    if lower_index == upper_index or upper_index >= len(obs_fdc):
         return np.nan
 
-    # get arrays of sorted (descending) discharges
-    obs = _get_fdc(obs)
-    sim = _get_fdc(sim)
-
-    # for numerical reasons change 0s to 1e-6. Simulations can still contain negatives, so also reset those.
-    sim[sim <= 0] = 1e-6
-    obs[obs == 0] = 1e-6
-
-    # calculate fms part by part
-    qsm_lower = np.log(sim[lower_index])
-    qsm_upper = np.log(sim[upper_index])
-    qom_lower = np.log(obs[lower_index])
-    qom_upper = np.log(obs[upper_index])
+    qsm_lower = np.log(sim_fdc[lower_index])
+    qsm_upper = np.log(sim_fdc[upper_index])
+    qom_lower = np.log(obs_fdc[lower_index])
+    qom_upper = np.log(obs_fdc[upper_index])
 
     fms = ((qsm_lower - qsm_upper) - (qom_lower - qom_upper)) / (
         qom_lower - qom_upper + 1e-6
@@ -484,35 +455,23 @@ def fdc_fhv(obs: DataArray, sim: DataArray, h: float = 0.02) -> float:
         evaluation: Application to the NWS distributed hydrologic model, Water Resour. Res., 44, W09417,
         doi:10.1029/2007WR006716.
     """
-    # verify inputs
-    _validate_inputs(obs, sim)
-
-    # get time series with only valid observations
-    obs, sim = _mask_valid(obs, sim)
-
-    if len(obs) < 1:
+    prepared = _prepare_fdc(obs, sim, clamp_nonpositive=False)
+    if prepared is None:
         return np.nan
+    obs_fdc, sim_fdc = prepared
 
     if (h <= 0) or (h >= 1):
         raise ValueError(
             'h has to be in range ]0,1[. Consider small values, e.g. 0.02 for 2% peak flows'
         )
 
-    n_high = int(np.round(h * len(obs)))
+    n_high = int(np.round(h * len(obs_fdc)))
     if n_high == 0:
         return np.nan
 
-    # get arrays of sorted (descending) discharges
-    obs = _get_fdc(obs)
-    sim = _get_fdc(sim)
-
-    # subset data to only top h flow values
-    obs = obs[:n_high]
-    sim = sim[:n_high]
-
-    fhv = np.sum(sim - obs) / np.sum(obs)
-
-    return fhv * 100
+    obs_top = obs_fdc[:n_high]
+    sim_top = sim_fdc[:n_high]
+    return (np.sum(sim_top - obs_top) / np.sum(obs_top)) * 100
 
 
 def fdc_flv(obs: DataArray, sim: DataArray, l: float = 0.3) -> float:
@@ -546,46 +505,27 @@ def fdc_flv(obs: DataArray, sim: DataArray, l: float = 0.3) -> float:
         evaluation: Application to the NWS distributed hydrologic model, Water Resour. Res., 44, W09417,
         doi:10.1029/2007WR006716.
     """
-    # verify inputs
-    _validate_inputs(obs, sim)
-
-    # get time series with only valid observations
-    obs, sim = _mask_valid(obs, sim)
-
-    if len(obs) < 1:
+    prepared = _prepare_fdc(obs, sim, clamp_nonpositive=True)
+    if prepared is None:
         return np.nan
+    obs_fdc, sim_fdc = prepared
 
     if (l <= 0) or (l >= 1):
         raise ValueError(
             'l has to be in range ]0,1[. Consider small values, e.g. 0.3 for 30% low flows'
         )
 
-    n_low = int(np.round(l * len(obs)))
+    n_low = int(np.round(l * len(obs_fdc)))
     if n_low < 2:
         return np.nan
 
-    # get arrays of sorted (descending) discharges
-    obs = _get_fdc(obs)
-    sim = _get_fdc(sim)
+    obs_low = np.log(obs_fdc[-n_low:])
+    sim_low = np.log(sim_fdc[-n_low:])
 
-    # for numerical reasons change 0s to 1e-6. Simulations can still contain negatives, so also reset those.
-    sim[sim <= 0] = 1e-6
-    obs[obs == 0] = 1e-6
+    qsl = np.sum(sim_low - sim_low.min())
+    qol = np.sum(obs_low - obs_low.min())
 
-    obs = obs[-n_low:]
-    sim = sim[-n_low:]
-
-    # transform values to log scale
-    obs = np.log(obs)
-    sim = np.log(sim)
-
-    # calculate flv part by part
-    qsl = np.sum(sim - sim.min())
-    qol = np.sum(obs - obs.min())
-
-    flv = -1 * (qsl - qol) / (qol + 1e-6)
-
-    return flv * 100
+    return (-1 * (qsl - qol) / (qol + 1e-6)) * 100
 
 
 def _parse_positive_resolution(resolution: str) -> pd.Timedelta:
@@ -629,6 +569,42 @@ def _apply_by_multiindex_group(
         if np.isfinite(val):
             values.append(val)
     return float(np.mean(values)) if values else np.nan
+
+
+def _dispatch_if_multiindex(
+    obs: DataArray,
+    sim: DataArray,
+    fn: Callable[..., float],
+    *,
+    datetime_coord: str | None = None,
+    **kwargs: Any,  # noqa: ANN401
+) -> float | None:
+    """If ``obs`` has a MultiIndex primary dim, average ``fn`` per group."""
+    if obs.dims and isinstance(obs.indexes.get(obs.dims[0]), pd.MultiIndex):
+        return _apply_by_multiindex_group(
+            obs, sim, fn, datetime_coord=datetime_coord, **kwargs
+        )
+    return None
+
+
+def _has_contiguous_window(
+    obs: DataArray,
+    idx: int,
+    window: int,
+    datetime_coord: str,
+    resolution: str,
+) -> bool:
+    """Return True if ``[idx - window, idx + window]`` has no edge/gap."""
+    if idx - window < 0 or idx + window >= len(obs):
+        return False
+    return (
+        pd.date_range(
+            obs[idx - window][datetime_coord].values,
+            obs[idx + window][datetime_coord].values,
+            freq=resolution,
+        ).size
+        == 2 * window + 1
+    )
 
 
 def mean_peak_timing(
@@ -679,8 +655,8 @@ def mean_peak_timing(
     _validate_inputs(obs, sim)
 
     # Handle pooled MultiIndex arrays (e.g. across lead times) cleanly
-    if obs.dims and isinstance(obs.indexes.get(obs.dims[0]), pd.MultiIndex):
-        return _apply_by_multiindex_group(
+    if (
+        pooled := _dispatch_if_multiindex(
             obs,
             sim,
             mean_peak_timing,
@@ -688,6 +664,8 @@ def mean_peak_timing(
             window=window,
             resolution=resolution,
         )
+    ) is not None:
+        return pooled
 
     # get time series with only valid observations (scipy's find_peaks doesn't guarantee correctness with NaNs)
     obs, sim = _mask_valid(obs, sim)
@@ -714,17 +692,8 @@ def mean_peak_timing(
     for idx in peaks:
         # skip peaks at the start and end of the sequence and peaks around missing observations
         # (NaNs that were removed in obs & sim would result in windows that span too much time).
-        if (
-            (idx - window < 0)
-            or (idx + window >= len(obs))
-            or (
-                pd.date_range(
-                    obs[idx - window][datetime_coord].values,
-                    obs[idx + window][datetime_coord].values,
-                    freq=resolution,
-                ).size
-                != 2 * window + 1
-            )
+        if not _has_contiguous_window(
+            obs, idx, window, datetime_coord, resolution
         ):
             continue
 
@@ -792,8 +761,8 @@ def missed_peaks(
     _validate_inputs(obs, sim)
 
     # Handle pooled MultiIndex arrays (e.g. across lead times) cleanly
-    if obs.dims and isinstance(obs.indexes.get(obs.dims[0]), pd.MultiIndex):
-        return _apply_by_multiindex_group(
+    if (
+        pooled := _dispatch_if_multiindex(
             obs,
             sim,
             missed_peaks,
@@ -802,6 +771,8 @@ def missed_peaks(
             resolution=resolution,
             percentile=percentile,
         )
+    ) is not None:
+        return pooled
 
     # get time series with only valid observations (scipy's find_peaks doesn't guarantee correctness with NaNs)
     obs, sim = _mask_valid(obs, sim)
@@ -841,17 +812,8 @@ def missed_peaks(
     for idx in peaks_obs_times:
         # skip peaks at the start and end of the sequence and peaks around missing observations
         # (NaNs that were removed in obs & sim would result in windows that span too much time).
-        if (
-            (idx - window < 0)
-            or (idx + window >= len(obs))
-            or (
-                pd.date_range(
-                    obs[idx - window][datetime_coord].values,
-                    obs[idx + window][datetime_coord].values,
-                    freq=resolution,
-                ).size
-                != 2 * window + 1
-            )
+        if not _has_contiguous_window(
+            obs, idx, window, datetime_coord, resolution
         ):
             continue
 
@@ -900,13 +862,15 @@ def mean_absolute_percentage_peak_error(
 
     # Handle pooled MultiIndex arrays (e.g. across lead times) cleanly so peaks
     # are not detected across lead-time splice boundaries.
-    if obs.dims and isinstance(obs.indexes.get(obs.dims[0]), pd.MultiIndex):
-        return _apply_by_multiindex_group(
+    if (
+        pooled := _dispatch_if_multiindex(
             obs,
             sim,
             mean_absolute_percentage_peak_error,
             datetime_coord=datetime_coord,
         )
+    ) is not None:
+        return pooled
 
     # get time series with only valid observations
     obs, sim = _mask_valid(obs, sim)

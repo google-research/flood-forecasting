@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import logging
+from collections.abc import Callable
+from typing import Literal
 
 import pandas as pd
 import xarray as xr
@@ -561,10 +563,7 @@ def validate_samples(
                 )
 
             mask = validate_samples_for_nan_handling(
-                dataset=dataset[forecast_features]
-                .isel(lead_time=0)
-                .squeeze()
-                .drop_vars('lead_time'),
+                dataset=dataset[forecast_features].isel(lead_time=0, drop=True),
                 nan_handling_method=nan_handling_method,
                 feature_groups=resolved_forecast_groups,
             )
@@ -672,204 +671,101 @@ def validate_samples_for_nan_handling(
     return validate_samples_all_any_group(dataset, feature_groups)
 
 
+def _validate_samples_groups(
+    dataset: xr.Dataset,
+    feature_groups: list[list[str]],
+    *,
+    inner_fn: Callable[[xr.Dataset], xr.DataArray],
+    outer_reduce: Literal['any', 'all'],
+) -> xr.DataArray:
+    """Validate samples per group via ``inner_fn`` and combine them."""
+    if not feature_groups:
+        raise ValueError('No feature groups provided.')
+    group_masks = [
+        inner_fn(dataset[_validate_non_empty_group(raw_group, '')]).rename(
+            str(idx)
+        )
+        for idx, raw_group in enumerate(feature_groups)
+    ]
+    stacked = xr.merge(group_masks).to_array(dim='variable')
+    return getattr(stacked, outer_reduce)(dim='variable')
+
+
 def validate_samples_any_all_group(
     dataset: xr.Dataset, feature_groups: list[list[str]]
 ) -> xr.DataArray:
-    """Validate samples using an ANY-valid / ALL-valid criteria over groups.
-
-    A sample is valid if ANY group passes an ALL NaN check.
-    This is used for mean_embedding type NaN-handling methods, including attention-based.
-
-    Parameters
-    ----------
-    dataset : xarray.Dataset
-        Dataset with any combination of dims (basin, date, lead_time)
-    feature_groups : list[list[str]]
-        A list of feature groups where each group is a list of features. Used in certain types of NaN-handling.
-
-    Returns
-    -------
-    xarray.DataArray
-        Boolean valid sample mask.
-
-    Raises
-    ------
-    ValueError if groups list is empty or contains an empty group.
-    """
-    if not feature_groups:
-        raise ValueError('No feature groups provided.')
-    group_masks = []
-    for idx, raw_group in enumerate(feature_groups):
-        group = _validate_non_empty_group(raw_group, '')
-        group_masks.append(
-            validate_samples_all(dataset[group]).rename(str(idx))
-        )
-    return xr.merge(group_masks).to_array(dim='variable').any(dim='variable')
+    """Validate samples: ANY group passes an ALL-valid check."""
+    return _validate_samples_groups(
+        dataset,
+        feature_groups,
+        inner_fn=validate_samples_all,
+        outer_reduce='any',
+    )
 
 
 def validate_samples_all_any_group(
     dataset: xr.Dataset, feature_groups: list[list[str]]
 ) -> xr.DataArray:
-    """Validate samples using an ALL-valid / ANY-valid criteria over groups.
-
-    A sample is valid if ALL groups pass an ANY NaN check.
-
-    Parameters
-    ----------
-    dataset : xarray.Dataset
-        Dataset with any combination of dims (basin, date, lead_time)
-    feature_groups : list[list[str]]
-        A list of feature groups where each group is a list of features. Used in certain types of NaN-handling.
-
-    Returns
-    -------
-    xarray.DataArray
-        Boolean valid sample mask.
-    """
-    if not feature_groups:
-        raise ValueError('No feature groups provided.')
-    group_masks = []
-    for idx, raw_group in enumerate(feature_groups):
-        group = _validate_non_empty_group(raw_group, '')
-        group_masks.append(
-            validate_samples_any(dataset[group]).rename(str(idx))
-        )
-    return xr.merge(group_masks).to_array(dim='variable').all(dim='variable')
+    """Validate samples: ALL groups pass an ANY-valid check."""
+    return _validate_samples_groups(
+        dataset,
+        feature_groups,
+        inner_fn=validate_samples_any,
+        outer_reduce='all',
+    )
 
 
-def validate_samples_any(
-    dataset: xr.Dataset,
+def _validate_samples_reduce(
+    dataset: xr.Dataset, *, null_reduce: Literal['any', 'all']
 ) -> xr.DataArray:
-    """Validates samples using an ANY-valid criteria.
-
-    This is used for input_replacing NaN-handling.
-
-    Parameters
-    ----------
-    dataset : xarray.Dataset
-        Dataset with any combination of dims (basin, date, lead_time)
-
-    Returns
-    -------
-    xarray.DataArray
-        Boolean valid sample mask.
-    """
+    """Validate samples by negating a ``null_reduce`` over null indicators."""
+    mask = dataset.isnull()  # noqa: PD003
     if 'lead_time' in dataset.dims:
-        mask = dataset.isnull().all(dim='lead_time')
-    else:
-        mask = dataset.isnull()
-    return ~mask.to_array(dim='variable').all(dim='variable')
+        mask = getattr(mask, null_reduce)(dim='lead_time')
+    return ~getattr(mask.to_array(dim='variable'), null_reduce)(dim='variable')
 
 
-def validate_samples_all(
-    dataset: xr.Dataset,
+def validate_samples_any(dataset: xr.Dataset) -> xr.DataArray:
+    """Validate samples using an ANY-valid criterion (``input_replacing``)."""
+    return _validate_samples_reduce(dataset, null_reduce='all')
+
+
+def validate_samples_all(dataset: xr.Dataset) -> xr.DataArray:
+    """Validate samples using an ALL-valid criterion (strict no-NaN)."""
+    return _validate_samples_reduce(dataset, null_reduce='any')
+
+
+def _validate_sequence(
+    mask: xr.DataArray,
+    seq_length: int,
+    shift_right: int,
+    *,
+    window_reduce: Literal['min', 'max'],
 ) -> xr.DataArray:
-    """Validates samples using an ALL-valid criteria.
-
-    This is used when no NaN-handling is specified.
-
-    Parameters
-    ----------
-    dataset : xarray.Dataset
-        Dataset with any combination of dims (basin, date, lead_time)
-
-    Returns
-    -------
-    xarray.DataArray
-        Boolean valid sample mask.
-    """
-    if 'lead_time' in dataset.dims:
-        mask = dataset.isnull().any(dim='lead_time')
-    else:
-        mask = dataset.isnull()
-    return ~mask.to_array(dim='variable').any(dim='variable')
+    """Validate rolling ``date`` windows of ``seq_length`` shifted right."""
+    mask = mask.fillna(value=False)
+    if seq_length <= 0:
+        return xr.full_like(mask, fill_value=True, dtype=bool)
+    rolling = mask.rolling(date=seq_length, min_periods=seq_length)
+    valid_windows = getattr(rolling, window_reduce)()
+    return (
+        valid_windows.shift(date=-shift_right).fillna(value=False).astype(bool)
+    )
 
 
 def validate_sequence_all(
     mask: xr.DataArray, seq_length: int, shift_right: int
 ) -> xr.DataArray:
-    """Validates samples with an ALL-valid criteria for a `date` sequence.
-
-    Parameters
-    ----------
-    mask : xarray.DataArray
-        Boolean mask with a `date` dimension.
-    seq_length : int
-        Number of timesteps in the time window.
-    shift_right : int
-        Number of timesteps to shift the rightmost inclusive bound of the sequence time window.
-
-    Returns
-    -------
-    xarray.DataArray
-        Boolean valid sample mask.
-    """
-    mask = mask.fillna(False)
-
-    if seq_length <= 0:
-        return xr.full_like(mask, True, dtype=bool)
-
-    # The sliding window is valid if ALL timestemps are True which is what
-    # min represents in the window being True (1).
-    valid_windows = mask.rolling(date=seq_length, min_periods=seq_length).min()
-
-    # Move the valid windows data along the date dim, to align the validity
-    # info of windows with the timestamp of the value to predict.
-    # This may create nan values at the end, e.g. [False, True, True]
-    # shifted by -1 becomes [True, True, nan].
-    # Noting nans are of type float so this casts the type to float.
-    shifted_windows = valid_windows.shift(date=-shift_right)
-
-    # Fill the missing values from the shift with `False` so it's equiv
-    # to the nan value, so it's considered as an invalid (shifted) window.
-    filled_windows = shifted_windows.fillna(False)
-
-    # Ensure the data type is all bool, and this saves memory.
-    final_mask = filled_windows.astype(bool)
-
-    return final_mask
+    """Validate samples with an ALL-valid criterion over a ``date`` window."""
+    return _validate_sequence(
+        mask, seq_length, shift_right, window_reduce='min'
+    )
 
 
 def validate_sequence_any(
     mask: xr.DataArray, seq_length: int, shift_right: int
 ) -> xr.DataArray:
-    """Validates samples with an ANY-valid criteria for a `date` sequence.
-
-    Parameters
-    ----------
-    mask : xarray.DataArray
-        Boolean mask with a `date` dimension.
-    seq_length : int
-        Number of timesteps in the time window.
-    shift_right : int
-        Number of timesteps to shift the rightmost inclusive bound of the sequence time window.
-
-    Returns
-    -------
-    xarray.DataArray
-        Boolean valid sample mask.
-    """
-    mask = mask.fillna(False)
-
-    if seq_length <= 0:
-        return xr.full_like(mask, True, dtype=bool)
-
-    # The sliding window is valid if ANY timestemp is True which is what
-    # max represents in the window being True (1).
-    valid_windows = mask.rolling(date=seq_length, min_periods=seq_length).max()
-
-    # Move the valid windows data along the date dim, to align the validity
-    # info of windows with the timestamp of the value to predict.
-    # This may create nan values at the end, e.g. [False, True, True]
-    # shifted by -1 becomes [True, True, nan].
-    # Noting nans are of type float so this casts the type to float.
-    shifted_windows = valid_windows.shift(date=-shift_right)
-
-    # Fill the missing values from the shift with `False` so it's equiv
-    # to the nan value, so it's considered as an invalid (shifted) window.
-    filled_windows = shifted_windows.fillna(False)
-
-    # Ensure the data type is all bool, and this saves memory.
-    final_mask = filled_windows.astype(bool)
-
-    return final_mask
+    """Validate samples with an ANY-valid criterion over a ``date`` window."""
+    return _validate_sequence(
+        mask, seq_length, shift_right, window_reduce='max'
+    )

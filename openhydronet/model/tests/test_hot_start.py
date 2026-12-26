@@ -941,3 +941,62 @@ def test_hot_start_state_dir_ignores_and_rejects_symlinks(
         tester._index_state_dir(link_dir)
     with pytest.raises(ValueError, match=r'Refusing to load.*symlink'):
         tester._resolve_basin_state_path(link_dir, 'basin_01')
+
+
+@pytest.mark.unit
+def test_handoff_save_state_seq_length_equals_forecast_overlap(
+    tmp_path: Path,
+) -> None:
+    """save_state works when seq_length == forecast_overlap (0-len spinup)."""
+    cfg_dict = get_base_cfg(tmp_path)
+    cfg_dict['seq_length'] = 4
+    cfg_dict['forecast_overlap'] = 4
+    cfg_dict['lead_time'] = 3
+    cfg = Config(cfg_dict, dev_mode=True)
+    with (
+        patch('openhydronet.model.datautils.scaler.Scaler.load'),
+        patch('openhydronet.model.datautils.scaler.Scaler.check_zero_scale'),
+    ):
+        model = HandoffForecastLSTM(cfg)
+    model.eval()
+
+    batch_size = 2
+    data = {
+        'x_d_hindcast': {
+            'pr_day_gridmet': torch.rand(batch_size, cfg.seq_length, 1),
+            'tmmn_day_gridmet': torch.rand(batch_size, cfg.seq_length, 1),
+        },
+        'x_d_forecast': {
+            'pr_day_gridmet': torch.rand(
+                batch_size, cfg.lead_time + cfg.forecast_overlap, 1
+            ),
+            'tmmn_day_gridmet': torch.rand(
+                batch_size, cfg.lead_time + cfg.forecast_overlap, 1
+            ),
+        },
+        'x_s': torch.rand(batch_size, len(cfg.static_attributes)),
+    }
+
+    state_path = tmp_path / 'state_equal_overlap.npz'
+    with torch.no_grad():
+        model.save_state(data, state_path)
+        cold_preds = model(data)
+
+    model.seq_length = 0
+    model.load_state_from_disk(state_path)
+    hot_data = {
+        'x_d_hindcast': {
+            k: v[:, 0:0, :] for k, v in data['x_d_hindcast'].items()
+        },
+        'x_d_forecast': data['x_d_forecast'],
+        'x_s': data['x_s'],
+    }
+    with torch.no_grad():
+        hot_preds = model(hot_data)
+
+    torch.testing.assert_close(
+        cold_preds['y_hat'][:, -cfg.lead_time :, :],
+        hot_preds['y_hat'][:, -cfg.lead_time :, :],
+        atol=1e-5,
+        rtol=1e-5,
+    )

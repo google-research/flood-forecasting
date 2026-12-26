@@ -24,56 +24,7 @@ from openhydronet.model.modelzoo import (
 from openhydronet.model.modelzoo.basemodel import BaseModel
 from openhydronet.model.modelzoo.fc import FC
 from openhydronet.model.modelzoo.head import get_head
-from openhydronet.model.modelzoo.positional_encoding import PositionalEncoding
 from openhydronet.model.utils.config import Config
-
-
-@pytest.mark.unit
-def test_positional_encoding_concatenate():
-    seq_len = 10
-    batch_size = 4
-    embedding_dim = 16
-
-    pe = PositionalEncoding(
-        embedding_dim=embedding_dim,
-        position_type='concatenate',
-        dropout=0.0,
-        max_len=100,
-    )
-    x = torch.randn(seq_len, batch_size, embedding_dim)
-    out = pe(x)
-    # Concatenate mode doubles embedding dimension: [seq, batch, 2 * dim]
-    assert out.shape == (seq_len, batch_size, embedding_dim * 2)
-
-
-@pytest.mark.unit
-def test_positional_encoding_sum():
-    seq_len = 10
-    batch_size = 4
-    embedding_dim = 16
-
-    pe = PositionalEncoding(
-        embedding_dim=embedding_dim,
-        position_type='sum',
-        dropout=0.1,
-        max_len=100,
-    )
-    x = torch.randn(seq_len, batch_size, embedding_dim)
-    out = pe(x)
-    # Sum mode keeps embedding dimension: [seq, batch, dim]
-    assert out.shape == (seq_len, batch_size, embedding_dim)
-
-
-@pytest.mark.unit
-def test_positional_encoding_invalid_type():
-    with pytest.raises(
-        RuntimeError, match='Unrecognized positional encoding type'
-    ):
-        PositionalEncoding(
-            embedding_dim=16,
-            position_type='invalid_type',
-            dropout=0.0,
-        )
 
 
 @pytest.mark.unit

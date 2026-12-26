@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import numbers
 import re
 import zipfile
 from pathlib import Path
@@ -27,7 +28,51 @@ if TYPE_CHECKING:
 
     import torch
 
+__all__ = [
+    'autocast_disabled',
+    'move_batch_to_device',
+    'resolve_checkpoint',
+    'resolve_device',
+    'safe_torch_load',
+]
+
 _CHECKPOINT_EPOCH_RE = re.compile(r'model_epoch(\d+)\.pt')
+
+
+def resolve_device(device: str | None) -> torch.device:
+    """Resolve a device string (or ``None`` for auto) to ``torch.device``."""
+    import torch  # noqa: PLC0415
+
+    if device is not None:
+        if device.startswith('cuda'):
+            gpu_id = int(device.split(':')[-1])
+            if gpu_id < 0 or gpu_id >= torch.cuda.device_count():
+                raise RuntimeError(f'This machine does not have GPU #{gpu_id} ')
+            return torch.device(device)
+        if device == 'mps':
+            if torch.backends.mps.is_available():
+                return torch.device('mps')
+            raise RuntimeError('MPS device is not available.')
+        return torch.device('cpu')
+
+    if torch.cuda.is_available():
+        return torch.device('cuda:0')
+    if torch.backends.mps.is_available():
+        return torch.device('mps')
+    return torch.device('cpu')
+
+
+def _validate_predict_last_n(value: object) -> int:
+    """Return ``value`` as int if it is a non-bool integer ``>= 1``."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        # Repo convention: ValueError also for type problems.
+        raise ValueError(  # noqa: TRY004
+            'predict_last_n must be an integer, got '
+            f'{value!r} of type {type(value).__name__}.'
+        )
+    if value < 1:
+        raise ValueError(f'predict_last_n must be >= 1, got {value}.')
+    return int(value)
 
 
 @contextlib.contextmanager

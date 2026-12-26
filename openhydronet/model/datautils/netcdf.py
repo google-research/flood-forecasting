@@ -49,6 +49,8 @@ from openhydronet.model.utils.configutils import normalize_product_key
 from openhydronet.model.utils.tqdm import AutoRefreshTqdm
 from openhydronet.utils.file_paths import (
     is_gcs_uri,
+    is_zarr_dir,
+    normalize_gcs_uri,
     validate_safe_path_segment,
 )
 
@@ -59,6 +61,7 @@ __all__ = [
     'list_netcdf_files',
     'load_netcdf_attributes',
     'load_netcdf_timeseries',
+    'resolve_zarr_store',
 ]
 
 LOGGER = logging.getLogger(__name__)
@@ -66,6 +69,71 @@ LOGGER = logging.getLogger(__name__)
 NETCDF_SUFFIXES = ('.nc', '.nc4')
 _HDF5_MAGIC = b'\x89HDF\r\n\x1a\n'
 _ONE_DAY = pd.Timedelta(days=1)
+
+
+def _as_path_list(
+    paths: Path | str | list[Path | str],
+) -> list[Path | str]:
+    """Normalize a single path or list of paths to a list."""
+    return paths if isinstance(paths, list) else [paths]
+
+
+def _reject_netcdf_file_path(path: Path | str) -> Path:
+    """Return ``Path(path)`` after rejecting a direct NetCDF file path."""
+    p = Path(path)
+    if p.is_file() and p.suffix.lower() in NETCDF_SUFFIXES:
+        raise ValueError(
+            'Expected a directory containing NetCDF files, got file: '
+            f'{p}. Pass its parent directory instead.'
+        )
+    return p
+
+
+def _validate_product_name(product: str) -> str:
+    """Validate ``product`` as a safe path segment with a non-empty key."""
+    validate_safe_path_segment(product, label='product name')
+    product_norm = normalize_product_key(product)
+    if not product_norm:
+        raise ValueError(
+            f'Invalid product name {product!r}: must contain at least one '
+            'alphanumeric character.'
+        )
+    return product_norm
+
+
+def resolve_zarr_store(
+    path: Path | str,
+    canonical_name: str,
+    *,
+    append_gcs_canonical: bool = True,
+    reject_sibling_dirs: bool = False,
+    missing_label: str = '',
+) -> Path | str | None:
+    """Resolve a Zarr store path deterministically without heuristic probing."""
+    if is_gcs_uri(path):
+        uri = normalize_gcs_uri(path)
+        if uri.endswith('.zarr'):
+            return uri
+        return f'{uri}/{canonical_name}' if append_gcs_canonical else None
+
+    p = Path(path)
+    prefix = f'{missing_label} ' if missing_label else ''
+    if p.suffix == '.zarr':
+        if not p.exists():
+            raise FileNotFoundError(f'{prefix}Zarr store not found: {p}')
+        return p
+    if p.is_file() and p.suffix.lower() in NETCDF_SUFFIXES:
+        return None
+    if not p.exists():
+        data_label = f'{prefix}data' if prefix else 'Data'
+        raise FileNotFoundError(f'{data_label} path not found: {p}')
+    if is_zarr_dir(p):
+        return p
+    candidate = p / canonical_name
+    has_sibling_dirs = reject_sibling_dirs and any(
+        sub.is_dir() for sub in p.glob('*') if sub.name != canonical_name
+    )
+    return candidate if candidate.exists() and not has_sibling_dirs else None
 
 
 def _is_netcdf_filename(name: str) -> bool:
@@ -194,13 +262,7 @@ def find_product_netcdf_dir(
     dynamics_path: Path | str, product: str
 ) -> Path | None:
     """Find a product subfolder under ``dynamics_path`` with NetCDF files."""
-    validate_safe_path_segment(product, label='product name')
-    product_norm = normalize_product_key(product)
-    if not product_norm:
-        raise ValueError(
-            f'Invalid product name {product!r}: must contain at least one '
-            'alphanumeric character.'
-        )
+    product_norm = _validate_product_name(product)
     if is_gcs_uri(dynamics_path):
         return None
     p = Path(dynamics_path)
@@ -1000,12 +1062,7 @@ def load_netcdf_attributes(
     if basins is not None and len(basins) == 0:
         raise ValueError('Basin list must be non-empty.')
 
-    directory = Path(data_dir)
-    if directory.is_file() and _is_netcdf_filename(directory.name):
-        raise ValueError(
-            f'Expected a directory containing NetCDF files, got file: '
-            f'{directory}. Pass its parent directory instead.'
-        )
+    directory = _reject_netcdf_file_path(data_dir)
 
     nc_files = list_netcdf_files(directory)
     if not nc_files:
@@ -1087,12 +1144,7 @@ def load_netcdf_timeseries(
     if batch_size <= 0:
         raise ValueError(f'batch_size must be positive, got {batch_size}.')
 
-    directory = Path(data_dir)
-    if directory.is_file() and _is_netcdf_filename(directory.name):
-        raise ValueError(
-            f'Expected a directory containing NetCDF files, got file: '
-            f'{directory}. Pass its parent directory instead.'
-        )
+    directory = _reject_netcdf_file_path(data_dir)
 
     nc_files = list_netcdf_files(directory)
     if not nc_files:

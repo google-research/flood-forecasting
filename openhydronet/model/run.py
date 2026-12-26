@@ -172,6 +172,12 @@ def _main():
         raise RuntimeError(f'Unknown mode {args["mode"]}')
 
 
+def _apply_gpu_override(cfg: Config, gpu: int | None) -> None:
+    """Apply CLI ``--gpu`` override to ``cfg.device`` when specified."""
+    if gpu is not None:
+        cfg.device = f'cuda:{gpu}' if gpu >= 0 else 'cpu'
+
+
 def start_run(config: Config, gpu: int = None):
     """Start training a model.
 
@@ -184,12 +190,7 @@ def start_run(config: Config, gpu: int = None):
         Don't use this argument if you want to use the device as specified in the config file e.g. MPS.
 
     """
-    # check if a GPU has been specified as command line argument. If yes, overwrite config
-    if gpu is not None and gpu >= 0:
-        config.device = f'cuda:{gpu}'
-    if gpu is not None and gpu < 0:
-        config.device = 'cpu'
-
+    _apply_gpu_override(config, gpu)
     start_training(config)
 
 
@@ -215,13 +216,7 @@ def continue_run(run_dir: Path, config_file: Path = None, gpu: int = None):
         base_config.run_dir = run_dir
 
     base_config.is_continue_training = True
-
-    # check if a GPU has been specified as command line argument. If yes, overwrite config
-    if gpu is not None and gpu >= 0:
-        base_config.device = f'cuda:{gpu}'
-    if gpu is not None and gpu < 0:
-        base_config.device = 'cpu'
-
+    _apply_gpu_override(base_config, gpu)
     start_training(base_config)
 
 
@@ -257,13 +252,7 @@ def finetune(config_file: Path = None, gpu: int = None):
 
     # if the base run was a continue_training run, we need to override the continue_training flag from its config.
     config.is_continue_training = False
-
-    # check if a GPU has been specified as command line argument. If yes, overwrite config
-    if gpu is not None and gpu >= 0:
-        config.device = f'cuda:{gpu}'
-    if gpu is not None and gpu < 0:
-        config.device = 'cpu'
-
+    _apply_gpu_override(config, gpu)
     start_training(config)
 
 
@@ -306,12 +295,7 @@ def eval_run(
         config = copy.deepcopy(config)
         config.assimilate = assimilate
 
-    # check if a GPU has been specified as command line argument. If yes, overwrite config
-    if gpu is not None and gpu >= 0:
-        config.device = f'cuda:{gpu}'
-    if gpu is not None and gpu < 0:
-        config.device = 'cpu'
-
+    _apply_gpu_override(config, gpu)
     start_evaluation(cfg=config, run_dir=run_dir, epoch=epoch, period=period)
 
 

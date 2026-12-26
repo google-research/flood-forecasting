@@ -1102,6 +1102,36 @@ class Config(object):
             self._get_value_verbose('validation_start_date')
         )
 
+    def get_period_dates(
+        self, period: str
+    ) -> tuple[list[pd.Timestamp], list[pd.Timestamp]]:
+        """Return validated ``(start_dates, end_dates)`` for ``period``."""
+        if period == 'train':
+            start_dates, end_dates = self.train_start_date, self.train_end_date
+        elif period == 'validation':
+            start_dates, end_dates = (
+                self.validation_start_date,
+                self.validation_end_date,
+            )
+        elif period == 'test':
+            start_dates, end_dates = self.test_start_date, self.test_end_date
+        else:
+            raise ValueError(f'Unknown period {period}')
+        if len(start_dates) != len(end_dates):
+            raise ValueError(
+                f'Start and end date lists for period {period} must have the '
+                'same length.'
+            )
+        if any(
+            start >= end
+            for start, end in zip(start_dates, end_dates, strict=True)
+        ):
+            raise ValueError(
+                f'Start dates {start_dates} must be strictly before matched '
+                f'end dates {end_dates}.'
+            )
+        return start_dates, end_dates
+
     @property
     def verbose(self) -> int:
         """Defines level of verbosity.

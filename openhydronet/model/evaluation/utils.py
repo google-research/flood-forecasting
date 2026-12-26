@@ -25,6 +25,32 @@ from openhydronet.model.datasetzoo.multimet import SampleIndexer
 from openhydronet.model.evaluation.metrics import resolve_metric_names
 
 
+def normalize_metrics_spec(
+    metrics: str | Iterable[str] | Mapping[str, str | Iterable[str]],
+    targets: Iterable[str],
+    *,
+    allow_empty_mapping: bool = False,
+) -> list[str] | dict[str, list[str]]:
+    """Validate and canonicalize a metric spec (list or per-target mapping)."""
+    if isinstance(metrics, Mapping):
+        if not metrics and allow_empty_mapping:
+            return {}
+        resolved: dict[str, list[str]] = {}
+        missing_targets: list[str] = []
+        for target in targets:
+            if target not in metrics:
+                missing_targets.append(target)
+            else:
+                resolved[target] = resolve_metric_names(metrics[target])
+        if missing_targets:
+            raise KeyError(
+                'Metrics mapping is missing target variable(s): '
+                f'{missing_targets}'
+            )
+        return resolved
+    return resolve_metric_names(metrics)
+
+
 def metrics_to_dataframe(
     results: dict,
     metrics: str | Iterable[str] | Mapping[str, str | Iterable[str]],
@@ -62,16 +88,15 @@ def metrics_to_dataframe(
         If ``metrics`` is a mapping without an entry for one of ``targets``.
     """
     targets_list = list(targets)
-    if isinstance(metrics, Mapping):
+    normalized = normalize_metrics_spec(metrics, targets_list)
+    if isinstance(normalized, dict):
         pairs = [
             (target, metric)
             for target in targets_list
-            for metric in resolve_metric_names(metrics[target])
+            for metric in normalized[target]
         ]
     else:
-        pairs = list(
-            itertools.product(targets_list, resolve_metric_names(metrics))
-        )
+        pairs = list(itertools.product(targets_list, normalized))
     requested_keys = [
         f'{target}_{metric}' if len(targets_list) > 1 else metric
         for target, metric in pairs

@@ -23,7 +23,7 @@ import shutil
 import sys
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import pandas as pd
@@ -37,31 +37,28 @@ from torch.utils.data import Dataset
 from openhydronet.model.datasetzoo import get_dataset
 from openhydronet.model.datasetzoo.multimet import MultimetDataLoader
 from openhydronet.model.datautils.utils import load_basin_file
-from openhydronet.model.datautils.validate_samples import (
-    normalize_nan_handling_method,
-    validate_model_nan_handling,
-)
 from openhydronet.model.evaluation import plots
 from openhydronet.model.evaluation.assimilation import Assimilation
-from openhydronet.model.evaluation.metrics import (
-    calculate_metrics,
-    resolve_metric_names,
-)
+from openhydronet.model.evaluation.metrics import calculate_metrics
 from openhydronet.model.evaluation.utils import (
     BasinBatchSampler,
     get_samples_indexes,
     metrics_to_dataframe,
+    normalize_metrics_spec,
 )
 from openhydronet.model.modelzoo import (
     get_model,
-    get_model_class,
     load_model_weights,
-    validate_local_static_attributes_support,
+    validate_model_config_compatibility,
 )
 from openhydronet.model.modelzoo.basemodel import BaseModel
 from openhydronet.model.training import get_loss_obj, get_regularization_obj
 from openhydronet.model.training.logger import Logger, do_log_figures
-from openhydronet.model.utils import move_batch_to_device, resolve_checkpoint
+from openhydronet.model.utils import (
+    move_batch_to_device,
+    resolve_checkpoint,
+    resolve_device,
+)
 from openhydronet.model.utils.config import (
     VALID_STATE_FORMATS,
     Config,
@@ -69,12 +66,28 @@ from openhydronet.model.utils.config import (
 )
 from openhydronet.model.utils.tqdm import AutoRefreshTqdm
 from openhydronet.utils.file_paths import validate_safe_path_segment
+from openhydronet.utils.safety import assert_no_symlink_components
 
 LOGGER = logging.getLogger(__name__)
 
 _CMAL_DET_MEAN_INDEX = 0
 _CMAL_DET_MEDIAN_INDEX = 5
 _BatchDict = dict[str, Any]
+
+
+def _assert_no_symlink(path: Path, *, action: str = 'load') -> Path:
+    """Reject symlinks/junctions or ``..`` traversal along ``path``."""
+    try:
+        return assert_no_symlink_components(
+            path, label='hot-start state path'
+        )
+    except ValueError as exc:
+        verb = (
+            'write hot-start state through'
+            if action == 'write'
+            else 'load hot-start state from'
+        )
+        raise ValueError(f'Refusing to {verb} symlink: {path}') from exc
 
 
 class BaseTester(object):
@@ -94,6 +107,8 @@ class BaseTester(object):
     init_model : bool, optional
         If True, the model weights will be initialized with the checkpoint from the last available epoch in `run_dir`.
     """
+
+    _sim_dims: ClassVar[tuple[str, ...]] = ('date', 'time_step')
 
     def __init__(
         self,
@@ -139,19 +154,11 @@ class BaseTester(object):
         # determine device
         self._set_device()
 
-        if cfg.local_static_attributes:
-            validate_local_static_attributes_support(cfg, get_model_class(cfg))
-        if normalize_nan_handling_method(cfg.nan_handling_method) not in (
-            None,
-            'none',
-        ):
-            validate_model_nan_handling(
-                get_model_class(cfg), cfg.nan_handling_method
-            )
+        validate_model_config_compatibility(cfg)
 
         if self.init_model:
             self.model = get_model(cfg).to(self.device)
-            validate_model_nan_handling(self.model, cfg.nan_handling_method)
+            validate_model_config_compatibility(cfg, self.model)
 
         self._disable_pbar = cfg.verbose == 0
 
@@ -185,29 +192,7 @@ class BaseTester(object):
         self.basins = [e for e in self.basins if e not in exclude_basins]
 
     def _set_device(self):
-        if self.cfg.device is not None:
-            if self.cfg.device.startswith('cuda'):
-                gpu_id = int(self.cfg.device.split(':')[-1])
-                if gpu_id >= torch.cuda.device_count():
-                    raise RuntimeError(
-                        f'This machine does not have GPU #{gpu_id} '
-                    )
-                else:
-                    self.device = torch.device(self.cfg.device)
-            elif self.cfg.device == 'mps':
-                if torch.backends.mps.is_available():
-                    self.device = torch.device('mps')
-                else:
-                    raise RuntimeError('MPS device is not available.')
-            else:
-                self.device = torch.device('cpu')
-        else:
-            if torch.cuda.is_available():
-                self.device = torch.device('cuda:0')
-            elif torch.backends.mps.is_available():
-                self.device = torch.device('mps')
-            else:
-                self.device = torch.device('cpu')
+        self.device = resolve_device(self.cfg.device)
 
     def _load_run_data(self):
         """Load run specific data from run directory"""
@@ -336,26 +321,11 @@ class BaseTester(object):
         """
         if metrics is None:
             metrics = self.cfg.metrics
-        if metrics is None:
-            metrics = []
-        if isinstance(metrics, Mapping):
-            if metrics:
-                missing_targets = [
-                    t for t in self.cfg.target_variables if t not in metrics
-                ]
-                if missing_targets:
-                    raise KeyError(
-                        'Metrics mapping is missing target variable(s): '
-                        f'{missing_targets}'
-                    )
-                metrics = {
-                    target: resolve_metric_names(metrics[target])
-                    for target in self.cfg.target_variables
-                }
-            else:
-                metrics = {}
-        else:
-            metrics = resolve_metric_names(metrics)
+        metrics = normalize_metrics_spec(
+            [] if metrics is None else metrics,
+            self.cfg.target_variables,
+            allow_empty_mapping=True,
+        )
         if data_assimilation is None:
             data_assimilation = self.cfg.assimilate
         if data_assimilation and self.assimilation is None:
@@ -474,43 +444,7 @@ class BaseTester(object):
                     **{k: (v, len(loader)) for k, v in all_losses.items()}
                 )
 
-            # Create data_vars dictionary for the xarray.Dataset
-            data_vars = self._create_xarray_data_vars(y_hat, y)
-
-            # Create coords dictionary for the xarray.Dataset. 'date' can be
-            # directly inferred from the dates array. We index the sample by
-            # the date of the last timestep of the sequence. The 'time_step'
-            # index that specifies the position in the output sequence
-            # (relative to the end) can be inferred by computing the timedelta
-            # of the dates. If this is a forecast model, `date` should refer
-            # to the issue dates and the `time_step` coordinates should be
-            # positive for positive lead times (negative for any lookback into
-            # the hindcast).
-            time_step_coords = (
-                (dates[0, :] - dates[0, -1]) / pd.Timedelta('1D')
-            ).astype(np.int64)
-            date_coords = dates[:, -1]
-            if hasattr(self.dataset, 'lead_time') and self.dataset.lead_time:
-                time_step_coords += self.dataset.lead_time
-                min_lead_time = getattr(self.dataset, 'min_lead_time', 1)
-                date_coords = dates[:, -1] - (
-                    self.dataset.lead_time - min_lead_time
-                ) * pd.Timedelta('1D')
-            coords = {'date': date_coords, 'time_step': time_step_coords}
-            xr = xarray.Dataset(data_vars=data_vars, coords=coords)
-            xr = xr.reindex(
-                {
-                    'date': pd.DatetimeIndex(
-                        pd.date_range(
-                            xr['date'].to_numpy()[0],
-                            xr['date'].to_numpy()[-1],
-                            freq='1D',
-                        ),
-                        name='date',
-                    )
-                }
-            )
-            xr = self.dataset.scaler.unscale(xr)
+            xr = self._build_basin_xarray(y_hat, y, dates)
             results = {'xr': xr}
 
             date_range = pd.date_range(
@@ -579,6 +513,42 @@ class BaseTester(object):
             if result_file.exists():
                 zarr.consolidate_metadata(str(result_file))
                 LOGGER.debug('Consolidated metadata for %s', result_file)
+
+    def _build_basin_xarray(
+        self,
+        y_hat: torch.Tensor | np.ndarray,
+        y: torch.Tensor | np.ndarray,
+        dates: np.ndarray,
+    ) -> xarray.Dataset:
+        """Assemble, daily-reindex, and unscale a basin's evaluation Dataset."""
+        data_vars = self._create_xarray_data_vars(y_hat, y)
+        time_step_coords = (
+            (dates[0, :] - dates[0, -1]) / pd.Timedelta('1D')
+        ).astype(np.int64)
+        date_coords = dates[:, -1]
+        if hasattr(self.dataset, 'lead_time') and self.dataset.lead_time:
+            time_step_coords += self.dataset.lead_time
+            min_lead_time = getattr(self.dataset, 'min_lead_time', 1)
+            date_coords = dates[:, -1] - (
+                self.dataset.lead_time - min_lead_time
+            ) * pd.Timedelta('1D')
+        xr = xarray.Dataset(
+            data_vars=data_vars,
+            coords={'date': date_coords, 'time_step': time_step_coords},
+        )
+        xr = xr.reindex(
+            {
+                'date': pd.DatetimeIndex(
+                    pd.date_range(
+                        xr['date'].to_numpy()[0],
+                        xr['date'].to_numpy()[-1],
+                        freq='1D',
+                    ),
+                    name='date',
+                )
+            }
+        )
+        return self.dataset.scaler.unscale(xr)
 
     def _prepare_target_series(
         self,
@@ -718,20 +688,12 @@ class BaseTester(object):
                 )
         return target_results
 
-    def _period_dates(self) -> tuple[list[pd.Timestamp], list[pd.Timestamp]]:
-        """Return the start and end dates of the evaluated period."""
-        if self.period == 'validation':
-            return self.cfg.validation_start_date, self.cfg.validation_end_date
-        if self.period == 'train':
-            return self.cfg.train_start_date, self.cfg.train_end_date
-        return self.cfg.test_start_date, self.cfg.test_end_date
-
     def _calc_exclude_basins(self) -> Iterator[str]:
         """Yield basins whose targets are all-NaN over the evaluated period."""
         if not self.cfg.tester_skip_obs_all_nan:
             return
 
-        period_start, period_end = self._period_dates()
+        period_start, period_end = self.cfg.get_period_dates(self.period)
 
         if self.cfg.lazy_load:
             LOGGER.warning(
@@ -938,13 +900,8 @@ class BaseTester(object):
     @staticmethod
     def _index_state_dir(state_dir: Path) -> dict[str, list[Path]]:
         """Map file stems in ``state_dir`` to non-symlink state files."""
-        if state_dir.is_symlink():
-            raise ValueError(
-                'Refusing to load hot-start state from symlink: '
-                f'{state_dir}'
-            )
+        resolved_dir = _assert_no_symlink(state_dir, action='load')
         valid_exts = frozenset(VALID_STATE_FORMATS)
-        resolved_dir = state_dir.resolve()
         index: dict[str, list[Path]] = {}
         for entry in state_dir.iterdir():
             ext = entry.suffix.lstrip('.').lower()
@@ -965,10 +922,7 @@ class BaseTester(object):
         state_index: dict[str, list[Path]] | None = None,
     ) -> Path | None:
         """Resolve the hot-start state file path for ``basin`` if present."""
-        if state_path.is_symlink():
-            raise ValueError(
-                f'Refusing to load hot-start state from symlink: {state_path}'
-            )
+        resolved_dir = _assert_no_symlink(state_path, action='load')
         if not state_path.is_dir():
             return state_path if state_path.is_file() else None
         validate_safe_path_segment(
@@ -985,7 +939,6 @@ class BaseTester(object):
             if state_index is not None
             else self._index_state_dir(state_path)
         )
-        resolved_dir = state_path.resolve()
         prefixed_stem = f'state_{basin}'
         matches = [
             path
@@ -1016,6 +969,37 @@ class BaseTester(object):
             )
         return matches[0]
 
+    def _save_basin_hot_start_state(
+        self,
+        model: BaseModel,
+        last_data: _BatchDict,
+        basin: str,
+        suffix: str,
+    ) -> None:
+        """Persist hot-start state for ``basin`` under ``hot_start_states``."""
+        validate_safe_path_segment(
+            basin, label='basin ID for hot-start state path'
+        )
+        save_dir = self.run_dir / 'hot_start_states'
+        resolved_save_dir = _assert_no_symlink(save_dir, action='write')
+        if not resolved_save_dir.is_relative_to(self.run_dir.resolve()):
+            raise ValueError(
+                'Refusing to write hot-start state through symlink '
+                f'or outside run_dir: {save_dir}'
+            )
+        save_dir.mkdir(parents=True, exist_ok=True)
+        # `save_state` runs an unassimilated forward pass; the suffix keeps a
+        # DA run from overwriting the regular state.
+        state_ext = self.cfg.save_state_format
+        state_save_path = save_dir / f'state_{basin}{suffix}.{state_ext}'
+        resolved_file = _assert_no_symlink(state_save_path, action='write')
+        if resolved_file.parent != resolved_save_dir:
+            raise ValueError(
+                'Refusing to write hot-start state through symlink '
+                f'or outside target directory: {state_save_path}'
+            )
+        model.save_state(last_data, state_save_path)
+
     def _evaluate(
         self,
         model: BaseModel,
@@ -1030,11 +1014,8 @@ class BaseTester(object):
         predict_last_n = self.cfg.predict_last_n
 
         hot_start_path = getattr(self.cfg, 'hot_start_path', None)
-        if hot_start_path is not None and hot_start_path.is_symlink():
-            raise ValueError(
-                'Refusing to load hot-start state from symlink: '
-                f'{hot_start_path}'
-            )
+        if hot_start_path is not None:
+            _assert_no_symlink(hot_start_path, action='load')
         hot_start_index = (
             self._index_state_dir(hot_start_path)
             if hot_start_path is not None and hot_start_path.is_dir()
@@ -1105,34 +1086,9 @@ class BaseTester(object):
                     and last_data is not None
                     and self.period != 'train'
                 ):
-                    validate_safe_path_segment(
-                        basin, label='basin ID for hot-start state path'
+                    self._save_basin_hot_start_state(
+                        model, last_data, basin, suffix
                     )
-                    save_dir = self.run_dir / 'hot_start_states'
-                    if save_dir.is_symlink() or not save_dir.resolve().is_relative_to(
-                        self.run_dir.resolve()
-                    ):
-                        raise ValueError(
-                            'Refusing to write hot-start state through symlink '
-                            f'or outside run_dir: {save_dir}'
-                        )
-                    save_dir.mkdir(parents=True, exist_ok=True)
-                    # `save_state` runs an unassimilated forward pass; the
-                    # suffix keeps a DA run from overwriting the regular state.
-                    state_ext = self.cfg.save_state_format
-                    state_save_path = (
-                        save_dir / f'state_{basin}{suffix}.{state_ext}'
-                    )
-                    if (
-                        state_save_path.is_symlink()
-                        or state_save_path.resolve().parent
-                        != save_dir.resolve()
-                    ):
-                        raise ValueError(
-                            'Refusing to write hot-start state through symlink '
-                            f'or outside target directory: {state_save_path}'
-                        )
-                    model.save_state(last_data, state_save_path)
 
                 res = {
                     'basin': basin,
@@ -1172,7 +1128,11 @@ class BaseTester(object):
         y_hat: torch.Tensor | np.ndarray,
         y: torch.Tensor | np.ndarray,
     ) -> dict[str, tuple[tuple[str, ...], torch.Tensor | np.ndarray]]:
-        raise NotImplementedError
+        data = {}
+        for i, var in enumerate(self.cfg.target_variables):
+            data[f'{var}_obs'] = (('date', 'time_step'), y[:, :, i])
+            data[f'{var}_sim'] = (self._sim_dims, y_hat[:, :, i])
+        return data
 
     def _get_plots(
         self, qobs: np.ndarray, qsim: np.ndarray, title: str
@@ -1197,17 +1157,6 @@ class RegressionTester(BaseTester):
         If True, the model weights will be initialized with the checkpoint from the last available epoch in `run_dir`.
     """
 
-    def _create_xarray_data_vars(
-        self,
-        y_hat: torch.Tensor | np.ndarray,
-        y: torch.Tensor | np.ndarray,
-    ) -> dict[str, tuple[tuple[str, ...], torch.Tensor | np.ndarray]]:
-        data = {}
-        for i, var in enumerate(self.cfg.target_variables):
-            data[f'{var}_obs'] = (('date', 'time_step'), y[:, :, i])
-            data[f'{var}_sim'] = (('date', 'time_step'), y_hat[:, :, i])
-        return data
-
     def _get_plots(
         self, qobs: np.ndarray, qsim: np.ndarray, title: str
     ) -> tuple[Any, Any]:
@@ -1231,6 +1180,8 @@ class UncertaintyTester(BaseTester):
         If True, the model weights will be initialized with the checkpoint from the last available epoch in `run_dir`.
     """
 
+    _sim_dims: ClassVar[tuple[str, ...]] = ('date', 'time_step', 'samples')
+
     def _get_predictions_and_loss(
         self,
         model: BaseModel,
@@ -1248,20 +1199,6 @@ class UncertaintyTester(BaseTester):
                 data, self.cfg.n_samples, outputs=outputs
             )
         return predictions, losses
-
-    def _create_xarray_data_vars(
-        self,
-        y_hat: torch.Tensor | np.ndarray,
-        y: torch.Tensor | np.ndarray,
-    ) -> dict[str, tuple[tuple[str, ...], torch.Tensor | np.ndarray]]:
-        data = {}
-        for i, var in enumerate(self.cfg.target_variables):
-            data[f'{var}_obs'] = (('date', 'time_step'), y[:, :, i])
-            data[f'{var}_sim'] = (
-                ('date', 'time_step', 'samples'),
-                y_hat[:, :, i, :],
-            )
-        return data
 
     def _get_plots(
         self, qobs: np.ndarray, qsim: np.ndarray, title: str

@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import numbers
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
 
 from openhydronet.model.datautils.scaler import Scaler
-from openhydronet.model.utils import cmal_deterministic
+from openhydronet.model.utils import (
+    _validate_predict_last_n,
+    cmal_deterministic,
+)
 from openhydronet.model.utils.config import Config
 
 if TYPE_CHECKING:
@@ -27,17 +29,6 @@ if TYPE_CHECKING:
 
 _SUPPORTED_SAMPLING_HEADS = ('cmal', 'cmal_deterministic')
 _SUPPORTED_NEGATIVE_MODES = ('none', 'clip', 'truncate')
-
-
-def _validate_predict_last_n(value: object) -> int:
-    """Ensure ``predict_last_n`` is a positive integer before negative slicing."""
-    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
-        raise ValueError(
-            f'predict_last_n must be an integer >= 1, got {value!r}.'
-        )
-    if value < 1:
-        raise ValueError(f'predict_last_n must be >= 1, got {value}.')
-    return int(value)
 
 
 def sample_pointpredictions(

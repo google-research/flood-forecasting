@@ -22,26 +22,23 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.optim.lr_scheduler
 from torch.amp import GradScaler, autocast
 from torch.utils.data import Dataset
 
 from openhydronet.model.datasetzoo import get_dataset
 from openhydronet.model.datasetzoo.multimet import MultimetDataLoader
 from openhydronet.model.datautils.utils import load_basin_file
-from openhydronet.model.datautils.validate_samples import (
-    normalize_nan_handling_method,
-    validate_model_nan_handling,
-)
 from openhydronet.model.evaluation import get_tester
 from openhydronet.model.evaluation.tester import BaseTester
 from openhydronet.model.modelzoo import (
+    apply_finetune_freeze_spec,
     get_model,
     get_model_class,
     load_model_weights,
-    validate_local_static_attributes_support,
+    validate_model_config_compatibility,
 )
 from openhydronet.model.training import (
+    create_lr_scheduler,
     get_loss_obj,
     get_optimizer,
     get_regularization_obj,
@@ -52,6 +49,7 @@ from openhydronet.model.training.logger import Logger
 from openhydronet.model.utils import (
     move_batch_to_device,
     resolve_checkpoint,
+    resolve_device,
     safe_torch_load,
 )
 from openhydronet.model.utils.config import Config
@@ -181,116 +179,9 @@ class BaseTrainer(object):
             collate_fn=ds.collate_fn,
         )
 
-    @staticmethod
-    def _unfreeze_module(
-        group_obj: torch.nn.Module,
-        module_group: str,
-        module_parts: object,
-    ) -> None:
-        """Validate and unfreeze a single module or product-embedding group."""
-        if isinstance(module_parts, bool):
-            if module_parts:
-                group_obj.requires_grad_(True)
-            return
-        if not isinstance(group_obj, torch.nn.ModuleDict):
-            raise ValueError(  # noqa: TRY004
-                f'Invalid value {module_parts!r} for {module_group!r} in '
-                f"'finetune_modules': {module_group!r} is a single module, so "
-                f'set it to true/false (or list {module_group!r} directly '
-                'when using list syntax).'
-            )
-        if isinstance(module_parts, str):
-            parts_list = [module_parts]
-        elif isinstance(module_parts, list) and all(
-            isinstance(p, str) for p in module_parts
-        ):
-            parts_list = module_parts
-        else:
-            raise ValueError(  # noqa: TRY004
-                f'Invalid value {module_parts!r} for product-embedding group '
-                f"{module_group!r} in 'finetune_modules': expected true/false, "
-                f'a product name, or a list of product names '
-                f'(available: {list(group_obj.keys())}).'
-            )
-        for part in parts_list:
-            if part not in group_obj:
-                raise KeyError(
-                    f"Submodule '{part}' not found in '{module_group}'. "
-                    f'Available keys: {list(group_obj.keys())}'
-                )
-            group_obj[part].requires_grad_(True)
-
-    def _validate_newly_initialized_embeddings_unfrozen(self) -> None:
-        """Raise ValueError if a newly initialized embedding is frozen."""
-        target_model = getattr(self.model, '_orig_mod', self.model)
-        newly_init = getattr(
-            target_model, 'newly_initialized_embeddings', set()
-        )
-        for module_group, product_key in sorted(newly_init):
-            group_obj = getattr(target_model, module_group, None)
-            if (
-                isinstance(group_obj, torch.nn.ModuleDict)
-                and product_key in group_obj
-            ):
-                submodule = group_obj[product_key]
-                if not any(p.requires_grad for p in submodule.parameters()):
-                    raise ValueError(
-                        f"Embedding '{module_group}.{product_key}' is not in "
-                        'the base checkpoint and was freshly initialized, so '
-                        'it must be unfrozen. Add '
-                        f"'{module_group}: [{product_key}]' (or "
-                        f"'{module_group}: true') to 'finetune_modules'."
-                    )
-
     def _freeze_model_parts(self) -> None:
-        """Freeze every weight except the parts listed in ``finetune_modules``.
-
-        The model is unwrapped from a ``torch.compile`` ``OptimizedModule``
-        (``_orig_mod``) before its module parts are inspected, so the names in
-        ``finetune_modules`` always match the underlying model attributes.
-
-        Raises
-        ------
-        ValueError
-            If a name in ``finetune_modules`` is not one of the model's
-            ``module_parts``, if a value has an unsupported type, if no
-            trainable parameters remain, or if a newly initialized embedding
-            remains frozen.
-        KeyError
-            If a submodule name is not found inside a ``ModuleDict`` group.
-        """
-        target_model = getattr(self.model, '_orig_mod', self.model)
-        target_model.requires_grad_(False)
-
-        available_modules = set(target_model.module_parts)
-        finetune_modules = self.cfg.finetune_modules
-        module_specs = (
-            dict.fromkeys(finetune_modules, True)
-            if isinstance(finetune_modules, list)
-            else finetune_modules
-        )
-
-        unresolved_modules = [
-            module_group
-            for module_group in module_specs
-            if module_group not in available_modules
-        ]
-        if unresolved_modules:
-            raise ValueError(
-                "Unresolved module name(s) in 'finetune_modules': "
-                f'{unresolved_modules}. Available modules: '
-                f'{sorted(available_modules)}'
-            )
-
-        for module_group, module_parts in module_specs.items():
-            group_obj = getattr(target_model, module_group)
-            self._unfreeze_module(group_obj, module_group, module_parts)
-        self._validate_newly_initialized_embeddings_unfrozen()
-        if not any(p.requires_grad for p in target_model.parameters()):
-            raise ValueError(
-                "'finetune_modules' left no trainable parameters; at least "
-                'one module or submodule must be unfrozen.'
-            )
+        """Freeze all weights except those listed in ``finetune_modules``."""
+        apply_finetune_freeze_spec(self.model, self.cfg.finetune_modules)
 
     def _load_initial_weights(self) -> None:
         """Load the checkpoint a new (non-resumed) training run starts from."""
@@ -324,14 +215,7 @@ class BaseTrainer(object):
         # Validate model compatibility with NaN-handling, local static
         # attributes, and input dropout before loading datasets.
         model_cls = get_model_class(self.cfg)
-        validate_local_static_attributes_support(self.cfg, model_cls)
-        if normalize_nan_handling_method(self.cfg.nan_handling_method) not in (
-            None,
-            'none',
-        ):
-            validate_model_nan_handling(
-                model_cls, self.cfg.nan_handling_method
-            )
+        validate_model_config_compatibility(self.cfg, model_cls)
         input_dropout = InputDropout.from_config(self.cfg)
         if input_dropout.enabled:
             if not getattr(model_cls, 'supports_missing_inputs', False):
@@ -349,7 +233,7 @@ class BaseTrainer(object):
 
         LOGGER.debug('init model')
         self.model = self._get_model().to(self.device)
-        validate_model_nan_handling(self.model, self.cfg.nan_handling_method)
+        validate_model_config_compatibility(self.cfg, self.model)
 
         if input_dropout.enabled:
             target_model = getattr(self.model, '_orig_mod', self.model)
@@ -431,43 +315,15 @@ class BaseTrainer(object):
             self._target_std = torch.tensor(target_stds).to(self.device)
 
     def _create_lr_scheduler(self):
-        match self.cfg.learning_rate_strategy:
-            case 'ConstantLR':
-                # Keep learning rate constant.
-                lr_scheduler = torch.optim.lr_scheduler.ConstantLR(
-                    self.optimizer,
-                    factor=1.0,
-                    total_iters=1,
-                )
-
-                def lr_step(loss: float):
-                    pass
-
-            case 'StepLR':
-                # Step down by a factor every step size epocs, regardless of loss.
-                lr_scheduler = torch.optim.lr_scheduler.StepLR(
-                    self.optimizer,
-                    step_size=self.cfg.learning_rate_epochs_drop,
-                    gamma=self.cfg.learning_rate_drop_factor,
-                )
-
-                def lr_step(loss: float):
-                    lr_scheduler.step()
-            case 'ReduceLROnPlateau':
-                # Step down by a factor every epoc w.r.t. to change in loss between patience epocs.
-                lr_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-                    self.optimizer,
-                    factor=self.cfg.learning_rate_drop_factor,
-                    patience=self.cfg.learning_rate_epochs_drop,
-                )
-
-                def lr_step(loss: float):
-                    lr_scheduler.step(loss)
-            case _:
-                raise ValueError(
-                    f'learning_rate_strategy unsupported: {self.cfg.learning_rate_strategy}'
-                )
-        return lr_scheduler, lr_step
+        return create_lr_scheduler(
+            self.optimizer,
+            self.cfg,
+            default_step_size=self.cfg.learning_rate_epochs_drop or 10,
+            default_gamma=self.cfg.learning_rate_drop_factor,
+            default_patience=self.cfg.learning_rate_epochs_drop,
+            default_factor=self.cfg.learning_rate_drop_factor,
+            default_min_lr=0.0,
+        )
 
     def train_and_validate(self):
         """Train and validate the model.
@@ -714,29 +570,7 @@ class BaseTrainer(object):
         torch.manual_seed(self.cfg.seed)
 
     def _set_device(self):
-        if self.cfg.device is not None:
-            if self.cfg.device.startswith('cuda'):
-                gpu_id = int(self.cfg.device.split(':')[-1])
-                if gpu_id >= torch.cuda.device_count():
-                    raise RuntimeError(
-                        f'This machine does not have GPU #{gpu_id} '
-                    )
-                else:
-                    self.device = torch.device(self.cfg.device)
-            elif self.cfg.device == 'mps':
-                if torch.backends.mps.is_available():
-                    self.device = torch.device('mps')
-                else:
-                    raise RuntimeError('MPS device is not available.')
-            else:
-                self.device = torch.device('cpu')
-        else:
-            if torch.cuda.is_available():
-                self.device = torch.device('cuda:0')
-            elif torch.backends.mps.is_available():
-                self.device = torch.device('mps')
-            else:
-                self.device = torch.device('cpu')
+        self.device = resolve_device(self.cfg.device)
         LOGGER.info(f'### Device {self.device} will be used for training')
 
     def _create_folder_structure(self):

@@ -14,6 +14,8 @@
 
 """Unit tests for openhydronet.model.datasetzoo.caravan."""
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -323,3 +325,67 @@ def test_multi_store_attributes_closes_handles_and_promotes_coords(
             features=['area', 'missing_attr'],
         )
     assert 'PosixPath' not in str(exc_info.value)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    'bad_basin',
+    ['../outside_01', '.._01', 'a/b_01', '_missingprefix'],
+)
+def test_caravan_rejects_basin_prefix_path_traversal(
+    mock_caravan_dir: Path, bad_basin: str
+) -> None:
+    """Basin-derived subdataset prefixes must reject path traversal."""
+    with pytest.raises(ValueError, match='Invalid'):
+        caravan.load_caravan_attributes(
+            data_dir=mock_caravan_dir,
+            basins=[bad_basin],
+        )
+    with pytest.raises(ValueError, match='Invalid'):
+        caravan.load_caravan_timeseries_together(
+            data_dir=mock_caravan_dir,
+            basins=[bad_basin],
+            target_features=['streamflow'],
+            csv=False,
+        )
+
+
+@pytest.mark.unit
+def test_caravan_timeseries_rejects_traversal_in_basin_filename(
+    mock_caravan_dir: Path,
+) -> None:
+    """Full basin IDs used as timeseries filenames must reject traversal."""
+    with pytest.raises(ValueError, match='Invalid basin ID'):
+        caravan.load_caravan_timeseries_together(
+            data_dir=mock_caravan_dir,
+            basins=['camelsus_../evil'],
+            target_features=['streamflow'],
+            csv=False,
+        )
+
+
+@pytest.mark.unit
+def test_caravan_rejects_symlink_escape_in_subdataset(
+    mock_caravan_dir: Path, tmp_path: Path
+) -> None:
+    """Symlinked subdataset dirs escaping the Caravan root must be rejected."""
+    outside = tmp_path / 'outside_subdataset'
+    outside.mkdir()
+    (outside / 'attributes_other.csv').write_text(
+        'gauge_id,area\nescape_01,10.0\n', encoding='utf-8'
+    )
+    (mock_caravan_dir / 'attributes' / 'escape').symlink_to(outside)
+    with pytest.raises(ValueError, match='escapes'):
+        caravan.load_caravan_attributes(
+            data_dir=mock_caravan_dir,
+            basins=['escape_01'],
+        )
+
+    (mock_caravan_dir / 'timeseries' / 'netcdf' / 'escape').symlink_to(outside)
+    with pytest.raises(ValueError, match='escapes'):
+        caravan.load_caravan_timeseries_together(
+            data_dir=mock_caravan_dir,
+            basins=['escape_01'],
+            target_features=['streamflow'],
+            csv=False,
+        )

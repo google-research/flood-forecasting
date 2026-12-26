@@ -27,26 +27,25 @@ import pandas as pd
 import xarray
 
 from openhydronet.model.datautils.netcdf import (
-    NETCDF_SUFFIXES,
     _cast_numeric_to_float32,
     _close_all,
     _make_closer,
+    _reject_netcdf_file_path,
     has_netcdf_files,
     load_netcdf_attributes,
     load_netcdf_timeseries,
+    resolve_zarr_store,
 )
 from openhydronet.model.utils.tqdm import AutoRefreshTqdm as tqdm
 from openhydronet.utils.file_paths import (
     ATTRIBUTES_ZARR_NAME,
     STREAMFLOW_ZARR_NAME,
-    is_gcs_uri,
-    is_zarr_dir,
-    normalize_gcs_uri,
     validate_safe_path_segment,
 )
 
 LOGGER = logging.getLogger(__name__)
 _MAX_MISSING_BASINS_SHOWN = 10
+_resolve_zarr_store = resolve_zarr_store
 
 
 def _select_basins(
@@ -96,46 +95,8 @@ def _select_features(
         )
         raise ValueError(f'Requested {kind} {missing} not found in {src}.')
     if include_coords:
-        coord_vars = [
-            f
-            for f in features
-            if f not in ds.data_vars and f in ds.coords and f not in ds.dims
-        ]
-        if coord_vars:
-            ds = ds.reset_coords(coord_vars)
-    ds = ds[features]
-    if include_coords:
-        extra_coords = [c for c in ds.coords if c not in ds.dims]
-        if extra_coords:
-            ds = ds.drop_vars(extra_coords)
-    return ds
-
-
-def _resolve_zarr_store(
-    path: Path | str, canonical_zarr_name: str
-) -> Path | str | None:
-    """Resolve a Zarr store path deterministically without heuristic probing."""
-    if is_gcs_uri(path):
-        uri = normalize_gcs_uri(path)
-        if uri.endswith('.zarr'):
-            return uri
-        return f'{uri}/{canonical_zarr_name}'
-
-    p = Path(path)
-    if p.suffix == '.zarr':
-        if not p.exists():
-            raise FileNotFoundError(f'Zarr store not found: {p}')
-        return p
-    if p.is_file() and p.suffix.lower() in NETCDF_SUFFIXES:
-        return None
-    if not p.exists():
-        raise FileNotFoundError(f'Data path not found: {p}')
-    if is_zarr_dir(p):
-        return p
-    candidate = p / canonical_zarr_name
-    if candidate.exists():
-        return candidate
-    return None
+        return _promote_selected_coords(ds, features)
+    return ds[features]
 
 
 def _promote_selected_coords(
@@ -154,6 +115,15 @@ def _promote_selected_coords(
     if extra_coords:
         ds = ds.drop_vars(extra_coords)
     return ds
+
+
+def _safe_subdataset_dir(root: Path, name: str) -> Path:
+    """Validate ``name`` and verify ``root / name`` does not escape ``root``."""
+    validate_safe_path_segment(name, label='subdataset name')
+    sub_dir = root / name
+    if not sub_dir.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f'Subdataset path {sub_dir} escapes {root}.')
+    return sub_dir
 
 
 def _load_multi_store_attributes(
@@ -175,15 +145,7 @@ def _load_multi_store_attributes(
                 ds = raw_ds
                 source_label = str(zarr_store)
             else:
-                d_path = Path(d)
-                if (
-                    d_path.is_file()
-                    and d_path.suffix.lower() in NETCDF_SUFFIXES
-                ):
-                    raise ValueError(
-                        'Expected a directory containing NetCDF files, got '
-                        f'file: {d_path}. Pass its parent directory instead.'
-                    )
+                _reject_netcdf_file_path(d)
                 if not has_netcdf_files(d):
                     raise FileNotFoundError(
                         "No attributes Zarr store ('attributes.zarr') or "
@@ -296,12 +258,7 @@ def load_caravan_attributes(
         ds = _cast_numeric_to_float32(ds)
         return _select_basins(ds, basins)
 
-    data_path = Path(data_dir)
-    if data_path.is_file() and data_path.suffix.lower() in NETCDF_SUFFIXES:
-        raise ValueError(
-            f'Expected a directory containing NetCDF files, got file: '
-            f'{data_path}. Pass its parent directory instead.'
-        )
+    data_path = _reject_netcdf_file_path(data_dir)
 
     if (
         not subdataset
@@ -316,38 +273,37 @@ def load_caravan_attributes(
 
     # Legacy CSV loader fallback
     data_dir = Path(data_dir)
+    attr_dir = (
+        data_dir / 'attributes'
+        if (data_dir / 'attributes').is_dir()
+        else data_dir
+    )
     if subdataset:
-        validate_safe_path_segment(subdataset, label='subdataset name')
-        attrs_root = data_dir / 'attributes'
-        subdataset_dir = attrs_root / subdataset
-        if not subdataset_dir.resolve().is_relative_to(attrs_root.resolve()):
-            raise ValueError(
-                f'Subdataset path {subdataset_dir} escapes {attrs_root}.'
-            )
+        subdataset_dir = _safe_subdataset_dir(
+            data_dir / 'attributes', subdataset
+        )
         if not subdataset_dir.is_dir():
             raise FileNotFoundError(
                 f'No subdataset {subdataset} found at {subdataset_dir}.'
             )
         subdataset_dirs = [subdataset_dir]
     else:
-        attr_dir = data_dir / 'attributes' if (data_dir / 'attributes').is_dir() else data_dir
-        subdataset_dirs = [
-            d for d in attr_dir.glob('*') if d.is_dir()
-        ]
+        subdataset_dirs = [d for d in attr_dir.glob('*') if d.is_dir()]
 
     if basins:
-        subdataset_names = list(set(x.split('_')[0] for x in basins))
+        subdataset_names = list({x.split('_')[0] for x in basins})
+        for name in subdataset_names:
+            validate_safe_path_segment(name, label='subdataset name')
         if subdataset:
             if len(subdataset_names) > 1 or subdataset_names[0] != subdataset:
                 raise ValueError(
                     'At least one of the passed basins is not part of the passed subdataset.'
                 )
         else:
-            attr_dir = data_dir / 'attributes' if (data_dir / 'attributes').is_dir() else data_dir
             missing_subdatasets = [
                 s
                 for s in subdataset_names
-                if not (attr_dir / s).is_dir()
+                if not _safe_subdataset_dir(attr_dir, s).is_dir()
             ]
             if missing_subdatasets:
                 raise FileNotFoundError(
@@ -408,12 +364,7 @@ def load_caravan_timeseries(
             ds = ds.sel(basin=basins)
         return ds
 
-    data_path = Path(data_dir)
-    if data_path.is_file() and data_path.suffix.lower() in NETCDF_SUFFIXES:
-        raise ValueError(
-            f'Expected a directory containing NetCDF files, got file: '
-            f'{data_path}. Pass its parent directory instead.'
-        )
+    data_path = _reject_netcdf_file_path(data_dir)
 
     if (
         not csv
@@ -457,11 +408,18 @@ def load_caravan_timeseries_together(
     """Legacy multi-file Caravan timeseries loader."""
     bar_off = logging.getLogger().level > logging.DEBUG
 
+    kind = 'csv' if csv else 'netcdf'
+    ext = 'csv' if csv else 'nc'
+    kind_root = data_dir / 'timeseries' / kind
+    resolved_root = kind_root.resolve()
+
     def basin_to_path(basin: str) -> Path:
+        validate_safe_path_segment(basin, label='basin ID')
         subdataset = basin.partition('_')[0]
-        kind = 'csv' if csv else 'netcdf'
-        ext = 'csv' if csv else 'nc'
-        path = data_dir / 'timeseries' / kind / subdataset / f'{basin}.{ext}'
+        sub_dir = _safe_subdataset_dir(kind_root, subdataset)
+        path = sub_dir / f'{basin}.{ext}'
+        if not path.resolve().is_relative_to(resolved_root):
+            raise ValueError(f'Basin path {path} escapes {kind_root}.')
         if path.is_file():
             return path
         raise FileNotFoundError(f'No basin file found at {path}.')

@@ -12,13 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import numbers
 from collections import defaultdict
 
 import torch
 
 from openhydronet.model.training.regularization import BaseRegularization
-from openhydronet.model.utils import autocast_disabled
+from openhydronet.model.utils import (
+    _validate_predict_last_n,
+    autocast_disabled,
+)
 from openhydronet.model.utils.config import Config
 
 
@@ -81,9 +83,7 @@ class BaseLoss(torch.nn.Module):
     ):
         super(BaseLoss, self).__init__()
         self._per_sequence = per_sequence
-        self._predict_last_n = self._validate_predict_last_n_value(
-            cfg.predict_last_n
-        )
+        self._predict_last_n = _validate_predict_last_n(cfg.predict_last_n)
         self._output_size_per_target = output_size_per_target
 
         self._regularization_terms = []
@@ -204,20 +204,7 @@ class BaseLoss(torch.nn.Module):
         """Return predict_last_n, applying and validating a call override."""
         if predict_last_n is None:
             return self._predict_last_n
-        return self._validate_predict_last_n_value(predict_last_n)
-
-    @staticmethod
-    def _validate_predict_last_n_value(value: object) -> int:
-        """Return ``value`` as int if it is a non-bool integer ``>= 1``."""
-        if isinstance(value, bool) or not isinstance(value, numbers.Integral):
-            # Repo convention: ValueError also for type problems.
-            raise ValueError(  # noqa: TRY004
-                'predict_last_n must be an integer, got '
-                f'{value!r} of type {type(value).__name__}.'
-            )
-        if value < 1:
-            raise ValueError(f'predict_last_n must be >= 1, got {value}.')
-        return int(value)
+        return _validate_predict_last_n(predict_last_n)
 
     @staticmethod
     def _subset_in_time(

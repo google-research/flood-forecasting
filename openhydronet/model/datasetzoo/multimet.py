@@ -35,11 +35,14 @@ from openhydronet.model.datasetzoo.caravan import (
     load_caravan_timeseries,
 )
 from openhydronet.model.datautils.netcdf import (
-    NETCDF_SUFFIXES,
+    _as_path_list,
     _cast_numeric_to_float32,
+    _reject_netcdf_file_path,
+    _validate_product_name,
     find_product_netcdf_dir,
     has_netcdf_files,
     load_netcdf_timeseries,
+    resolve_zarr_store,
 )
 from openhydronet.model.datautils.scaler import Scaler, resolve_scaler_dir
 from openhydronet.model.datautils.union_features import union_features
@@ -69,95 +72,71 @@ from openhydronet.utils.file_paths import (
     is_gcs_uri,
     is_zarr_dir,
     normalize_gcs_uri,
-    validate_safe_path_segment,
 )
 
 LOGGER = logging.getLogger(__name__)
 _LOCAL_STATIC_NAN_METHODS = frozenset({'masked_mean', 'attention'})
 
 
-def _extract_dict_feature_groups(
-    inputs: dict[str, list[str]],
-    label: str,
-) -> dict[str, list[str]]:
-    """Validate and deduplicate dict-keyed feature groups."""
-    groups: dict[str, list[str]] = {}
-    for group_name, group in inputs.items():
-        if (
-            not isinstance(group_name, str)
-            or not isinstance(group, list)
-            or not group
-            or not all(isinstance(feature, str) for feature in group)
-        ):
-            raise ValueError(
-                f'{label} group {group_name!r} must be a non-empty list '
-                'of feature names.'
-            )
-        groups[group_name] = list(dict.fromkeys(group))
-    return groups
-
-
-def _extract_nested_list_groups(
-    inputs: list[list[str]],
-    label: str,
-) -> dict[str, list[str]]:
-    """Validate nested list feature groups and key by product prefix."""
-    groups: dict[str, list[str]] = {}
-    for subgroup in inputs:
-        if not subgroup or not all(
-            isinstance(feature, str) for feature in subgroup
-        ):
-            raise ValueError(
-                f'{label} feature groups must be non-empty lists of '
-                'feature names.'
-            )
-        group_name = feature_group_prefix(subgroup[0])
-        if group_name in groups:
-            raise ValueError(
-                f'Duplicate product group prefix {group_name!r} in '
-                f'{label}; combine bands into one group or use a dict '
-                'mapping.'
-            )
-        groups[group_name] = list(dict.fromkeys(subgroup))
-    return groups
-
-
 def _extract_feature_groups(
     inputs: list[str] | list[list[str]] | dict[str, list[str]] | None,
     label: str,
 ) -> tuple[bool, dict[str, list[str]]]:
-    """Validate raw hindcast/forecast inputs and return named feature groups.
-
-    Parameters
-    ----------
-    inputs : list[str] | list[list[str]] | dict[str, list[str]] | None
-        Raw ``hindcast_inputs`` or ``forecast_inputs`` from ``Config``.
-    label : str
-        Config field name used in error messages.
-
-    Returns
-    -------
-    tuple[bool, dict[str, list[str]]]
-        ``(is_flat, groups)`` where ``groups`` preserves product group names
-        matching ``group_features_list`` (dict keys for mappings, normalized
-        prefixes for nested lists).
-
-    Raises
-    ------
-    ValueError
-        If any group is empty, malformed, unsupported, or collides on product
-        prefix in a nested list.
-    """
+    """Validate raw hindcast/forecast inputs and return named feature groups."""
     if not inputs:
         return False, {}
     if isinstance(inputs, dict):
-        return False, _extract_dict_feature_groups(inputs, label)
+        groups: dict[str, list[str]] = {}
+        for group_name, group in inputs.items():
+            if (
+                not isinstance(group_name, str)
+                or not isinstance(group, list)
+                or not group
+                or not all(isinstance(feature, str) for feature in group)
+            ):
+                raise ValueError(
+                    f'{label} group {group_name!r} must be a non-empty list '
+                    'of feature names.'
+                )
+            groups[group_name] = list(dict.fromkeys(group))
+        return False, groups
     if isinstance(inputs, list):
         if all(isinstance(item, str) for item in inputs):
             return True, {'_flat': list(dict.fromkeys(inputs))}
         if all(isinstance(item, list) for item in inputs):
-            return False, _extract_nested_list_groups(inputs, label)
+            groups = {}
+            for subgroup in inputs:
+                if not subgroup or not all(
+                    isinstance(feature, str) for feature in subgroup
+                ):
+                    raise ValueError(
+                        f'{label} feature groups must be non-empty lists of '
+                        'feature names.'
+                    )
+                group_name = feature_group_prefix(subgroup[0])
+                if group_name in groups:
+                    raise ValueError(
+                        f'Duplicate product group prefix {group_name!r} in '
+                        f'{label}; combine bands into one group or use a dict '
+                        'mapping.'
+                    )
+                groups[group_name] = list(dict.fromkeys(subgroup))
+            return False, groups
     raise ValueError(f'Unsupported {label} format: {inputs!r}')
+
+
+def _merge_product_bands(
+    *mappings: dict[str, list[str]],
+) -> dict[str, list[str]]:
+    """Merge ``product -> bands`` dicts preserving order without duplicates."""
+    merged: dict[str, list[str]] = {}
+    for mapping in mappings:
+        for product, bands in mapping.items():
+            existing = merged.setdefault(product, [])
+            for band in bands:
+                if band not in existing:
+                    existing.append(band)
+    return merged
 
 
 # Data types for all keys in the sample dictionary.
@@ -345,7 +324,23 @@ class Multimet(Dataset):
         LOGGER.debug('validate all floats are float32')
         _assert_floats_are_float32(self._dataset)
 
-        # Extract date ranges.
+        self._init_lead_times_and_hindcast_split()
+        self._crop_to_period_dates(cfg)
+        self._init_timestep_counters(cfg)
+
+        # Union features to extend certain data records.
+        if self._union_mapping:
+            LOGGER.debug('union features')
+            self._dataset = union_features(self._dataset, self._union_mapping)
+
+        # Scale the dataset AFTER cropping dates.
+        self._setup_normalization(cfg, compute_scaler=compute_scaler)
+        self._init_sample_index_and_stats(cfg)
+
+        LOGGER.debug('forecast dataset init complete (%s)', self._period)
+
+    def _init_lead_times_and_hindcast_split(self) -> None:
+        """Validate min lead time and split hindcast vars by lead_time dim."""
         # TODO (future) :: Make this work for non-continuous date ranges.
         # TODO (future) :: This only works for daily data.
         self._min_lead_time = 0
@@ -367,8 +362,6 @@ class Multimet(Dataset):
                 range(self._min_lead_time, self.lead_time + 1)
             )
 
-        # Split hindcast features to groups with/without lead_time in the dataset.
-        # These lists will be used for efficient data selection during sampling.
         self._hindcast_features_with_lead_time = [
             feature
             for feature in self._hindcast_features
@@ -380,13 +373,10 @@ class Multimet(Dataset):
             if feature not in self._hindcast_features_with_lead_time
         ]
 
-        start_dates, end_dates = self._get_period_dates(cfg)
+    def _crop_to_period_dates(self, cfg: Config) -> None:
+        """Reindex dataset to period dates plus lookback/horizon buffer."""
+        start_dates, end_dates = cfg.get_period_dates(self._period)
         self._sample_dates = self._union_ranges(start_dates, end_dates)
-        # The convention in NH is that the period dates define the SAMPLE dates.
-        # All hindcast (and forecast) seqences are extra. Therefore, when cropping
-        # the dataset for sampling, we keep all the hindcast and forecast sequence
-        # data on both sides of the period dates. This would be more memory efficient
-        # in `_load_data()` but that approach adds complexity to the child classes.
         lookback = max(self._seq_length, self._forecast_overlap or 0)
         extended_start_dates = [
             start_date - pd.Timedelta(days=lookback)
@@ -404,7 +394,8 @@ class Multimet(Dataset):
             date=extended_dates
         )
 
-        # Timestep counters indicate the lead time of each forecast timestep.
+    def _init_timestep_counters(self, cfg: Config) -> None:
+        """Build optional hindcast/forecast timestep counter arrays."""
         self._hindcast_counter = None
         self._forecast_counter = None
         if cfg.timestep_counter:
@@ -420,14 +411,8 @@ class Multimet(Dataset):
                     [overlap_counter, self._forecast_counter], 0
                 )
 
-        # Union features to extend certain data records.
-        if self._union_mapping:
-            LOGGER.debug('union features')
-            self._dataset = union_features(self._dataset, self._union_mapping)
-
-        # Scale the dataset AFTER cropping dates.
-        self._setup_normalization(cfg, compute_scaler=compute_scaler)
-
+    def _init_sample_index_and_stats(self, cfg: Config) -> None:
+        """Compute eager data, sample index, target stds, and fast views."""
         if not cfg.lazy_load:
             LOGGER.debug('[eager load] compute dataset')
             (self._dataset,) = dask.compute(self._dataset)
@@ -438,9 +423,6 @@ class Multimet(Dataset):
         LOGGER.debug('create valid sample mask and indices plan')
         valid_sample_mask, indices = self._create_valid_sample_mask()
 
-        # Compute stats for NSE-based loss functions alongside sample indices
-        # so lazy_load batches do not re-evaluate target .std(dim='date') per
-        # batch.
         self._per_basin_target_stds = None
         if _needs_per_basin_target_stds(cfg):
             LOGGER.debug('create per_basin_target_stds')
@@ -465,7 +447,6 @@ class Multimet(Dataset):
         LOGGER.debug('Dataset on disk: %s MB', self._dataset.nbytes / 1024**2)
         LOGGER.debug('Sample index size: %s MB', sizeof(indices) / 1024**2)
 
-        # Create sample index lookup table for `__getitem__`.
         LOGGER.debug('create sample index')
         self._create_sample_index(valid_sample_mask, indices)
 
@@ -473,8 +454,6 @@ class Multimet(Dataset):
         self._fast_ready = False
         if not cfg.lazy_load:
             self._init_fast_batch_extractor()
-
-        LOGGER.debug('forecast dataset init complete (%s)', self._period)
 
     def _configure_feature_groups(self, cfg: Config) -> None:
         """Validate NaN-handling configuration and build per-product groups."""
@@ -739,6 +718,25 @@ class Multimet(Dataset):
             )
         return batch_forecast
 
+    def _finalize_sample_dict(
+        self,
+        sample: dict[str, torch.Tensor | np.ndarray | dict[str, torch.Tensor]],
+        *,
+        local_statics: dict[str, torch.Tensor] | dict[str, np.ndarray] | None,
+        per_basin_stds: torch.Tensor | np.ndarray | None,
+        basin_index: torch.Tensor | np.ndarray,
+    ) -> dict[str, torch.Tensor | np.ndarray | dict[str, torch.Tensor]]:
+        """Attach optional fields, rename hindcast-only key, set basin_index."""
+        if local_statics:
+            sample['x_s_local'] = local_statics
+        if per_basin_stds is not None:
+            sample['per_basin_target_stds'] = per_basin_stds
+        if not self._forecast_features:
+            sample['x_d'] = sample.pop('x_d_hindcast')
+            sample.pop('x_d_forecast')
+        sample['basin_index'] = basin_index
+        return sample
+
     def get_batch(
         self, indices: Sequence[int] | np.ndarray
     ) -> dict[str, torch.Tensor | np.ndarray | dict[str, torch.Tensor]]:
@@ -817,30 +815,31 @@ class Multimet(Dataset):
             )
 
         batch_forecast = self._build_batch_forecast(b_idx, d_idx, h_end)
-
-        batch: dict[
-            str, torch.Tensor | np.ndarray | dict[str, torch.Tensor]
-        ] = {
-            'date': batch_dates,
-            'x_s': torch.from_numpy(self._fast_statics[b_idx]),
-            'x_d_hindcast': batch_hindcast,
-            'x_d_forecast': batch_forecast,
-            'y': batch_targets,
-        }
-        if self._fast_local_statics:
-            batch['x_s_local'] = {
+        local_statics = (
+            {
                 feat: torch.from_numpy(arr[b_idx]).unsqueeze(-1)
                 for feat, arr in self._fast_local_statics.items()
             }
-        if self._fast_stds is not None:
-            batch['per_basin_target_stds'] = torch.from_numpy(
-                self._fast_stds[b_idx]
-            )
-        if not self._forecast_features:
-            batch['x_d'] = batch.pop('x_d_hindcast')
-            _ = batch.pop('x_d_forecast')
-        batch['basin_index'] = torch.from_numpy(b_idx.astype(np.int64))
-        return batch
+            if self._fast_local_statics
+            else None
+        )
+        per_basin_stds = (
+            torch.from_numpy(self._fast_stds[b_idx])
+            if self._fast_stds is not None
+            else None
+        )
+        return self._finalize_sample_dict(
+            {
+                'date': batch_dates,
+                'x_s': torch.from_numpy(self._fast_statics[b_idx]),
+                'x_d_hindcast': batch_hindcast,
+                'x_d_forecast': batch_forecast,
+                'y': batch_targets,
+            },
+            local_statics=local_statics,
+            per_basin_stds=per_basin_stds,
+            basin_index=torch.from_numpy(b_idx.astype(np.int64)),
+        )
 
     def __len__(self) -> int:
         return self._num_samples
@@ -876,12 +875,6 @@ class Multimet(Dataset):
             'x_d_forecast': self._extract_forecasts(sample_index),
             'y': self._extract_targets(sample_index),
         }
-        if self._local_static_features:
-            sample['x_s_local'] = self._extract_local_statics(sample_index)
-        if self._per_basin_target_stds is not None:
-            sample['per_basin_target_stds'] = self._extract_per_basin_stds(
-                sample_index
-            )
         if self._hindcast_counter is not None:
             sample['x_d_hindcast']['hindcast_counter'] = np.expand_dims(
                 self._hindcast_counter, -1
@@ -890,17 +883,20 @@ class Multimet(Dataset):
             sample['x_d_forecast']['forecast_counter'] = np.expand_dims(
                 self._forecast_counter, -1
             )
-
-        # Rename the hindcast data key if we are not doing forecasting.
-        if not self._forecast_features:
-            sample['x_d'] = sample.pop('x_d_hindcast')
-            _ = sample.pop('x_d_forecast')
-
-        # Can't use strings. Torch does not support it in tensors.
-        basin_index = sample_index['basin']
-        sample['basin_index'] = np.array(basin_index, dtype=np.int64)
-
-        return sample
+        return self._finalize_sample_dict(
+            sample,
+            local_statics=(
+                self._extract_local_statics(sample_index)
+                if self._local_static_features
+                else None
+            ),
+            per_basin_stds=(
+                self._extract_per_basin_stds(sample_index)
+                if self._per_basin_target_stds is not None
+                else None
+            ),
+            basin_index=np.array(sample_index['basin'], dtype=np.int64),
+        )
 
     def _calc_date_range(
         self, sample_index: dict[str, int], *, lead: bool = False
@@ -1032,31 +1028,6 @@ class Multimet(Dataset):
             axis=0,
         )
 
-    def _get_period_dates(
-        self, cfg: Config
-    ) -> tuple[list[pd.Timestamp], list[pd.Timestamp]]:
-        if self._period == 'train':
-            start_dates, end_dates = cfg.train_start_date, cfg.train_end_date
-        elif self._period == 'test':
-            start_dates, end_dates = cfg.test_start_date, cfg.test_end_date
-        elif self._period == 'validation':
-            start_dates, end_dates = (
-                cfg.validation_start_date,
-                cfg.validation_end_date,
-            )
-        else:
-            raise ValueError(f'Unknown period {self._period}')
-        if len(start_dates) != len(end_dates):
-            raise ValueError(
-                f'Start and end date lists for period {self._period} must have the same length.'
-            )
-        if any(start >= end for start, end in zip(start_dates, end_dates)):
-            raise ValueError(
-                f'Start dates {start_dates} must be strictly before matched '
-                f'end dates {end_dates}.'
-            )
-        return start_dates, end_dates
-
     def _union_ranges(
         self, start_dates: list[pd.Timestamp], end_dates: list[pd.Timestamp]
     ) -> pd.DatetimeIndex:
@@ -1172,20 +1143,14 @@ class Multimet(Dataset):
                 ]
             )
         )
-        self._all_product_bands: dict[str, list[str]] = {}
-        for mapping in (
+        self._all_product_bands = _merge_product_bands(
             self._hindcast_product_bands() if self._hindcast_features else {},
             (
                 _get_products_and_bands_from_features(self._forecast_inputs)
                 if self._forecast_features
                 else {}
             ),
-        ):
-            for prod, bands in mapping.items():
-                existing = self._all_product_bands.setdefault(prod, [])
-                for band in bands:
-                    if band not in existing:
-                        existing.append(band)
+        )
         try:
             if self._static_features is not None:
                 LOGGER.debug('load attributes')
@@ -1294,15 +1259,85 @@ class Multimet(Dataset):
             self._hindcast_inputs
         )
         if self._union_mapping:
-            union_product_bands = _get_products_and_bands_from_feature_strings(
-                self._union_mapping.values()
+            return _merge_product_bands(
+                product_bands,
+                _get_products_and_bands_from_feature_strings(
+                    self._union_mapping.values()
+                ),
             )
-            for product, bands in union_product_bands.items():
-                existing_bands = product_bands.setdefault(product, [])
-                for band in bands:
-                    if band not in existing_bands:
-                        existing_bands.append(band)
         return product_bands
+
+    def _load_product_dynamics(  # noqa: PLR0913
+        self,
+        *,
+        kind: Literal['hindcast', 'forecast'],
+        product: str,
+        bands: list[str],
+        require_lead_time: bool,
+        raw_paths: list[Path | str],
+        local_roots: list[Path],
+    ) -> xr.Dataset:
+        """Load one product: local Zarr -> local NetCDF -> GCS fallback."""
+        product_path = _resolve_product_zarr_path(
+            self._dynamics_data_path, product, allow_cloud=False
+        )
+        if product_path is None:
+            product_nc_dir = _find_product_netcdf_dir(
+                self._dynamics_data_path, product
+            )
+            if product_nc_dir is not None:
+                LOGGER.info(
+                    "Loading %s product '%s' from NetCDF: %s",
+                    kind,
+                    product,
+                    bands,
+                )
+                return self._load_netcdf_dynamics(
+                    product_nc_dir,
+                    bands,
+                    require_lead_time=require_lead_time,
+                    product=product,
+                )
+            product_path = next(
+                (
+                    f'{normalize_gcs_uri(dp)}/{product}/{TIMESERIES_ZARR_NAME}'
+                    for dp in raw_paths
+                    if is_gcs_uri(dp)
+                ),
+                None,
+            )
+            if product_path is None:
+                raise _missing_product_store_error(
+                    self._dynamics_data_path, product
+                )
+        LOGGER.info(
+            "Loading %s product '%s' with bands %s", kind, product, bands
+        )
+        try:
+            product_ds = self._open_zarr_cached(product_path)
+        except Exception as err:
+            if is_gcs_uri(product_path) and local_roots:
+                raise FileNotFoundError(
+                    f"Product '{product}' was not found in local "
+                    f'dynamics_data_dir {[str(r) for r in local_roots]} '
+                    f'and opening the GCS fallback {product_path} failed: '
+                    f'{err}'
+                ) from err
+            raise
+
+        return self._select_zarr_dynamics(
+            product_ds,
+            bands,
+            require_lead_time=require_lead_time,
+            missing_msg=(
+                f'Requested features {{missing}} not found in product '
+                f"'{product}'. Available variables: "
+                f'{list(product_ds.data_vars)}'
+            ),
+            no_lt_msg=(
+                f'Lead times do not exist for forecast product ({product}).'
+            ),
+        )
 
     def _load_dynamic_features(
         self,
@@ -1316,25 +1351,12 @@ class Multimet(Dataset):
         if not features:
             return []
 
-        raw_paths = (
-            self._dynamics_data_path
-            if isinstance(self._dynamics_data_path, list)
-            else [self._dynamics_data_path]
-        )
-        local_roots: list[Path] = []
-        for dp in raw_paths:
-            if is_gcs_uri(dp):
-                continue
-            dyn_path = Path(dp)
-            if (
-                dyn_path.is_file()
-                and dyn_path.suffix.lower() in NETCDF_SUFFIXES
-            ):
-                raise ValueError(
-                    'Expected a directory containing NetCDF files, got file: '
-                    f'{dyn_path}. Pass its parent directory instead.'
-                )
-            local_roots.append(dyn_path)
+        raw_paths = _as_path_list(self._dynamics_data_path)
+        local_roots = [
+            _reject_netcdf_file_path(dp)
+            for dp in raw_paths
+            if not is_gcs_uri(dp)
+        ]
 
         # 1. Single unified dynamics Zarr store.
         single_store_path = _find_single_dynamics_zarr_path(
@@ -1376,79 +1398,17 @@ class Multimet(Dataset):
 
         # 3. Per-product stores with strict precedence:
         #    (a) local Zarr -> (b) local NetCDF -> (c) cloud gs:// Zarr.
-        product_dss: list[xr.Dataset] = []
-        for product, bands in product_bands.items():
-            product_path = _resolve_product_zarr_path(
-                self._dynamics_data_path, product, allow_cloud=False
+        return [
+            self._load_product_dynamics(
+                kind=kind,
+                product=product,
+                bands=bands,
+                require_lead_time=require_lead_time,
+                raw_paths=raw_paths,
+                local_roots=local_roots,
             )
-            if product_path is None:
-                product_nc_dir = _find_product_netcdf_dir(
-                    self._dynamics_data_path, product
-                )
-                if product_nc_dir is not None:
-                    LOGGER.info(
-                        "Loading %s product '%s' from NetCDF: %s",
-                        kind,
-                        product,
-                        bands,
-                    )
-                    product_dss.append(
-                        self._load_netcdf_dynamics(
-                            product_nc_dir,
-                            bands,
-                            require_lead_time=require_lead_time,
-                            product=product,
-                        )
-                    )
-                    continue
-                product_path = _first_cloud_product_zarr_uri(
-                    self._dynamics_data_path, product
-                )
-                if product_path is None:
-                    checked = [
-                        str(Path(dp) / product / TIMESERIES_ZARR_NAME)
-                        for dp in raw_paths
-                    ]
-                    checked_str = (
-                        checked[0] if len(checked) == 1 else str(checked)
-                    )
-                    raise FileNotFoundError(
-                        f"No Zarr store or NetCDF directory found for product "
-                        f"'{product}'. Checked: {checked_str}"
-                    )
-            LOGGER.info(
-                "Loading %s product '%s' with bands %s", kind, product, bands
-            )
-            try:
-                product_ds = self._open_zarr_cached(product_path)
-            except Exception as err:
-                if is_gcs_uri(product_path) and local_roots:
-                    raise FileNotFoundError(
-                        f"Product '{product}' was not found in local "
-                        f'dynamics_data_dir {[str(r) for r in local_roots]} '
-                        f'and opening the GCS fallback {product_path} failed: '
-                        f'{err}'
-                    ) from err
-                raise
-
-            product_dss.append(
-                self._select_zarr_dynamics(
-                    product_ds,
-                    bands,
-                    require_lead_time=require_lead_time,
-                    missing_msg=(
-                        f'Requested features {{missing}} not found in product '
-                        f"'{product}'. Available variables: "
-                        f'{list(product_ds.data_vars)}'
-                    ),
-                    no_lt_msg=(
-                        f'Lead times do not exist for forecast product '
-                        f'({product}).'
-                    ),
-                )
-            )
-
-        return product_dss
+            for product, bands in product_bands.items()
+        ]
 
     def _load_hindcast_features(self) -> list[xr.Dataset]:
         """Load Caravan-Multimet data for hindcast features."""
@@ -1611,42 +1571,28 @@ def _zarr_in_product_dir(product_dir: Path, resolved_root: Path) -> Path | None:
     return None
 
 
-def _validate_product_name(product: str) -> str:
-    """Validate ``product`` as a safe path segment with a non-empty key."""
-    validate_safe_path_segment(product, label='product name')
-    product_norm = normalize_product_key(product)
-    if not product_norm:
-        raise ValueError(
-            f'Invalid product name {product!r}: must contain at least one '
-            'alphanumeric character.'
-        )
-    return product_norm
-
-
-def _first_cloud_product_zarr_uri(
+def _missing_product_store_error(
     dynamics_path: Path | str | list[Path | str], product: str
-) -> str | None:
-    """Return the first ``gs://`` fallback URI for ``product``, or None."""
-    _validate_product_name(product)
-    paths = (
-        dynamics_path if isinstance(dynamics_path, list) else [dynamics_path]
+) -> FileNotFoundError:
+    """Build a consistent FileNotFoundError listing checked product paths."""
+    checked = [
+        str(Path(dp) / product / TIMESERIES_ZARR_NAME)
+        for dp in _as_path_list(dynamics_path)
+    ]
+    checked_str = checked[0] if len(checked) == 1 else str(checked)
+    return FileNotFoundError(
+        f"No Zarr store or NetCDF directory found for product '{product}'. "
+        f'Checked: {checked_str}'
     )
-    for dp in paths:
-        if is_gcs_uri(dp):
-            return f'{normalize_gcs_uri(dp)}/{product}/{TIMESERIES_ZARR_NAME}'
-    return None
 
 
 def _find_product_netcdf_dir(
     dynamics_path: Path | str | list[Path | str], product: str
 ) -> Path | None:
     """Return the first matching per-product NetCDF directory across paths."""
-    paths = (
-        dynamics_path if isinstance(dynamics_path, list) else [dynamics_path]
-    )
     matches = [
         nc_dir
-        for dp in paths
+        for dp in _as_path_list(dynamics_path)
         if (nc_dir := find_product_netcdf_dir(dp, product)) is not None
     ]
     if len(matches) > 1:
@@ -1664,17 +1610,12 @@ def _has_any_product_dynamics(
     dynamics_path: Path | str | list[Path | str], products: Iterable[str]
 ) -> bool:
     """Return True if any configured product has a Zarr or NetCDF subdir."""
-    for product in products:
-        if (
-            _resolve_product_zarr_path(
-                dynamics_path, product, allow_cloud=False
-            )
-            is not None
-        ):
-            return True
-        if _find_product_netcdf_dir(dynamics_path, product) is not None:
-            return True
-    return False
+    return any(
+        _resolve_product_zarr_path(dynamics_path, product, allow_cloud=False)
+        is not None
+        or _find_product_netcdf_dir(dynamics_path, product) is not None
+        for product in products
+    )
 
 
 def _find_single_dynamics_zarr_path(
@@ -1683,30 +1624,13 @@ def _find_single_dynamics_zarr_path(
     """Return a single unified dynamics Zarr store path/URI, or None."""
     if isinstance(dynamics_path, list):
         return None
-    if is_gcs_uri(dynamics_path):
-        uri = normalize_gcs_uri(dynamics_path)
-        return uri if uri.endswith('.zarr') else None
-
-    p = Path(dynamics_path)
-    if p.suffix == '.zarr':
-        if not p.exists():
-            raise FileNotFoundError(f'Dynamics Zarr store not found: {p}')
-        return p
-    if p.is_file() and p.suffix.lower() in NETCDF_SUFFIXES:
-        return None
-    if not p.exists():
-        raise FileNotFoundError(f'Dynamics data path not found: {p}')
-    if is_zarr_dir(p):
-        return p
-    has_timeseries = (p / TIMESERIES_ZARR_NAME).exists()
-    has_other_dirs = any(
-        sub.is_dir()
-        for sub in p.glob('*')
-        if sub.name != TIMESERIES_ZARR_NAME
+    return resolve_zarr_store(
+        dynamics_path,
+        TIMESERIES_ZARR_NAME,
+        append_gcs_canonical=False,
+        reject_sibling_dirs=True,
+        missing_label='Dynamics',
     )
-    if has_timeseries and not has_other_dirs:
-        return p / TIMESERIES_ZARR_NAME
-    return None
 
 
 def _resolve_product_zarr_path(
@@ -1717,12 +1641,9 @@ def _resolve_product_zarr_path(
 ) -> Path | str | None:
     """Resolve a product Zarr store across one or more roots, or return None."""
     product_norm = _validate_product_name(product)
-    paths = (
-        dynamics_path if isinstance(dynamics_path, list) else [dynamics_path]
-    )
     local_matches: list[Path] = []
     cloud_candidates: list[str] = []
-    for dp in paths:
+    for dp in _as_path_list(dynamics_path):
         if is_gcs_uri(dp):
             uri = normalize_gcs_uri(dp)
             cloud_candidates.append(f'{uri}/{product}/{TIMESERIES_ZARR_NAME}')
@@ -1772,19 +1693,7 @@ def _find_product_zarr_path(
     resolved = _resolve_product_zarr_path(dynamics_path, product)
     if resolved is not None:
         return resolved
-    paths = (
-        dynamics_path if isinstance(dynamics_path, list) else [dynamics_path]
-    )
-    checked = [str(Path(dp) / product / TIMESERIES_ZARR_NAME) for dp in paths]
-    if len(checked) == 1:
-        raise FileNotFoundError(
-            f"No Zarr store or NetCDF directory found for product '{product}'. "
-            f'Checked: {checked[0]}'
-        )
-    raise FileNotFoundError(
-        f"No Zarr store or NetCDF directory found for product '{product}'. "
-        f'Checked: {checked}'
-    )
+    raise _missing_product_store_error(dynamics_path, product)
 
 
 @functools.lru_cache(maxsize=64)
@@ -1866,14 +1775,12 @@ def _get_products_and_bands_from_features(
         feature bands.
     """
     if isinstance(features, dict):
-        product_bands: dict[str, list[str]] = {}
-        for product, bands in features.items():
-            canonical = canonical_product_name(product)
-            existing = product_bands.setdefault(canonical, [])
-            for band in bands:
-                if band not in existing:
-                    existing.append(band)
-        return product_bands
+        return _merge_product_bands(
+            *(
+                {canonical_product_name(product): bands}
+                for product, bands in features.items()
+            )
+        )
 
     flat_features = flatten_feature_list(list(features))
     return _get_products_and_bands_from_feature_strings(flat_features)

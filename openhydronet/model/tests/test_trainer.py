@@ -23,11 +23,18 @@ import pytest
 import torch
 import torch.nn as nn
 
+from openhydronet.model.modelzoo import (
+    apply_finetune_freeze_spec,
+    validate_model_config_compatibility,
+)
 from openhydronet.model.training import (
+    create_lr_scheduler,
     get_loss_obj,
     get_optimizer,
     get_regularization_obj,
 )
+from openhydronet.model.utils import resolve_device
+from openhydronet.model.utils.config import Config
 from openhydronet.model.training.basetrainer import (
     BaseTrainer,
     _check_nonzero_target_std,
@@ -391,3 +398,71 @@ def test_training_epochs_shuffle_differently_with_validate_every_one(
     assert len(seen_batches) == 3
     assert len(seen_batches[1]) == 4
     assert seen_batches[1] != seen_batches[2]
+
+
+def test_apply_finetune_freeze_spec_returns_unfrozen_and_custom_exc() -> None:
+    """apply_finetune_freeze_spec returns unfrozen names and custom exc."""
+    model = _TinyModel()
+    unfrozen = apply_finetune_freeze_spec(
+        model, {'embeddings': ['cpc'], 'head': True}
+    )
+    assert unfrozen == ['embeddings.cpc', 'head']
+    with pytest.raises(KeyError, match=r'Unresolved module name\(s\)'):
+        apply_finetune_freeze_spec(model, ['decoder'], unknown_exc=KeyError)
+
+
+def test_create_lr_scheduler_strategies_and_defaults() -> None:
+    """create_lr_scheduler handles ConstantLR, StepLR, ReduceLROnPlateau."""
+    param = nn.Parameter(torch.zeros(1))
+    opt = torch.optim.SGD([param], lr=0.1)
+
+    sched_const, step_const = create_lr_scheduler(
+        opt, Config({'learning_rate_strategy': 'ConstantLR'})
+    )
+    assert isinstance(sched_const, torch.optim.lr_scheduler.ConstantLR)
+    step_const(1.0)
+    assert sched_const.get_last_lr() == [0.1]
+
+    sched_step, step_step = create_lr_scheduler(
+        opt, Config({'learning_rate_strategy': 'StepLR'})
+    )
+    assert isinstance(sched_step, torch.optim.lr_scheduler.StepLR)
+    assert sched_step.step_size == 10
+    assert sched_step.gamma == 0.5
+    opt.step()
+    step_step(1.0)
+
+    sched_plat, step_plat = create_lr_scheduler(
+        opt, Config({'learning_rate_strategy': 'ReduceLROnPlateau'})
+    )
+    assert isinstance(sched_plat, torch.optim.lr_scheduler.ReduceLROnPlateau)
+    assert sched_plat.patience == 5
+    assert sched_plat.factor == 0.5
+    assert sched_plat.min_lrs == [1e-6]
+    step_plat(1.0)
+
+    with pytest.raises(ValueError, match='learning_rate_strategy unsupported'):
+        create_lr_scheduler(
+            opt, Config({'learning_rate_strategy': 'CosineAnnealingLR'})
+        )
+
+
+def test_resolve_device_and_config_period_dates_and_model_compat() -> None:
+    """Promoted resolve_device, get_period_dates, and compat helpers work."""
+    assert resolve_device('cpu') == torch.device('cpu')
+    cfg = Config(
+        {
+            'model': 'handoff_forecast_lstm',
+            'train_start_date': '01/01/2020',
+            'train_end_date': '10/01/2020',
+            'local_static_attributes': ['elev'],
+        }
+    )
+    starts, ends = cfg.get_period_dates('train')
+    assert len(starts) == 1
+    assert len(ends) == 1
+    assert starts[0] < ends[0]
+    with pytest.raises(ValueError, match='Unknown period'):
+        cfg.get_period_dates('unknown')
+    with pytest.raises(ValueError, match='local_static_attributes'):
+        validate_model_config_compatibility(cfg)

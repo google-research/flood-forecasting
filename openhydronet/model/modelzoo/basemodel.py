@@ -13,9 +13,8 @@
 # limitations under the License.
 
 
-import contextlib
 import csv
-import errno
+import io
 import math
 import os
 import re
@@ -23,19 +22,22 @@ import stat
 import uuid
 import zipfile
 import zlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from pathlib import Path
-from typing import BinaryIO, ClassVar, TextIO
+from typing import ClassVar, TextIO
 
 import numpy as np
 import torch
 import torch.nn as nn
 
 from openhydronet.model.datautils.scaler import Scaler, resolve_scaler_dir
-from openhydronet.model.utils.config import Config
+from openhydronet.model.modelzoo.fc import FC
+from openhydronet.model.utils.config import Config, EmbeddingSpec, WeightInitOpt
 from openhydronet.model.utils.samplingutils import sample_pointpredictions
+from openhydronet.utils.safety import read_nofollow_regular_bytes
 
 _STATE_TENSOR_NDIM = 3
+_MAX_STATE_FILE_BYTES = 64 * 1024 * 1024
 _STATE_CSV_COLUMNS: tuple[str, ...] = (
     'state',
     'layer',
@@ -80,51 +82,28 @@ def validate_local_static_attributes_support(
         )
 
 
-@contextlib.contextmanager
-def _open_regular_file_nofollow(
-    source: Path, *, binary: bool
-) -> Iterator[BinaryIO | TextIO]:
-    """Open ``source`` atomically without following symlinks on POSIX."""
-    if source.is_symlink():
-        raise ValueError(
-            f'Refusing to load hot-start state from symlink: {source}'
-        )
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+def _read_state_bytes(source: Path) -> bytes:
+    """Read a regular non-symlink hot-start state file with a size bound."""
     try:
-        fd = os.open(source, flags)
+        return read_nofollow_regular_bytes(
+            source,
+            max_bytes=_MAX_STATE_FILE_BYTES,
+            label='hot-start state',
+        )
     except FileNotFoundError:
         raise FileNotFoundError(
             f'Hot-start state file not found: {source}'
         ) from None
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
+    except ValueError as exc:
+        if 'symlink' in str(exc).lower():
             raise ValueError(
                 f'Refusing to load hot-start state from symlink: {source}'
             ) from exc
-        if exc.errno == errno.EISDIR:
+        if not source.is_symlink() and source.is_dir():
             raise IsADirectoryError(
                 f'Hot-start state path is a directory: {source}'
             ) from exc
         raise
-    try:
-        mode = os.fstat(fd).st_mode
-        if stat.S_ISDIR(mode):
-            raise IsADirectoryError(
-                f'Hot-start state path is a directory: {source}'
-            )
-        if not stat.S_ISREG(mode):
-            raise ValueError(
-                f'Hot-start state path is not a regular file: {source}'
-            )
-    except BaseException:
-        os.close(fd)
-        raise
-    if binary:
-        with os.fdopen(fd, 'rb') as handle:
-            yield handle
-    else:
-        with os.fdopen(fd, 'r', encoding='utf-8-sig', newline='') as handle:
-            yield handle
 
 
 class BaseModel(nn.Module):
@@ -325,6 +304,85 @@ class BaseModel(nn.Module):
     def reset_state(self) -> None:
         """Reset in-memory hot-start state between basins."""
         self._preloaded_state = None
+
+    def _create_fc(self, embedding_spec: EmbeddingSpec, input_size: int) -> FC:
+        """Create an FC embedding module from ``embedding_spec``."""
+        assert input_size > 0, 'Cannot create embedding layer with input size 0'
+
+        emb_type = embedding_spec.type.lower()
+        assert emb_type == 'fc', f'{emb_type=} not supported'
+
+        hiddens = embedding_spec.hiddens
+        assert len(hiddens) > 0, 'hiddens must have at least one entry'
+
+        activation = embedding_spec.activation
+        assert len(activation) == len(hiddens), (
+            'hiddens and activation layers must match'
+        )
+
+        return FC(
+            input_size=input_size,
+            hidden_sizes=hiddens,
+            activation=activation,
+            dropout=float(embedding_spec.dropout),
+            xavier_init=WeightInitOpt.FC_XAVIER in self.cfg.weight_init_opts,
+        )
+
+    def _load_lstm_state_from_disk(self, path: str | Path) -> None:
+        """Validate and pre-load a hot-start LSTM state file into memory."""
+        self._preloaded_state = self._validate_lstm_hot_start_state(
+            self._read_state_file(path), path
+        )
+
+    def _save_lstm_state(
+        self,
+        hindcast_state: tuple[torch.Tensor, torch.Tensor],
+        forecast_state: tuple[torch.Tensor, torch.Tensor],
+        path: str | Path,
+    ) -> None:
+        """Persist hindcast and forecast LSTM ``(h, c)`` pairs to ``path``."""
+        h_hind, c_hind = hindcast_state
+        h_fore, c_fore = forecast_state
+        self._write_state_file(
+            {
+                'h_hindcast': h_hind.detach().cpu().numpy(),
+                'c_hindcast': c_hind.detach().cpu().numpy(),
+                'h_forecast': h_fore.detach().cpu().numpy(),
+                'c_forecast': c_fore.detach().cpu().numpy(),
+            },
+            path,
+        )
+
+    def _decode_preloaded_lstm_states(
+        self, *, device: torch.device, dtype: torch.dtype
+    ) -> tuple[
+        tuple[torch.Tensor, torch.Tensor] | None,
+        tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
+        """Convert preloaded hot-start numpy arrays to 3D ``(h, c)`` tuples."""
+        state = getattr(self, '_preloaded_state', None)
+        if state is None:
+            return None, None
+
+        def _to_3d(arr: np.ndarray) -> torch.Tensor:
+            tensor = torch.from_numpy(arr).to(device=device, dtype=dtype)
+            while tensor.ndim < _STATE_TENSOR_NDIM:
+                tensor = tensor.unsqueeze(0)
+            return tensor
+
+        def _pair(
+            h_key: str, h_alias: str, c_key: str, c_alias: str
+        ) -> tuple[torch.Tensor, torch.Tensor] | None:
+            h_arr = state.get(h_key, state.get(h_alias))
+            c_arr = state.get(c_key, state.get(c_alias))
+            if h_arr is not None and c_arr is not None:
+                return (_to_3d(h_arr), _to_3d(c_arr))
+            return None
+
+        return (
+            _pair('h_hindcast', 'h_hind', 'c_hindcast', 'c_hind'),
+            _pair('h_forecast', 'h_fore', 'c_forecast', 'c_fore'),
+        )
 
     @staticmethod
     def _validate_csv_state_array(state_name: str, arr: np.ndarray) -> None:
@@ -533,39 +591,40 @@ class BaseModel(nn.Module):
     @classmethod
     def _read_csv_state_file(cls, source: Path) -> dict[str, np.ndarray]:
         """Read and validate a tidy CSV hot-start state file."""
+        raw_bytes = _read_state_bytes(source)
         entries: dict[str, dict[tuple[int, int, int], float]] = {}
         max_dims: dict[str, list[int]] = {}
         try:
-            with _open_regular_file_nofollow(source, binary=False) as handle:
-                reader = csv.reader(handle)
-                header = next(reader, None)
-                if header is None:
+            handle = io.StringIO(raw_bytes.decode('utf-8-sig'), newline='')
+            reader = csv.reader(handle)
+            header = next(reader, None)
+            if header is None:
+                raise ValueError(
+                    f'Hot-start state CSV file is empty: {source}'
+                )
+            if tuple(col.strip() for col in header) != _STATE_CSV_COLUMNS:
+                raise ValueError(
+                    f'Invalid header in hot-start state CSV {source}. '
+                    f'Expected {list(_STATE_CSV_COLUMNS)!r}.'
+                )
+            for row in reader:
+                if not row or (len(row) == 1 and not row[0].strip()):
+                    continue
+                line_no = reader.line_num
+                state_name, coord, val = cls._parse_csv_state_row(
+                    row, line_no=line_no, source=source
+                )
+                state_map = entries.setdefault(state_name, {})
+                if coord in state_map:
                     raise ValueError(
-                        f'Hot-start state CSV file is empty: {source}'
+                        f'Duplicate coordinate {coord} for state '
+                        f'{state_name!r} on line {line_no} of {source}.'
                     )
-                if tuple(col.strip() for col in header) != _STATE_CSV_COLUMNS:
-                    raise ValueError(
-                        f'Invalid header in hot-start state CSV {source}. '
-                        f'Expected {list(_STATE_CSV_COLUMNS)!r}.'
-                    )
-                for row in reader:
-                    if not row or (len(row) == 1 and not row[0].strip()):
-                        continue
-                    line_no = reader.line_num
-                    state_name, coord, val = cls._parse_csv_state_row(
-                        row, line_no=line_no, source=source
-                    )
-                    state_map = entries.setdefault(state_name, {})
-                    if coord in state_map:
-                        raise ValueError(
-                            f'Duplicate coordinate {coord} for state '
-                            f'{state_name!r} on line {line_no} of {source}.'
-                        )
-                    state_map[coord] = val
-                    dims = max_dims.setdefault(state_name, [0, 0, 0])
-                    dims[0] = max(dims[0], coord[0])
-                    dims[1] = max(dims[1], coord[1])
-                    dims[2] = max(dims[2], coord[2])
+                state_map[coord] = val
+                dims = max_dims.setdefault(state_name, [0, 0, 0])
+                dims[0] = max(dims[0], coord[0])
+                dims[1] = max(dims[1], coord[1])
+                dims[2] = max(dims[2], coord[2])
         except csv.Error as exc:
             raise ValueError(
                 f'Malformed hot-start state CSV {source}: {exc}'
@@ -581,31 +640,31 @@ class BaseModel(nn.Module):
     @staticmethod
     def _read_npz_state_file(source: Path) -> dict[str, np.ndarray]:
         """Read and validate a ``.npz`` hot-start state archive."""
-        with _open_regular_file_nofollow(source, binary=True) as handle:
-            try:
-                loaded = np.load(handle, allow_pickle=False)
-            except (zipfile.BadZipFile, EOFError, OSError, ValueError) as exc:
-                raise ValueError(
-                    f'Invalid or corrupted hot-start NPZ file {source}: {exc}'
-                ) from exc
-            if not hasattr(loaded, 'files'):
-                raise ValueError(
-                    f'Hot-start state file {source} is not a valid NPZ archive '
-                    f'(loaded {type(loaded).__name__}).'
-                )
-            try:
-                with loaded as archive:
-                    arrays = {key: archive[key] for key in archive.files}
-            except (
-                zipfile.BadZipFile,
-                zlib.error,
-                EOFError,
-                OSError,
-                ValueError,
-            ) as exc:
-                raise ValueError(
-                    f'Invalid or corrupted hot-start NPZ file {source}: {exc}'
-                ) from exc
+        raw_bytes = _read_state_bytes(source)
+        try:
+            loaded = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
+        except (zipfile.BadZipFile, EOFError, OSError, ValueError) as exc:
+            raise ValueError(
+                f'Invalid or corrupted hot-start NPZ file {source}: {exc}'
+            ) from exc
+        if not hasattr(loaded, 'files'):
+            raise ValueError(
+                f'Hot-start state file {source} is not a valid NPZ archive '
+                f'(loaded {type(loaded).__name__}).'
+            )
+        try:
+            with loaded as archive:
+                arrays = {key: archive[key] for key in archive.files}
+        except (
+            zipfile.BadZipFile,
+            zlib.error,
+            EOFError,
+            OSError,
+            ValueError,
+        ) as exc:
+            raise ValueError(
+                f'Invalid or corrupted hot-start NPZ file {source}: {exc}'
+            ) from exc
         if not arrays:
             raise ValueError(
                 f'Hot-start state NPZ file contains no arrays: {source}'
@@ -616,6 +675,11 @@ class BaseModel(nn.Module):
     def _read_state_file(cls, path: str | Path) -> dict[str, np.ndarray]:
         """Load hot-start state arrays from a ``.npz`` or ``.csv`` file."""
         source = Path(path)
+        suffix = source.suffix.lower()
+        if suffix == '.npz':
+            return cls._read_npz_state_file(source)
+        if suffix == '.csv':
+            return cls._read_csv_state_file(source)
         if source.is_symlink() or source.parent.is_symlink():
             raise ValueError(
                 f'Refusing to load hot-start state from symlink: {source}'
@@ -626,12 +690,6 @@ class BaseModel(nn.Module):
             )
         if not source.is_file():
             raise FileNotFoundError(f'Hot-start state file not found: {source}')
-
-        suffix = source.suffix.lower()
-        if suffix == '.npz':
-            return cls._read_npz_state_file(source)
-        if suffix == '.csv':
-            return cls._read_csv_state_file(source)
         raise ValueError(
             f'Unsupported hot-start state file extension {source.suffix!r} '
             f'for {source}. Expected ".npz" or ".csv".'
