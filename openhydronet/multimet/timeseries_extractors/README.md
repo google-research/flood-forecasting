@@ -23,18 +23,20 @@ extract-multimet \
   --source public
 
 # Parallel Dask extraction from user-supplied gridded Zarr archives
+# (For HRES, pass --archive-store HRES=/path/to/hres_daily_surface.zarr or use
+# --source open_data for CC-BY-4.0 0.25° ECMWF Open Data; the hosted 0.1° HRES
+# snapshot in gs://open-multimet-public/ is staged pending ECMWF clearance.)
 extract-multimet-dask \
   --basins-path openhydronet/multimet/tests/test_data/shapefiles/us/us_basin_shapes.geojson \
   --output-dir /tmp/multimet_extracted \
-  --products CPC,ERA5_LAND,IMERG,HRES \
+  --products CPC,ERA5_LAND,IMERG \
   --start-date 2022-01-01 \
   --end-date 2022-01-05 \
   --num-workers 8 \
   --source archive \
   --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
   --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
-  --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
-  --archive-store HRES=gs://open-multimet-public/gridded-data-archives/HRES/daily_surface.zarr
+  --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr
 
 # Operational real-time Cold-Start / Hot-Start fetcher
 multimet-realtime \

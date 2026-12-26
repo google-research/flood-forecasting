@@ -23,7 +23,7 @@ Data Requirements
 Before running ``delineate-catchment`` in ``dem`` or ``hybrid`` mode, you need a folder (local or on Google Cloud Storage ``gs://``) containing 90-meter (3-arc-second) D8 flow-direction map tiles saved as 5°×5° NumPy (``.npy``) files (such as ``n35w090.npy``).
 
 * **If you already have a folder or GCS bucket of 5°×5° .npy tiles:** Pass that folder directly with ``--tiles-dir /path/to/tiles_5deg`` (or ``--gcs-uri gs://... --cache-dir /tmp/tile_cache``).
-* **If you need to download upstream hydrography datasets:** Run ``download-hydrography --list`` to inspect supported datasets and license terms (including CC-BY-4.0 RiverATLAS v1.0, HydroSHEDS v1 90 m D8 flow-direction GeoTIFFs, GEOGLOWS v2, and local archive installers for MERIT-Basins / GloFAS v4). For HydroSHEDS v1 90 m D8 tiles, download the continental GeoTIFFs with ``download-hydrography --dataset hydrosheds-dir-3s ...`` and then slice them into 5°×5° ``.npy`` tiles with ``slice-continental-dems``.
+* **If you need to download upstream hydrography datasets:** Run ``download-hydrography --list`` to inspect supported datasets and license terms (including CC-BY-4.0 RiverATLAS v1.0, HydroSHEDS v1 90 m D8 flow-direction GeoTIFFs, GEOGLOWS v2, and local archive installers for MERIT-Basins / GloFAS v4). A public mirror of CC-BY-4.0 RiverATLAS v1.0 is also hosted at ``gs://open-multimet-public/ancillary-data/hydroatlas/riveratlas/`` (explicit opt-in; see ``NOTICE`` for attribution). For HydroSHEDS v1 90 m D8 tiles, download the continental GeoTIFFs with ``download-hydrography --dataset hydrosheds-dir-3s ...`` and then slice them into 5°×5° ``.npy`` tiles with ``slice-continental-dems``.
 * **If you are starting from raw HydroSHEDS or MERIT GeoTIFF files:** Run the registered ``slice-continental-dems`` CLI once to slice continental ``.tif`` files into 5°×5° ``.npy`` tiles:
 
 .. code-block:: bash
@@ -293,16 +293,18 @@ The repository-only ``benchmarks/`` suite provides ``python -m benchmarks.catchm
 .. code-block:: bash
 
    python -m benchmarks.catchment_delineation \
-     --dataset /path/to/benchmark_basins_1000.parquet \
+     --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_1000.parquet \
      --tiles-dir /path/to/tiles_5deg \
      --workers 16 \
      --output benchmark_results.csv
+
+``benchmark_basins_1000.parquet`` contains ``1,200`` open CC-BY-4.0 basins (``1,003`` GRDC + ``197`` CAMELS-IND).
 
 ---------------------------------------
 Third-Party Data Licenses & Attribution
 ---------------------------------------
 
-OpenHydroNet does not bundle or redistribute third-party hydrography or elevation datasets (aside from a tiny 5-basin unit-test fixture under ``tests/test_data/``). Users must obtain raw datasets directly from their upstream providers and comply with their licenses:
+OpenHydroNet does not bundle or redistribute third-party hydrography or elevation datasets (aside from a tiny 5-basin unit-test fixture under ``openhydronet/multimet/tests/test_data/``). Users must obtain raw datasets directly from their upstream providers and comply with their licenses:
 
 * **HydroSHEDS / HydroBASINS / HydroRIVERS** (Lehner et al., 2008; Lehner & Grill, 2013): Freely available for scientific, educational, and commercial use under the HydroSHEDS License Agreement (and CC BY 4.0 for newer v2 products), with redistribution of raw datasets subject to the dataset terms at `hydrosheds.org <https://www.hydrosheds.org/>`_.
 * **HydroATLAS** (Linke et al., 2019, when combining delineated basins with ``openhydronet.multimet.static_extractor``): Licensed under **CC BY 4.0** (scientific, educational, and commercial use permitted with attribution). Obtain raw data directly from `hydrosheds.org/hydroatlas <https://www.hydrosheds.org/hydroatlas>`_.

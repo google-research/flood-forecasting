@@ -6,7 +6,7 @@ To predict river flow in a watershed, OpenHydroNet needs a table of static water
 
 If you are working with watersheds from the published `Caravan <https://www.nature.com/articles/s41597-023-01975-w>`_ dataset, those tables are already provided. If you want to run models on **your own watersheds**, the ``openhydronet.multimet.static_extractor`` package takes a map file of your watershed boundaries and creates a Caravan-compatible CSV table for you.
 
-It calculates these attributes using the same community datasets and methods used by Caravan:
+It calculates **216** Caravan-compatible attributes in total—195 HydroATLAS Level 12 attributes, 3 derived attributes (``basin_area``, ``area``, and ``area_fraction_used_for_aggregation``), and 18 ERA5-Land climate indices (14 stored indices plus 4 ``*_FAO_PM`` aliases)—using the same community datasets and methods used by Caravan (210 attributes are benchmarked against published Caravan ``ref_*`` columns: 195 HydroATLAS Level 12 + 1 derived ``area_fraction_used_for_aggregation`` = 196, plus 14 stored ERA5-Land climate indices):
 
 * `HydroATLAS <https://www.hydrosheds.org/hydroatlas>`_ (BasinATLAS v10, Level 12) for geography, elevation, slope, soil, land cover, lakes, and human footprint.
 * `ERA5-Land <https://cds.climate.copernicus.eu/>`_ (1981–2020) for long-term climate averages (precipitation, temperature, potential evaporation, aridity, moisture index, seasonality, snow fraction, and wet/dry spell frequency and duration).
@@ -426,7 +426,7 @@ To compare extracted attributes against published Caravan values across referenc
 Third-Party Data Licenses & Attribution
 ---------------------------------------
 
-OpenHydroNet does not bundle or redistribute third-party hydrography, elevation, meteorological, or reanalysis datasets (aside from a tiny 5-basin unit-test fixture under ``tests/test_data/``). Users must download raw datasets directly from their upstream providers and comply with their licenses:
+OpenHydroNet does not bundle or redistribute third-party hydrography, elevation, meteorological, or reanalysis datasets (aside from a tiny 5-basin unit-test fixture under ``openhydronet/multimet/tests/test_data/``). Users must download raw datasets directly from their upstream providers and comply with their licenses:
 
 * **HydroSHEDS / HydroBASINS / HydroRIVERS** (Lehner et al., 2008; Lehner & Grill, 2013): Freely available for scientific, educational, and commercial use under the HydroSHEDS License Agreement (and CC BY 4.0 for newer v2 products), with redistribution of raw datasets subject to the dataset terms at `hydrosheds.org <https://www.hydrosheds.org/>`_.
 * **HydroATLAS** (Linke et al., 2019): Licensed under **CC BY 4.0** (scientific, educational, and commercial use permitted with attribution). Obtain raw data directly from `hydrosheds.org/hydroatlas <https://www.hydrosheds.org/hydroatlas>`_.

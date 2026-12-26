@@ -75,7 +75,7 @@ If all commands print help messages, your installation is ready.
 
 ### 1.3 Credentials and API Keys (Optional)
 
-Pre-extracted Caravan-MultiMet training forcings are publicly readable at `gs://caravan-multimet/v1.1`, and hosted gridded archive snapshots (`CPC`, `IMERG`, `ERA5_LAND`, `HRES`) plus HydroATLAS static-attribute tables live at `gs://open-multimet-public/` (pass URIs explicitly via CLI flags; runtime tools never use implicit bucket defaults). You only need credentials for three optional upstream services:
+Pre-extracted Caravan-MultiMet training forcings are publicly readable at `gs://caravan-multimet/v1.1`, and publicly cleared gridded archive snapshots (`CPC`, `IMERG`, `ERA5_LAND`) plus HydroATLAS static-attribute tables live at `gs://open-multimet-public/` (the hosted `0.1°` `HRES` snapshot in `gs://open-multimet-public/` is staged pending ECMWF redistribution clearance, while `0.25°` ECMWF Open Data is CC-BY-4.0; pass URIs explicitly via CLI flags — runtime tools never use implicit bucket defaults). You only need credentials for three optional upstream services:
 
 | Data Source | When You Need It | How to Set It Up |
 | :--- | :--- | :--- |
@@ -108,12 +108,30 @@ Pre-extracted MultiMet Zarr time series for global Caravan basins are available 
 
 - `gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr` (NOAA CPC gauge precipitation, `0.5°`)
 - `gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr` (NASA IMERG V07 satellite precipitation, `0.1°`)
-- `gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr` (ECMWF ERA5-Land reanalysis, `0.1°`)
-- `gs://open-multimet-public/gridded-data-archives/HRES/daily_surface.zarr` (ECMWF IFS HRES 10-day forecast, `0.1°`)
-- `gs://open-multimet-public/ancillary-data/hydroatlas` (HydroATLAS v1.0 `BasinATLAS_v10.gdb`, Parquet, and `era5_climate/` tables)
-- `gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet` (490-basin Caravan benchmark cohort)
+- `gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr` (ECMWF ERA5-Land reanalysis, `0.1°`, 39 daily variables)
+- `gs://open-multimet-public/ancillary-data/hydroatlas` (HydroATLAS v1.0 `BasinATLAS_v10.gdb`, Parquet, `era5_climate/` tables, and `ancillary-data/hydroatlas/riveratlas/` CC-BY-4.0 RiverATLAS v1.0)
+- `gs://open-multimet-public/ancillary-data/glofas/glofas_v4/` and `gs://open-multimet-public/ancillary-data/geoglows/geoglows_v2/` (CC-BY-4.0 MaaS static river network assets)
+- `gs://open-multimet-public/ancillary-data/ui-pyramids/` (pre-built GeoJSON and MaaS `.npz` river pyramids for the local web UI)
+- `gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_1000.parquet` (`1,200` open CC-BY-4.0 basins: `1,003` GRDC + `197` CAMELS-IND) and `benchmark_basins_500.parquet` (`490` Caravan basins)
+- `gs://open-multimet-public/caravan-new/caravan-extensions/timeseries/streamflow.zarr` (Caravan Extensions streamflow; includes `337` CC-BY-NC-4.0 basins — `camelscz` `249` + `lamahice` `88`). For strictly commercial workflows, filter those two prefixes out when opening the store:
 
-If you prefer building your own writable archives, run `build-cpc-archive` / `build-imerg-archive` or point `--archive-store` to your own Zarr store. Note that `gs://open-multimet-public/` is a static snapshot (not continuously updated); use `--source public` or `multimet-realtime` for the newest live days. Each dataset in `gs://open-multimet-public/` retains its upstream license — see `gs://open-multimet-public/LICENSE` and `gs://open-multimet-public/NOTICE` for attribution and share-alike obligations.
+```python
+import xarray as xr
+
+ds = xr.open_zarr(
+    "gs://open-multimet-public/caravan-new/caravan-extensions/timeseries/streamflow.zarr",
+    storage_options={"token": "anon"},
+)
+commercial_ids = [
+    b for b in ds["basin"].values
+    if not str(b).startswith(("camelscz_", "lamahice_"))
+]
+ds_commercial = ds.sel(basin=commercial_ids)
+```
+
+> **Note on ECMWF `0.1°` HRES:** Redistribution clearance is currently pending for the hosted `0.1°` `HRES` staging snapshot. For publicly cleared CC-BY-4.0 HRES forecasts, use `0.25°` ECMWF Open Data (`--source open_data`, `2024-02-29` to present) and WeatherBench 2 (`--source wb2`, `2016-01-01` to `2023-01-10`; note the `2023-01-11`–`2024-02-28` public gap).
+
+If you prefer building your own writable archives, run `build-cpc-archive` / `build-imerg-archive` or point `--archive-store` to your own Zarr store. Note that `gs://open-multimet-public/` is a static snapshot (not continuously updated); use `--source public` or `multimet-realtime` for the newest live days. Each dataset in `gs://open-multimet-public/` retains its upstream license — see `gs://open-multimet-public/LICENSE` and [`NOTICE`](./NOTICE) for attribution and share-alike obligations.
 
 #### Pre-Trained Model Weights
 
@@ -132,9 +150,10 @@ Below is a summary of the command-line tools installed by `pip install --no-deps
 | Category | CLI Command | Purpose |
 | :--- | :--- | :--- |
 | **Catchment Delineation** | `delineate-catchment` | Trace upstream basin boundaries from `(lat, lon)` outlet points. |
+| | `download-hydrography` | Download upstream hydrography datasets (CC-BY-4.0 RiverATLAS v1.0, HydroSHEDS D8 GeoTIFFs, GEOGLOWS v2, etc.). |
 | | `download-merit-d8-tiles` | Download `5° × 5°` MERIT-Hydro 90 m flow-direction tiles from Earth Engine. |
 | | `slice-continental-dems` | Slice raw HydroSHEDS or MERIT GeoTIFFs into `5° × 5°` `.npy` D8 tiles. |
-| **Static Attributes** | `extract-caravan-static` | Extract ~210 Caravan/HydroATLAS static attributes for a polygon file. |
+| **Static Attributes** | `extract-caravan-static` | Extract 216 Caravan/HydroATLAS static attributes for a polygon file. |
 | | `extract-caravan-static-batch` | Extract Caravan static attributes across multiple dataset folders or files. |
 | **Gridded Weather Archives** | `build-cpc-archive` | Build or update a global NOAA CPC daily precipitation Zarr archive. |
 | | `build-imerg-archive` | Build or update a global NASA IMERG V07 daily precipitation Zarr archive. |
@@ -161,7 +180,7 @@ And five delineation modes (`--mode`):
 - `dem` (default) — Pure 90 m D8 flow-direction pixel tracing.
 - `hybrid` — Snaps to a vector river reach (HydroRIVERS or MERIT-Basins) and traces the 90 m D8 grid inside the outlet catchment.
 - `ridgeline` — Dissolves upstream vector unit catchments (HydroBASINS Level 12 or MERIT-Basins).
-- `exact_pour_point` — Combines upstream vector unit catchments with a 90 m D8-clipped outlet unit catchment.
+- `exact_pour_point` — Combines upstream vector unit catchments with a vector-clipped (at the pour point) outlet unit catchment.
 - `unit_catchment` — Returns only the local unit catchment polygon containing the point.
 
 #### CLI Commands
@@ -226,7 +245,7 @@ from openhydronet.multimet.catchment_delineation import (
 delineator = DemDelineator(
     tiles_dir=Path("/path/to/hydrosheds_tiles_5deg"),
 )
-feature = delineator.delineate_point(
+feature = delineator.delineate(
     lat=38.85,
     lon=-121.05,
     catchment_id="my_basin_01",
@@ -251,7 +270,7 @@ hybrid_feature = delineate_hybrid(
 
 ### 2.2 Step 2: Static Catchment Attributes (`openhydronet.multimet.static_extractor`)
 
-Hydrological models use static catchment attributes (drainage area, elevation, slope, soil clay fraction, forest cover, and long-term climate indices) to learn how different landscapes respond to rain. OpenHydroNet extracts ~210 Caravan attributes by combining **HydroATLAS Level 12** sub-basin properties (`196` attributes) with **ERA5-Land** climate indices (`14` attributes). Obtain `BasinATLAS_v10.gdb` directly from [hydrosheds.org](https://www.hydrosheds.org/hydroatlas).
+Hydrological models use static catchment attributes (drainage area, elevation, slope, soil clay fraction, forest cover, and long-term climate indices) to learn how different landscapes respond to rain. OpenHydroNet extracts `216` Caravan-compatible attributes by combining **HydroATLAS Level 12** sub-basin properties (`195` attributes), **ERA5-Land** climate indices (`18` attributes: `14` stored indices plus `4` `*_FAO_PM` aliases), and `3` derived attributes (`210` attributes are benchmarked against published Caravan `ref_*` columns). Obtain `BasinATLAS_v10.gdb` directly from [hydrosheds.org](https://www.hydrosheds.org/hydroatlas).
 
 #### CLI Commands
 
@@ -311,7 +330,7 @@ extractor = StaticAttributesExtractor(
     gridded_era5_uri="/path/to/ERA5_LAND/daily_surface.zarr",
 )
 
-# Extract ~210 Caravan + HydroATLAS attributes to a DataFrame and CSV
+# Extract 216 Caravan/HydroATLAS static attributes to a DataFrame and CSV
 df = extractor.extract_attributes_from_file(
     input_path="my_basin_01.geojson",
     output_csv_path="my_basin_01_static.csv",
@@ -400,14 +419,13 @@ Supported `--products`:
 extract-multimet \
   --basins-path my_basin_01.geojson \
   --output-dir ./multimet_extracted \
-  --products CPC,ERA5_LAND,IMERG,HRES \
+  --products CPC,ERA5_LAND,IMERG \
   --start-date 2020-01-01 \
   --end-date 2023-12-31 \
   --source archive \
   --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
   --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
   --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
-  --archive-store HRES=gs://open-multimet-public/gridded-data-archives/HRES/daily_surface.zarr \
   --id-column gauge_id
 ```
 
@@ -417,18 +435,19 @@ extract-multimet \
 extract-multimet-dask \
   --basins-path all_basins.geojson \
   --output-dir ./multimet_extracted \
-  --products CPC,ERA5_LAND,IMERG,HRES \
+  --products CPC,ERA5_LAND,IMERG \
   --start-date 2015-01-01 \
   --end-date 2023-12-31 \
   --source archive \
   --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
   --archive-store ERA5_LAND=gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr \
   --archive-store IMERG=gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr \
-  --archive-store HRES=gs://open-multimet-public/gridded-data-archives/HRES/daily_surface.zarr \
   --num-workers 8 \
   --memory-limit 8GB \
   --id-column gauge_id
 ```
+
+*(To include `HRES`, pass your own local archive via `--archive-store HRES=/path/to/hres_daily_surface.zarr`, or use CC-BY-4.0 `0.25°` forecasts with `--source open_data` / `--source wb2`; the hosted `0.1°` `HRES` snapshot in `gs://open-multimet-public/` is staged pending ECMWF redistribution clearance.)*
 
 #### Real-Time Extraction for Operational Forecasting (`multimet-realtime`)
 
@@ -662,6 +681,8 @@ Example YAML configurations live in `example-configs/`:
 - `example-configs/floodhub-settings-config.yml` — Global `mean_embedding_forecast_lstm` setup.
 - `example-configs/handoff-forecast-lstm-config.yml` — Global `handoff_forecast_lstm` setup.
 - `example-configs/template_hot_start_config.yml` — Template for saving (`save_state`, `save_state_format`) and loading (`hot_start_path`) daily LSTM states.
+- `example-configs/finetune-target-config.yml` — Target fine-tuning setup adapting `static_embedding_fc` and `head` on local streamflow observations.
+- `example-configs/finetune-input-config.yml` — Local-input fine-tuning setup adding regional weather forcings under `nan_handling_method: masked_mean` (with optional zero-initialized residual `local_static_embeddings_fc`).
 - `example-configs/camels-multimet-mean-embedding-forecast-lstm-assimilation-config.yml` — CAMELS-US setup with variational data assimilation (`assimilation_config`).
 
 **1. Train a new model (`openhydronet-run train`)**:
@@ -779,9 +800,9 @@ eval_run(
 The `benchmarks/` suite lives at the repository root (it is **not** installed into `site-packages`) and is invoked from a repository checkout via `python -m benchmarks.<module>` (see [`benchmarks/README.md`](./benchmarks/README.md) for all flags):
 
 ```bash
-# 1. Benchmark catchment delineation against reference Caravan polygons
+# 1. Benchmark catchment delineation against the 1,200-basin open CC-BY-4.0 cohort (1,003 GRDC + 197 CAMELS-IND)
 python -m benchmarks.catchment_delineation \
-  --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet \
+  --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_1000.parquet \
   --tiles-dir /path/to/hydrosheds_tiles_5deg \
   --workers 8 \
   --output ./benchmark_out/catchment_results.parquet
@@ -825,3 +846,26 @@ python -m benchmarks.model \
   --reconstructed-multimet-dir /path/to/reconstructed_zarr \
   --output-dir ./benchmark_out/model_bench
 ```
+
+---
+
+### 2.9 Local Interactive Web UI (`frontend/`, repo-only)
+
+After installing the optional frontend extra (`pip install -e ".[frontend]"`), launch the 8-tab local browser UI from the repository root:
+
+```bash
+python -m frontend.server --host 127.0.0.1 --port 8080
+```
+
+- **Basemaps:** Switch between the keyless **Shaded Relief** basemap (Esri `World_Shaded_Relief`, no API key or local DEM tiles required) and **Local DEM** (`/api/tiles/dem/{z}/{x}/{y}.png`, served from locally cached HydroSHEDS 90 m elevation tiles).
+- **Building River Pyramids:** Use hosted pyramids from `gs://open-multimet-public/ancillary-data/ui-pyramids/` or build local `z2`/`z4` GeoJSON and MaaS `.npz` river pyramids from CC-BY-4.0 RiverATLAS v1.0 and MaaS network directories with `frontend/tools/build_river_pyramids.py`:
+
+```bash
+python -m frontend.tools.build_river_pyramids \
+  --output-dir ~/.cache/openhydronet/data/ui-pyramids \
+  --riveratlas-path ~/.cache/openhydronet/data/riveratlas/RiverATLAS_v10.gdb \
+  --river-networks-dir ~/.cache/openhydronet/data/river_networks \
+  --models glofas,geoglows
+```
+
+See [`docs/source/usage/frontend.rst`](./docs/source/usage/frontend.rst) for all environment variables and workflow tabs.

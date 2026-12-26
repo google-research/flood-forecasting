@@ -40,7 +40,14 @@ After installing the package with the optional frontend extra (``pip install -e 
 Then open ``http://127.0.0.1:8080`` in your browser. If you leave out ``--port``, the server uses port ``8080``, or the value of the ``PORT`` environment variable if it is set.
 
 .. warning::
-   Do **not** pass ``--host 0.0.0.0`` on an untrusted or shared network. Profile and workspace endpoints accept a client-supplied username without password authentication; keep the default ``127.0.0.1`` loopback binding unless the server is protected behind an authenticated proxy or SSH tunnel.
+   Do **not** pass ``--host 0.0.0.0`` on an untrusted or shared network. Profile and workspace endpoints accept a client-supplied username without password authentication; keep the default ``127.0.0.1`` loopback binding unless the server is protected behind an authenticated proxy or SSH tunnel. Even when bound to ``0.0.0.0`` or ``::``, the server defaults to allowing only loopback ``Host`` headers (``localhost``, ``127.0.0.1``, ``::1``); when bound to a specific non-loopback address, only that bound address is allowed unless overridden with ``--allowed-hosts`` or ``OPENHYDRONET_ALLOWED_HOSTS``.
+
+HTTP Host, CORS, CSRF, and Header Checks
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+* **Allowed ``Host`` headers:** Controlled by ``--allowed-hosts`` (or ``OPENHYDRONET_ALLOWED_HOSTS``). Defaults to loopback-only (``localhost``, ``127.0.0.1``, ``::1``) on loopback or wildcard (``0.0.0.0``, ``::``) bindings, and to the bound IP alone when bound to a specific non-loopback interface.
+* **Exact-port single-``Origin`` CORS & CSRF:** ``Access-Control-Allow-Origin`` reflects only a single, exact-port loopback ``http(s)`` ``Origin`` header, and only when the server is bound to a loopback address or that loopback hostname appears in the effective allowed-hosts list (non-loopback bindings, and wildcard bindings whose allowed-hosts omit loopback, do not reflect loopback origins). Mutating ``POST`` requests also enforce a matching ``Origin`` / ``Referer`` header (exact-port loopback on loopback bindings; same-host on non-loopback bindings) and ``Content-Type: application/json``.
+* **Duplicate single-value header rejection:** Requests containing more than one ``Host``, ``Origin``, ``Referer``, ``Sec-Fetch-Site``, ``Content-Type``, ``Content-Length``, ``Transfer-Encoding``, or ``X-User-Profile`` header are rejected with HTTP ``400``.
 
 Command-Line Options
 ^^^^^^^^^^^^^^^^^^^^
@@ -58,6 +65,9 @@ Command-Line Options
    * - ``--port``, ``-p``
      - ``8080`` (or ``$PORT``)
      - TCP port for the HTTP server.
+   * - ``--allowed-hosts``
+     - Loopback-only (or bound non-loopback IP)
+     - Comma-separated list of allowed ``Host`` header hostnames (overrides ``OPENHYDRONET_ALLOWED_HOSTS``).
 
 Environment Variables & Data Paths
 ----------------------------------
@@ -72,6 +82,9 @@ Environment Variables & Data Paths
    * - ``OPENHYDRONET_DATA_DIR``
      - ``<repo>/frontend/data``
      - Root folder for the server's local data, including user accounts (``profiles/``).
+   * - ``OPENHYDRONET_ALLOWED_HOSTS``
+     - Not set (loopback-only, or bound non-loopback IP)
+     - Comma-separated list of allowed ``Host`` header hostnames used when ``--allowed-hosts`` is not supplied.
    * - ``OPENHYDRONET_PROFILES_DIR``
      - ``profiles/`` inside the data folder
      - Folder for user accounts. Each account is stored in ``<folder>/<username>/``.
@@ -97,4 +110,18 @@ Environment Variables & Data Paths
      - Not set (explicit opt-in)
      - Explicit local or GCS archive URIs: ``OPENHYDRONET_HYDROATLAS_GCS_URI``, ``OPENHYDRONET_ERA5_CLIMATE_GCS_URI``, ``OPENHYDRONET_ERA5_ARCHIVE_URI``, ``OPENHYDRONET_CPC_ARCHIVE_URI``, ``OPENHYDRONET_IMERG_ARCHIVE_URI``, and ``OPENHYDRONET_HRES_ARCHIVE_URI``. There is no silent runtime fallback to public buckets.
 
-DEM tiles, river networks (CC-BY-4.0 ``RiverATLAS_v10`` or ``HydroRIVERS_v10.shp``), and HydroATLAS tables cached locally by the server are stored in ``~/.cache/openhydronet/data/``. Use ``download-hydrography`` to download upstream hydrography and Models-as-a-Service (MaaS) static files directly from their official publishers (run ``download-hydrography --list`` to see supported datasets and license terms). This cache folder is fixed: ``OPENHYDRONET_DATA_DIR`` does not change it. Publicly redistributable archives hosted in ``gs://open-multimet-public/`` require explicit opt-in via the ``OPENHYDRONET_*_URI`` environment variables above; review ``gs://open-multimet-public/LICENSE`` and the repository ``NOTICE`` file for per-dataset license terms.
+DEM tiles, river networks (CC-BY-4.0 ``RiverATLAS_v10`` or ``HydroRIVERS_v10.shp``), and HydroATLAS tables cached locally by the server are stored in ``~/.cache/openhydronet/data/``. Use ``download-hydrography`` to download upstream hydrography and Models-as-a-Service (MaaS) static files directly from their official publishers (run ``download-hydrography --list`` to see supported datasets and license terms). This cache folder is fixed: ``OPENHYDRONET_DATA_DIR`` does not change it. Publicly redistributable archives hosted in ``gs://open-multimet-public/`` (including ``ancillary-data/hydroatlas/riveratlas/``, ``ancillary-data/ui-pyramids/``, ``ancillary-data/glofas/glofas_v4/``, ``ancillary-data/geoglows/geoglows_v2/``, and ``gridded-data-archives/{CPC,IMERG,ERA5_LAND}/daily_surface.zarr``; note that redistribution clearance is pending for the hosted ``0.1°`` ``HRES`` staging snapshot) require explicit opt-in via the ``OPENHYDRONET_*_URI`` environment variables above; review ``gs://open-multimet-public/LICENSE`` and the repository ``NOTICE`` file for per-dataset license terms.
+
+Basemaps & Building River Pyramids
+----------------------------------
+
+* **Shaded Relief vs. Local DEM basemaps:** The map picker includes a keyless **Shaded Relief** basemap (Esri ``World_Shaded_Relief``, requires no API key or local DEM tiles) alongside **Local DEM** (``/api/tiles/dem/{z}/{x}/{y}.png``, rendered on demand from locally cached HydroSHEDS 90 m elevation tiles).
+* **Building UI GeoJSON & MaaS ``.npz`` river pyramids:** Pre-built UI pyramids are hosted at ``gs://open-multimet-public/ancillary-data/ui-pyramids/``, or you can generate them locally from CC-BY-4.0 RiverATLAS v1.0, HydroRIVERS, MERIT-Basins, and MaaS network directories using ``frontend/tools/build_river_pyramids.py``:
+
+.. code-block:: bash
+
+   python -m frontend.tools.build_river_pyramids \
+     --output-dir ~/.cache/openhydronet/data/ui-pyramids \
+     --riveratlas-path ~/.cache/openhydronet/data/riveratlas/RiverATLAS_v10.gdb \
+     --river-networks-dir ~/.cache/openhydronet/data/river_networks \
+     --models glofas,geoglows
