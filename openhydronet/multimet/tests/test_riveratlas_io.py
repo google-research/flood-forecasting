@@ -22,6 +22,7 @@ from unittest import mock
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyogrio
 import pytest
 from shapely.geometry import LineString
 
@@ -325,3 +326,57 @@ def test_cli_riveratlas_path_arg_and_error_message(tmp_path: Path) -> None:
         cli._build_hydrography_for_cli(  # noqa: SLF001
             missing_args, is_merit=False
         )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ('suffix', 'driver'), [('.gpkg', 'GPKG'), ('.gdb', 'OpenFileGDB')]
+)
+def test_list_river_layers_skips_non_spatial_tables(
+    tmp_path: Path, suffix: str, driver: str
+) -> None:
+    """Verify attribute-only layers with HYRIV_ID are skipped for bbox reads."""
+    container = tmp_path / f'RiverATLAS_v10{suffix}'
+    _make_riveratlas_gdf(
+        [{'HYRIV_ID': 901, 'lon0': -88.0, 'lat0': 40.0}]
+    ).to_file(container, driver=driver, layer='RiverATLAS_v10')
+    pyogrio.write_dataframe(
+        pd.DataFrame({'HYRIV_ID': [901], 'NOTE': ['lookup']}),
+        container,
+        driver=driver,
+        layer='lookup_table',
+    )
+
+    layers = list_river_layers(container, required_id_col='HYRIV_ID')
+    assert [name for name, _ in layers] == ['RiverATLAS_v10']
+
+    reaches = hydro_io.read_hydrorivers(
+        container, bbox=(-89.0, 39.0, -87.0, 41.0)
+    )
+    assert [r.reach_id for r in reaches] == [901]
+
+
+@pytest.mark.unit
+def test_bare_riveratlas_data_gdb_and_gpkg_nested_discovery(
+    tmp_path: Path,
+) -> None:
+    """Verify bare `RiverATLAS_Data_v10.gdb`/`.gpkg` are discovered."""
+    gdb_root = tmp_path / 'gdb_root'
+    bare_gdb = gdb_root / 'RiverATLAS_Data_v10.gdb'
+    bare_gdb.parent.mkdir(parents=True)
+    _make_riveratlas_gdf(
+        [{'HYRIV_ID': 902, 'lon0': 10.0, 'lat0': 48.0}]
+    ).to_file(bare_gdb, driver='OpenFileGDB', layer='RiverATLAS_v10')
+    assert [s.path for s in hydro_io.resolve_hydrorivers_sources(gdb_root)] == [
+        bare_gdb.resolve()
+    ]
+
+    gpkg_root = tmp_path / 'gpkg_root'
+    bare_gpkg = gpkg_root / 'RiverATLAS_Data_v10.gpkg'
+    bare_gpkg.parent.mkdir(parents=True)
+    _make_riveratlas_gdf(
+        [{'HYRIV_ID': 903, 'lon0': 10.0, 'lat0': 48.0}]
+    ).to_file(bare_gpkg, driver='GPKG')
+    assert [
+        s.path for s in hydro_io.resolve_hydrorivers_sources(gpkg_root)
+    ] == [bare_gpkg.resolve()]

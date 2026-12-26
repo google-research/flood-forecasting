@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import socket
 import tempfile
 import zipfile
@@ -38,6 +39,7 @@ from openhydronet.multimet.catchment_delineation.hydrography import (
 from openhydronet.multimet.catchment_delineation.tools import (
     download_hydrography as dl,
 )
+from openhydronet.utils import safety
 
 
 def _write_riveratlas_file(
@@ -349,6 +351,9 @@ def test_safe_extract_zip_blocks_zipslip_symlinks_reserved_and_limits(
         ('sub\\..\\escape.txt', 'unsafe path characters'),
         ('C:evil.txt', 'drive-qualified'),
         ('nested/CON.txt', 'reserved filename'),
+        ('nested/CON .txt', 'reserved filename'),
+        ('foo:ads', 'alternate data stream'),
+        ('.', 'destination-root'),
     ):
         bad_zip = tmp_path / f'bad_{abs(hash(name))}.zip'
         with zipfile.ZipFile(bad_zip, 'w') as zf:
@@ -424,7 +429,7 @@ def test_download_extract_overwrite_and_no_extract(tmp_path: Path) -> None:
     out_root = tmp_path / 'out_data'
     with (
         mock.patch.object(
-            dl,
+            safety,
             'resolve_public_https_ips',
             side_effect=lambda u, **_kw: (u, ('93.184.216.34',)),
         ),
@@ -480,7 +485,7 @@ def test_download_truncated_and_empty_stream_clean_up_part(
 
     with (
         mock.patch.object(
-            dl,
+            safety,
             'resolve_public_https_ips',
             return_value=('https://example.org/file.bin', ('93.184.216.34',)),
         ),
@@ -499,7 +504,7 @@ def test_download_truncated_and_empty_stream_clean_up_part(
 
     with (
         mock.patch.object(
-            dl,
+            safety,
             'resolve_public_https_ips',
             return_value=('https://example.org/file.bin', ('93.184.216.34',)),
         ),
@@ -527,7 +532,7 @@ def test_redirect_chain_valid_ssrf_missing_location_and_limit(
 
     with (
         mock.patch.object(
-            dl,
+            safety,
             'resolve_public_https_ips',
             side_effect=lambda u, **_kw: (u, ('93.184.216.34',)),
         ),
@@ -569,7 +574,7 @@ def test_redirect_chain_valid_ssrf_missing_location_and_limit(
     no_loc = _make_fake_response(b'', status_code=302, headers={})
     with (
         mock.patch.object(
-            dl,
+            safety,
             'resolve_public_https_ips',
             side_effect=lambda u, **_kw: (u, ('93.184.216.34',)),
         ),
@@ -586,7 +591,7 @@ def test_redirect_chain_valid_ssrf_missing_location_and_limit(
     )
     with (
         mock.patch.object(
-            dl,
+            safety,
             'resolve_public_https_ips',
             side_effect=lambda u, **_kw: (u, ('93.184.216.34',)),
         ),
@@ -810,3 +815,104 @@ def test_river_network_from_riveratlas_gpkg_and_regional_dir(
     assert [r.reach_id for r in eu_only] == [20000003]
     all_reaches = net_reg.query_reaches()
     assert {r.reach_id for r in all_reaches} == {70000002, 20000003}
+
+
+@pytest.mark.unit
+def test_download_errors_strip_query_and_fragment(tmp_path: Path) -> None:
+    """Verify redirect, empty-body, and Content-Length errors strip secrets."""
+    req_url = 'https://example.org/data.zip?token=supersecret#fragsecret'
+    loop_hop = _make_fake_response(
+        b'', status_code=302, headers={'Location': req_url}
+    )
+    empty_resp = _make_fake_response(b'', headers={}, chunks=[])
+    bad_len_resp = _make_fake_response(
+        b'x', headers={'Content-Length': 'not-an-int'}, chunks=[b'x']
+    )
+
+    for idx, (resp, pattern) in enumerate(
+        (
+            (loop_hop, 'Exceeded'),
+            (empty_resp, 'Empty response body'),
+            (bad_len_resp, 'Invalid Content-Length'),
+        )
+    ):
+        with (
+            mock.patch.object(
+                safety,
+                'resolve_public_https_ips',
+                side_effect=lambda u, **_kw: (u, ('93.184.216.34',)),
+            ),
+            mock.patch.object(requests.Session, 'get', return_value=resp),
+            pytest.raises(OSError, match=pattern) as exc_info,
+        ):
+            dl.download_file_atomic(req_url, tmp_path / f'out_{idx}.zip')
+        msg = str(exc_info.value)
+        assert 'supersecret' not in msg
+        assert 'fragsecret' not in msg
+
+
+@pytest.mark.unit
+def test_copy_local_dir_rejects_symlink_subdir_and_fdopen_closes_fd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify symlinked subdirs, member caps, and fdopen cleanup."""
+    src = tmp_path / 'src'
+    src.mkdir()
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'a.txt').write_text('x', encoding='utf-8')
+    (src / 'sublink').symlink_to(outside)
+    with pytest.raises(ValueError, match='symlink'):
+        dl.run_download(
+            dataset='riveratlas', output_dir=tmp_path / 'out', from_archive=src
+        )
+
+    many = tmp_path / 'many'
+    (many / 'a').mkdir(parents=True)
+    (many / 'b').mkdir()
+    (many / 'c.txt').write_text('1', encoding='utf-8')
+    monkeypatch.setattr(dl, '_MAX_ARCHIVE_MEMBERS', 2)
+    with pytest.raises(ValueError, match='exceeds 2 entries'):
+        dl.run_download(
+            dataset='riveratlas',
+            output_dir=tmp_path / 'out2',
+            from_archive=many,
+        )
+
+    monkeypatch.setattr(dl, '_MAX_ARCHIVE_MEMBERS', 100)
+    (many / 'a' / 'f.txt').write_text('hi', encoding='utf-8')
+    real_close = os.close
+    closed: list[int] = []
+
+    def _track_close(fd: int) -> None:
+        if fd in {4200, 9900}:
+            closed.append(fd)
+        else:
+            real_close(fd)
+
+    with (
+        mock.patch.object(dl, 'open_nofollow_regular_fd', return_value=4200),
+        mock.patch.object(os, 'fdopen', side_effect=OSError('fdopen boom')),
+        mock.patch.object(os, 'close', side_effect=_track_close),
+        pytest.raises(OSError, match='fdopen boom'),
+    ):
+        dl.run_download(
+            dataset='riveratlas',
+            output_dir=tmp_path / 'out3',
+            from_archive=many / 'a',
+        )
+    assert closed == [4200]
+
+    zpath = tmp_path / 'one.zip'
+    with zipfile.ZipFile(zpath, 'w') as zf:
+        zf.writestr('a.txt', 'hello')
+    closed.clear()
+    with (
+        mock.patch.object(dl, 'open_nofollow_regular_fd', return_value=9900),
+        mock.patch.object(os, 'fdopen', side_effect=OSError('fdopen boom')),
+        mock.patch.object(os, 'close', side_effect=_track_close),
+        pytest.raises(OSError, match='fdopen boom'),
+    ):
+        dl.safe_extract_zip(zpath, tmp_path / 'ext')
+    assert closed == [9900]

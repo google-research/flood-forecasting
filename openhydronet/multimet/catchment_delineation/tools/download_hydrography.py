@@ -30,10 +30,9 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, override
+from typing import TYPE_CHECKING, Final
 
 import requests
-from requests.adapters import HTTPAdapter
 
 from openhydronet.utils.file_paths import (
     WINDOWS_RESERVED_NAMES,
@@ -45,7 +44,7 @@ from openhydronet.utils.safety import (
     assert_no_symlink_components,
     is_link_or_junction,
     open_nofollow_regular_fd,
-    resolve_public_https_ips,
+    open_pinned_https_stream,
     validate_safe_directory,
 )
 from openhydronet.utils.safety import (
@@ -53,7 +52,8 @@ from openhydronet.utils.safety import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
+    from typing import BinaryIO, Literal
 
 __all__ = [
     'DATASET_CATALOG',
@@ -83,7 +83,6 @@ _DEFAULT_MAX_EXTRACT_GB = 64.0
 _BYTES_PER_GIB = 1024**3
 _WRITE_NEW_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
 _USER_AGENT = 'OpenHydroNet-Hydrography-Downloader/1.0'
-_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 HYDROSHEDS_LICENSE_URL = 'https://www.hydrosheds.org/terms-of-use'
 HYDROSHEDS_3S_REGIONS = ('af', 'as', 'au', 'eu', 'na', 'sa')
@@ -363,83 +362,30 @@ def build_download_specs(
     return []
 
 
-class _PinnedHTTPSAdapter(HTTPAdapter):
-    """HTTPAdapter pinning TLS connections to pre-validated IP addresses."""
-
-    def __init__(self, *, server_hostname: str) -> None:
-        self._server_hostname = server_hostname
-        super().__init__(pool_connections=1, pool_maxsize=1)
-
-    @override
-    def init_poolmanager(
-        self,
-        connections: int,
-        maxsize: int,
-        block: bool = False,
-        **pool_kwargs: object,
-    ) -> None:
-        pool_kwargs['assert_hostname'] = self._server_hostname
-        pool_kwargs['server_hostname'] = self._server_hostname
-        super().init_poolmanager(connections, maxsize, block, **pool_kwargs)
+def _strip_url_query_fragment(url: str) -> str:
+    """Return ``url`` without embedded userinfo, query string, or fragment."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return '<invalid URL>'
+    netloc = parsed.netloc.rsplit('@', 1)[-1]
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, '', ''))
 
 
-def _request_pinned_ips(
-    session: requests.Session,
-    parsed: urllib.parse.SplitResult,
-    ips: tuple[str, ...],
-) -> requests.Response:
-    """Connect to the first reachable validated IP while preserving SNI."""
-    last_exc: requests.ConnectionError | None = None
-    kw = {
-        'headers': {
-            'Accept-Encoding': 'identity',
-            'Host': parsed.netloc,
-            'User-Agent': _USER_AGENT,
-        },
-        'stream': True,
-        'allow_redirects': False,
-        'timeout': _TIMEOUT,
-    }
-    for ip in ips:
-        host = f'[{ip}]' if ':' in ip else ip
-        netloc = f'{host}:{parsed.port}' if parsed.port else host
-        url = urllib.parse.urlunsplit(
-            (parsed.scheme, netloc, parsed.path, parsed.query, '')
-        )
-        try:
-            return session.get(url, **kw)
-        except requests.ConnectionError as exc:
-            last_exc = exc
-    if last_exc is not None:
-        raise last_exc
-    raise OSError(f'No validated IP addresses available for {parsed.netloc}')
-
-
-@contextlib.contextmanager
-def _open_validated_stream(url: str) -> Iterator[requests.Response]:
-    """Open an IP-pinned HTTPS stream, re-validating every redirect hop."""
-    current = url
-    for _ in range(_MAX_REDIRECTS + 1):
-        validated, ips = resolve_public_https_ips(current, label='download URL')
-        parsed = urllib.parse.urlsplit(validated)
-        host = (parsed.hostname or '').strip().rstrip('.').lower()
-        with contextlib.ExitStack() as stack:
-            session = stack.enter_context(requests.Session())
-            session.trust_env = False
-            session.mount('https://', _PinnedHTTPSAdapter(server_hostname=host))
-            resp = _request_pinned_ips(session, parsed, ips)
-            stack.callback(resp.close)
-            if resp.status_code in _REDIRECT_STATUSES:
-                if not (loc := resp.headers.get('Location')):
-                    raise OSError(
-                        f'Redirect {resp.status_code} without Location header'
-                    )
-                current = urllib.parse.urljoin(validated, loc)
-                continue
-            resp.raise_for_status()
-            yield resp
-            return
-    raise OSError(f'Exceeded {_MAX_REDIRECTS} redirects while fetching {url}')
+def _open_nofollow_binary(
+    path: Path,
+    mode_str: Literal['rb', 'wb'],
+    *,
+    flags: int,
+    mode: int = 0o600,
+) -> BinaryIO:
+    """Open ``path`` via ``O_NOFOLLOW``, closing ``fd`` if ``fdopen`` fails."""
+    fd = open_nofollow_regular_fd(path, flags=flags, mode=mode)
+    try:
+        return os.fdopen(fd, mode_str)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _check_size_limit(size: int, max_bytes: int | None, label: str) -> None:
@@ -463,8 +409,7 @@ def _write_bounded_chunks(  # noqa: PLR0913 - shared bounded O_NOFOLLOW sink
 ) -> int:
     """Stream chunks to ``dest`` via ``O_NOFOLLOW`` enforcing ``max_bytes``."""
     written = 0
-    fd = open_nofollow_regular_fd(dest, flags=flags, mode=0o600)
-    with os.fdopen(fd, 'wb') as fh:
+    with _open_nofollow_binary(dest, 'wb', flags=flags, mode=0o600) as fh:
         for chunk in chunks:
             if not chunk:
                 continue
@@ -508,11 +453,18 @@ def download_file_atomic(
         raise ValueError(f'Destination path is a directory: {checked}')
     if checked.exists() and not overwrite:
         return checked
+    safe_url = _strip_url_query_fragment(url)
     with (
-        _open_validated_stream(url) as resp,
+        open_pinned_https_stream(
+            url,
+            headers={'User-Agent': _USER_AGENT},
+            timeout=_TIMEOUT,
+            max_redirects=_MAX_REDIRECTS,
+            label='download URL',
+        ) as resp,
         atomic_write_path(checked, suffix='.part') as tmp,
     ):
-        expected = _parse_content_length(resp, url, max_download_bytes)
+        expected = _parse_content_length(resp, safe_url, max_download_bytes)
         written = _write_bounded_chunks(
             resp.iter_content(_STREAM_CHUNK_BYTES),
             tmp,
@@ -523,7 +475,7 @@ def download_file_atomic(
         if expected is not None and written != expected:
             raise OSError(f'Incomplete download: {written} != {expected}.')
         if expected is None and written == 0:
-            raise OSError(f'Empty response body received from {url}.')
+            raise OSError(f'Empty response body received from {safe_url}.')
     logger.info('Downloaded %s (%d bytes)', checked, written)
     return checked
 
@@ -534,13 +486,15 @@ def _validate_zip_member_target(
     """Validate one zip member against symlink, traversal, and Windows names."""
     name, posix = info.filename, PurePosixPath(info.filename)
     bad_name = any(
-        p.split('.', 1)[0].lower() in WINDOWS_RESERVED_NAMES
+        p.split('.', 1)[0].rstrip(' .').lower() in WINDOWS_RESERVED_NAMES
         for p in posix.parts
     )
+    has_colon = any(':' in p for p in posix.parts)
     for bad, reason in (
         (stat.S_ISLNK((info.external_attr >> 16) & 0o170000), 'symlink member'),
         ('\x00' in name or '\\' in name, 'unsafe path characters'),
         (bool(PureWindowsPath(name).drive), 'drive-qualified member'),
+        (has_colon, 'alternate data stream or colon'),
         (posix.is_absolute() or '..' in posix.parts, 'unsafe path traversal'),
         (bad_name, 'reserved filename'),
     ):
@@ -551,6 +505,8 @@ def _validate_zip_member_target(
     )
     if not target.is_relative_to(resolved_dest):
         raise ValueError(f'Zip member escapes destination dir: {name!r}')
+    if not info.is_dir() and target == resolved_dest:
+        raise ValueError(f'Refusing destination-root zip member: {name!r}')
     return target
 
 
@@ -600,31 +556,38 @@ def safe_extract_zip(
 def _copy_local_dir(src_dir: Path, stage_dir: Path, max_bytes: int) -> None:
     """Copy regular files from ``src_dir`` to ``stage_dir`` safely."""
     total = 0
-    for count, entry in enumerate(sorted(src_dir.rglob('*')), start=1):
-        if count > _MAX_ARCHIVE_MEMBERS:
-            raise ValueError(
-                f'Source directory exceeds {_MAX_ARCHIVE_MEMBERS} entries.'
-            )
-        if is_link_or_junction(entry):
-            raise ValueError(f'Refusing symlink in archive dir: {entry}')
-        if entry.is_dir():
-            continue
-        if not stat.S_ISREG(entry.lstat().st_mode):
-            raise ValueError(f'Refusing non-regular file in archive: {entry}')
-        dest = stage_dir / entry.relative_to(src_dir)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with os.fdopen(
-            open_nofollow_regular_fd(entry, flags=os.O_RDONLY), 'rb'
-        ) as fh:
-            it = iter(functools.partial(fh.read, _STREAM_CHUNK_BYTES), b'')
-            total += _write_bounded_chunks(
-                it,
-                dest,
-                flags=_WRITE_NEW_FLAGS,
-                max_bytes=max_bytes,
-                prior=total,
-                label='Copied archive size',
-            )
+    count = 0
+    for root, dirs, files in os.walk(src_dir, followlinks=False):
+        dirs.sort()
+        files.sort()
+        root_path = Path(root)
+        for name in (*dirs, *files):
+            count += 1
+            if count > _MAX_ARCHIVE_MEMBERS:
+                raise ValueError(
+                    f'Source directory exceeds {_MAX_ARCHIVE_MEMBERS} entries.'
+                )
+            entry = root_path / name
+            if is_link_or_junction(entry):
+                raise ValueError(f'Refusing symlink in archive dir: {entry}')
+        for name in files:
+            entry = root_path / name
+            if not stat.S_ISREG(entry.lstat().st_mode):
+                raise ValueError(
+                    f'Refusing non-regular file in archive: {entry}'
+                )
+            dest = stage_dir / entry.relative_to(src_dir)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with _open_nofollow_binary(entry, 'rb', flags=os.O_RDONLY) as fh:
+                it = iter(functools.partial(fh.read, _STREAM_CHUNK_BYTES), b'')
+                total += _write_bounded_chunks(
+                    it,
+                    dest,
+                    flags=_WRITE_NEW_FLAGS,
+                    max_bytes=max_bytes,
+                    prior=total,
+                    label='Copied archive size',
+                )
 
 
 def _flatten_glofas_stage(stage_dir: Path) -> None:

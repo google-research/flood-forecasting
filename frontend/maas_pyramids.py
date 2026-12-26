@@ -22,6 +22,7 @@ while delegating core snapping and provider APIs to `openhydronet.maas`.
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import logging
 import math
 import os
@@ -1408,11 +1409,25 @@ _RA_DIRS = (
     ('RiverATLAS_v10_shp',),
 )
 _HR_DIRS = (('HydroRIVERS_v10_shp',), ('hydrorivers',))
-_RIVER_SEARCH_SPECS: tuple[tuple[tuple[str, ...], str | None], ...] = (
-    *(((*s, n), None) for s in (*_RA_DIRS, ()) for n in RIVERATLAS_FILENAMES),
-    *((s, RIVERATLAS_REGIONAL_GLOBS[0]) for s in _RA_DIRS),
-    *(((*s, HYDRORIVERS_FILENAME), None) for s in (*_HR_DIRS, ())),
-    *((s, RIVERATLAS_REGIONAL_GLOBS[1]) for s in _HR_DIRS),
+_SHAPEFILE_SIDECAR_SUFFIXES: tuple[str, ...] = (
+    '.dbf',
+    '.shx',
+    '.prj',
+    '.cpg',
+    '.qix',
+    '.sbn',
+    '.sbx',
+)
+_RIVER_SEARCH_SPECS: tuple[tuple[tuple[str, ...], str | None, bool], ...] = (
+    *(
+        ((*s, n), None, False)
+        for s in (*_RA_DIRS, ())
+        for n in RIVERATLAS_FILENAMES
+    ),
+    *((s, p, True) for s in _RA_DIRS for p in RIVERATLAS_NESTED_GLOBS),
+    *((s, RIVERATLAS_REGIONAL_GLOBS[0], True) for s in _RA_DIRS),
+    *(((*s, HYDRORIVERS_FILENAME), None, False) for s in (*_HR_DIRS, ())),
+    *((s, RIVERATLAS_REGIONAL_GLOBS[1], True) for s in _HR_DIRS),
 )
 _RIVER_DIR_TIERS = (
     (
@@ -1450,6 +1465,18 @@ def _validate_gdb_dir(gdb_dir: Path, *, label: str) -> Path:
     return resolved
 
 
+def _validate_shapefile_sidecars(path: Path) -> None:
+    """Validate existing or symlinked sibling sidecars of a `.shp` file."""
+    if path.suffix.lower() != '.shp':
+        return
+    for suffix in _SHAPEFILE_SIDECAR_SUFFIXES:
+        sidecar = path.with_suffix(suffix)
+        if sidecar.exists() or is_link_or_junction(sidecar):
+            validate_regular_file(
+                sidecar, label=f'RiverATLAS / HydroRIVERS sidecar ({suffix})'
+            )
+
+
 def _validate_river_source_entry(cand: Path) -> Path | None:
     """Return validated `cand` if readable file or `.gdb`, else None."""
     if is_link_or_junction(cand):
@@ -1464,7 +1491,38 @@ def _validate_river_source_entry(cand: Path) -> Path | None:
         return None
     else:
         validate_regular_file(cand, label='RiverATLAS / HydroRIVERS file')
+        _validate_shapefile_sidecars(cand)
     return cand
+
+
+def _walk_matching_entries(directory: Path, pattern: str) -> list[Path]:
+    """Recursively collect entries matching `pattern`, rejecting link dirs."""
+    matches: list[Path] = []
+    for root, dirs, files in os.walk(directory, followlinks=False):
+        dirs.sort()
+        files.sort()
+        root_path = Path(root)
+        kept: list[str] = []
+        for dirname in dirs:
+            subdir = root_path / dirname
+            if is_link_or_junction(subdir):
+                raise ValueError(
+                    f'{_RIVER_SRC_LABEL} contains symlink entry: {subdir}'
+                )
+            if fnmatch.fnmatch(dirname, pattern):
+                matches.append(subdir)
+                if subdir.suffix.lower() == '.gdb' and any(
+                    subdir.glob('*.gdbtable')
+                ):
+                    continue
+            kept.append(dirname)
+        dirs[:] = kept
+        matches.extend(
+            root_path / fname
+            for fname in files
+            if fnmatch.fnmatch(fname, pattern)
+        )
+    return sorted(matches)
 
 
 def _resolve_river_glob(
@@ -1475,8 +1533,10 @@ def _resolve_river_glob(
         assert_no_symlink_components(directory, label=_RIVER_SRC_LABEL)
     if not directory.is_dir():
         return []
-    matches = sorted(
-        directory.rglob(pattern) if recursive else directory.glob(pattern)
+    matches = (
+        _walk_matching_entries(directory, pattern)
+        if recursive
+        else sorted(directory.glob(pattern))
     )
     if not matches:
         return []
@@ -1495,16 +1555,21 @@ def resolve_riveratlas_vector_files(source_path: Path) -> list[Path]:
             raise ValueError(
                 f'Unsupported RiverATLAS / HydroRIVERS file format: {reg}'
             )
+        _validate_shapefile_sidecars(reg)
         return [reg]
     if res.suffix.lower() == '.gdb':
         return [
             _validate_gdb_dir(res, label='RiverATLAS / HydroRIVERS FileGDB')
         ]
     for names, nested_pats, glob_pat in _RIVER_DIR_TIERS:
-        globs = (*((p, True) for p in nested_pats), (glob_pat, False))
+        globs = (
+            *((p, True) for p in nested_pats),
+            (glob_pat, False),
+            (glob_pat, True),
+        )
         for name in names:
-            if is_link_or_junction(c := res / name) or c.exists():
-                return resolve_riveratlas_vector_files(c)
+            if (hit := _validate_river_source_entry(res / name)) is not None:
+                return [hit]
         for pat, rec in globs:
             if hits := _resolve_river_glob(res, pat, recursive=rec):
                 return hits
@@ -2160,12 +2225,14 @@ def find_hydrorivers_shp(search_dirs: Sequence[Path]) -> Path | None:
     before falling back to `HydroRIVERS_v10.shp`. Rejects symlinks.
     """
     for base in search_dirs:
-        for rel, glob_pat in _RIVER_SEARCH_SPECS:
+        for rel, glob_pat, recursive in _RIVER_SEARCH_SPECS:
             cand = base.joinpath(*rel)
             found = (
                 _validate_river_source_entry(cand) is not None
                 if glob_pat is None
-                else bool(_resolve_river_glob(cand, glob_pat))
+                else bool(
+                    _resolve_river_glob(cand, glob_pat, recursive=recursive)
+                )
             )
             if found:
                 return cand

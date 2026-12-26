@@ -30,8 +30,12 @@ from frontend.maas_pyramids import (
     build_all_pyramids,
     build_floodhub_pyramid,
     find_hydrorivers_shp,
+    resolve_riveratlas_vector_files,
 )
 from frontend.tools import build_river_pyramids
+from openhydronet.multimet.catchment_delineation.hydrography import (
+    resolve_hydrorivers_sources,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -453,3 +457,148 @@ def test_geoparquet_preserves_forecast_reach_between_50_and_100_km2(
     finest = pyr['levels'][-1]
     assert len(finest['offsets']) - 1 == 1
     assert list(finest['river_id']) == [91001]
+
+
+@pytest.mark.unit
+def test_empty_gdb_alongside_regional_shp_and_dir_named_shp(
+    tmp_path: Path,
+) -> None:
+    """Empty `.gdb` falls through to regional `.shp`; dir `.shp` ignored."""
+    rn = tmp_path / 'rn'
+    ra_dir = rn / 'riveratlas'
+    empty_gdb = ra_dir / 'RiverATLAS_v10.gdb'
+    empty_gdb.mkdir(parents=True)
+    fake_shp_dir = ra_dir / 'RiverATLAS_v10_fake.shp'
+    fake_shp_dir.mkdir()
+    default_hr = tmp_path / 'default_hr.shp'
+
+    p1, p2, p3, p4, p5 = _patch_config_roots(
+        tmp_path, river_networks=rn, default_hr=default_hr
+    )
+    with p1, p2, p3, p4, p5:
+        assert frontend_config.resolve_hydrography_paths()[
+            'hydrorivers_shp'
+        ] == (default_hr)
+    assert find_hydrorivers_shp((rn,)) is None
+    with pytest.raises(FileNotFoundError):
+        resolve_riveratlas_vector_files(ra_dir)
+    with pytest.raises(FileNotFoundError):
+        resolve_hydrorivers_sources(ra_dir)
+
+    reg_shp = ra_dir / 'RiverATLAS_v10_na.shp'
+    _write_riveratlas(reg_shp, hyriv_id=92001, coords=(-90.0, 38.0))
+    with p1, p2, p3, p4, p5:
+        assert (
+            frontend_config.resolve_hydrography_paths()['hydrorivers_shp']
+            == ra_dir
+        )
+    assert find_hydrorivers_shp((rn,)) == ra_dir
+    assert resolve_riveratlas_vector_files(ra_dir) == [reg_shp]
+    assert [s.path for s in resolve_hydrorivers_sources(ra_dir)] == [
+        reg_shp.resolve()
+    ]
+    with pytest.raises(FileNotFoundError, match='gdbtable'):
+        resolve_riveratlas_vector_files(empty_gdb)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    'rel_parts',
+    [
+        ('RiverATLAS_Data_v10.gdb', 'RiverATLAS_v10.gdb'),
+        ('RiverATLAS_Data_v10_shp', 'RiverATLAS_v10_af.shp'),
+        ('RiverATLAS_Data_v10.gdb',),
+    ],
+)
+def test_nested_riveratlas_layouts_consistent_across_layers(
+    tmp_path: Path, rel_parts: tuple[str, ...]
+) -> None:
+    """Nested Figshare zip layouts resolve consistently in all 3 modules."""
+    rn = tmp_path / 'rn'
+    ra_dir = rn / 'riveratlas'
+    target = ra_dir.joinpath(*rel_parts)
+    _write_riveratlas(target, hyriv_id=93001, coords=(20.0, 0.0))
+    default_hr = tmp_path / 'default_hr.shp'
+
+    p1, p2, p3, p4, p5 = _patch_config_roots(
+        tmp_path, river_networks=rn, default_hr=default_hr
+    )
+    with p1, p2, p3, p4, p5:
+        assert (
+            frontend_config.resolve_hydrography_paths()['hydrorivers_shp']
+            == ra_dir
+        )
+    assert find_hydrorivers_shp((rn,)) == ra_dir
+    assert resolve_riveratlas_vector_files(ra_dir) == [target]
+    assert [s.path for s in resolve_hydrorivers_sources(ra_dir)] == [
+        target.resolve()
+    ]
+
+
+@pytest.mark.unit
+def test_hydrorivers_in_riveratlas_dir_does_not_beat_later_riveratlas_cache(
+    tmp_path: Path,
+) -> None:
+    """HydroRIVERS inside `riveratlas/` yields to a later RiverATLAS root."""
+    rn = tmp_path / 'rn'
+    _write_riveratlas(
+        rn / 'riveratlas' / 'HydroRIVERS_v10_na.shp', hyriv_id=94001
+    )
+    cache_ra = tmp_path / 'cache_ra'
+    cache_gpkg = cache_ra / 'RiverATLAS_v10.gpkg'
+    _write_riveratlas(cache_gpkg, hyriv_id=94002)
+
+    with (
+        mock.patch.object(frontend_config, 'RIVER_NETWORKS_DIR', rn),
+        mock.patch.object(
+            frontend_config, 'OPENHYDRONET_RIVERATLAS_CACHE_DIR', cache_ra
+        ),
+        mock.patch.object(
+            frontend_config,
+            'OPENHYDRONET_HYDROATLAS_CACHE_DIR',
+            tmp_path / 'empty_ha',
+        ),
+        mock.patch.object(
+            frontend_config,
+            'OPENHYDRONET_DATA_CACHE_DIR',
+            tmp_path / 'empty_cache',
+        ),
+        mock.patch.object(
+            frontend_config,
+            'OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH',
+            tmp_path / 'default_hr.shp',
+        ),
+    ):
+        assert (
+            frontend_config.resolve_hydrography_paths()['hydrorivers_shp']
+            == cache_gpkg
+        )
+
+
+@pytest.mark.unit
+def test_symlinked_dbf_sidecar_and_subdir_rejected(tmp_path: Path) -> None:
+    """Verify symlinked `.dbf` sidecars and nested link subdirs fail."""
+    rn = tmp_path / 'rn'
+    ra_dir = rn / 'riveratlas'
+    shp = ra_dir / 'RiverATLAS_v10_na.shp'
+    _write_riveratlas(shp, hyriv_id=95001)
+    real_dbf = tmp_path / 'outside.dbf'
+    real_dbf.write_bytes(shp.with_suffix('.dbf').read_bytes())
+    shp.with_suffix('.dbf').unlink()
+    shp.with_suffix('.dbf').symlink_to(real_dbf)
+
+    with pytest.raises(ValueError, match='symlink'):
+        find_hydrorivers_shp((rn,))
+    with pytest.raises(ValueError, match='symlink'):
+        resolve_riveratlas_vector_files(ra_dir)
+    with pytest.raises(ValueError, match='symlink'):
+        resolve_riveratlas_vector_files(shp)
+
+    rn2 = tmp_path / 'rn2'
+    ra_dir2 = rn2 / 'riveratlas'
+    ra_dir2.mkdir(parents=True)
+    outside = tmp_path / 'outside_dir'
+    outside.mkdir()
+    (ra_dir2 / 'link_sub').symlink_to(outside)
+    with pytest.raises(ValueError, match='symlink'):
+        find_hydrorivers_shp((rn2,))

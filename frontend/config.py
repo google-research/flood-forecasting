@@ -25,6 +25,7 @@ import pyproj.datadir
 from openhydronet.multimet.catchment_delineation import (
     HYDRORIVERS_FILENAME,
     RIVERATLAS_FILENAMES,
+    RIVERATLAS_NESTED_GLOBS,
     RIVERATLAS_REGIONAL_GLOBS,
     is_readable_vector_source,
 )
@@ -405,39 +406,62 @@ def resolve_dem_tiles_dir(dem_id: str = DEFAULT_DEM_ID) -> Path:
     )
 
 
-def _is_riveratlas_source(path: Path) -> bool:
+_RIVERATLAS_ONLY_GLOBS: tuple[str, ...] = (
+    *RIVERATLAS_NESTED_GLOBS,
+    RIVERATLAS_REGIONAL_GLOBS[0],
+)
+_HYDRORIVERS_ONLY_GLOBS: tuple[str, ...] = (RIVERATLAS_REGIONAL_GLOBS[1],)
+
+
+def _is_riveratlas_source(
+    path: Path,
+    *,
+    globs: Sequence[str] = _RIVERATLAS_ONLY_GLOBS,
+) -> bool:
     """Return True if `path` is a readable RiverATLAS/HydroRIVERS vector."""
-    return is_readable_vector_source(path) or (
-        path.is_dir()
-        and any(any(path.glob(pat)) for pat in RIVERATLAS_REGIONAL_GLOBS)
+    if is_readable_vector_source(path):
+        return True
+    if not path.is_dir():
+        return False
+    return any(
+        is_readable_vector_source(match)
+        for pat in globs
+        for match in path.rglob(pat)
     )
 
 
 def resolve_hydrography_paths() -> dict[str, Path]:
     """Resolve local/cache paths for RiverATLAS, HydroRIVERS, and MERIT."""
-    river_candidates: list[Path] = []
+    riveratlas_candidates: list[Path] = []
     for root in (
         RIVER_NETWORKS_DIR / 'riveratlas',
         OPENHYDRONET_RIVERATLAS_CACHE_DIR,
         OPENHYDRONET_HYDROATLAS_CACHE_DIR / 'riveratlas',
         OPENHYDRONET_DATA_CACHE_DIR / 'RiverATLAS_v10_shp',
     ):
-        river_candidates.extend(root / name for name in RIVERATLAS_FILENAMES)
-        river_candidates.append(root)
-    river_candidates.extend(
-        (
-            RIVER_NETWORKS_DIR / 'hydrorivers' / HYDRORIVERS_SHP_NAME,
-            OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH,
-            RIVER_NETWORKS_DIR / 'hydrorivers',
-            OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH.parent,
+        riveratlas_candidates.extend(
+            root / name for name in RIVERATLAS_FILENAMES
         )
+        riveratlas_candidates.append(root)
+    hydrorivers_candidates = (
+        RIVER_NETWORKS_DIR / 'hydrorivers' / HYDRORIVERS_SHP_NAME,
+        OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH,
+        RIVER_NETWORKS_DIR / 'hydrorivers',
+        OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH.parent,
     )
-    hydrorivers_shp = _resolve_path(
-        river_candidates,
-        predicate=_is_riveratlas_source,
-        default=OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH,
-        fallback_to_existing=False,
+    hydrorivers_shp = next(
+        (cand for cand in riveratlas_candidates if _is_riveratlas_source(cand)),
+        None,
     )
+    if hydrorivers_shp is None:
+        hydrorivers_shp = _resolve_path(
+            hydrorivers_candidates,
+            predicate=lambda p: _is_riveratlas_source(
+                p, globs=_HYDRORIVERS_ONLY_GLOBS
+            ),
+            default=OPENHYDRONET_HYDRORIVERS_SHP_CACHE_PATH,
+            fallback_to_existing=False,
+        )
     hydrobasins_dir = _resolve_path(
         (
             HYDRO_BASINS_DIR / 'hydrobasins_units',

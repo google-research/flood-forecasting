@@ -66,9 +66,11 @@ SUPPORTED_VECTOR_FILE_SUFFIXES: frozenset[str] = frozenset(
 )
 RIVERATLAS_NESTED_GLOBS: tuple[str, ...] = (
     'RiverATLAS_v10*.gpkg',
+    'RiverATLAS_Data_v10*.gpkg',
     'RiverATLAS_v10*.geoparquet',
     'RiverATLAS_v10*.parquet',
     'RiverATLAS_v10*.gdb',
+    'RiverATLAS_Data_v10*.gdb',
 )
 
 
@@ -349,12 +351,17 @@ def discover_partitions(
         (
             matches
             for d in candidates
-            if d.is_dir() and (matches := sorted(d.glob(glob_pattern)))
+            if d.is_dir()
+            and (
+                matches := sorted(
+                    p for p in d.glob(glob_pattern) if p.is_file()
+                )
+            )
         ),
         [],
     )
     if not shp_paths:
-        all_m = sorted(base_dir.rglob(glob_pattern))
+        all_m = sorted(p for p in base_dir.rglob(glob_pattern) if p.is_file())
         shp_paths = [p for p in all_m if 'pfaf_level_02' in p.parts] or all_m
 
     partitions: list[Partition] = []
@@ -481,9 +488,13 @@ def list_river_layers(
             tuple[str | None, tuple[float, float, float, float] | None]
         ] = []
         for layer_info in pyogrio.list_layers(str(path)):
+            if layer_info[1] is None:
+                continue
             name = str(layer_info[0])
             info = pyogrio.read_info(str(path), layer=name)
-            if required_id_col in info.get('fields', ()):
+            if info.get(
+                'geometry_type'
+            ) is not None and required_id_col in info.get('fields', ()):
                 matched.append(
                     (name, _parse_valid_bounds(info.get('total_bounds')))
                 )
