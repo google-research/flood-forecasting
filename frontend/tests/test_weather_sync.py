@@ -502,6 +502,80 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
         assert 'truncated' in proc.stdout
         assert 'END_MARKER' in proc.stdout
 
+    @pytest.mark.skipif(os.name != 'posix', reason='POSIX process groups')
+    def test_run_bounded_subprocess_timeout_kills_grandchild(self) -> None:
+        """Timeout returns promptly and kills grandchildren holding stdout."""
+        import signal  # noqa: PLC0415
+        import time  # noqa: PLC0415
+
+        pid_file = Path(self.root) / 'grandchild.pid'
+        script = (
+            'import pathlib, subprocess, sys, time\n'
+            'gc = subprocess.Popen([sys.executable, "-c", "import time; '
+            'time.sleep(30)"])\n'
+            f'pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid))\n'
+            'time.sleep(30)\n'
+        )
+        t0 = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired):
+            ws._run_bounded_subprocess(  # noqa: SLF001
+                [sys.executable, '-c', script],
+                cwd=self.root,
+                timeout=0.5,
+            )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.0
+        assert pid_file.exists()
+        gc_pid = int(pid_file.read_text(encoding='utf-8').strip())
+        try:
+            deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(gc_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            assert not alive, f'Grandchild {gc_pid} survived timeout'
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(gc_pid, signal.SIGKILL)
+
+    @pytest.mark.skipif(os.name != 'posix', reason='POSIX detached process')
+    def test_run_bounded_subprocess_skips_close_when_reader_alive(
+        self,
+    ) -> None:
+        """Detached grandchild holding stdout must not block close()."""
+        import signal  # noqa: PLC0415
+        import time  # noqa: PLC0415
+
+        pid_file = Path(self.root) / 'detached_gc.pid'
+        script = (
+            'import pathlib, subprocess, sys\n'
+            'gc = subprocess.Popen('
+            '[sys.executable, "-c", "import time; time.sleep(30)"], '
+            'start_new_session=True)\n'
+            f'pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid))\n'
+        )
+        gc_pid: int | None = None
+        try:
+            with mock.patch.object(ws, '_PIPE_JOIN_TIMEOUT_S', 0.1):
+                t0 = time.monotonic()
+                proc = ws._run_bounded_subprocess(  # noqa: SLF001
+                    [sys.executable, '-c', script],
+                    cwd=self.root,
+                    timeout=5.0,
+                )
+            elapsed = time.monotonic() - t0
+            assert proc.returncode == 0
+            assert elapsed < 2.0
+            gc_pid = int(pid_file.read_text(encoding='utf-8').strip())
+        finally:
+            if gc_pid is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(gc_pid, signal.SIGKILL)
+
     def test_find_sync_python_handles_timeout_and_oserror(self) -> None:
         """Verify probe exceptions skip failing candidates gracefully."""
         env_var = 'OPENHYDRONET_WEATHER_SYNC_PYTHON'

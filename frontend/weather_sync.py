@@ -37,6 +37,7 @@ import logging
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -340,6 +341,8 @@ def _record_missing_python(resolved_root: Path) -> dict[str, Any]:
 
 _PIPE_READ_CHUNK_BYTES: int = 8192
 _PIPE_JOIN_TIMEOUT_S: float = 5.0
+_PROC_TERM_GRACE_S: float = 1.0
+_PROC_KILL_WAIT_S: float = 5.0
 
 
 def _drain_stream_bounded(
@@ -388,6 +391,75 @@ def _drain_stream_bounded(
     )
 
 
+def _signal_subprocess(
+    proc: subprocess.Popen[bytes],
+    *,
+    use_process_group: bool,
+    force: bool,
+) -> None:
+    """Send TERM/KILL to ``proc`` (or its POSIX process group) if unreaped."""
+    if proc.returncode is not None:
+        return
+    if use_process_group and proc.pid > 0:
+        sig = (
+            getattr(signal, 'SIGKILL', signal.SIGTERM)
+            if force
+            else (signal.SIGTERM)
+        )
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        else:
+            return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        if force:
+            proc.kill()
+        else:
+            proc.terminate()
+
+
+def _terminate_subprocess(
+    proc: subprocess.Popen[bytes],
+    *,
+    use_process_group: bool,
+) -> None:
+    """Terminate (then kill) ``proc`` and its process group, reaping it."""
+    if proc.returncode is not None:
+        return
+    _signal_subprocess(proc, use_process_group=use_process_group, force=False)
+    try:
+        proc.wait(timeout=_PROC_TERM_GRACE_S)
+    except subprocess.TimeoutExpired:
+        _signal_subprocess(
+            proc, use_process_group=use_process_group, force=True
+        )
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=_PROC_KILL_WAIT_S)
+
+
+def _close_stream_if_drained(
+    stream: IO[bytes] | None,
+    reader: threading.Thread | None,
+    name: str,
+) -> None:
+    """Close ``stream`` unless an active reader thread may hold its lock."""
+    if stream is None:
+        return
+    if reader is not None and reader.is_alive():
+        logger.warning(
+            'Subprocess %s reader still active after %.1fs join timeout; '
+            'leaving pipe open to avoid blocking.',
+            name,
+            _PIPE_JOIN_TIMEOUT_S,
+        )
+        return
+    with contextlib.suppress(OSError):
+        stream.close()
+
+
 def _run_bounded_subprocess(
     cmd: Sequence[str],
     *,
@@ -396,14 +468,19 @@ def _run_bounded_subprocess(
     max_bytes: int = _MAX_SUBPROCESS_LOG_CHARS,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``cmd`` draining stdout/stderr pipes with bounded memory."""
-    with subprocess.Popen(  # noqa: S603
+    use_process_group = os.name == 'posix'
+    proc = subprocess.Popen(  # noqa: S603
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         cwd=cwd,
-    ) as proc:
-        out_buf: list[str] = []
-        err_buf: list[str] = []
+        start_new_session=use_process_group,
+    )
+    out_buf: list[str] = []
+    err_buf: list[str] = []
+    t_out: threading.Thread | None = None
+    t_err: threading.Thread | None = None
+    try:
         t_out = threading.Thread(
             target=_drain_stream_bounded,
             args=(proc.stdout, max_bytes, out_buf),
@@ -419,8 +496,7 @@ def _run_bounded_subprocess(
         try:
             returncode = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
-            proc.kill()
-            proc.wait()
+            _terminate_subprocess(proc, use_process_group=use_process_group)
             t_out.join(timeout=_PIPE_JOIN_TIMEOUT_S)
             t_err.join(timeout=_PIPE_JOIN_TIMEOUT_S)
             raise subprocess.TimeoutExpired(
@@ -430,8 +506,7 @@ def _run_bounded_subprocess(
                 stderr=err_buf[0] if err_buf else '',
             ) from exc
         except BaseException:
-            proc.kill()
-            proc.wait()
+            _terminate_subprocess(proc, use_process_group=use_process_group)
             t_out.join(timeout=_PIPE_JOIN_TIMEOUT_S)
             t_err.join(timeout=_PIPE_JOIN_TIMEOUT_S)
             raise
@@ -443,6 +518,14 @@ def _run_bounded_subprocess(
             stdout=out_buf[0] if out_buf else '',
             stderr=err_buf[0] if err_buf else '',
         )
+    finally:
+        if proc.returncode is None:
+            _terminate_subprocess(proc, use_process_group=use_process_group)
+        if proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+        _close_stream_if_drained(proc.stdout, t_out, 'stdout')
+        _close_stream_if_drained(proc.stderr, t_err, 'stderr')
 
 
 def run_sync_subprocess(

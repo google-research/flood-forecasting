@@ -1645,6 +1645,50 @@ class ForecastZarrTest(unittest.TestCase):
         with pytest.raises(ValueError, match='non-finite'):
             zc._validate_epsg4326_bounds(nan_z_poly)  # noqa: SLF001
 
+        ring_2d_outer = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)]
+        ring_3d_outer = [
+            (0.0, 0.0, 10.0),
+            (4.0, 0.0, 10.0),
+            (4.0, 4.0, 10.0),
+            (0.0, 4.0, 10.0),
+        ]
+        ring_2d_inner = [(1.0, 1.0), (3.0, 1.0), (3.0, 3.0), (1.0, 3.0)]
+        ring_3d_inner = [
+            (1.0, 1.0, 5.0),
+            (3.0, 1.0, 5.0),
+            (3.0, 3.0, 5.0),
+            (1.0, 3.0, 5.0),
+        ]
+        zc._validate_epsg4326_bounds(  # noqa: SLF001
+            Polygon(ring_3d_outer, [ring_2d_inner])
+        )
+        zc._validate_epsg4326_bounds(  # noqa: SLF001
+            Polygon(ring_2d_outer, [ring_3d_inner])
+        )
+        nan_z_inner = [
+            (1.0, 1.0, float('nan')),
+            (3.0, 1.0, 5.0),
+            (3.0, 3.0, 5.0),
+            (1.0, 3.0, 5.0),
+        ]
+        with pytest.raises(ValueError, match='non-finite'):
+            zc._validate_epsg4326_bounds(  # noqa: SLF001
+                Polygon(ring_2d_outer, [nan_z_inner])
+            )
+        if zc._HAS_GET_COORDS_INCLUDE_M:  # noqa: SLF001
+            mixed_m = Polygon(
+                zc.shapely.from_wkt(
+                    'LINEARRING M (0 0 1, 4 0 1, 4 4 1, 0 4 1, 0 0 1)'
+                ),
+                [ring_2d_inner],
+            )
+            zc._validate_epsg4326_bounds(mixed_m)  # noqa: SLF001
+            nan_m = zc.shapely.from_wkt(
+                'POLYGON M ((0 0 NaN, 4 0 1, 4 4 1, 0 4 1, 0 0 NaN))'
+            )
+            with pytest.raises(ValueError, match='non-finite'):
+                zc._validate_epsg4326_bounds(nan_m)  # noqa: SLF001
+
     def test_dynamical_cache_reset_gen_race_and_close_exception(self) -> None:
         """Verify reset during open skips caching and close BaseException."""
         reset_dynamical_cache()

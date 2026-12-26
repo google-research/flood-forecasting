@@ -341,11 +341,17 @@ def _validate_epsg4326_bounds(geom: BaseGeometry) -> None:
     if not parts:
         raise ValueError('Polygon geometry contains non-finite coordinates.')
     for part in parts:
-        part_coords = _part_coordinates(part)
-        if part_coords.size == 0 or not np.all(np.isfinite(part_coords)):
-            raise ValueError(
-                'Polygon geometry contains non-finite coordinates.'
-            )
+        rings: tuple[BaseGeometry, ...] = (
+            (part.exterior, *part.interiors)
+            if isinstance(part, shapely.geometry.Polygon)
+            else (part,)
+        )
+        for ring in rings:
+            ring_coords = _part_coordinates(ring)
+            if ring_coords.size == 0 or not np.all(np.isfinite(ring_coords)):
+                raise ValueError(
+                    'Polygon geometry contains non-finite coordinates.'
+                )
     coords = shapely.get_coordinates(geom)
     if coords.size == 0 or not np.all(np.isfinite(coords)):
         raise ValueError('Polygon geometry contains non-finite coordinates.')
