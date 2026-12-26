@@ -192,7 +192,7 @@ def _filter_pre_onset_sim_events(
     """
     num_steps = len(obs_arr)
     if raw_sim_events.size == 0 or num_steps == 0:
-        return raw_sim_events, 0
+        return raw_sim_events[:0], 0
     # Clamp lead_day to num_steps so extreme Python ints (e.g. 2**63) cannot
     # overflow signed int64 subtraction.
     clamped_lead = min(int(lead_day), num_steps)
@@ -677,6 +677,12 @@ def evaluate_forecast_return_periods(  # noqa: PLR0913 - flat explicit public kw
         water_year_start_month=water_year_start_month,
     )
 
+    selected_obs = obs_arr[:, resolved_leads]
+    if np.any(np.isinf(selected_obs) | (selected_obs < 0.0)):
+        raise exceptions.InvalidFlowValueError(
+            'obs_2d cannot contain negative or infinite flow values.'
+        )
+
     if obs_thresholds_gema is None:
         ref_lead = next(
             (
@@ -691,10 +697,6 @@ def evaluate_forecast_return_periods(  # noqa: PLR0913 - flat explicit public kw
         )
     else:
         _validate_threshold_mapping(obs_thresholds_gema, 'obs_thresholds_gema')
-        if np.any(np.isinf(obs_arr) | (obs_arr < 0.0)):
-            raise exceptions.InvalidFlowValueError(
-                'obs_2d cannot contain negative or infinite flow values.'
-            )
 
     out: dict[str, float | int] = {
         f'ObsThresh_RP{rp:g}': obs_thresholds_gema[rp] for rp in RETURN_PERIODS
