@@ -1588,3 +1588,79 @@ def test_maas_engine_bool_rejection_gauge_validation_and_geoglows_reason(
     assert unavail['river_id'] is None
     assert unavail['reason']
     assert 'ignored' in (maas_engine.get_unified_maas_forecast.__doc__ or '')
+
+
+@pytest.mark.unit
+def test_live_status_submit_rollback_shutdown_cancel_and_trust_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify submit error rollback, cancel_futures cleanup, and trust_env."""
+    state = maas_live_status._STATE  # noqa: SLF001
+
+    def _boom_submit(*_a: object, **_kw: object) -> object:
+        raise RuntimeError('executor shutting down')
+
+    monkeypatch.setattr(maas_live_status, '_submit_worker_locked', _boom_submit)
+    with state.lock:
+        with pytest.raises(RuntimeError, match='shutting down'):
+            maas_live_status._dispatch_background_fetches_locked(  # noqa: SLF001
+                'floodhub', {'hybas_1': 10.0}, {}, need_ows_grid=False
+            )
+        assert 'hybas_1' not in state.in_flight['floodhub']
+        with pytest.raises(RuntimeError, match='shutting down'):
+            maas_live_status._dispatch_background_fetches_locked(  # noqa: SLF001
+                'glofas', {}, {}, need_ows_grid=True
+            )
+        assert state.glofas_ows_in_flight is False
+
+    # shutdown_live_status_executor(wait=False) bumps gen & clears in_flight.
+    with state.lock:
+        prev_gen = dict(state.generation)
+        state.in_flight['floodhub'].add('hybas_2')
+        state.glofas_ows_in_flight = True
+        state.executor = mock.MagicMock()
+    maas_live_status.shutdown_live_status_executor(wait=False)
+    with state.lock:
+        assert all(state.generation[k] == prev_gen[k] + 1 for k in prev_gen)
+        assert not state.in_flight['floodhub']
+        assert state.glofas_ows_in_flight is False
+
+    # load_default_floodhub_key error is guarded and clears in_flight.
+    state.in_flight['floodhub'].add('hybas_3')
+    monkeypatch.setattr(
+        maas_live_status,
+        'load_default_floodhub_key',
+        mock.MagicMock(side_effect=OSError('key read error')),
+    )
+    maas_live_status._fetch_floodhub_batch_worker(['hybas_3'])  # noqa: SLF001
+    assert 'hybas_3' not in state.in_flight['floodhub']
+
+    # GloFAS OWS worker catches TypeError via _WORKER_ERRORS.
+    state.glofas_ows_in_flight = True
+    monkeypatch.setattr(
+        maas_live_status,
+        'validate_public_https_url',
+        mock.MagicMock(side_effect=TypeError('bad type')),
+    )
+    maas_live_status._fetch_glofas_ows_grid_worker()  # noqa: SLF001
+    assert state.glofas_ows_in_flight is False
+
+    # All build_http_session calls pass trust_env=False.
+    seen_kwargs: list[dict[str, object]] = []
+
+    def _spy_session(**kw: object) -> object:
+        seen_kwargs.append(dict(kw))
+        raise RuntimeError('stop')
+
+    _patch_public_dns(monkeypatch)
+    monkeypatch.setattr(
+        maas_live_status,
+        'load_default_floodhub_key',
+        lambda: 'test-key',
+    )
+    monkeypatch.setattr(maas_live_status, 'build_http_session', _spy_session)
+    maas_live_status._fetch_floodhub_batch_worker(['hybas_4'])  # noqa: SLF001
+    maas_live_status._fetch_geoglows_batch_worker([123456])  # noqa: SLF001
+    maas_live_status._fetch_glofas_ows_grid_worker()  # noqa: SLF001
+    assert len(seen_kwargs) == 3
+    assert all(kw.get('trust_env') is False for kw in seen_kwargs)

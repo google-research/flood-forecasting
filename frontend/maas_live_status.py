@@ -348,11 +348,18 @@ def shutdown_live_status_executor(*, wait: bool = False) -> None:
     Args:
         wait: If True, block until currently running worker tasks finish.
     """
+    cancel_futures = not wait
     with _STATE.lock:
         executor = _STATE.executor
         _STATE.executor = None
+        if cancel_futures:
+            for provider in _STATE.generation:
+                _STATE.generation[provider] += 1
+            for bucket in _STATE.in_flight.values():
+                bucket.clear()
+            _STATE.glofas_ows_in_flight = False
     if executor is not None:
-        executor.shutdown(wait=wait, cancel_futures=not wait)
+        executor.shutdown(wait=wait, cancel_futures=cancel_futures)
 
 
 atexit.register(shutdown_live_status_executor)
@@ -1109,7 +1116,7 @@ def _provider_batch_guard(
     in_flight_keys: Sequence[object],
     *,
     label: str,
-    secret: str = '',
+    secret: str | Callable[[], str] = '',
 ) -> Iterator[int]:
     """Guard a provider batch worker with backoff & in-flight cleanup."""
     with _STATE.lock:
@@ -1119,10 +1126,11 @@ def _provider_batch_guard(
     try:
         yield expected_gen
     except _WORKER_ERRORS as exc:
+        resolved_secret = secret() if callable(secret) else secret
         logger.warning(
             '%s live status batch failed: %s',
             label,
-            _scrub_log_text(str(exc), secret),
+            _scrub_log_text(str(exc), resolved_secret),
         )
         _record_backoff(model, expected_gen)
     finally:
@@ -1138,10 +1146,11 @@ def _fetch_floodhub_batch_worker(
 ) -> None:
     """Fetch live FloodHub forecasts and thresholds for `hybas_...` gauges."""
     valid_gids = [g for g in gids if _is_valid_gauge_id(g)]
-    api_key = load_default_floodhub_key()
+    api_key = ''
     with _provider_batch_guard(
-        'floodhub', generation, gids, label='FloodHub', secret=api_key
+        'floodhub', generation, gids, label='FloodHub', secret=lambda: api_key
     ) as expected_gen:
+        api_key = load_default_floodhub_key()
         if not api_key or not valid_gids:
             return
         base_url = validate_public_https_url(
@@ -1153,7 +1162,7 @@ def _fetch_floodhub_batch_worker(
         any_updates = False
 
         with build_http_session(
-            mount_http=False, disable_redirects=True
+            mount_http=False, disable_redirects=True, trust_env=False
         ) as sess:
             for i in range(0, len(valid_gids), _FLOODHUB_CHUNK_SIZE):
                 with _STATE.lock:
@@ -1348,7 +1357,7 @@ def _fetch_geoglows_batch_worker(
             )
 
         with build_http_session(
-            mount_http=False, disable_redirects=True
+            mount_http=False, disable_redirects=True, trust_env=False
         ) as sess:
             any_updates = _run_geoglows_queries(
                 sess,
@@ -1510,7 +1519,7 @@ def _fetch_glofas_ows_grid_worker(generation: int | None = None) -> None:
         url = validate_public_https_url(_GLOFAS_OWS_URL, label='GloFAS OWS URL')
         tiles: list[np.ndarray] = []
         with build_http_session(
-            mount_http=False, disable_redirects=True
+            mount_http=False, disable_redirects=True, trust_env=False
         ) as sess:
             for bbox in ('-60,-180,75,0', '-60,0,75,180'):
                 with _STATE.lock:
@@ -1534,13 +1543,7 @@ def _fetch_glofas_ows_grid_worker(generation: int | None = None) -> None:
             _STATE.last_refresh_ts['glofas'] = now_ts
             _STATE.backoff_until['glofas'] = 0.0
         _save_ows_disk_cache(dilated, now_ts, expected_gen=expected_gen)
-    except (
-        requests.RequestException,
-        TimeoutError,
-        ValueError,
-        RuntimeError,
-        OSError,
-    ) as exc:
+    except _WORKER_ERRORS as exc:
         logger.warning('GloFAS OWS live status fetch failed: %s', exc)
         _record_backoff('glofas', expected_gen)
     finally:
@@ -1772,8 +1775,14 @@ def _submit_top_area_batch_locked[K](
             missing.items(), key=lambda kv: kv[1], reverse=True
         )[:max_submit]
     ]
-    _STATE.in_flight[model].update(str(k) for k in batch)
-    _submit_worker_locked(worker, batch, _STATE.generation[model])
+    keys = [str(k) for k in batch]
+    _STATE.in_flight[model].update(keys)
+    try:
+        _submit_worker_locked(worker, batch, _STATE.generation[model])
+    except BaseException:
+        for key in keys:
+            _STATE.in_flight[model].discard(key)
+        raise
 
 
 def _dispatch_background_fetches_locked(
@@ -1804,10 +1813,14 @@ def _dispatch_background_fetches_locked(
         model == 'glofas' and need_ows_grid and not _STATE.glofas_ows_in_flight
     ):
         _STATE.glofas_ows_in_flight = True
-        _submit_worker_locked(
-            _fetch_glofas_ows_grid_worker,
-            _STATE.generation['glofas'],
-        )
+        try:
+            _submit_worker_locked(
+                _fetch_glofas_ows_grid_worker,
+                _STATE.generation['glofas'],
+            )
+        except BaseException:
+            _STATE.glofas_ows_in_flight = False
+            raise
 
 
 def enrich_network_features_live(

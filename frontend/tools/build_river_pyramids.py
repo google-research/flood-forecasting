@@ -149,6 +149,17 @@ def _validate_existing_dir(path: Path, *, label: str) -> Path:
     return resolved
 
 
+_SHAPEFILE_SIDECAR_SUFFIXES: tuple[str, ...] = (
+    '.dbf',
+    '.shx',
+    '.prj',
+    '.cpg',
+    '.qix',
+    '.sbn',
+    '.sbx',
+)
+
+
 def _validate_merit_rivers_dir(path: Path) -> Path:
     """Validate `merit_rivers_dir`, rejecting symlinked subdirs & shapefiles."""
     resolved = _validate_existing_dir(path, label='merit_rivers_dir')
@@ -163,9 +174,15 @@ def _validate_merit_rivers_dir(path: Path) -> Path:
                 )
         for fname in sorted(files):
             if fnmatch.fnmatch(fname, 'riv_pfaf_*.shp'):
-                validate_regular_file(
-                    root_path / fname, label='MERIT-Basins shapefile'
-                )
+                shp_path = root_path / fname
+                validate_regular_file(shp_path, label='MERIT-Basins shapefile')
+                for suffix in _SHAPEFILE_SIDECAR_SUFFIXES:
+                    sidecar = shp_path.with_suffix(suffix)
+                    if sidecar.exists() or is_link_or_junction(sidecar):
+                        validate_regular_file(
+                            sidecar,
+                            label=f'MERIT-Basins shapefile sidecar ({suffix})',
+                        )
     return resolved
 
 

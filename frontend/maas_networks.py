@@ -22,9 +22,12 @@ loading to `openhydronet.maas.floodhub`.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
+import stat
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -218,6 +221,12 @@ def _file_stamp(path: Path) -> _FileStamp | None:
             raise ValueError(
                 f'Refusing to stamp non-regular file: {resolved}'
             ) from exc
+        if sys.platform == 'win32' and exc.errno == errno.EACCES:
+            with contextlib.suppress(OSError):
+                if not stat.S_ISREG(resolved.lstat().st_mode):
+                    raise ValueError(
+                        f'Refusing to stamp non-regular file: {resolved}'
+                    ) from exc
         return None
     try:
         st = os.fstat(fd)

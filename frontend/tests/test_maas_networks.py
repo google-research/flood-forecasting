@@ -994,3 +994,26 @@ def test_file_stamp_and_fallback_paths_reject_symlinks(
     make_symlink(rn_dir / 'hydrorivers_floodhub_v1.npz', real_pyr)
     with pytest.raises(ValueError, match='symlink'):
         mn._get_floodhub_lut()  # noqa: SLF001
+
+
+@pytest.mark.unit
+def test_merit_rivers_dir_rejects_symlink_and_nonregular_sidecars(
+    tmp_path: Path,
+) -> None:
+    """Verify MERIT shapefile validation checks all sibling sidecars."""
+    outside = tmp_path / 'outside.dat'
+    outside.write_bytes(b'data')
+    for suffix in ('.dbf', '.shx', '.prj', '.cpg', '.qix', '.sbn', '.sbx'):
+        merit_dir = tmp_path / f'merit_{suffix.lstrip(".")}'
+        merit_dir.mkdir()
+        (merit_dir / 'riv_pfaf_74.shp').write_bytes(b'shp')
+        make_symlink(merit_dir / f'riv_pfaf_74{suffix}', outside)
+        with pytest.raises(ValueError, match='symlink'):
+            build_river_pyramids._validate_merit_rivers_dir(merit_dir)  # noqa: SLF001
+
+    dangling_dir = tmp_path / 'merit_dangling'
+    dangling_dir.mkdir()
+    (dangling_dir / 'riv_pfaf_74.shp').write_bytes(b'shp')
+    make_symlink(dangling_dir / 'riv_pfaf_74.dbf', tmp_path / 'missing.dbf')
+    with pytest.raises(ValueError, match='symlink'):
+        build_river_pyramids._validate_merit_rivers_dir(dangling_dir)  # noqa: SLF001
