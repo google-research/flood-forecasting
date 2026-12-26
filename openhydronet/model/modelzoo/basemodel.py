@@ -529,6 +529,27 @@ class BaseModel(nn.Module):
         tuple[torch.Tensor, torch.Tensor] | None,
     ]:
         """Convert preloaded hot-start numpy arrays to 3D ``(h, c)`` tuples."""
+        if getattr(self, '_preloaded_state', None) is None:
+            return None, None
+        return self._decode_preloaded_lstm_states_eager(
+            device=device, dtype=dtype
+        )
+
+    @torch.compiler.disable
+    def _decode_preloaded_lstm_states_eager(
+        self, *, device: torch.device, dtype: torch.dtype
+    ) -> tuple[
+        tuple[torch.Tensor, torch.Tensor] | None,
+        tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
+        """Read and decode ``_preloaded_state`` outside ``torch.compile``.
+
+        Reading ``self._preloaded_state`` only inside this disabled helper
+        prevents Dynamo from realizing the dict's numpy arrays across the graph
+        break (which triggers ``from_numpy`` dispatch-key guard failures under
+        ``torch.inference_mode()``), while keeping the non-hot-start path free
+        of graph breaks.
+        """
         state = getattr(self, '_preloaded_state', None)
         if state is None:
             return None, None

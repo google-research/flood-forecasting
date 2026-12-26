@@ -42,9 +42,11 @@ from openhydronet.model.datasetzoo.multimet import (
     _get_products_and_bands_from_feature_strings,
     _get_products_and_bands_from_features,
     _open_zarr,
+    _slice_dataset_to_date_bounds,
     rechunk,
 )
 from openhydronet.model.datautils.netcdf import load_netcdf_timeseries
+from openhydronet.model.datautils.scaler import Scaler
 from openhydronet.model.datautils.validate_samples import (
     validate_model_nan_handling,
 )
@@ -2448,3 +2450,280 @@ def test_dataset_close_callbacks_and_union_mapping_and_gcs_errors(
                 local_roots=[empty_dir],
             )
         assert str(empty_dir) in str(ei.value)
+
+
+@pytest.mark.unit
+def test_slice_dataset_to_date_bounds_edge_cases() -> None:
+    """Slice lazily across ordering, NaT, units, timezones, and empty ranges."""
+    dates = pd.date_range('2020-01-01', periods=6, freq='D')
+    vals = np.arange(6, dtype=np.float32)
+    ds_inc = xr.Dataset({'v': (('date',), vals)}, coords={'date': dates})
+    lo, hi = pd.Timestamp('2020-01-02'), pd.Timestamp('2020-01-04')
+
+    # Increasing: partial, full identity, non-overlapping, reversed bounds.
+    np.testing.assert_array_equal(
+        _slice_dataset_to_date_bounds(ds_inc, lo, hi)['v'].values, [1, 2, 3]
+    )
+    assert _slice_dataset_to_date_bounds(ds_inc, dates[0], dates[-1]) is ds_inc
+    assert (
+        _slice_dataset_to_date_bounds(
+            ds_inc, pd.Timestamp('2021-01-01'), pd.Timestamp('2021-01-05')
+        ).sizes['date']
+        == 0
+    )
+    assert _slice_dataset_to_date_bounds(ds_inc, hi, lo).sizes['date'] == 0
+    assert _slice_dataset_to_date_bounds(ds_inc, pd.NaT, hi) is ds_inc
+
+    # Decreasing (with duplicate) and out-of-range.
+    dec_dates = pd.DatetimeIndex(
+        [
+            '2020-01-05',
+            '2020-01-04',
+            '2020-01-04',
+            '2020-01-03',
+            '2020-01-02',
+            '2020-01-01',
+        ]
+    )
+    ds_dec = xr.Dataset({'v': (('date',), vals)}, coords={'date': dec_dates})
+    np.testing.assert_array_equal(
+        _slice_dataset_to_date_bounds(ds_dec, lo, hi)['v'].values, [1, 2, 3, 4]
+    )
+    assert _slice_dataset_to_date_bounds(ds_dec, dates[0], dates[-1]) is ds_dec
+    assert (
+        _slice_dataset_to_date_bounds(
+            ds_dec, pd.Timestamp('2019-01-01'), pd.Timestamp('2019-01-02')
+        ).sizes['date']
+        == 0
+    )
+
+    # Unsorted and NaT-containing coordinates.
+    unsorted = pd.DatetimeIndex(
+        ['2020-01-04', '2020-01-01', '2020-01-03', '2020-01-06']
+    )
+    ds_uns = xr.Dataset(
+        {'v': (('date',), np.arange(4, dtype=np.float32))},
+        coords={'date': unsorted},
+    )
+    np.testing.assert_array_equal(
+        _slice_dataset_to_date_bounds(ds_uns, lo, hi)['v'].values, [0, 2]
+    )
+    with_nat = pd.DatetimeIndex(
+        ['2020-01-01', pd.NaT, '2020-01-03', '2020-01-06']
+    )
+    ds_nat = xr.Dataset(
+        {'v': (('date',), np.arange(4, dtype=np.float32))},
+        coords={'date': with_nat},
+    )
+    np.testing.assert_array_equal(
+        _slice_dataset_to_date_bounds(ds_nat, lo, hi)['v'].values, [2]
+    )
+
+    # Second-precision datetime index with nanosecond Timestamp bounds.
+    dates_s = pd.date_range('2020-01-01', periods=6, freq='D').as_unit('s')
+    ds_s = xr.Dataset({'v': (('date',), vals)}, coords={'date': dates_s})
+    np.testing.assert_array_equal(
+        _slice_dataset_to_date_bounds(
+            ds_s, lo.as_unit('ns'), hi.as_unit('ns')
+        )['v'].values,
+        [1, 2, 3],
+    )
+
+    # Timezone alignment: aware index with naive/other-tz, naive with aware.
+    ds_utc = xr.Dataset(
+        {'v': (('date',), vals)}, coords={'date': dates.tz_localize('UTC')}
+    )
+    np.testing.assert_array_equal(
+        _slice_dataset_to_date_bounds(ds_utc, lo, hi)['v'].values, [1, 2, 3]
+    )
+    np.testing.assert_array_equal(
+        _slice_dataset_to_date_bounds(
+            ds_utc,
+            lo.tz_localize('UTC').tz_convert('US/Eastern'),
+            hi.tz_localize('UTC').tz_convert('US/Eastern'),
+        )['v'].values,
+        [1, 2, 3],
+    )
+    np.testing.assert_array_equal(
+        _slice_dataset_to_date_bounds(
+            ds_inc, lo.tz_localize('UTC'), hi.tz_localize('UTC')
+        )['v'].values,
+        [1, 2, 3],
+    )
+
+    # Non-date, empty-date, and non-DatetimeIndex datasets are unchanged.
+    ds_static = xr.Dataset({'s': (('basin',), np.ones(2, dtype=np.float32))})
+    ds_empty = ds_inc.isel(date=slice(0, 0))
+    ds_int = xr.Dataset(
+        {'v': (('date',), np.arange(3))}, coords={'date': [0, 1, 2]}
+    )
+    assert _slice_dataset_to_date_bounds(ds_static, lo, hi) is ds_static
+    assert _slice_dataset_to_date_bounds(ds_empty, lo, hi) is ds_empty
+    assert _slice_dataset_to_date_bounds(ds_int, lo, hi) is ds_int
+
+
+@pytest.mark.unit
+def test_multimet_crops_before_rechunk_and_skips_unread_chunks(
+    tmp_path: Path, get_config: Callable[[str], Config]
+) -> None:
+    """Out-of-window and disjoint-gap single-day chunks are never read."""
+    basins = [f'basin_{i:02d}' for i in range(4)]
+    dates = pd.date_range('2000-01-01', periods=2000, freq='D')
+    lead_times = [np.timedelta64(1, 'D'), np.timedelta64(2, 'D')]
+
+    def _write_daily_stores(store_root: Path, src: xr.Dataset) -> None:
+        src[['static_f1']].to_zarr(
+            store_root / 'statics' / 'attributes.zarr', mode='w'
+        )
+        src[['target_v1']].to_zarr(
+            store_root / 'targets' / 'streamflow.zarr',
+            mode='w',
+            encoding={'target_v1': {'chunks': (4, 1)}},
+        )
+        src[['era5land_2d']].to_zarr(
+            store_root / 'dynamics' / 'ERA5_LAND' / 'timeseries.zarr',
+            mode='w',
+            encoding={'era5land_2d': {'chunks': (4, 1)}},
+        )
+        src[['hres_3d']].to_zarr(
+            store_root / 'dynamics' / 'HRES' / 'timeseries.zarr',
+            mode='w',
+            encoding={'hres_3d': {'chunks': (4, 1, 2)}},
+        )
+
+    root = tmp_path / 'stores'
+    _write_daily_stores(root, _day_offset_dataset(basins, dates, lead_times))
+
+    def _chunk_path(store: Path, var: str, day_idx: int) -> Path:
+        base = store / var / 'c' / '0' / str(day_idx)
+        return base / '0' if var == 'hres_3d' else base
+
+    # Corrupt chunks before window 1, inside gap, and after window 2.
+    corrupted_days = (10, 1000, 1990)
+    stores_and_vars = (
+        (root / 'dynamics' / 'ERA5_LAND' / 'timeseries.zarr', 'era5land_2d'),
+        (root / 'dynamics' / 'HRES' / 'timeseries.zarr', 'hres_3d'),
+        (root / 'targets' / 'streamflow.zarr', 'target_v1'),
+    )
+    for store, var in stores_and_vars:
+        for day_idx in corrupted_days:
+            cpath = _chunk_path(store, var, day_idx)
+            assert cpath.is_file(), f'expected chunk file {cpath}'
+            cpath.write_bytes(b'corrupt!')
+
+    with (
+        xr.open_zarr(
+            root / 'dynamics' / 'ERA5_LAND' / 'timeseries.zarr',
+            chunks={},
+            consolidated=False,
+        ) as raw_era,
+        pytest.raises(Exception),  # noqa: B017, PT011
+    ):
+        _ = raw_era['era5land_2d'].isel(date=10).to_numpy()
+
+    def _fmt(ts: pd.Timestamp) -> str:
+        return ts.strftime('%d/%m/%Y')
+
+    def _build_cfg(
+        run_name: str, starts: list[str], ends: list[str], store_root: Path
+    ) -> Config:
+        cfg = get_config('default')
+        run_dir = tmp_path / run_name
+        run_dir.mkdir(parents=True, exist_ok=True)
+        cfg.train_basin_file.write_text('\n'.join(basins) + '\n')
+        cfg.update_config(
+            {
+                'run_dir': run_dir,
+                'statics_data_dir': store_root / 'statics',
+                'targets_data_dir': store_root / 'targets',
+                'dynamics_data_dir': store_root / 'dynamics',
+                'seq_length': 3,
+                'lead_time': 2,
+                'forecast_overlap': 0,
+                'predict_last_n': 2,
+                'hindcast_inputs': ['era5land_2d', 'hres_3d'],
+                'forecast_inputs': ['hres_3d'],
+                'train_start_date': starts,
+                'train_end_date': ends,
+                'lazy_load': False,
+            }
+        )
+        return cfg
+
+    # (a) Single 10-day window (with HRES shared across hindcast & forecast).
+    cfg_single = _build_cfg(
+        'run_single', [_fmt(dates[500])], [_fmt(dates[509])], root
+    )
+    mm_single = Multimet(cfg=cfg_single, is_train=True, period='train')
+    assert len(mm_single) == len(basins) * 10
+    expected_single = dates[497:512]
+    np.testing.assert_array_equal(
+        mm_single._dataset['date'].to_numpy(),  # noqa: SLF001
+        expected_single.to_numpy(),
+    )
+    scaler_single = Scaler(
+        scaler_dir=cfg_single.run_dir, calculate_scaler=False
+    )
+    cols = ['era5land_2d', 'hres_3d', 'target_v1']
+    unscaled_single = scaler_single.unscale(
+        mm_single._dataset[cols]  # noqa: SLF001
+    )
+    raw_expected = np.arange(497, 512, dtype=np.float32)
+    np.testing.assert_allclose(
+        unscaled_single['era5land_2d'][0].to_numpy(), raw_expected, atol=1e-4
+    )
+    np.testing.assert_allclose(
+        unscaled_single['hres_3d'][0, :, 0].to_numpy(), raw_expected, atol=1e-4
+    )
+    np.testing.assert_allclose(
+        unscaled_single['target_v1'][0].to_numpy(),
+        raw_expected * 10.0,
+        atol=1e-3,
+    )
+
+    # (b) Disjoint date windows also skip the corrupted gap chunk (day 1000).
+    cfg_disjoint = _build_cfg(
+        'run_disjoint',
+        [_fmt(dates[500]), _fmt(dates[1500])],
+        [_fmt(dates[509]), _fmt(dates[1509])],
+        root,
+    )
+    mm_disjoint = Multimet(cfg=cfg_disjoint, is_train=True, period='train')
+    assert len(mm_disjoint) == len(basins) * 20
+    scaler_disjoint = Scaler(
+        scaler_dir=cfg_disjoint.run_dir, calculate_scaler=False
+    )
+    unscaled_disjoint = scaler_disjoint.unscale(
+        mm_disjoint._dataset[['era5land_2d']]  # noqa: SLF001
+    )
+    np.testing.assert_allclose(
+        unscaled_disjoint['era5land_2d'][0].to_numpy(),
+        np.concatenate(
+            [
+                np.arange(497, 512, dtype=np.float32),
+                np.arange(1497, 1512, dtype=np.float32),
+            ]
+        ),
+        atol=1e-3,
+    )
+    assert pd.Timestamp(dates[1000]) not in pd.DatetimeIndex(
+        mm_disjoint._dataset['date'].to_numpy()  # noqa: SLF001
+    )
+
+    # (c) Direct `_load_data()` still returns a full, dask-backed rechunked ds.
+    small_root = tmp_path / 'small_stores'
+    small_dates = pd.date_range('2000-01-01', periods=30, freq='D')
+    _write_daily_stores(
+        small_root, _day_offset_dataset(basins, small_dates, lead_times)
+    )
+    cfg_small = _build_cfg(
+        'run_small',
+        [_fmt(small_dates[10])],
+        [_fmt(small_dates[12])],
+        small_root,
+    )
+    mm_small = Multimet(cfg=cfg_small, is_train=True, period='train')
+    loaded = mm_small._load_data()  # noqa: SLF001
+    assert loaded.sizes['date'] == 30
+    assert all(v.chunks is not None for v in loaded.data_vars.values())
+    assert loaded['era5land_2d'].chunksizes['date'] == (30,)

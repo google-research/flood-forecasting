@@ -320,14 +320,32 @@ class Multimet(Dataset):
         )
 
         # Load & preprocess the data.
+        sample_dates, extended_dates = self._compute_period_dates(cfg)
         LOGGER.debug('load data')
-        self._dataset = self._load_data()
+        self._load_date_bounds = (
+            (extended_dates.min(), extended_dates.max())
+            if len(extended_dates) > 0
+            else None
+        )
+        self._defer_rechunk = True
+        self._needs_rechunk = False
+        try:
+            self._dataset = self._load_data()
+        finally:
+            self._load_date_bounds = None
+            self._defer_rechunk = False
         memory.release()
         LOGGER.debug('validate all floats are float32')
         _assert_floats_are_float32(self._dataset)
 
         self._init_lead_times_and_hindcast_split()
-        self._crop_to_period_dates(cfg)
+        self._crop_to_period_dates(
+            cfg, period_dates=(sample_dates, extended_dates)
+        )
+        if self._needs_rechunk:
+            LOGGER.debug('rechunk')
+            self._dataset = rechunk(self._dataset)
+            self._needs_rechunk = False
         self._init_timestep_counters(cfg)
 
         # Union features to extend certain data records.
@@ -375,10 +393,12 @@ class Multimet(Dataset):
             if feature not in self._hindcast_features_with_lead_time
         ]
 
-    def _crop_to_period_dates(self, cfg: Config) -> None:
-        """Reindex dataset to period dates plus lookback/horizon buffer."""
+    def _compute_period_dates(
+        self, cfg: Config
+    ) -> tuple[pd.DatetimeIndex, pd.DatetimeIndex]:
+        """Return ``(sample_dates, extended_dates)`` for ``self._period``."""
         start_dates, end_dates = cfg.get_period_dates(self._period)
-        self._sample_dates = self._union_ranges(start_dates, end_dates)
+        sample_dates = self._union_ranges(start_dates, end_dates)
         lookback = max(self._seq_length, self._forecast_overlap or 0)
         extended_start_dates = [
             start_date - pd.Timedelta(days=lookback)
@@ -391,6 +411,18 @@ class Multimet(Dataset):
         extended_dates = self._union_ranges(
             extended_start_dates, extended_end_dates
         )
+        return sample_dates, extended_dates
+
+    def _crop_to_period_dates(
+        self,
+        cfg: Config,
+        period_dates: tuple[pd.DatetimeIndex, pd.DatetimeIndex] | None = None,
+    ) -> None:
+        """Reindex dataset to period dates plus lookback/horizon buffer."""
+        if period_dates is None:
+            self._sample_dates, extended_dates = self._compute_period_dates(cfg)
+        else:
+            self._sample_dates, extended_dates = period_dates
         LOGGER.debug('reindex data')
         self._dataset = self._dataset.reindex(date=extended_dates).sel(
             date=extended_dates
@@ -1196,6 +1228,14 @@ class Multimet(Dataset):
             if not datasets:
                 raise ValueError('At least one type of data must be loaded.')
 
+            date_bounds = getattr(self, '_load_date_bounds', None)
+            if date_bounds is not None:
+                lo, hi = date_bounds
+                datasets = [
+                    _slice_dataset_to_date_bounds(item, lo, hi)
+                    for item in datasets
+                ]
+
             LOGGER.debug('merge')
             ds = xr.merge(datasets, join='outer', compat='no_conflicts')
         finally:
@@ -1203,6 +1243,9 @@ class Multimet(Dataset):
             self._all_dynamic_features = []
             self._all_product_bands = {}
 
+        if getattr(self, '_defer_rechunk', False):
+            self._needs_rechunk = True
+            return ds
         LOGGER.debug('rechunk')
         return rechunk(ds)
 
@@ -1275,13 +1318,17 @@ class Multimet(Dataset):
             raise ValueError(missing_msg.format(missing=missing))
         if require_lead_time and 'lead_time' not in ds:
             raise ValueError(no_lt_msg)
+        ds = ds[variables]
+        date_bounds = getattr(self, '_load_date_bounds', None)
+        if date_bounds is not None:
+            ds = _slice_dataset_to_date_bounds(ds, *date_bounds)
         if 'lead_time' in ds:
             # The same product may be used for both forecast and hindcast;
             # keep lead_time and select lead_time=0 during hindcast sampling.
             ds = ds.sel(basin=self._basins, lead_time=self._lead_time_slice())
         else:
             ds = ds.sel(basin=self._basins)
-        return ds[variables]
+        return ds
 
     def _hindcast_product_bands(self) -> dict[str, list[str]]:
         product_bands = _get_products_and_bands_from_features(
@@ -1898,6 +1945,57 @@ def _finest_chunks(ds: xr.Dataset, dim: str) -> tuple[int, ...] | None:
         return None
     edges = np.array([0, *sorted(boundaries)])
     return tuple(int(size) for size in np.diff(edges))
+
+
+def _align_timestamp_to_index(
+    ts: pd.Timestamp, idx: pd.DatetimeIndex
+) -> pd.Timestamp:
+    """Match ``ts`` timezone and resolution unit to ``idx``."""
+    if idx.tz is not None:
+        ts = ts.tz_localize(idx.tz) if ts.tz is None else ts.tz_convert(idx.tz)
+    elif ts.tz is not None:
+        ts = ts.tz_localize(None)
+    unit = getattr(idx, 'unit', None)
+    return ts.as_unit(unit) if unit else ts
+
+
+def _slice_dataset_to_date_bounds(
+    ds: xr.Dataset, min_date: pd.Timestamp, max_date: pd.Timestamp
+) -> xr.Dataset:
+    """Lazily narrow ``ds`` along ``date`` to ``[min_date, max_date]``."""
+    if (
+        'date' not in ds.dims
+        or 'date' not in ds.coords
+        or ds.sizes['date'] == 0
+    ):
+        return ds
+    idx = ds.indexes.get('date')
+    if not isinstance(idx, pd.DatetimeIndex):
+        return ds
+    lo, hi = pd.Timestamp(min_date), pd.Timestamp(max_date)
+    if pd.isna(lo) or pd.isna(hi):
+        return ds
+    lo = _align_timestamp_to_index(lo, idx)
+    hi = _align_timestamp_to_index(hi, idx)
+    n = len(idx)
+    if lo > hi:
+        indexer: slice | np.ndarray = slice(0, 0)
+    elif not idx.hasnans and idx.is_monotonic_increasing:
+        start = int(idx.searchsorted(lo, side='left'))
+        stop = int(idx.searchsorted(hi, side='right'))
+        indexer = slice(start, stop)
+    elif not idx.hasnans and idx.is_monotonic_decreasing:
+        rev = idx[::-1]
+        r_start = int(rev.searchsorted(lo, side='left'))
+        r_stop = int(rev.searchsorted(hi, side='right'))
+        indexer = slice(n - r_stop, n - r_start)
+    else:
+        indexer = np.asarray((idx >= lo) & (idx <= hi), dtype=bool)
+    if (
+        isinstance(indexer, slice) and indexer == slice(0, n)
+    ) or (isinstance(indexer, np.ndarray) and bool(indexer.all())):
+        return ds
+    return ds.isel(date=indexer)
 
 
 def rechunk(ds: xr.Dataset) -> xr.Dataset:

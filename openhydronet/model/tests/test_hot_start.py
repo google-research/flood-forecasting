@@ -1633,3 +1633,138 @@ def test_mean_embedding_seq_length_zero_lead_time_zero(
             )
             assert h_g is given_state[0]
             assert c_g is given_state[1]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ('model_cls', 'model_name'),
+    [
+        (MeanEmbeddingForecastLSTM, 'MeanEmbeddingForecastLSTM'),
+        (HandoffForecastLSTM, 'HandoffForecastLSTM'),
+    ],
+)
+@pytest.mark.parametrize('seq_length', [0, 6])
+def test_compiled_hot_start_inference_mode_state_switching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_cls: type[basemodel.BaseModel],
+    model_name: str,
+    seq_length: int,
+) -> None:
+    """torch.compile works with hot-start state decoding in inference_mode."""
+    cfg_dict = get_base_cfg(tmp_path)
+    cfg_dict.update(
+        {
+            'model': model_name,
+            'seq_length': seq_length,
+            'lead_time': 4,
+            'forecast_overlap': 2,
+            'hidden_size': 8,
+            'state_handoff_network': {
+                'type': 'fc',
+                'hiddens': [8],
+                'activation': ['relu'],
+                'dropout': 0.0,
+            },
+            'hindcast_embedding': {
+                'type': 'fc',
+                'hiddens': [8],
+                'activation': ['relu'],
+                'dropout': 0.0,
+            },
+            'forecast_embedding': {
+                'type': 'fc',
+                'hiddens': [8],
+                'activation': ['relu'],
+                'dropout': 0.0,
+            },
+            'statics_embedding': {
+                'type': 'fc',
+                'hiddens': [8],
+                'activation': ['relu'],
+                'dropout': 0.0,
+            },
+        }
+    )
+    cfg = Config(cfg_dict, dev_mode=True)
+    with (
+        patch('openhydronet.model.datautils.scaler.Scaler.load'),
+        patch('openhydronet.model.datautils.scaler.Scaler.check_zero_scale'),
+    ):
+        eager = model_cls(cfg).eval()
+
+    torch.manual_seed(0)
+    data = {
+        'x_d_hindcast': {
+            'pr_day_gridmet': torch.randn(1, seq_length, 1),
+            'tmmn_day_gridmet': torch.randn(1, seq_length, 1),
+        },
+        'x_d_forecast': {
+            'pr_day_gridmet': torch.randn(1, 6, 1),
+            'tmmn_day_gridmet': torch.randn(1, 6, 1),
+        },
+        'x_s': torch.randn(1, len(cfg.static_attributes)),
+    }
+    state_a = tmp_path / f'{model_name}_{seq_length}_a.npz'
+    state_b = tmp_path / f'{model_name}_{seq_length}_b.npz'
+    for path, val in ((state_a, 0.75), (state_b, -0.75)):
+        arr = np.full((1, 1, cfg.hidden_size), val, dtype=np.float32)
+        np.savez(
+            path,
+            h_hindcast=arr,
+            c_hindcast=arr * 0.5,
+            h_forecast=-arr,
+            c_forecast=arr * 0.25,
+        )
+
+    try:
+        # conftest.py disables Dynamo globally for speed; re-enable with the
+        # compiler-free 'eager' backend so Dynamo tracing/guards actually run.
+        monkeypatch.setattr(
+            torch._dynamo.config, 'disable', False  # noqa: SLF001
+        )
+        monkeypatch.setattr(
+            torch._dynamo.config, 'suppress_errors', False  # noqa: SLF001
+        )
+        torch._dynamo.reset()  # noqa: SLF001
+        compiled = torch.compile(eager, backend='eager')
+        outputs: dict[str, torch.Tensor] = {}
+        for label, state_path in (
+            ('none_0', None),
+            ('state_a', state_a),
+            ('state_b', state_b),
+            ('none_1', None),
+        ):
+            if state_path is None:
+                compiled.reset_state()
+            else:
+                compiled.load_state_from_disk(state_path)
+            with torch.inference_mode():
+                y_eager = eager(data)['y_hat'].clone()
+                y_compiled = compiled(data)['y_hat'].clone()
+            assert torch.isfinite(y_compiled).all()
+            assert torch.allclose(y_compiled, y_eager, atol=1e-5), (
+                f'{model_name} seq={seq_length} {label}: '
+                f'max_diff={(y_compiled - y_eager).abs().max().item()}'
+            )
+            outputs[label] = y_compiled
+
+        assert torch.allclose(outputs['none_0'], outputs['none_1'], atol=1e-6)
+        assert not torch.allclose(
+            outputs['state_a'], outputs['state_b'], atol=1e-4
+        )
+        assert not torch.allclose(
+            outputs['none_0'], outputs['state_a'], atol=1e-4
+        )
+
+        # Cold path must not break in `_decode_preloaded_lstm_states`.
+        eager.reset_state()
+        torch._dynamo.reset()  # noqa: SLF001
+        with torch.inference_mode():
+            explained = torch._dynamo.explain(eager)(data)  # noqa: SLF001
+        assert not any(
+            '_decode_preloaded_lstm_states' in str(reason)
+            for reason in explained.break_reasons
+        )
+    finally:
+        torch._dynamo.reset()  # noqa: SLF001
