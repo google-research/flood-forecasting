@@ -48,6 +48,10 @@ from openhydronet.maas.config import (
     DEFAULT_RETURN_PERIOD_METHOD,
     GEOGLOWS_BASE_URL,
     GEOGLOWS_CLOUDFRONT_URL,
+    MAX_LAT,
+    MAX_LON,
+    MIN_LAT,
+    MIN_LON,
     OFFICIAL_GEOGLOWS_RP_YEARS,
     parse_finite_float,
     parse_int,
@@ -1106,17 +1110,19 @@ def _fetch_forecast_from_cloudfront_zarr(
 
 
 _RP_TABLE_NDIM = 2
+_MAX_EXACT_FLOAT64_INT = float(2**53)
 
 
 def _validate_rp_periods(
     raw_periods: object, expected_len: int, path: Path
 ) -> np.ndarray:
-    """Validate 1-D finite numeric return-period headers match column count."""
+    """Validate 1-D finite positive-integer return-period headers."""
     periods = np.asarray(raw_periods)
-    is_real_numeric = (
-        np.issubdtype(periods.dtype, np.integer)
-        or np.issubdtype(periods.dtype, np.floating)
-    ) and not np.issubdtype(periods.dtype, np.bool_)
+    is_int = np.issubdtype(periods.dtype, np.integer)
+    is_float = np.issubdtype(periods.dtype, np.floating)
+    is_real_numeric = (is_int or is_float) and not np.issubdtype(
+        periods.dtype, np.bool_
+    )
     if (
         periods.ndim != 1
         or periods.shape[0] != expected_len
@@ -1127,6 +1133,17 @@ def _validate_rp_periods(
             f'Expected 1-D finite numeric return_periods array of length '
             f'{expected_len} in {path}, got shape {periods.shape} and dtype '
             f'{periods.dtype}.'
+        )
+    if not bool(np.all(periods > 0)) or (
+        is_float
+        and (
+            bool(np.any(periods != np.trunc(periods)))
+            or bool(np.any(periods > _MAX_EXACT_FLOAT64_INT))
+        )
+    ):
+        raise ValueError(
+            f'Expected strictly positive exact integer return_periods in '
+            f'{path}, got {periods.tolist()}.'
         )
     return periods
 
@@ -1336,7 +1353,23 @@ class GeoGLOWSClient(ThreadLocalSessionMixin):
 
     def fetch_river_id(self, lat: float, lon: float) -> int | None:
         """Snap `(lat, lon)` to a 9-digit GEOGLOWS LINKNO."""
+        if isinstance(lat, (bool, np.bool_)) or isinstance(
+            lon, (bool, np.bool_)
+        ):
+            raise ValueError(  # noqa: TRY004 - ValueError contract
+                f'`lat` and `lon` must be finite numbers, not bool: '
+                f'({lat!r}, {lon!r}).'
+            )
         flat, flon = float(lat), float(lon)
+        if not (math.isfinite(flat) and math.isfinite(flon)):
+            raise ValueError(
+                f'`lat` and `lon` must be finite: ({lat!r}, {lon!r}).'
+            )
+        if not (MIN_LAT <= flat <= MAX_LAT) or not (MIN_LON <= flon <= MAX_LON):
+            raise ValueError(
+                f'`lat` must be in [{MIN_LAT}, {MAX_LAT}] and `lon` in '
+                f'[{MIN_LON}, {MAX_LON}], got ({flat}, {flon}).'
+            )
         npz_path = (
             _resolve_geoglows_cache_file(
                 self.cache_dir, 'geoglows_network_v1.npz'
