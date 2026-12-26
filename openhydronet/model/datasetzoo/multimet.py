@@ -37,6 +37,8 @@ from openhydronet.model.datasetzoo.caravan import (
 from openhydronet.model.datautils.netcdf import (
     _as_path_list,
     _cast_numeric_to_float32,
+    _close_all,
+    _make_closer,
     _reject_netcdf_file_path,
     _validate_product_name,
     find_product_netcdf_dir,
@@ -624,7 +626,8 @@ class Multimet(Dataset):
             )
             for feat in self._local_static_features
         }
-        if self._seq_length > 0:
+        out_len = self._output_window_length()
+        if out_len > 0:
             target_arr = np.stack(
                 [
                     self._dataset[feat].transpose('basin', 'date').data
@@ -633,12 +636,17 @@ class Multimet(Dataset):
                 axis=-1,
             )
             self._fast_date_win: np.ndarray | None = swv(
-                self._dataset['date'].data, self._seq_length, axis=0
+                self._dataset['date'].data, out_len, axis=0
             )
             self._fast_target_win: np.ndarray | None = np.moveaxis(
-                swv(target_arr, self._seq_length, axis=1), -1, 2
+                swv(target_arr, out_len, axis=1), -1, 2
             )
-            self._fast_hindcast_wins: dict[str, np.ndarray] = {}
+        else:
+            self._fast_date_win = None
+            self._fast_target_win = None
+
+        self._fast_hindcast_wins: dict[str, np.ndarray] = {}
+        if self._seq_length > 0:
             for feature in self._hindcast_features:
                 da = self._dataset[feature]
                 if 'lead_time' in da.dims:
@@ -646,10 +654,6 @@ class Multimet(Dataset):
                 self._fast_hindcast_wins[feature] = swv(
                     da.transpose('basin', 'date').data, self._seq_length, axis=1
                 )
-        else:
-            self._fast_date_win = None
-            self._fast_target_win = None
-            self._fast_hindcast_wins = {}
 
         if self._per_basin_target_stds is not None:
             self._fast_stds: np.ndarray | None = np.stack(
@@ -772,25 +776,25 @@ class Multimet(Dataset):
         bsz = len(idx)
 
         h_end = d_idx + 1 - self._min_lead_time
-        if self._seq_length > 0:
+        out_len = self._output_window_length()
+        if out_len > 0:
             if self._fast_date_win is None or self._fast_target_win is None:
                 raise RuntimeError(
                     'Fast batch sliding windows are not initialized.'
                 )
             target_end = d_idx + self.lead_time - self._min_lead_time
-            target_start = target_end - (self._seq_length - 1)
-            date_end = d_idx if not self._lead_times else target_end
-            date_start = date_end - (self._seq_length - 1)
-            h_start = h_end - self._seq_length
+            target_start = target_end - (out_len - 1)
+            date_end = (
+                d_idx
+                if not self._lead_times and self._seq_length > 0
+                else target_end
+            )
+            date_start = date_end - (out_len - 1)
 
             batch_dates = self._fast_date_win[date_start]
             batch_targets = torch.from_numpy(
                 self._fast_target_win[b_idx, target_start]
             )
-            batch_hindcast: dict[str, torch.Tensor] = {
-                feature: torch.from_numpy(win[b_idx, h_start]).unsqueeze(-1)
-                for feature, win in self._fast_hindcast_wins.items()
-            }
         else:
             target_dtype = np.result_type(
                 *(self._dataset[feat].dtype for feat in self._target_features)
@@ -801,6 +805,14 @@ class Multimet(Dataset):
                     (bsz, 0, len(self._target_features)), dtype=target_dtype
                 )
             )
+
+        if self._seq_length > 0:
+            h_start = h_end - self._seq_length
+            batch_hindcast: dict[str, torch.Tensor] = {
+                feature: torch.from_numpy(win[b_idx, h_start]).unsqueeze(-1)
+                for feature, win in self._fast_hindcast_wins.items()
+            }
+        else:
             batch_hindcast = {
                 feature: torch.from_numpy(
                     np.empty((bsz, 0, 1), dtype=self._dataset[feature].dtype)
@@ -898,12 +910,18 @@ class Multimet(Dataset):
             basin_index=np.array(sample_index['basin'], dtype=np.int64),
         )
 
+    def _output_window_length(self) -> int:
+        """Return target/date window length (``lead_time`` when hot-starting with ``seq_length=0``)."""
+        if self._seq_length > 0:
+            return self._seq_length
+        return self.lead_time if self.lead_time > 0 else 0
+
     def _calc_date_range(
         self, sample_index: dict[str, int], *, lead: bool = False
     ) -> range:
         date = int(sample_index['date'])
-        duration = self._seq_length - 1
-        if not lead and not self._lead_times:
+        duration = self._output_window_length() - 1
+        if not lead and not self._lead_times and self._seq_length > 0:
             return range(date - duration, date + 1)
         end = date + self.lead_time - self._min_lead_time
         return range(end - duration, end + 1)
@@ -1118,6 +1136,17 @@ class Multimet(Dataset):
             feature_name: extract(feature_name) for feature_name in features
         }
 
+    def _active_union_sources(self) -> list[str]:
+        """Return ``union_mapping`` fallback features whose target is configured."""
+        if not self._union_mapping:
+            return []
+        configured = set(self._hindcast_features or ()) | set(
+            self._forecast_features or ()
+        )
+        return [
+            src for dst, src in self._union_mapping.items() if dst in configured
+        ]
+
     def _load_data(self) -> xr.Dataset:
         """Main loading function for Caravan-Multimet.
 
@@ -1138,7 +1167,7 @@ class Multimet(Dataset):
             dict.fromkeys(
                 [
                     *(self._hindcast_features or []),
-                    *(self._union_mapping or {}).values(),
+                    *self._active_union_sources(),
                     *(self._forecast_features or []),
                 ]
             )
@@ -1258,12 +1287,11 @@ class Multimet(Dataset):
         product_bands = _get_products_and_bands_from_features(
             self._hindcast_inputs
         )
-        if self._union_mapping:
+        union_sources = self._active_union_sources()
+        if union_sources:
             return _merge_product_bands(
                 product_bands,
-                _get_products_and_bands_from_feature_strings(
-                    self._union_mapping.values()
-                ),
+                _get_products_and_bands_from_feature_strings(union_sources),
             )
         return product_bands
 
@@ -1315,6 +1343,8 @@ class Multimet(Dataset):
         )
         try:
             product_ds = self._open_zarr_cached(product_path)
+        except (PermissionError, TimeoutError, ValueError):
+            raise
         except Exception as err:
             if is_gcs_uri(product_path) and local_roots:
                 raise FileNotFoundError(
@@ -1418,7 +1448,7 @@ class Multimet(Dataset):
             dict.fromkeys(
                 [
                     *self._hindcast_features,
-                    *(self._union_mapping or {}).values(),
+                    *self._active_union_sources(),
                 ]
             )
         )
@@ -1696,17 +1726,28 @@ def _find_product_zarr_path(
     raise _missing_product_store_error(dynamics_path, product)
 
 
+def _open_zarr_float32(store: str, *, consolidated: bool) -> xr.Dataset:
+    """Open a Zarr store, cast numerics to float32, and keep close callback."""
+    raw_ds = xr.open_zarr(
+        store=store,
+        chunks={},
+        decode_timedelta=True,
+        consolidated=consolidated,
+    )
+    try:
+        ds = _cast_numeric_to_float32(raw_ds)
+        if ds is not raw_ds:
+            ds.set_close(_make_closer([raw_ds]))
+        return ds
+    except BaseException:
+        _close_all([raw_ds])
+        raise
+
+
 @functools.lru_cache(maxsize=64)
 def _open_cloud_zarr(uri: str) -> xr.Dataset:
     """Open and cache an immutable GCS Zarr store."""
-    return _cast_numeric_to_float32(
-        xr.open_zarr(
-            store=uri,
-            chunks={},
-            decode_timedelta=True,
-            consolidated=True,
-        )
-    )
+    return _open_zarr_float32(uri, consolidated=True)
 
 
 def _open_zarr(path: Path | str) -> xr.Dataset:
@@ -1716,14 +1757,7 @@ def _open_zarr(path: Path | str) -> xr.Dataset:
     # `chunks={}` keeps on-disk Zarr chunks (e.g. `basin=128` in
     # Caravan-MultiMet) so lazily loaded samples only read their own basin's
     # chunk. Local stores are opened fresh to avoid serving stale metadata.
-    return _cast_numeric_to_float32(
-        xr.open_zarr(
-            store=str(path),
-            chunks={},
-            decode_timedelta=True,
-            consolidated=False,
-        )
-    )
+    return _open_zarr_float32(str(path), consolidated=False)
 
 
 _open_zarr.cache_clear = _open_cloud_zarr.cache_clear  # type: ignore[attr-defined]

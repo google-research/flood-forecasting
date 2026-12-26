@@ -537,6 +537,48 @@ class MeanEmbeddingForecastLSTM(BaseModel):
         forward_data = ForwardData.from_forward_data(data, self.config_data)
 
         static_embedding = self._calc_static_embedding(forward_data)
+        device = static_embedding.device
+        dtype = static_embedding.dtype
+        batch_size = static_embedding.size(0)
+        h_hind_init, h_fore_init = self._decode_preloaded_lstm_states(
+            device=device, dtype=dtype
+        )
+
+        if self.seq_length == 0:
+            hind_final = h_hind_init or (
+                torch.zeros(
+                    self.hindcast_lstm.num_layers,
+                    batch_size,
+                    self.hindcast_lstm.hidden_size,
+                    device=device,
+                    dtype=dtype,
+                ),
+                torch.zeros(
+                    self.hindcast_lstm.num_layers,
+                    batch_size,
+                    self.hindcast_lstm.hidden_size,
+                    device=device,
+                    dtype=dtype,
+                ),
+            )
+            fore_final = h_fore_init or (
+                torch.zeros(
+                    self.forecast_lstm.num_layers,
+                    batch_size,
+                    self.forecast_lstm.hidden_size,
+                    device=device,
+                    dtype=dtype,
+                ),
+                torch.zeros(
+                    self.forecast_lstm.num_layers,
+                    batch_size,
+                    self.forecast_lstm.hidden_size,
+                    device=device,
+                    dtype=dtype,
+                ),
+            )
+            self._save_lstm_state(hind_final, fore_final, path)
+            return
 
         # Only the observed period feeds the saved state.
         mean_hindcast_embedding, mean_forecast_embedding = (
@@ -548,6 +590,7 @@ class MeanEmbeddingForecastLSTM(BaseModel):
             lstm=self.hindcast_lstm,
             masked_mean_embeddings=mean_hindcast_embedding,
             static_embedding=static_embedding,
+            initial_state=h_hind_init,
             return_state=True,
         )
         _, fore_final = self._calc_lstm(
@@ -555,6 +598,7 @@ class MeanEmbeddingForecastLSTM(BaseModel):
             masked_mean_embeddings=mean_forecast_embedding,
             static_embedding=static_embedding,
             other_inputs=hindcast_state,
+            initial_state=h_fore_init,
             return_state=True,
         )
 
@@ -583,6 +627,7 @@ class MeanEmbeddingForecastLSTM(BaseModel):
             ),
             np.nan,
             device=embedding.device,
+            dtype=embedding.dtype,
         )
         return torch.cat([embedding, nan_padding], dim=1)
 

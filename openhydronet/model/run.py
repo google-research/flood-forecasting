@@ -178,7 +178,7 @@ def _apply_gpu_override(cfg: Config, gpu: int | None) -> None:
         cfg.device = f'cuda:{gpu}' if gpu >= 0 else 'cpu'
 
 
-def start_run(config: Config, gpu: int = None):
+def start_run(config: Config, gpu: int | None = None):
     """Start training a model.
 
     Parameters
@@ -194,7 +194,11 @@ def start_run(config: Config, gpu: int = None):
     start_training(config)
 
 
-def continue_run(run_dir: Path, config_file: Path = None, gpu: int = None):
+def continue_run(
+    run_dir: Path,
+    config_file: Path | None = None,
+    gpu: int | None = None,
+):
     """Continue model training.
 
     Parameters
@@ -220,7 +224,7 @@ def continue_run(run_dir: Path, config_file: Path = None, gpu: int = None):
     start_training(base_config)
 
 
-def finetune(config_file: Path = None, gpu: int = None):
+def finetune(config_file: Path | None = None, gpu: int | None = None):
     """Finetune a pre-trained model.
 
     Parameters
@@ -260,8 +264,8 @@ def eval_run(
     config: Config,
     run_dir: Path,
     period: str,
-    epoch: int = None,
-    gpu: int = None,
+    epoch: int | None = None,
+    gpu: int | None = None,
     *,
     assimilate: bool | None = None,
 ):

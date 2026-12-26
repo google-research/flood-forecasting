@@ -202,7 +202,7 @@ def _load_multi_store_attributes(
         merged = xarray.merge(store_dss, compat='no_conflicts')
         merged.set_close(_make_closer(opened_raw))
         return merged
-    except Exception:
+    except BaseException:
         _close_all(opened_raw)
         raise
 
@@ -247,16 +247,23 @@ def load_caravan_attributes(
     if zarr_store is not None:
         LOGGER.debug('Loading attributes from Zarr store: %s', zarr_store)
         # `chunks={}` keeps the on-disk Zarr chunks for lazy loading.
-        ds = xarray.open_zarr(zarr_store, chunks={})
-        ds = _select_features(
-            ds,
-            features,
-            zarr_store,
-            kind='static attributes',
-            include_coords=True,
-        )
-        ds = _cast_numeric_to_float32(ds)
-        return _select_basins(ds, basins)
+        raw_ds = xarray.open_zarr(zarr_store, chunks={})
+        try:
+            ds = _select_features(
+                raw_ds,
+                features,
+                zarr_store,
+                kind='static attributes',
+                include_coords=True,
+            )
+            ds = _cast_numeric_to_float32(ds)
+            ds = _select_basins(ds, basins)
+            if ds is not raw_ds:
+                ds.set_close(_make_closer([raw_ds]))
+            return ds
+        except BaseException:
+            _close_all([raw_ds])
+            raise
 
     data_path = _reject_netcdf_file_path(data_dir)
 
@@ -355,14 +362,20 @@ def load_caravan_timeseries(
     if zarr_store is not None:
         LOGGER.debug('Loading timeseries from Zarr store: %s', zarr_store)
         # `chunks={}` keeps the on-disk Zarr chunks for lazy loading.
-        ds = xarray.open_zarr(zarr_store, chunks={})
-        ds = _select_features(
-            ds, target_features, zarr_store, kind='target features'
-        )
-        ds = _cast_numeric_to_float32(ds)
-        if basins:
-            ds = ds.sel(basin=basins)
-        return ds
+        raw_ds = xarray.open_zarr(zarr_store, chunks={})
+        try:
+            ds = _select_features(
+                raw_ds, target_features, zarr_store, kind='target features'
+            )
+            ds = _cast_numeric_to_float32(ds)
+            if basins:
+                ds = ds.sel(basin=basins)
+            if ds is not raw_ds:
+                ds.set_close(_make_closer([raw_ds]))
+            return ds
+        except BaseException:
+            _close_all([raw_ds])
+            raise
 
     data_path = _reject_netcdf_file_path(data_dir)
 
@@ -443,9 +456,12 @@ def load_caravan_timeseries_together(
     )
 
     open_dataset_args = {'chunks': {'date': 'auto'}, 'engine': 'netcdf4'}
+    opened_raw: list[xarray.Dataset] = []
 
     def open_dataset(ds_path: Path) -> tuple[xarray.Dataset, float, float]:
-        ds = select(xarray.open_dataset(ds_path, **open_dataset_args))
+        raw_ds = xarray.open_dataset(ds_path, **open_dataset_args)
+        opened_raw.append(raw_ds)
+        ds = select(raw_ds)
         first_date, last_date = ds['date'].isel(date=[0, -1]).data
         return ds, first_date, last_date
 
@@ -471,7 +487,17 @@ def load_caravan_timeseries_together(
             batches, desc='Gather', unit='batch', total=total, disable=bar_off
         )
 
-    return combine(tuple(batchify()), join='outer').assign_coords(basin=basins)
+    try:
+        result = combine(tuple(batchify()), join='outer').assign_coords(
+            basin=basins
+        )
+        handles = [h for h in opened_raw if h is not result]
+        if handles:
+            result.set_close(_make_closer(handles))
+        return result
+    except BaseException:
+        _close_all(opened_raw)
+        raise
 
 
 def _load_attribute_files_of_subdatasets(

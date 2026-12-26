@@ -76,7 +76,7 @@ class BaseLoss(torch.nn.Module):
         cfg: Config,
         prediction_keys: list[str],
         ground_truth_keys: list[str],
-        additional_data: list[str] = None,
+        additional_data: list[str] | None = None,
         output_size_per_target: int = 1,
         *,
         per_sequence: bool = False,

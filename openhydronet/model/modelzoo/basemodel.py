@@ -34,7 +34,10 @@ from openhydronet.model.datautils.scaler import Scaler, resolve_scaler_dir
 from openhydronet.model.modelzoo.fc import FC
 from openhydronet.model.utils.config import Config, EmbeddingSpec, WeightInitOpt
 from openhydronet.model.utils.samplingutils import sample_pointpredictions
-from openhydronet.utils.safety import read_nofollow_regular_bytes
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    read_nofollow_regular_bytes,
+)
 
 _STATE_TENSOR_NDIM = 3
 _MAX_STATE_FILE_BYTES = 64 * 1024 * 1024
@@ -464,11 +467,17 @@ class BaseModel(nn.Module):
                 f'Unsupported hot-start state file extension {target.suffix!r} '
                 f'for {target}. Expected ".npz" or ".csv".'
             )
-        if target.is_symlink() or target.parent.is_symlink():
-            raise ValueError(
-                f'Refusing to write hot-start state through symlink: {target}'
+        try:
+            write_target = assert_no_symlink_components(
+                target, label='hot-start state'
             )
-        write_target = target.resolve()
+        except ValueError as exc:
+            if 'symlink' in str(exc).lower():
+                raise ValueError(
+                    'Refusing to write hot-start state through symlink: '
+                    f'{target}'
+                ) from exc
+            raise
         if write_target.is_dir():
             raise IsADirectoryError(
                 f'Hot-start state path is a directory: {target}'
@@ -654,6 +663,15 @@ class BaseModel(nn.Module):
             )
         try:
             with loaded as archive:
+                total_uncompressed = sum(
+                    info.file_size for info in archive.zip.infolist()
+                )
+                if total_uncompressed > _MAX_STATE_FILE_BYTES:
+                    raise ValueError(
+                        f'Hot-start state NPZ {source} uncompressed size '
+                        f'({total_uncompressed} bytes) exceeds maximum allowed '
+                        f'size ({_MAX_STATE_FILE_BYTES} bytes).'
+                    )
                 arrays = {key: archive[key] for key in archive.files}
         except (
             zipfile.BadZipFile,
@@ -735,6 +753,26 @@ class BaseModel(nn.Module):
                     f'Missing required {group} hot-start state in {path}: '
                     f'expected both {h_canon!r} and {c_canon!r}.'
                 )
+            for slot_name, arr in ((h_canon, h_arr), (c_canon, c_arr)):
+                if not (
+                    np.issubdtype(arr.dtype, np.floating)
+                    or np.issubdtype(arr.dtype, np.integer)
+                ):
+                    raise ValueError(
+                        f'Hot-start state array {slot_name!r} in {path} must '
+                        f'have a real numeric dtype, got {arr.dtype}.'
+                    )
+                if not 1 <= arr.ndim <= _STATE_TENSOR_NDIM:
+                    raise ValueError(
+                        f'Hot-start state array {slot_name!r} in {path} must '
+                        f'have 1 to {_STATE_TENSOR_NDIM} dimensions, got '
+                        f'shape {arr.shape}.'
+                    )
+                if not np.isfinite(arr).all():
+                    raise ValueError(
+                        f'Hot-start state array {slot_name!r} in {path} '
+                        'contains non-finite values.'
+                    )
             if h_arr.shape != c_arr.shape:
                 raise ValueError(
                     f'Mismatched shapes for {group} hot-start state in {path}: '

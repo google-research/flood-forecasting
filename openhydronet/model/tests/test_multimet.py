@@ -2113,7 +2113,10 @@ def test_multimet_fast_get_batch_handles_seq_length_zero_hot_start(
         2 + forecast_overlap,
         1,
     )
-    assert batch['y'].shape == lazy_batch['y'].shape == (len(eager), 0, 1)
+    assert batch['y'].shape == lazy_batch['y'].shape == (len(eager), 2, 1)
+    assert batch['date'].shape == lazy_batch['date'].shape == (len(eager), 2)
+    assert np.array_equal(batch['date'], lazy_batch['date'])
+    assert torch.allclose(batch['y'], lazy_batch['y'], equal_nan=True)
     assert torch.equal(
         batch['x_d_forecast']['hres_3d'], lazy_batch['x_d_forecast']['hres_3d']
     )
@@ -2341,3 +2344,81 @@ def test_multimet_lazy_load_keeps_on_disk_basin_chunks(
         for name, values in lazy_batch[group].items():
             assert torch.equal(values, eager_batch[group][name]), (group, name)
     assert not torch.isnan(lazy_batch['y']).any()
+
+
+@pytest.mark.unit
+def test_dataset_close_callbacks_and_union_mapping_and_gcs_errors(
+    tmp_path: Path, get_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Propagate xarray _close callbacks, filter union_mapping, & keep GCS errs."""
+    cfg = _make_multimet_cfg(tmp_path, get_config, seq_length=2)
+
+    # 1. Propagate _close callbacks for _open_zarr and caravan loaders.
+    for loader, call in (
+        (xr, lambda: _open_zarr(cfg.dynamics_data_dir / 'HRES' / 'timeseries.zarr')),
+        (
+            xr,
+            lambda: load_caravan_attributes(
+                cfg.statics_data_dir, basins=['basin_01'], features=['static_f1']
+            ),
+        ),
+        (
+            xr,
+            lambda: load_caravan_timeseries(
+                cfg.targets_data_dir,
+                basins=['basin_01'],
+                target_features=['target_v1'],
+            ),
+        ),
+    ):
+        closed: list[bool] = []
+        orig_open = loader.open_zarr
+
+        def _wrapped_open(*args, _orig=orig_open, _closed=closed, **kwargs):
+            raw = _orig(*args, **kwargs)
+            orig_close = raw._close
+
+            def _track() -> None:
+                _closed.append(True)
+                if orig_close is not None:
+                    orig_close()
+
+            raw.set_close(_track)
+            return raw
+
+        monkeypatch.setattr(loader, 'open_zarr', _wrapped_open)
+        ds = call()
+        assert closed == []
+        ds.close()
+        assert closed == [True]
+        monkeypatch.undo()
+
+    # 2. _active_union_sources skips keys not in hindcast | forecast features.
+    cfg_u = Config(
+        {
+            **cfg.as_dict(),
+            'union_mapping': {'unconfigured_feat': 'nonexistent_product_var'},
+        }
+    )
+    ds_u = Multimet(cfg=cfg_u, is_train=True, period='train')
+    assert ds_u._active_union_sources() == []
+
+    # 3. GCS fallback preserves PermissionError, TimeoutError, and ValueError.
+    empty_dir = tmp_path / 'empty'
+    empty_dir.mkdir()
+    for exc_cls in (PermissionError, TimeoutError, ValueError):
+        monkeypatch.setattr(
+            ds_u,
+            '_open_zarr_cached',
+            lambda _p, _cls=exc_cls: (_ for _ in ()).throw(_cls('boom')),
+        )
+        ds_u._dynamics_data_path = [empty_dir, 'gs://bucket/dyn']
+        with pytest.raises(exc_cls, match='boom'):
+            ds_u._load_product_dynamics(
+                kind='hindcast',
+                product='MISSING_PROD',
+                bands=['missing_prod_x'],
+                require_lead_time=False,
+                raw_paths=[empty_dir, 'gs://bucket/dyn'],
+                local_roots=[empty_dir],
+            )

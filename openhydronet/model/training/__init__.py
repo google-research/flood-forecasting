@@ -66,11 +66,20 @@ def create_lr_scheduler(  # noqa: PLR0913
                 pass
 
         case 'StepLR':
+            if raw_drop is not None and int(raw_drop) < 0:
+                raise ValueError(
+                    'learning_rate_epochs_drop must be >= 0 for StepLR, '
+                    f'got {raw_drop!r}.'
+                )
             step_size = (
                 int(raw_drop)
                 if raw_drop is not None and int(raw_drop) > 0
                 else default_step_size
             )
+            if step_size <= 0:
+                raise ValueError(
+                    f'StepLR step_size must be > 0, got {step_size!r}.'
+                )
             gamma = (
                 float(raw_factor) if raw_factor is not None else default_gamma
             )
@@ -84,9 +93,18 @@ def create_lr_scheduler(  # noqa: PLR0913
                 lr_scheduler.step()
 
         case 'ReduceLROnPlateau':
+            if raw_drop is not None and int(raw_drop) < 0:
+                raise ValueError(
+                    'learning_rate_epochs_drop must be >= 0 for '
+                    f'ReduceLROnPlateau, got {raw_drop!r}.'
+                )
             patience = (
                 int(raw_drop) if raw_drop is not None else default_patience
             )
+            if patience < 0:
+                raise ValueError(
+                    f'ReduceLROnPlateau patience must be >= 0, got {patience!r}.'
+                )
             factor = (
                 float(raw_factor) if raw_factor is not None else default_factor
             )

@@ -521,6 +521,11 @@ class BaseTester(object):
         dates: np.ndarray,
     ) -> xarray.Dataset:
         """Assemble, daily-reindex, and unscale a basin's evaluation Dataset."""
+        if dates.ndim < 2 or dates.shape[0] == 0 or dates.shape[1] == 0:
+            raise ValueError(
+                'Cannot build evaluation dataset from empty date/target '
+                'windows (seq_length=0 requires lead_time > 0).'
+            )
         data_vars = self._create_xarray_data_vars(y_hat, y)
         time_step_coords = (
             (dates[0, :] - dates[0, -1]) / pd.Timedelta('1D')

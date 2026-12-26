@@ -318,7 +318,7 @@ class BaseTrainer(object):
         return create_lr_scheduler(
             self.optimizer,
             self.cfg,
-            default_step_size=self.cfg.learning_rate_epochs_drop or 10,
+            default_step_size=10,
             default_gamma=self.cfg.learning_rate_drop_factor,
             default_patience=self.cfg.learning_rate_epochs_drop,
             default_factor=self.cfg.learning_rate_drop_factor,

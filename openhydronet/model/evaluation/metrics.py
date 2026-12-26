@@ -931,7 +931,7 @@ def calculate_all_metrics(
     obs: DataArray,
     sim: DataArray,
     resolution: str = '1D',
-    datetime_coord: str = None,
+    datetime_coord: str | None = None,
 ) -> dict[str, float]:
     """Calculate all metrics with default values.
 
@@ -1034,7 +1034,7 @@ def calculate_metrics(
     sim: DataArray,
     metrics: str | Iterable[str],
     resolution: str = '1D',
-    datetime_coord: str = None,
+    datetime_coord: str | None = None,
 ) -> dict[str, float]:
     """Calculate specific metrics with default values.
 

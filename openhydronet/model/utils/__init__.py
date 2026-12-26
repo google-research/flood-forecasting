@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import contextlib
 import numbers
+import os
 import re
 import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from openhydronet.utils.safety import open_nofollow_regular_fd
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -44,16 +47,32 @@ def resolve_device(device: str | None) -> torch.device:
     import torch  # noqa: PLC0415
 
     if device is not None:
-        if device.startswith('cuda'):
-            gpu_id = int(device.split(':')[-1])
-            if gpu_id < 0 or gpu_id >= torch.cuda.device_count():
-                raise RuntimeError(f'This machine does not have GPU #{gpu_id} ')
-            return torch.device(device)
-        if device == 'mps':
+        if device == 'cuda':
+            gpu_id = 0
+            resolved = 'cuda:0'
+        elif device.startswith('cuda:'):
+            raw_id = device[len('cuda:') :]
+            if not raw_id.isascii() or not raw_id.isdigit():
+                raise ValueError(
+                    f'Invalid CUDA device specification: {device!r}. '
+                    'Expected "cuda" or "cuda:<non-negative int>".'
+                )
+            gpu_id = int(raw_id)
+            resolved = f'cuda:{gpu_id}'
+        elif device == 'mps':
             if torch.backends.mps.is_available():
                 return torch.device('mps')
             raise RuntimeError('MPS device is not available.')
-        return torch.device('cpu')
+        elif device == 'cpu':
+            return torch.device('cpu')
+        else:
+            raise ValueError(
+                f'Unknown device {device!r}. '
+                'Expected "cpu", "mps", "cuda", or "cuda:<index>".'
+            )
+        if gpu_id >= torch.cuda.device_count():
+            raise RuntimeError(f'This machine does not have GPU #{gpu_id} ')
+        return torch.device(resolved)
 
     if torch.cuda.is_available():
         return torch.device('cuda:0')
@@ -176,7 +195,13 @@ def safe_torch_load(
         If ``path`` is a TorchScript archive.
     """
     checkpoint_path = Path(path)
-    with checkpoint_path.open('rb') as fp:
+    fd = open_nofollow_regular_fd(checkpoint_path)
+    try:
+        fp = os.fdopen(fd, 'rb')
+    except BaseException:
+        os.close(fd)
+        raise
+    with fp:
         if zipfile.is_zipfile(fp):
             fp.seek(0)
             with zipfile.ZipFile(fp) as zf:

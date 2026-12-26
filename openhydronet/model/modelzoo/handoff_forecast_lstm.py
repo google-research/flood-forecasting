@@ -324,12 +324,18 @@ class HandoffForecastLSTM(BaseModel):
             )
         )
 
+        t_hind = hindcast_embeddings.size(1)
+        if forecast_initial_state is not None and 0 < t_hind <= self.overlap:
+            raise ValueError(
+                'HandoffForecastLSTM with a preloaded hot-start state requires '
+                'seq_length == 0 or seq_length > forecast_overlap '
+                f'(got {t_hind} hindcast steps with '
+                f'forecast_overlap={self.overlap}).'
+            )
+
         # Even if overlap > 0, if seq_length == 0 on a hot start we have 0
         # hindcast elements and bypass spinup processing completely.
-        if (
-            getattr(self, '_preloaded_state', None) is not None
-            and hindcast_embeddings.size(1) == 0
-        ):
+        if forecast_initial_state is not None and t_hind == 0:
             empty_hind = torch.empty(
                 hindcast_embeddings.size(0),
                 0,
@@ -340,10 +346,13 @@ class HandoffForecastLSTM(BaseModel):
             spinup = empty_hind
             hindcast_overlap = empty_hind
             h_handoff, c_handoff = forecast_initial_state
-            if forecast_embeddings.size(1) > self.lead_time:
-                forecast_embeddings = forecast_embeddings[
-                    :, -self.lead_time :, :
-                ]
+            if self.lead_time > 0:
+                if forecast_embeddings.size(1) > self.lead_time:
+                    forecast_embeddings = forecast_embeddings[
+                        :, -self.lead_time :, :
+                    ]
+            else:
+                forecast_embeddings = forecast_embeddings[:, 0:0, :]
         else:
             spinup, hindcast_overlap, _, (h_handoff, c_handoff) = (
                 self._run_hindcast_and_handoff(
@@ -356,9 +365,18 @@ class HandoffForecastLSTM(BaseModel):
         # so we just run it directly on the state.
         # But if it's cold start, forecast_embeddings has overlap + lead_time,
         # and runs from the h_handoff (which is from BEFORE overlap).
-        forecast, _ = self.forecast_lstm(
-            forecast_embeddings, (h_handoff, c_handoff)
-        )
+        if forecast_embeddings.size(1) > 0:
+            forecast, _ = self.forecast_lstm(
+                forecast_embeddings, (h_handoff, c_handoff)
+            )
+        else:
+            forecast = torch.empty(
+                forecast_embeddings.size(0),
+                0,
+                self.forecast_hidden_size,
+                device=forecast_embeddings.device,
+                dtype=forecast_embeddings.dtype,
+            )
 
         # Run head layers.
         y_spinup = self.hindcast_head(self.dropout(spinup))
@@ -371,7 +389,9 @@ class HandoffForecastLSTM(BaseModel):
                 [
                     y_spinup[key],
                     y_hindcast_overlap[key],
-                    y_forecast[key][:, -self.lead_time :, :],
+                    y_forecast[key][:, -self.lead_time :, :]
+                    if self.lead_time > 0
+                    else y_forecast[key][:, 0:0, :],
                 ],
                 dim=1,
             )[:, -self.seq_length :, :]
@@ -379,7 +399,11 @@ class HandoffForecastLSTM(BaseModel):
         }
 
         if self.overlap_output:
-            y_forecast_overlap = y_forecast['y_hat'][:, : -self.lead_time, :]
+            y_forecast_overlap = (
+                y_forecast['y_hat'][:, : -self.lead_time, :]
+                if self.lead_time > 0
+                else y_forecast['y_hat']
+            )
             output.update(
                 {
                     'y_hindcast_overlap': y_hindcast_overlap['y_hat'],
@@ -405,8 +429,42 @@ class HandoffForecastLSTM(BaseModel):
             The file path where the state should be saved (.npz or .csv format).
         """
         hindcast_embeddings, forecast_embeddings = self._embed_inputs(data)
+        device = forecast_embeddings.device
+        dtype = forecast_embeddings.dtype
+        hindcast_initial_state, forecast_initial_state = (
+            self._decode_preloaded_lstm_states(device=device, dtype=dtype)
+        )
+        t_hind = hindcast_embeddings.size(1)
+        if forecast_initial_state is not None and 0 < t_hind <= self.overlap:
+            raise ValueError(
+                'HandoffForecastLSTM with a preloaded hot-start state requires '
+                'seq_length == 0 or seq_length > forecast_overlap '
+                f'(got {t_hind} hindcast steps with '
+                f'forecast_overlap={self.overlap}).'
+            )
+        if forecast_initial_state is not None and t_hind == 0:
+            batch_size = forecast_embeddings.size(0)
+            hind_final = hindcast_initial_state or (
+                torch.zeros(
+                    self.hindcast_lstm.num_layers,
+                    batch_size,
+                    self.hindcast_hidden_size,
+                    device=device,
+                    dtype=dtype,
+                ),
+                torch.zeros(
+                    self.hindcast_lstm.num_layers,
+                    batch_size,
+                    self.hindcast_hidden_size,
+                    device=device,
+                    dtype=dtype,
+                ),
+            )
+            self._save_lstm_state(hind_final, forecast_initial_state, path)
+            return
+
         _, _, hind_final, handoff_state = self._run_hindcast_and_handoff(
-            hindcast_embeddings
+            hindcast_embeddings, hindcast_initial_state
         )
         overlap_embeddings_forecast = (
             forecast_embeddings[:, : self.overlap, :]

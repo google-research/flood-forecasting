@@ -90,3 +90,20 @@ def test_trainer_and_tester_reject_torchscript_checkpoint(
     tester.model = torch.nn.Linear(2, 1)
     with pytest.raises(ValueError, match='TorchScript archive'):
         tester._load_weights(epoch=1)  # noqa: SLF001
+
+
+def test_safe_torch_load_rejects_symlink_and_directory(tmp_path: Path) -> None:
+    """safe_torch_load opens via O_NOFOLLOW and rejects symlinks and dirs."""
+    ckpt = tmp_path / 'model.pt'
+    torch.save({'w': torch.ones(1)}, ckpt)
+    sub = tmp_path / 'dir.pt'
+    sub.mkdir()
+    with pytest.raises((ValueError, OSError)):
+        safe_torch_load(sub, map_location='cpu')
+    link = tmp_path / 'link.pt'
+    try:
+        link.symlink_to(ckpt)
+    except (OSError, NotImplementedError):
+        pytest.skip('Symlinks not permitted')
+    with pytest.raises(ValueError, match='symlink'):
+        safe_torch_load(link, map_location='cpu')

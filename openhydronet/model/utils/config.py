@@ -777,15 +777,11 @@ class Config(object):
         return self._get_value_verbose('n_samples')
 
     @property
-    def nan_handling_method(self) -> str:
+    def nan_handling_method(self) -> str | None:
         method = self._cfg.get('nan_handling_method', None)
         if not method:
             return None
         return method
-
-    @property
-    def nan_handling_pos_encoding_size(self) -> int:
-        return self._cfg.get('nan_handling_pos_encoding_size', 0)
 
     @property
     def nan_sequence_probability(self) -> float | dict[str, float]:
@@ -972,7 +968,7 @@ class Config(object):
         return self._cfg.get('target_loss_weights', None)
 
     @property
-    def target_noise_std(self) -> float:
+    def target_noise_std(self) -> float | None:
         if (self._cfg.get('target_noise_std', None) is None) or (
             self._cfg['target_noise_std'] == 0
         ):
@@ -1058,7 +1054,7 @@ class Config(object):
         )
 
     @property
-    def validate_every(self) -> int:
+    def validate_every(self) -> int | None:
         if (self._cfg.get('validate_every', None) is None) or (
             self._cfg['validate_every'] < 1
         ):

@@ -1000,3 +1000,302 @@ def test_handoff_save_state_seq_length_equals_forecast_overlap(
         atol=1e-5,
         rtol=1e-5,
     )
+
+
+@pytest.mark.unit
+@patch('openhydronet.model.datautils.scaler.Scaler.load')
+@patch('openhydronet.model.datautils.scaler.Scaler.check_zero_scale')
+def test_save_state_uses_preloaded_state_and_seq_length_zero(
+    _mock_check: MagicMock, _mock_load: MagicMock, tmp_path: Path
+) -> None:
+    """save_state propagates _preloaded_state and short-circuits seq_length=0."""
+    torch.manual_seed(0)
+    # 1. HandoffForecastLSTM: save_state with preloaded state differs from cold.
+    h_cfg = Config(get_base_cfg(tmp_path), dev_mode=True)
+    handoff = HandoffForecastLSTM(h_cfg).eval()
+    h_data = {
+        'x_d_hindcast': {
+            'pr_day_gridmet': torch.rand(1, h_cfg.seq_length, 1),
+            'tmmn_day_gridmet': torch.rand(1, h_cfg.seq_length, 1),
+        },
+        'x_d_forecast': {
+            'pr_day_gridmet': torch.rand(
+                1, h_cfg.lead_time + h_cfg.forecast_overlap, 1
+            ),
+            'tmmn_day_gridmet': torch.rand(
+                1, h_cfg.lead_time + h_cfg.forecast_overlap, 1
+            ),
+        },
+        'x_s': torch.rand(1, len(h_cfg.static_attributes)),
+    }
+    cold_path = tmp_path / 'h_cold.npz'
+    seed_path = tmp_path / 'h_seed.npz'
+    hot_path = tmp_path / 'h_hot.npz'
+    handoff.save_state(h_data, cold_path)
+    handoff._write_state_file(
+        {
+            k: np.full((1, 1, h_cfg.hidden_size), 2.5, dtype=np.float32)
+            for k in ('h_hindcast', 'c_hindcast', 'h_forecast', 'c_forecast')
+        },
+        seed_path,
+    )
+    handoff.load_state_from_disk(seed_path)
+    handoff.save_state(h_data, hot_path)
+    with np.load(cold_path) as cold_s, np.load(hot_path) as hot_s:
+        assert not np.allclose(cold_s['h_hindcast'], hot_s['h_hindcast'])
+        assert not np.allclose(cold_s['h_forecast'], hot_s['h_forecast'])
+
+    # HandoffForecastLSTM rejects 0 < T_hind <= overlap with preloaded state.
+    short_data = {
+        **h_data,
+        'x_d_hindcast': {
+            k: v[:, : h_cfg.forecast_overlap, :]
+            for k, v in h_data['x_d_hindcast'].items()
+        },
+    }
+    with pytest.raises(ValueError, match='seq_length > forecast_overlap'):
+        handoff(short_data)
+
+    # HandoffForecastLSTM guards lead_time=0 without slice wrap.
+    handoff.reset_state()
+    handoff.lead_time = 0
+    handoff.seq_length = 4
+    handoff.overlap_output = True
+    z_data = {
+        'x_d_hindcast': {
+            k: v[:, :4, :] for k, v in h_data['x_d_hindcast'].items()
+        },
+        'x_d_forecast': {
+            k: v[:, : h_cfg.forecast_overlap, :]
+            for k, v in h_data['x_d_forecast'].items()
+        },
+        'x_s': h_data['x_s'],
+    }
+    z_out = handoff(z_data)
+    assert z_out['y_hat'].shape == (1, 4, 1)
+    assert z_out['y_forecast_overlap'].shape == (1, h_cfg.forecast_overlap, 1)
+
+    # 2. MeanEmbeddingForecastLSTM: preloaded state + seq_length=0 short-circuit.
+    m_dict = get_base_cfg(tmp_path)
+    m_dict.update(
+        {
+            'model': 'MeanEmbeddingForecastLSTM',
+            'seq_length': 5,
+            'lead_time': 3,
+            'forecast_overlap': 5,
+            'n_distributions': 1,
+        }
+    )
+    m_cfg = Config(m_dict, dev_mode=True)
+    mean_m = MeanEmbeddingForecastLSTM(m_cfg).eval()
+    m_data = {
+        'x_d_hindcast': {
+            'pr_day_gridmet': torch.rand(1, 5, 1),
+            'tmmn_day_gridmet': torch.rand(1, 5, 1),
+        },
+        'x_d_forecast': {
+            'pr_day_gridmet': torch.rand(1, 8, 1),
+            'tmmn_day_gridmet': torch.rand(1, 8, 1),
+        },
+        'x_s': torch.rand(1, len(m_cfg.static_attributes)),
+    }
+    m_cold = tmp_path / 'm_cold.npz'
+    m_hot = tmp_path / 'm_hot.npz'
+    mean_m.save_state(m_data, m_cold)
+    mean_m.load_state_from_disk(seed_path)
+    mean_m.save_state(m_data, m_hot)
+    with np.load(m_cold) as cold_s, np.load(m_hot) as hot_s:
+        assert not np.allclose(cold_s['h_hindcast'], hot_s['h_hindcast'])
+        assert not np.allclose(cold_s['h_forecast'], hot_s['h_forecast'])
+
+    # seq_length=0 saves preloaded state (and zeros when cold) without RNN call.
+    mean_m.seq_length = 0
+    m_zero_data = {
+        'x_d_hindcast': {k: v[:, 0:0, :] for k, v in m_data['x_d_hindcast'].items()},
+        'x_d_forecast': {k: v[:, :3, :] for k, v in m_data['x_d_forecast'].items()},
+        'x_s': m_data['x_s'],
+    }
+    m_zero_hot = tmp_path / 'm_zero_hot.npz'
+    mean_m.save_state(m_zero_data, m_zero_hot)
+    with np.load(m_zero_hot) as saved:
+        np.testing.assert_allclose(saved['h_hindcast'], 2.5)
+    mean_m.reset_state()
+    m_zero_cold = tmp_path / 'm_zero_cold.npz'
+    mean_m.save_state(m_zero_data, m_zero_cold)
+    with np.load(m_zero_cold) as saved:
+        np.testing.assert_array_equal(
+            saved['h_forecast'], np.zeros((1, 1, m_cfg.hidden_size), np.float32)
+        )
+
+    # _add_nan_padding preserves bfloat16 dtype.
+    emb_bf16 = torch.ones((1, 0, 16), dtype=torch.bfloat16)
+    padded = mean_m._add_nan_padding(emb_bf16)  # noqa: SLF001
+    assert padded.dtype == torch.bfloat16
+    assert padded.shape == (1, 3, 16)
+    assert torch.isnan(padded).all()
+
+
+@pytest.mark.unit
+@patch('openhydronet.model.datautils.scaler.Scaler.load')
+@patch('openhydronet.model.datautils.scaler.Scaler.check_zero_scale')
+def test_npz_validation_zip_bomb_and_write_traversal(
+    _mock_check: MagicMock, _mock_load: MagicMock, tmp_path: Path
+) -> None:
+    """Reject bad NPZ dtypes/dims/non-finite, zip bombs, and '..' writes."""
+    import zipfile as _zf
+
+    from openhydronet.model.modelzoo import basemodel
+
+    cfg = Config(get_base_cfg(tmp_path), dev_mode=True)
+    model = HandoffForecastLSTM(cfg)
+    ok = np.zeros((1, 1, 4), dtype=np.float32)
+
+    bad_payloads = [
+        (np.array([[[np.nan, 0, 0, 0]]], dtype=np.float32), 'non-finite'),
+        (np.array([[[np.inf, 0, 0, 0]]], dtype=np.float32), 'non-finite'),
+        (np.zeros((1, 1, 4), dtype=np.complex64), 'real numeric dtype'),
+        (np.zeros((1, 1, 4), dtype=np.bool_), 'real numeric dtype'),
+        (np.zeros((), dtype=np.float32), '1 to 3 dimensions'),
+        (np.zeros((1, 1, 1, 4), dtype=np.float32), '1 to 3 dimensions'),
+    ]
+    for idx, (bad_arr, match) in enumerate(bad_payloads):
+        p = tmp_path / f'bad_{idx}.npz'
+        np.savez(
+            p, h_hindcast=bad_arr, c_hindcast=bad_arr, h_forecast=ok, c_forecast=ok
+        )
+        with pytest.raises(ValueError, match=match):
+            model.load_state_from_disk(p)
+
+    # Zip bomb: tiny compressed file whose uncompressed member exceeds cap.
+    bomb = tmp_path / 'bomb.npz'
+    with _zf.ZipFile(bomb, 'w', compression=_zf.ZIP_DEFLATED) as zf:
+        zf.writestr('h_hindcast.npy', b'\x00' * (1024 * 64))
+    with (
+        patch.object(basemodel, '_MAX_STATE_FILE_BYTES', 1024),
+        pytest.raises(ValueError, match='uncompressed size'),
+    ):
+        model.load_state_from_disk(bomb)
+
+    # _write_state_file rejects '..' traversal just like _read_state_file.
+    sub = tmp_path / 'sub'
+    sub.mkdir()
+    with pytest.raises(ValueError, match=r'parent traversal|\.\.'):
+        model._write_state_file(
+            {'h_hindcast': ok, 'c_hindcast': ok, 'h_forecast': ok, 'c_forecast': ok},
+            sub / '..' / 'escape.npz',
+        )
+
+
+@pytest.mark.unit
+def test_tester_evaluate_seq_length_zero_lead_time_seven(tmp_path: Path) -> None:
+    """BaseTester.evaluate supports seq_length=0, lead_time=7, predict_last_n=7."""
+    import pandas as pd
+
+    from openhydronet.model.datasetzoo.multimet import SampleIndexer
+    from openhydronet.model.evaluation import tester as tester_mod
+    from openhydronet.model.evaluation.tester import RegressionTester
+    from openhydronet.model.run import eval_run
+
+    cfg_dict = get_base_cfg(tmp_path)
+    cfg_dict.update(
+        {
+            'model': 'handoff_forecast_lstm',
+            'nan_handling_method': 'none',
+            'seq_length': 0,
+            'lead_time': 7,
+            'predict_last_n': 7,
+            'forecast_overlap': 0,
+            'batch_size': 1,
+            'loss': 'mse',
+            'metrics': [],
+            'log_n_figures': 0,
+            'device': 'cpu',
+            'test_start_date': '01/01/2012',
+            'test_end_date': '02/01/2012',
+        }
+    )
+    cfg = Config(cfg_dict, dev_mode=True)
+    with (
+        patch('openhydronet.model.datautils.scaler.Scaler.load'),
+        patch('openhydronet.model.datautils.scaler.Scaler.check_zero_scale'),
+    ):
+        model = HandoffForecastLSTM(cfg).eval()
+    ckpt = tmp_path / 'model_epoch001.pt'
+    torch.save(model.state_dict(), ckpt)
+    state_path = tmp_path / 'state_us_03338780.npz'
+    zeros = np.zeros((1, 1, cfg.hidden_size), dtype=np.float32)
+    np.savez(
+        state_path,
+        h_hindcast=zeros,
+        c_hindcast=zeros,
+        h_forecast=zeros,
+        c_forecast=zeros,
+    )
+    cfg.hot_start_path = str(state_path)
+
+    issue_dates = pd.date_range('2012-01-01', periods=2, freq='1D')
+    batches = [
+        {
+            'basin_index': torch.tensor([0], dtype=torch.int64),
+            'date': pd.date_range(d, periods=7, freq='1D').to_numpy()[None, :],
+            'x_s': torch.zeros(1, len(cfg.static_attributes)),
+            'x_d_hindcast': {
+                'pr_day_gridmet': torch.empty(1, 0, 1),
+                'tmmn_day_gridmet': torch.empty(1, 0, 1),
+            },
+            'x_d_forecast': {
+                'pr_day_gridmet': torch.zeros(1, 7, 1),
+                'tmmn_day_gridmet': torch.zeros(1, 7, 1),
+            },
+            'y': torch.ones(1, 7, 1),
+        }
+        for d in issue_dates
+    ]
+
+    class _FakeLoader:
+        def __init__(self) -> None:
+            self.dataset = MagicMock(
+                _basins=['us_03338780'],
+                _sample_index=SampleIndexer(
+                    (
+                        ('basin', np.array([0, 0], dtype=np.int64)),
+                        ('date', np.array([0, 1], dtype=np.int64)),
+                    )
+                ),
+                lead_time=7,
+                min_lead_time=1,
+            )
+            self.dataset.scaler.unscale.side_effect = lambda ds: ds
+
+        def __iter__(self):
+            return iter(batches)
+
+        def __len__(self) -> int:
+            return len(batches)
+
+    captured_xrs = []
+    orig_build = RegressionTester._build_basin_xarray
+
+    def _spy_build(self, y_hat, y, dates):
+        ds = orig_build(self, y_hat, y, dates)
+        captured_xrs.append(ds)
+        return ds
+
+    fake_loader = _FakeLoader()
+    with (
+        patch('openhydronet.model.datautils.scaler.Scaler.load'),
+        patch('openhydronet.model.datautils.scaler.Scaler.check_zero_scale'),
+        patch.object(
+            RegressionTester,
+            '_get_dataset_all',
+            return_value=fake_loader.dataset,
+        ),
+        patch.object(RegressionTester, '_calc_exclude_basins', return_value=[]),
+        patch.object(tester_mod, 'MultimetDataLoader', return_value=fake_loader),
+        patch.object(RegressionTester, '_build_basin_xarray', new=_spy_build),
+    ):
+        eval_run(cfg, run_dir=tmp_path, period='test', epoch=1)
+
+    assert len(captured_xrs) == 1
+    assert captured_xrs[0]['streamflow_sim'].shape == (2, 7)
+    assert list(captured_xrs[0]['time_step'].to_numpy()) == [1, 2, 3, 4, 5, 6, 7]

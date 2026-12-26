@@ -359,6 +359,7 @@ def test_validate_n_random_basins_minus_one_keeps_all_val_basins_without_warning
     )
     assert cfg.validate_n_random_basins == -1
     trainer = BaseTrainer(cfg)
+    caplog.clear()
     with caplog.at_level(logging.WARNING):
         trainer.initialize_training()
     assert trainer.cfg.number_of_basins == 2
@@ -444,6 +445,33 @@ def test_create_lr_scheduler_strategies_and_defaults() -> None:
     with pytest.raises(ValueError, match='learning_rate_strategy unsupported'):
         create_lr_scheduler(
             opt, Config({'learning_rate_strategy': 'CosineAnnealingLR'})
+        )
+
+    with pytest.raises(ValueError, match='learning_rate_epochs_drop'):
+        create_lr_scheduler(
+            opt,
+            Config(
+                {
+                    'learning_rate_strategy': 'StepLR',
+                    'learning_rate_epochs_drop': -2,
+                }
+            ),
+        )
+    with pytest.raises(ValueError, match='learning_rate_epochs_drop'):
+        create_lr_scheduler(
+            opt,
+            Config(
+                {
+                    'learning_rate_strategy': 'ReduceLROnPlateau',
+                    'learning_rate_epochs_drop': -1,
+                }
+            ),
+        )
+    with pytest.raises(ValueError, match='patience'):
+        create_lr_scheduler(
+            opt,
+            Config({'learning_rate_strategy': 'ReduceLROnPlateau'}),
+            default_patience=-1,
         )
 
 

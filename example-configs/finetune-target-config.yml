@@ -15,6 +15,12 @@
 # ==============================================================================
 # OpenHydroNet v2 — Target Fine-Tuning Example Configuration
 # ==============================================================================
+# WARNING (data-leakage notice): `camels-us-531-basins-list.txt` overlaps
+# 530/531 basins with the pretrained checkpoint's training set, and the
+# `2018-2023` test dates below lie inside its `1982-2023` training window.
+# Do NOT report in-sample skill from these template defaults; replace them with
+# post-30/09/2023 dates or genuinely held-out basins/dates for evaluation.
+#
 # Adapts a pre-trained global model (such as the shipped FloodHub-settings
 # checkpoint) to local streamflow observations by updating only the output head
 # and static attribute embedding while freezing the weather embeddings and
@@ -28,7 +34,7 @@
 base_run_dir: ./pretrained-models/google-floodhub-settings-110-epochs
 
 experiment_name: finetune-target-example
-run_dir: ./runs/finetune-target-example
+run_dir: ./runs
 
 # Basin ID lists (one gauge_id per line).
 train_basin_file: ./example-configs/camels-us-531-basins-list.txt
@@ -40,6 +46,11 @@ test_basin_file: ./example-configs/camels-us-531-basins-list.txt
 dynamics_data_dir: /path/to/multimet_dynamics
 targets_data_dir: /path/to/local/streamflow.zarr
 statics_data_dir: /path/to/local/attributes.zarr
+
+# The base FloodHub config sets `union_mapping` to fill gaps using ERA5_LAND.
+# Uncomment the line below if you omit ERA5_LAND from `dynamics_data_dir` (and
+# use `nan_handling_method: masked_mean`) so unused fallback stores are not read.
+# union_mapping: {}
 
 # Update only the static attribute interpreter and output head; all weather
 # embeddings and LSTM weights remain frozen.
