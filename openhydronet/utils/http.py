@@ -23,6 +23,7 @@ import re
 import threading
 import time
 import urllib.parse
+import weakref
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, overload
 
@@ -42,6 +43,36 @@ _ASCII_SPACE: int = 0x20
 _ASCII_DEL: int = 0x7F
 _DEFAULT_TIMEOUT_MSG: str = 'HTTP response read timed out.'
 _TIMEOUT_TUPLE_LEN: int = 2
+_DEFAULT_MAX_REDIRECTS: int = 5
+_REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+_REDIRECT_STATUS_MIN: int = 300
+_REDIRECT_STATUS_MAX: int = 400
+_SENSITIVE_REDIRECT_HEADERS: frozenset[str] = frozenset(
+    {'authorization', 'proxy-authorization', 'cookie'}
+)
+
+
+def _validate_positive_int(value: object, *, label: str) -> int:
+    """Validate that ``value`` is a non-bool integer strictly greater than 0."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f'{label} must be a positive integer, got {value!r}.')
+    return value
+
+
+def _clamp_timeout_to_deadline(
+    timeout: float | tuple[float, float],
+    deadline: float | None,
+    timeout_msg: str | None = None,
+) -> float | tuple[float, float]:
+    """Clamp ``timeout`` to remaining monotonic time before ``deadline``."""
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        raise TimeoutError(timeout_msg or _DEFAULT_TIMEOUT_MSG)
+    if isinstance(timeout, tuple):
+        return (min(timeout[0], remaining), min(timeout[1], remaining))
+    return min(timeout, remaining)
 
 
 def _coerce_finite_real(value: object) -> float | None:
@@ -159,6 +190,7 @@ def build_http_session(  # noqa: PLR0913
     mount_http: bool = True,
     pool_maxsize: int = 16,
     disable_redirects: bool = False,
+    trust_env: bool = True,
 ) -> requests.Session:
     """Create a ``requests.Session`` with bounded retry & connection pool."""
     if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
@@ -178,6 +210,7 @@ def build_http_session(  # noqa: PLR0913
         )
 
     sess = _BoundedRedirectSession(disable_redirects=disable_redirects)
+    sess.trust_env = trust_env
     for default_adapter in list(sess.adapters.values()):
         default_adapter.close()
     sess.adapters.clear()
@@ -216,6 +249,9 @@ class ThreadLocalSessionMixin:
         self._disable_redirects: bool = disable_redirects
         self._thread_local: threading.local = threading.local()
         self._owned_sessions: list[requests.Session] = []
+        self._thread_sessions: list[
+            tuple[weakref.ref[threading.Thread], requests.Session]
+        ] = []
         self._sessions_lock: threading.Lock = threading.Lock()
 
     def _create_session(self) -> requests.Session:
@@ -229,22 +265,53 @@ class ThreadLocalSessionMixin:
             else build_http_session(mount_http=self._mount_http)
         )
 
+    def _pop_dead_thread_sessions_locked(self) -> list[requests.Session]:
+        """Detach sessions owned by exited/collected threads (lock held)."""
+        if not self._thread_sessions:
+            return []
+        alive: list[tuple[weakref.ref[threading.Thread], requests.Session]] = []
+        stale: list[requests.Session] = []
+        dead_ids: set[int] = set()
+        for ref, owned in self._thread_sessions:
+            owner = ref()
+            if owner is None or not owner.is_alive():
+                stale.append(owned)
+                dead_ids.add(id(owned))
+            else:
+                alive.append((ref, owned))
+        if dead_ids:
+            self._thread_sessions = alive
+            self._owned_sessions = [
+                s for s in self._owned_sessions if id(s) not in dead_ids
+            ]
+        return stale
+
     @property
     def session(self) -> requests.Session:
         """Return the injected or thread-local ``requests.Session``."""
         injected = self._injected_session
         if injected is not None:
             return injected
-        with self._sessions_lock:
-            local_state = self._thread_local
-            sess: requests.Session | None = getattr(
-                local_state, 'session', None
-            )
-            if sess is None:
-                sess = self._create_session()
-                self._owned_sessions.append(sess)
-                local_state.session = sess
-            return sess
+        stale: list[requests.Session] = []
+        try:
+            with self._sessions_lock:
+                local_state = self._thread_local
+                sess: requests.Session | None = getattr(
+                    local_state, 'session', None
+                )
+                if sess is None:
+                    stale = self._pop_dead_thread_sessions_locked()
+                    sess = self._create_session()
+                    self._owned_sessions.append(sess)
+                    self._thread_sessions.append(
+                        (weakref.ref(threading.current_thread()), sess)
+                    )
+                    local_state.session = sess
+                return sess
+        finally:
+            for old_sess in stale:
+                with contextlib.suppress(Exception):
+                    old_sess.close()
 
     @session.setter
     def session(self, value: requests.Session | None) -> None:
@@ -256,6 +323,7 @@ class ThreadLocalSessionMixin:
         with self._sessions_lock:
             sessions = self._owned_sessions
             self._owned_sessions = []
+            self._thread_sessions = []
             self._thread_local = threading.local()
         with contextlib.ExitStack() as stack:
             for sess in reversed(sessions):
@@ -284,9 +352,13 @@ def validate_https_url(
     cleaned = url.strip(' ')
     if not cleaned:
         raise ValueError(f'{label} must be a non-empty URL.')
-    if any(ord(ch) <= _ASCII_SPACE or ord(ch) == _ASCII_DEL for ch in cleaned):
+    if '\\' in cleaned or any(
+        ord(ch) <= _ASCII_SPACE or ord(ch) == _ASCII_DEL or ch.isspace()
+        for ch in cleaned
+    ):
         raise ValueError(
-            f'{label} must not contain whitespace or control characters.'
+            f'{label} must not contain whitespace, control characters, '
+            'or backslashes.'
         )
 
     parsed = urllib.parse.urlparse(cleaned)
@@ -459,6 +531,7 @@ def _read_chunks_bounded(
                 f'({max_bytes} bytes).'
             )
         buf.extend(chunk)
+    _check_deadline(deadline_val, timeout_msg)
     return bytes(buf)
 
 
@@ -471,10 +544,8 @@ def _read_bounded_raw(
     timeout_msg: str | None = None,
 ) -> bytes | None:
     """Read bounded body bytes via ``iter_content`` or ``content``, or None."""
-    if isinstance(max_bytes, bool) or max_bytes <= 0:
-        raise ValueError(f'max_bytes must be positive, got {max_bytes}.')
-    if isinstance(chunk_size, bool) or chunk_size <= 0:
-        raise ValueError(f'chunk_size must be positive, got {chunk_size}.')
+    _validate_positive_int(max_bytes, label='max_bytes')
+    _validate_positive_int(chunk_size, label='chunk_size')
     deadline_val = _validate_deadline(deadline)
     _check_deadline(deadline_val, timeout_msg)
 
@@ -555,6 +626,70 @@ def read_bounded_json(
         raise ValueError('Invalid JSON payload') from exc
 
 
+def _get_location_header(resp: object) -> str | None:
+    """Return the response ``Location`` header value case-insensitively."""
+    headers = getattr(resp, 'headers', None)
+    if not isinstance(headers, Mapping):
+        return None
+    for key, val in headers.items():
+        if isinstance(key, str) and key.lower() == 'location':
+            return val if isinstance(val, str) else None
+    return None
+
+
+def _url_origin(url: str) -> tuple[str, str, int]:
+    """Return normalized ``(scheme, hostname, port)`` for ``url``."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or '').lower().rstrip('.')
+    default_port = 443 if scheme == 'https' else 80
+    return (scheme, host, parsed.port or default_port)
+
+
+def _next_redirect_url(
+    resp: object,
+    *,
+    status_code: int,
+    current_url: str,
+    require_https: bool,
+    normalized_hosts: set[str] | None,
+) -> str:
+    """Extract and policy-validate the ``Location`` target of a redirect."""
+    location = _get_location_header(resp)
+    if not location:
+        raise requests.HTTPError(
+            f'Redirect {status_code} missing Location header.',
+            response=resp if isinstance(resp, requests.Response) else None,
+        )
+    target = urllib.parse.urljoin(current_url, location)
+    return _validate_url_against_policy(
+        target,
+        require_https=require_https,
+        normalized_hosts=normalized_hosts,
+        label='redirect URL',
+    )
+
+
+def _check_response_status(
+    resp: requests.Response,
+    status_code: object,
+    ok_statuses: frozenset[int] | None,
+) -> None:
+    """Reject disallowed status codes, unfollowed 3xx responses, and errors."""
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        if ok_statuses is not None and status_code not in ok_statuses:
+            raise requests.HTTPError(
+                f'Unexpected HTTP status {status_code}.',
+                response=resp if isinstance(resp, requests.Response) else None,
+            )
+        if _REDIRECT_STATUS_MIN <= status_code < _REDIRECT_STATUS_MAX:
+            raise requests.HTTPError(
+                f'Unexpected HTTP redirect status {status_code}.',
+                response=resp if isinstance(resp, requests.Response) else None,
+            )
+    resp.raise_for_status()
+
+
 @overload
 def request_bounded(
     session: requests.Session,
@@ -569,6 +704,9 @@ def request_bounded(
     params: Mapping[str, Any] | None = None,
     headers: Mapping[str, str] | None = None,
     timeout_msg: str | None = None,
+    ok_statuses: Collection[int] | None = None,
+    allow_redirects: bool = False,
+    max_redirects: int = _DEFAULT_MAX_REDIRECTS,
 ) -> bytes: ...
 
 
@@ -586,6 +724,9 @@ def request_bounded(
     params: Mapping[str, Any] | None = None,
     headers: Mapping[str, str] | None = None,
     timeout_msg: str | None = None,
+    ok_statuses: Collection[int] | None = None,
+    allow_redirects: bool = False,
+    max_redirects: int = _DEFAULT_MAX_REDIRECTS,
 ) -> Any: ...  # noqa: ANN401
 
 
@@ -603,6 +744,9 @@ def request_bounded(
     params: Mapping[str, Any] | None = None,
     headers: Mapping[str, str] | None = None,
     timeout_msg: str | None = None,
+    ok_statuses: Collection[int] | None = None,
+    allow_redirects: bool = False,
+    max_redirects: int = _DEFAULT_MAX_REDIRECTS,
 ) -> Any: ...  # noqa: ANN401
 
 
@@ -619,50 +763,114 @@ def request_bounded(  # noqa: PLR0913
     params: Mapping[str, Any] | None = None,
     headers: Mapping[str, str] | None = None,
     timeout_msg: str | None = None,
+    ok_statuses: Collection[int] | None = None,
+    allow_redirects: bool = False,
+    max_redirects: int = _DEFAULT_MAX_REDIRECTS,
 ) -> Any:
     """Perform a streaming GET with URL/host validation and bounded read."""
     _validate_request_timeout(timeout)
+    default_limit = (
+        DEFAULT_MAX_JSON_BYTES if as_json else DEFAULT_MAX_RESPONSE_BYTES
+    )
+    limit = (
+        default_limit
+        if max_bytes is None
+        else _validate_positive_int(max_bytes, label='max_bytes')
+    )
+    if (
+        isinstance(max_redirects, bool)
+        or not isinstance(max_redirects, int)
+        or max_redirects < 0
+    ):
+        raise ValueError(
+            f'max_redirects must be an integer >= 0, got {max_redirects!r}.'
+        )
+    ok_statuses_set = (
+        frozenset(ok_statuses) if ok_statuses is not None else None
+    )
     normalized_hosts = _normalize_allowed_hosts(allowed_hosts)
-    cleaned_url = _validate_url_against_policy(
+    current_url = _validate_url_against_policy(
         url,
         require_https=require_https,
         normalized_hosts=normalized_hosts,
         label='URL',
     )
     deadline_val = _validate_deadline(deadline)
-    _check_deadline(deadline_val, timeout_msg)
-
-    resp = session.get(
-        cleaned_url,
-        params=params,
-        headers=headers,
-        timeout=timeout,
-        stream=True,
+    follow = bool(allow_redirects) and not bool(
+        getattr(session, '_disable_redirects', False)
     )
-    try:
-        validate_response_urls(
-            resp,
-            require_https=require_https,
-            allowed_hosts=allowed_hosts,
+    hop_params = params
+    hop_headers: Mapping[str, str] | None = headers
+    total_attempts = max_redirects + 1 if follow else 1
+
+    for hop in range(total_attempts):
+        hop_timeout = _clamp_timeout_to_deadline(
+            timeout, deadline_val, timeout_msg
         )
-        resp.raise_for_status()
-        if as_json:
-            limit = DEFAULT_MAX_JSON_BYTES if max_bytes is None else max_bytes
-            return read_bounded_json(
+        resp = session.get(
+            current_url,
+            params=hop_params,
+            headers=hop_headers,
+            timeout=hop_timeout,
+            stream=True,
+            allow_redirects=False,
+        )
+        try:
+            status_code = getattr(resp, 'status_code', None)
+            if (
+                follow
+                and isinstance(status_code, int)
+                and not isinstance(status_code, bool)
+                and status_code in _REDIRECT_STATUSES
+            ):
+                if hop >= max_redirects:
+                    raise requests.TooManyRedirects(
+                        f'Exceeded {max_redirects} redirects.',
+                        response=resp
+                        if isinstance(resp, requests.Response)
+                        else None,
+                    )
+                next_url = _next_redirect_url(
+                    resp,
+                    status_code=status_code,
+                    current_url=current_url,
+                    require_https=require_https,
+                    normalized_hosts=normalized_hosts,
+                )
+                if hop_headers and _url_origin(next_url) != _url_origin(
+                    current_url
+                ):
+                    hop_headers = {
+                        k: v
+                        for k, v in hop_headers.items()
+                        if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
+                    }
+                current_url = next_url
+                hop_params = None
+                continue
+
+            validate_response_urls(
+                resp,
+                require_https=require_https,
+                allowed_hosts=allowed_hosts,
+            )
+            _check_response_status(resp, status_code, ok_statuses_set)
+            if as_json:
+                return read_bounded_json(
+                    resp,
+                    max_bytes=limit,
+                    deadline=deadline_val,
+                    timeout_msg=timeout_msg,
+                )
+            return read_bounded_bytes(
                 resp,
                 max_bytes=limit,
                 deadline=deadline_val,
                 timeout_msg=timeout_msg,
             )
-        limit = DEFAULT_MAX_RESPONSE_BYTES if max_bytes is None else max_bytes
-        return read_bounded_bytes(
-            resp,
-            max_bytes=limit,
-            deadline=deadline_val,
-            timeout_msg=timeout_msg,
-        )
-    finally:
-        close_response(resp)
+        finally:
+            close_response(resp)
+    raise requests.TooManyRedirects(f'Exceeded {max_redirects} redirects.')
 
 
 __all__ = [

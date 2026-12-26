@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import math
 import numbers
@@ -27,6 +28,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Mapping
+from decimal import Decimal
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
@@ -53,6 +55,7 @@ WINDOWS_RESERVED_NAMES = frozenset(
 _WIN_REPLACE_ATTEMPTS = 5
 _WIN_REPLACE_RETRY_DELAY_S = 0.02
 _DEFAULT_FILE_MODE = 0o666
+_FILE_PERM_MASK = 0o777
 _PRIVATE_DIR_MODE = 0o700
 _GROUP_OTHER_MASK = 0o077
 _UMASK_LOCK = threading.Lock()
@@ -84,9 +87,10 @@ def _resolve_atomic_write_mode(dest_path: Path, mode: int | None) -> int:
     """Return permission bits for an atomic write to ``dest_path``."""
     if mode is not None:
         return mode
-    if not dest_path.is_symlink() and dest_path.exists():
-        with contextlib.suppress(OSError):
-            return stat.S_IMODE(dest_path.stat().st_mode)
+    with contextlib.suppress(OSError):
+        st = dest_path.lstat()
+        if not stat.S_ISLNK(st.st_mode):
+            return stat.S_IMODE(st.st_mode) & _FILE_PERM_MASK
     return _DEFAULT_FILE_MODE & ~_get_process_umask()
 
 
@@ -116,19 +120,19 @@ def is_dangerous_root(path: str | Path) -> bool:
     """Return True if ``path`` is or contains root, home, temp, or cwd."""
     try:
         resolved = Path(path).expanduser().resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return True
     if resolved == resolved.parent:
         return True
     dangerous: set[Path] = set()
-    for root in (
-        Path('/'),
-        Path.home(),
-        Path(tempfile.gettempdir()),
-        Path.cwd(),
+    for getter in (
+        lambda: Path('/'),
+        Path.home,
+        lambda: Path(tempfile.gettempdir()),
+        Path.cwd,
     ):
-        with contextlib.suppress(OSError):
-            dangerous.add(root.resolve())
+        with contextlib.suppress(OSError, RuntimeError):
+            dangerous.add(getter().resolve())
     return any(
         root == resolved or root.is_relative_to(resolved) for root in dangerous
     )
@@ -223,38 +227,111 @@ def atomic_write_path(
             tmp_path.unlink(missing_ok=True)
 
 
-def _sanitize_scalar(obj: Any) -> Any:  # noqa: ANN401
-    """Convert scalar, path, or NumPy leaf values to strict JSON types."""
+def _is_numpy_object(obj: object) -> bool:
+    """Return True if ``obj`` originates from the ``numpy`` package."""
+    return type(obj).__module__.split('.', 1)[0] == 'numpy'
+
+
+def _to_finite_float(obj: numbers.Real | Decimal) -> float | None:
+    """Convert a real or ``Decimal`` scalar to a finite float, or ``None``."""
+    if isinstance(obj, Decimal) and not obj.is_finite():
+        return None
+    try:
+        fval = float(obj)
+    except (OverflowError, ValueError):
+        return None
+    return fval if math.isfinite(fval) else None
+
+
+def _is_numpy_temporal(obj: object) -> bool:
+    """Return True if ``obj`` is a NumPy ``datetime64`` or ``timedelta64``."""
+    return _is_numpy_object(obj) and type(obj).__name__ in (
+        'datetime64',
+        'timedelta64',
+    )
+
+
+def _sanitize_scalar(obj: Any, seen: set[int]) -> Any:  # noqa: ANN401
+    """Convert scalar, path, Decimal, or NumPy values to strict JSON types."""
     if isinstance(obj, PurePath):
         return str(obj)
+    if _is_numpy_temporal(obj):
+        text = str(obj)
+        return None if text == 'NaT' else text
     if isinstance(obj, numbers.Integral):
         return int(obj)
-    if isinstance(obj, numbers.Real):
-        fval = float(obj)
-        return fval if math.isfinite(fval) else None
-    if type(obj).__module__.split('.', 1)[0] == 'numpy' and callable(
-        getattr(obj, 'tolist', None)
-    ):
-        converted = obj.tolist()
-        if converted is not obj:
-            return sanitize_json_value(converted)
+    if isinstance(obj, (Decimal, numbers.Real)):
+        return _to_finite_float(obj)
+    if _is_numpy_object(obj) and callable(getattr(obj, 'tolist', None)):
+        obj_id = id(obj)
+        if obj_id in seen:
+            raise ValueError('Circular reference detected')
+        seen.add(obj_id)
+        try:
+            converted = obj.tolist()
+            if converted is not obj:
+                return _sanitize_json_value(converted, seen)
+        finally:
+            seen.discard(obj_id)
     return obj
+
+
+def _sanitize_key(key: Any) -> str | int | float | bool | None:  # noqa: ANN401
+    """Convert a mapping key into a strict RFC 8259 JSON-compatible scalar."""
+    if key is None or isinstance(key, (str, bool)):
+        return key
+    if _is_numpy_temporal(key):
+        text = str(key)
+        return None if text == 'NaT' else text
+    if isinstance(key, numbers.Integral):
+        return int(key)
+    if isinstance(key, (numbers.Real, Decimal)):
+        fval = _to_finite_float(key)
+        return str(key) if fval is None else fval
+    sanitized = _sanitize_scalar(key, set())
+    if sanitized is None or isinstance(sanitized, (str, int, float, bool)):
+        return sanitized
+    return str(sanitized)
+
+
+def _sanitize_json_value(obj: Any, seen: set[int]) -> Any:  # noqa: ANN401
+    """Recursive worker for :func:`sanitize_json_value` with cycle detection."""
+    if obj is None or isinstance(obj, (bool, str)):
+        return obj
+    if isinstance(obj, Mapping):
+        obj_id = id(obj)
+        if obj_id in seen:
+            raise ValueError('Circular reference detected')
+        seen.add(obj_id)
+        try:
+            return {
+                _sanitize_key(k): _sanitize_json_value(v, seen)
+                for k, v in obj.items()
+            }
+        finally:
+            seen.discard(obj_id)
+    if isinstance(obj, (list, tuple)):
+        obj_id = id(obj)
+        if obj_id in seen:
+            raise ValueError('Circular reference detected')
+        seen.add(obj_id)
+        try:
+            return [_sanitize_json_value(v, seen) for v in obj]
+        finally:
+            seen.discard(obj_id)
+    return _sanitize_scalar(obj, seen)
 
 
 def sanitize_json_value(obj: Any) -> Any:  # noqa: ANN401
     """Recursively convert values for strict RFC 8259 JSON serialization.
 
-    Converts non-finite floats (``NaN``/``Inf``) to ``None``, NumPy scalars and
-    arrays to native Python values, tuples to lists, and ``PurePath`` instances
-    to strings.
+    Converts non-finite floats and ``Decimal`` values (``NaN``/``Inf``) to
+    ``None``, NumPy scalars, ``datetime64``/``timedelta64``, and arrays to
+    native Python values, tuples to lists, ``PurePath`` instances to strings,
+    and mapping keys to JSON-compatible scalars. Raises ``ValueError`` on
+    circular container references.
     """
-    if obj is None or isinstance(obj, (bool, str)):
-        return obj
-    if isinstance(obj, Mapping):
-        return {k: sanitize_json_value(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [sanitize_json_value(v) for v in obj]
-    return _sanitize_scalar(obj)
+    return _sanitize_json_value(obj, set())
 
 
 def dumps_strict_json(
@@ -299,7 +376,7 @@ def atomic_write_json(  # noqa: PLR0913
 def _mkdir_private_hierarchy(resolved: Path) -> None:
     """Create ``resolved`` with 0o700, keeping cache-root subdirs private."""
     cache_root: Path | None = None
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, RuntimeError):
         cache_root = get_cache_root().resolve()
     if cache_root is not None and (
         resolved == cache_root or resolved.is_relative_to(cache_root)
@@ -313,6 +390,46 @@ def _mkdir_private_hierarchy(resolved: Path) -> None:
     else:
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.mkdir(mode=_PRIVATE_DIR_MODE, exist_ok=True)
+
+
+def _verify_private_dir_posix(
+    resolved: Path, *, auto_chmod: bool, label: str
+) -> None:
+    """Verify ownership and 0o700 permissions via an ``O_NOFOLLOW`` dir fd."""
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, 'O_DIRECTORY', 0)
+        | getattr(os, 'O_NOFOLLOW', 0)
+    )
+    try:
+        fd = os.open(resolved, open_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PermissionError(
+                f'{label} is not a directory: {resolved}'
+            ) from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f'{label} is not a directory: {resolved}')
+        if st.st_uid != os.geteuid():
+            raise PermissionError(
+                f'{label} is not owned by current user: {resolved}'
+            )
+        if (st.st_mode & _GROUP_OTHER_MASK) == 0:
+            return
+        if not auto_chmod:
+            raise PermissionError(
+                f'{label} is accessible by group/others: {resolved}'
+            )
+        os.fchmod(fd, _PRIVATE_DIR_MODE)
+        if (os.fstat(fd).st_mode & _GROUP_OTHER_MASK) != 0:
+            raise PermissionError(
+                f'Failed to restrict {label} permissions to 0o700: {resolved}'
+            )
+    finally:
+        os.close(fd)
 
 
 def ensure_private_cache_dir(
@@ -336,21 +453,13 @@ def ensure_private_cache_dir(
 
     _mkdir_private_hierarchy(resolved)
 
+    if hasattr(os, 'geteuid') and hasattr(os, 'fchmod'):
+        _verify_private_dir_posix(resolved, auto_chmod=auto_chmod, label=label)
+        return resolved
+
     st = resolved.lstat()
     if is_link_or_junction(resolved) or not stat.S_ISDIR(st.st_mode):
         raise PermissionError(f'{label} is not a directory: {resolved}')
-    if hasattr(os, 'geteuid'):
-        if st.st_uid != os.geteuid():
-            raise PermissionError(
-                f'{label} is not owned by current user: {resolved}'
-            )
-        if (st.st_mode & _GROUP_OTHER_MASK) != 0:
-            if auto_chmod:
-                resolved.chmod(_PRIVATE_DIR_MODE)
-            else:
-                raise PermissionError(
-                    f'{label} is accessible by group/others: {resolved}'
-                )
     return resolved
 
 

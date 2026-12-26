@@ -19,6 +19,8 @@ import json
 import os
 import stat
 import tempfile
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import numpy as np
@@ -325,3 +327,94 @@ def test_ensure_private_cache_dir_permissions_and_validation(
         )
         assert tightened == unsafe_dir.resolve()
         assert stat.S_IMODE(unsafe_dir.lstat().st_mode) == 0o700
+
+        # No-op fchmod (e.g. FAT/FUSE) is detected via post-fchmod fstat.
+        unsafe_dir.chmod(0o755)
+        monkeypatch.setattr(file_paths.os, 'fchmod', lambda _fd, _mode: None)
+        with pytest.raises(PermissionError, match='Failed to restrict'):
+            file_paths.ensure_private_cache_dir(unsafe_dir, auto_chmod=True)
+
+
+@pytest.mark.unit
+def test_sanitize_json_cycles_decimal_numpy_time_overflow_and_keys() -> None:
+    """sanitize_json_value handles cycles, Decimal, datetime64, & keys."""
+    cyclic: list[object] = []
+    cyclic.append(cyclic)
+    with pytest.raises(ValueError, match='Circular reference'):
+        file_paths.sanitize_json_value(cyclic)
+
+    cyclic_dict: dict[str, object] = {}
+    cyclic_dict['self'] = cyclic_dict
+    with pytest.raises(ValueError, match='Circular reference'):
+        file_paths.sanitize_json_value(cyclic_dict)
+
+    # Shared non-cyclic reference is allowed.
+    shared = [1, 2]
+    assert file_paths.sanitize_json_value({'a': shared, 'b': shared}) == {
+        'a': [1, 2],
+        'b': [1, 2],
+    }
+
+    payload = {
+        'dec_ok': Decimal('1.25'),
+        'dec_nan': Decimal('NaN'),
+        'dec_snan': Decimal('sNaN'),
+        'dec_inf': Decimal('Infinity'),
+        'dec_big': Decimal('1e400'),
+        'dt': np.datetime64('2025-01-02'),
+        'dt_nat': np.datetime64('NaT'),
+        'td': np.timedelta64(3, 'D'),
+        'td_nat': np.timedelta64('NaT'),
+        'overflow': Fraction(10**400, 1),
+        np.int64(7): 'int-key',
+        float('nan'): 'nan-key',
+        Decimal('Infinity'): 'inf-key',
+        PurePosixPath('p/q'): 'path-key',
+    }
+    sanitized = file_paths.sanitize_json_value(payload)
+    assert sanitized['dec_ok'] == 1.25
+    assert sanitized['dec_nan'] is None
+    assert sanitized['dec_snan'] is None
+    assert sanitized['dec_inf'] is None
+    assert sanitized['dec_big'] is None
+    assert sanitized['dt'] == '2025-01-02'
+    assert sanitized['dt_nat'] is None
+    assert sanitized['td'] == '3 days'
+    assert sanitized['td_nat'] is None
+    assert sanitized['overflow'] is None
+    assert sanitized[7] == 'int-key'
+    assert sanitized['nan'] == 'nan-key'
+    assert sanitized['Infinity'] == 'inf-key'
+    assert sanitized['p/q'] == 'path-key'
+    # Strict JSON serialization succeeds cleanly.
+    json.loads(file_paths.dumps_strict_json(payload, sanitize=True))
+
+
+@pytest.mark.unit
+def test_resolve_atomic_write_mode_strips_special_bits_and_missing_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """_resolve_atomic_write_mode masks 0o777 and missing HOME is handled."""
+    target = tmp_path / 'f.txt'
+    target.write_text('x', encoding='utf-8')
+    real_st = target.lstat()
+    vals = list(real_st)
+    vals[stat.ST_MODE] = stat.S_IFREG | 0o4755
+    monkeypatch.setattr(Path, 'lstat', lambda _self: os.stat_result(vals))
+    assert file_paths._resolve_atomic_write_mode(target, None) == 0o755  # noqa: SLF001
+    monkeypatch.undo()
+
+    monkeypatch.setattr(
+        Path,
+        'home',
+        classmethod(lambda _cls: (_ for _ in ()).throw(RuntimeError('no'))),
+    )
+    assert file_paths.is_dangerous_root(Path('/')) is True
+    sub = tmp_path / 'no_home_cache'
+    assert file_paths.ensure_private_cache_dir(sub) == sub.resolve()
+    monkeypatch.setattr(
+        Path,
+        'expanduser',
+        lambda _self: (_ for _ in ()).throw(RuntimeError('no home')),
+    )
+    assert file_paths.is_dangerous_root('~/sub') is True

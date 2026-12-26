@@ -19,23 +19,33 @@ import contextlib
 import errno
 import ipaddress
 import os
+import re
 import shutil
 import socket
 import stat
 import sys
 import tempfile
-from pathlib import Path
-from typing import Literal, overload
-from urllib.parse import urlsplit
+from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING, Literal, overload, override
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+import requests
+from requests.adapters import HTTPAdapter
 
 from openhydronet.utils.file_paths import is_dangerous_root, is_link_or_junction
 from openhydronet.utils.http import validate_https_url
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
+    from urllib.parse import SplitResult
+
 __all__ = [
+    'PinnedHTTPSAdapter',
     'assert_no_symlink_components',
     'assert_safe_sqlite_path',
     'is_link_or_junction',
     'open_nofollow_regular_fd',
+    'open_pinned_https_stream',
     'read_nofollow_regular_bytes',
     'resolve_public_https_ips',
     'safe_rmtree',
@@ -93,6 +103,14 @@ _WINDOWS_SYSTEM_ENV_VARS: tuple[str, ...] = (
 _SQLITE_SIDECAR_SUFFIXES: tuple[str, ...] = ('-wal', '-shm', '-journal')
 _NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network('64:ff9b::/96')
 _NAT64_LOCAL_PREFIX = ipaddress.IPv6Network('64:ff9b:1::/48')
+_ORCHIDV2_PREFIX = ipaddress.IPv6Network('2001:20::/28')
+_BRACKETED_SEGMENT_RE = re.compile(r'\[[^\[\]]*\]')
+_DEFAULT_PINNED_TIMEOUT: tuple[float, float] = (15.0, 120.0)
+_DEFAULT_MAX_REDIRECTS: int = 5
+_REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+_SENSITIVE_REDIRECT_HEADERS: frozenset[str] = frozenset(
+    {'authorization', 'proxy-authorization', 'cookie'}
+)
 
 
 def _expand_raw_and_resolved(candidates: tuple[Path, ...]) -> frozenset[Path]:
@@ -131,8 +149,11 @@ def _os_boundary_prefixes() -> frozenset[Path]:
     """Return OS-managed prefix dirs that may themselves be OS symlinks.
 
     On macOS, ``/var -> /private/var`` and ``/tmp -> /private/tmp`` are OS
-    symlinks; user-created symlinks *beneath* them are still rejected.
+    symlinks; user-created symlinks *beneath* them are still rejected. On
+    other platforms no prefix symlink exemptions are granted.
     """
+    if sys.platform != 'darwin':
+        return frozenset()
     candidates = (
         Path('/var'),
         _POSIX_TMP_DIR,
@@ -144,12 +165,10 @@ def _os_boundary_prefixes() -> frozenset[Path]:
     tmp_path = Path(tempfile.gettempdir())
     prefixes.add(tmp_path)
     prefixes.update(tmp_path.parents)
-    try:
+    with contextlib.suppress(OSError):
         tmp_resolved = tmp_path.resolve()
         prefixes.add(tmp_resolved)
         prefixes.update(tmp_resolved.parents)
-    except OSError:
-        pass
     return frozenset(prefixes)
 
 
@@ -179,7 +198,9 @@ def assert_no_symlink_components(
             traverses a symlink/junction.
     """
     raw = Path(path).expanduser()
-    if raw.drive and not raw.root:
+    if (
+        isinstance(raw, PureWindowsPath) and bool(raw.drive) != bool(raw.root)
+    ) or (raw.drive and not raw.root):
         raise ValueError(f'{label} must not be a drive-relative path: {path}')
     if '..' in raw.parts:
         raise ValueError(
@@ -207,9 +228,9 @@ def assert_no_symlink_components(
 def _user_root_dirs() -> frozenset[Path]:
     """Return resolved cwd, home, and system temp root directories."""
     roots: set[Path] = set()
-    for candidate in (Path.cwd(), Path.home(), Path(tempfile.gettempdir())):
-        with contextlib.suppress(OSError):
-            roots.add(candidate.resolve())
+    for getter in (Path.cwd, Path.home, lambda: Path(tempfile.gettempdir())):
+        with contextlib.suppress(OSError, RuntimeError):
+            roots.add(getter().resolve())
     return frozenset(roots)
 
 
@@ -307,15 +328,27 @@ def validate_regular_file(
     return resolved
 
 
+def _parse_legacy_ipv4(cleaned: str) -> ipaddress.IPv4Address | None:
+    """Parse non-canonical IPv4 literals (e.g. ``127.1``) via ``inet_aton``."""
+    if ':' in cleaned:
+        return None
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(cleaned))
+    except OSError:
+        return None
+
+
 def _parse_ip_literal(
     host: str,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     """Return an ``ip_address`` if ``host`` is an IP literal, else ``None``."""
-    cleaned = host.split('%', 1)[0].strip('[]')
+    cleaned = '' if '%' in host else host.strip('[]')
+    if not cleaned:
+        return None
     try:
         addr = ipaddress.ip_address(cleaned)
     except ValueError:
-        return None
+        return _parse_legacy_ipv4(cleaned)
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         return addr.ipv4_mapped
     return addr
@@ -328,7 +361,11 @@ def _is_non_public_address(
     if isinstance(addr, ipaddress.IPv6Address):
         if addr.ipv4_mapped is not None:
             return _is_non_public_address(addr.ipv4_mapped)
-        if addr in _NAT64_WELL_KNOWN_PREFIX or addr in _NAT64_LOCAL_PREFIX:
+        if (
+            addr in _NAT64_WELL_KNOWN_PREFIX
+            or addr in _NAT64_LOCAL_PREFIX
+            or addr in _ORCHIDV2_PREFIX
+        ):
             return True
         if addr.sixtofour is not None and _is_non_public_address(
             addr.sixtofour
@@ -348,11 +385,14 @@ def _is_non_public_address(
         or addr.is_multicast
         or addr.is_reserved
         or addr.is_unspecified
+        or bool(getattr(addr, 'is_site_local', False))
     )
 
 
 def _is_non_public_ip(ip_str: str) -> bool:
     """Return True if ``ip_str`` is non-public (private/multicast/reserved)."""
+    if '%' in ip_str:
+        return True
     addr = _parse_ip_literal(ip_str)
     return addr is None or _is_non_public_address(addr)
 
@@ -383,19 +423,35 @@ def _resolve_public_ips_for_host(
     return tuple(ips)
 
 
+def _has_disallowed_double_colon(url: str) -> bool:
+    """Return True if ``::`` appears before ``://`` or outside ``[]``."""
+    before_authority, sep, after_scheme = url.partition('://')
+    if '::' in before_authority:
+        return True
+    if not sep:
+        return False
+    authority = after_scheme.split('/', 1)[0].split('?', 1)[0].split('#', 1)[0]
+    outside_brackets = _BRACKETED_SEGMENT_RE.sub('', authority)
+    return '::' in outside_brackets
+
+
 def _validate_https_host_and_parse(
     url: str,
     *,
     label: str,
 ) -> tuple[str, str, int, ipaddress.IPv4Address | ipaddress.IPv6Address | None]:
     """Validate HTTPS syntax, local hosts, and IP literals."""
-    if not isinstance(url, str) or '::' in url:
+    if not isinstance(url, str) or _has_disallowed_double_colon(url):
         raise ValueError(f'{label} must be a plain https:// URL without "::".')
     validated = validate_https_url(url, require_https=True, label=label)
     parsed = urlsplit(validated)
     host = (parsed.hostname or '').strip().rstrip('.').lower()
     if not host:
         raise ValueError(f'{label} must include a valid hostname.')
+    if '%' in host or '\\' in host:
+        raise ValueError(
+            f'{label} contains disallowed character in hostname: {host!r}'
+        )
     if host in {'localhost', 'localhost.localdomain'} or host.endswith(
         ('.localhost', '.local')
     ):
@@ -467,6 +523,208 @@ def validate_public_https_url(
         return validated
     validated, _, _, _ = _validate_https_host_and_parse(url, label=label)
     return validated
+
+
+def _strip_url_query_fragment(url: str) -> str:
+    """Return ``url`` without query string, fragment, or embedded userinfo."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return '<invalid URL>'
+    netloc = parsed.netloc.rsplit('@', 1)[-1]
+    return urlunsplit((parsed.scheme, netloc, parsed.path, '', ''))
+
+
+def _sanitize_url_in_message(msg: str, raw_url: str) -> str:
+    """Replace ``raw_url`` (and its query/fragment) with a redacted URL."""
+    safe = _strip_url_query_fragment(raw_url)
+    if safe != raw_url:
+        return msg.replace(raw_url, safe).replace(raw_url.strip(' '), safe)
+    return msg
+
+
+class PinnedHTTPSAdapter(HTTPAdapter):
+    """HTTPAdapter pinning TLS connections to pre-validated IP addresses."""
+
+    def __init__(
+        self,
+        *,
+        server_hostname: str,
+        pool_connections: int = 1,
+        pool_maxsize: int = 1,
+    ) -> None:
+        """Initialize the adapter verifying TLS against ``server_hostname``."""
+        self._server_hostname = server_hostname
+        super().__init__(
+            pool_connections=pool_connections, pool_maxsize=pool_maxsize
+        )
+
+    @override
+    def init_poolmanager(
+        self,
+        connections: int,
+        maxsize: int,
+        block: bool = False,
+        **pool_kwargs: object,
+    ) -> None:
+        """Attach SNI and certificate hostname verification kwargs."""
+        pool_kwargs['assert_hostname'] = self._server_hostname
+        pool_kwargs['server_hostname'] = self._server_hostname
+        super().init_poolmanager(connections, maxsize, block, **pool_kwargs)
+
+
+def _request_pinned_ips(
+    session: requests.Session,
+    parsed: SplitResult,
+    ips: tuple[str, ...],
+    *,
+    headers: Mapping[str, str],
+    timeout: float | tuple[float, float],
+) -> requests.Response:
+    """Connect to the first reachable validated IP while preserving SNI."""
+    last_exc: requests.ConnectionError | None = None
+    req_headers = {k: v for k, v in headers.items() if k.lower() != 'host'}
+    if not any(k.lower() == 'accept-encoding' for k in req_headers):
+        req_headers['Accept-Encoding'] = 'identity'
+    req_headers['Host'] = parsed.netloc
+
+    for ip in ips:
+        host = f'[{ip}]' if ':' in ip else ip
+        netloc = f'{host}:{parsed.port}' if parsed.port else host
+        pinned_url = urlunsplit(
+            (parsed.scheme, netloc, parsed.path, parsed.query, '')
+        )
+        try:
+            return session.get(
+                pinned_url,
+                headers=req_headers,
+                stream=True,
+                allow_redirects=False,
+                timeout=timeout,
+            )
+        except requests.ConnectionError as exc:
+            last_exc = exc
+    if last_exc is not None:
+        raise last_exc
+    raise OSError(f'No validated IP addresses available for {parsed.netloc}')
+
+
+def _get_header_ci(headers: Mapping[str, str], name: str) -> str | None:
+    """Look up a header value case-insensitively."""
+    target = name.lower()
+    for key, val in headers.items():
+        if key.lower() == target:
+            return val
+    return None
+
+
+def _new_pinned_session(host: str) -> requests.Session:
+    """Create a ``trust_env=False`` HTTPS-only session pinned to ``host``."""
+    session = requests.Session()
+    session.trust_env = False
+    for adapter in list(session.adapters.values()):
+        adapter.close()
+    session.adapters.clear()
+    session.mount('https://', PinnedHTTPSAdapter(server_hostname=host))
+    return session
+
+
+def _resolve_pinned_hop(
+    current: str, *, label: str
+) -> tuple[str, tuple[str, ...]]:
+    """Resolve public HTTPS IPs while stripping query/fragment from errors."""
+    try:
+        return resolve_public_https_ips(current, label=label)
+    except ValueError as exc:
+        raise ValueError(_sanitize_url_in_message(str(exc), current)) from None
+
+
+def _raise_for_status_redacted(resp: requests.Response, safe_url: str) -> None:
+    """Call ``resp.raise_for_status()`` without leaking query or fragment."""
+    try:
+        resp.raise_for_status()
+    except requests.HTTPError as exc:
+        raise requests.HTTPError(
+            f'HTTP {resp.status_code} Error for url: {safe_url}',
+            response=exc.response,
+            request=exc.request,
+        ) from None
+
+
+@contextlib.contextmanager
+def open_pinned_https_stream(  # noqa: PLR0913
+    url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout: float | tuple[float, float] = _DEFAULT_PINNED_TIMEOUT,
+    max_redirects: int = _DEFAULT_MAX_REDIRECTS,
+    label: str = 'https:// URL',
+    raise_for_status: bool = True,
+) -> Iterator[requests.Response]:
+    """Open an IP-pinned HTTPS stream, re-validating every redirect hop.
+
+    Disables environment proxies/netrc (``trust_env=False``) and pins each hop
+    to the pre-resolved public IP(s) with SNI and certificate hostname checks
+    set to the validated hostname. Query strings and fragments are stripped
+    from raised error messages.
+    """
+    if (
+        isinstance(max_redirects, bool)
+        or not isinstance(max_redirects, int)
+        or max_redirects < 0
+    ):
+        raise ValueError(
+            f'max_redirects must be an integer >= 0, got {max_redirects!r}.'
+        )
+    current = url
+    hop_headers: dict[str, str] = dict(headers) if headers else {}
+    prev_origin: tuple[str, str, int] | None = None
+    for _ in range(max_redirects + 1):
+        validated, ips = _resolve_pinned_hop(current, label=label)
+        parsed = urlsplit(validated)
+        host = (parsed.hostname or '').strip().rstrip('.').lower()
+        origin = (parsed.scheme, host, parsed.port or 443)
+        if prev_origin is not None and origin != prev_origin:
+            hop_headers = {
+                k: v
+                for k, v in hop_headers.items()
+                if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
+            }
+        prev_origin = origin
+        safe_current = _strip_url_query_fragment(validated)
+        with contextlib.ExitStack() as stack:
+            session = stack.enter_context(_new_pinned_session(host))
+            try:
+                resp = _request_pinned_ips(
+                    session,
+                    parsed,
+                    ips,
+                    headers=hop_headers,
+                    timeout=timeout,
+                )
+            except requests.ConnectionError as exc:
+                raise requests.ConnectionError(
+                    f'Connection error for {safe_current}',
+                    request=exc.request,
+                ) from None
+            stack.callback(resp.close)
+            if resp.status_code in _REDIRECT_STATUSES:
+                loc = _get_header_ci(resp.headers, 'Location')
+                if not loc:
+                    raise OSError(
+                        f'Redirect {resp.status_code} without Location header '
+                        f'from {safe_current}'
+                    )
+                current = urljoin(validated, loc)
+                continue
+            if raise_for_status:
+                _raise_for_status_redacted(resp, safe_current)
+            yield resp
+            return
+    safe_initial = _strip_url_query_fragment(url)
+    raise OSError(
+        f'Exceeded {max_redirects} redirects while fetching {safe_initial}'
+    )
 
 
 def _assert_regular_fd(fd: int, path: Path) -> None:
@@ -546,6 +804,12 @@ def _open_nofollow_for_read(
             raise ValueError(
                 f'Refusing to open non-regular file: {target}'
             ) from exc
+        if sys.platform == 'win32' and exc.errno == errno.EACCES:
+            with contextlib.suppress(OSError):
+                if not stat.S_ISREG(target.lstat().st_mode):
+                    raise ValueError(
+                        f'Refusing to open non-regular file: {target}'
+                    ) from exc
         raise
 
 
@@ -697,7 +961,10 @@ def _assert_contained_in_root(
     if isinstance(root, str) and not root.strip():
         raise ValueError('root must be a non-empty path.')
     raw_root = Path(root).expanduser()
-    if is_link_or_junction(raw_root):
+    if (
+        is_link_or_junction(raw_root)
+        and raw_root not in _os_boundary_prefixes()
+    ):
         raise ValueError(f'Refusing to delete under symlink root: {root}')
     resolved_root = assert_no_symlink_components(raw_root, label='root')
     if resolved_target == resolved_root:

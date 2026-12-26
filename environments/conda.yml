@@ -47,7 +47,7 @@ dependencies:
   - pytorch>=2.10
   - pyyaml>=6.0
   - rasterio=1.5.*
-  - requests>=2.31
+  - requests>=2.32.4
   - ruamel.yaml=0.18.17
   - ruff
   - scipy=1.16.*

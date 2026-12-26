@@ -54,6 +54,10 @@ _INVALID_URLS: tuple[str, ...] = (
     'https://example.com/v1\tfoo',
     'https://example.com/v1\x00foo',
     'https://example.com/v1\x7ffoo',
+    'https://example.com\\@evil.com/v1',
+    'https://example.com/v1\\foo',
+    'https://example.com/v1\u00a0foo',
+    'https://example.com/v1\u2003foo',
 )
 
 
@@ -683,6 +687,7 @@ def test_request_bounded_validation_streaming_and_cleanup() -> None:
         headers={'Accept': 'application/json'},
         timeout=(5.0, 15.0),
         stream=True,
+        allow_redirects=False,
     )
 
     # Bytes mode works cleanly.
@@ -834,3 +839,164 @@ def test_bounded_redirect_session_disable_and_discard_3xx_body() -> None:
     # ThreadLocalSessionMixin forwards disable_redirects=True to built session.
     with _Client(mount_http=False, disable_redirects=True) as client_nr:
         assert getattr(client_nr.session, '_disable_redirects', False) is True
+
+
+@pytest.mark.unit
+def test_build_session_trust_env_and_thread_local_prunes_dead_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """build_http_session honors trust_env; mixin prunes exited threads."""
+    s_default = http_utils.build_http_session()
+    s_no_env = http_utils.build_http_session(trust_env=False)
+    try:
+        assert s_default.trust_env is True
+        assert s_no_env.trust_env is False
+    finally:
+        s_default.close()
+        s_no_env.close()
+
+    created: list[_TrackingSession] = []
+
+    def _fake_build(*, mount_http: bool = True) -> _TrackingSession:
+        sess = _TrackingSession(mount_http=mount_http)
+        created.append(sess)
+        return sess
+
+    monkeypatch.setattr(http_utils, 'build_http_session', _fake_build)
+    with _Client() as client:
+        for _ in range(3):
+            t = threading.Thread(target=lambda: client.session)
+            t.start()
+            t.join()
+        # Allocating on main thread prunes the 3 exited-thread sessions.
+        _ = client.session
+        assert len(created) == 4
+        assert all(s.closed and s.close_count == 1 for s in created[:3])
+        assert not created[3].closed
+        assert len(client._owned_sessions) == 1  # noqa: SLF001
+    assert created[3].close_count == 1
+
+
+@pytest.mark.unit
+def test_request_bounded_prechecks_deadline_clamp_status_and_redirects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """request_bounded validates ints, clamps timeout, & checks redirects."""
+    sess = mock.MagicMock(spec=requests.Session)
+    for bad in (0, -1, True, 1.5, '10'):
+        with pytest.raises(ValueError, match='max_bytes'):
+            http_utils.request_bounded(
+                sess,
+                'https://api.example.com/v1',
+                max_bytes=bad,  # type: ignore[arg-type]
+            )
+    sess.get.assert_not_called()
+
+    with pytest.raises(ValueError, match='chunk_size'):
+        http_utils.read_bounded_bytes(
+            _stub_resp(content=b'x'),
+            chunk_size=1.5,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match='max_bytes'):
+        http_utils.read_bounded_bytes(
+            _stub_resp(content=b'x'),
+            max_bytes=2.5,  # type: ignore[arg-type]
+        )
+
+    # Timeout clamping for scalar and (connect, read) tuple.
+    monkeypatch.setattr(http_utils.time, 'monotonic', lambda: 100.0)
+    sess.get.return_value = _stub_resp(
+        url='https://api.example.com/v1',
+        status_code=200,
+        content=b'ok',
+        raise_for_status=lambda: None,
+        close=lambda: None,
+    )
+    assert (
+        http_utils.request_bounded(
+            sess, 'https://api.example.com/v1', timeout=30.0, deadline=102.5
+        )
+        == b'ok'
+    )
+    assert sess.get.call_args.kwargs['timeout'] == pytest.approx(2.5)
+    http_utils.request_bounded(
+        sess, 'https://api.example.com/v1', timeout=(1.0, 30.0), deadline=102.5
+    )
+    assert sess.get.call_args.kwargs['timeout'] == pytest.approx((1.0, 2.5))
+
+    # Post-EOF deadline check catches timeout occurring during final read.
+    clock = iter([10.0, 10.0, 10.0, 12.0])
+    monkeypatch.setattr(http_utils.time, 'monotonic', lambda: next(clock))
+    with pytest.raises(TimeoutError, match='HTTP response read timed out'):
+        http_utils.read_bounded_bytes(
+            _stub_resp(iter_content=lambda **_: iter([b'ok'])), deadline=11.0
+        )
+    monkeypatch.undo()
+
+    # ok_statuses and default 3xx rejection.
+    closed = 0
+
+    def _mk(status: int, *, location: str | None = None) -> Any:  # noqa: ANN401
+        hdrs = {'Location': location} if location else {}
+
+        def _close() -> None:
+            nonlocal closed
+            closed += 1
+
+        return _stub_resp(
+            url='https://api.example.com/v1',
+            status_code=status,
+            headers=hdrs,
+            content=b'data',
+            raise_for_status=lambda: None,
+            close=_close,
+        )
+
+    sess.get.return_value = _mk(204)
+    with pytest.raises(requests.HTTPError, match='204'):
+        http_utils.request_bounded(
+            sess, 'https://api.example.com/v1', ok_statuses={200}
+        )
+    sess.get.return_value = _mk(302, location='https://api.example.com/next')
+    with pytest.raises(requests.HTTPError, match='302'):
+        http_utils.request_bounded(sess, 'https://api.example.com/v1')
+    assert closed == 2
+
+    # Manual redirect following closes intermediate response & validates hops.
+    sess.get.reset_mock()
+    sess.get.side_effect = [
+        _mk(302, location='https://cdn.example.com/final'),
+        _mk(200),
+    ]
+    assert (
+        http_utils.request_bounded(
+            sess,
+            'https://api.example.com/start',
+            allow_redirects=True,
+            allowed_hosts={'api.example.com', 'cdn.example.com'},
+            headers={'Authorization': 'Bearer tok'},
+        )
+        == b'data'
+    )
+    assert 'Authorization' not in sess.get.call_args_list[1].kwargs['headers']
+    assert closed == 4
+
+    sess.get.reset_mock()
+    sess.get.side_effect = [_mk(302, location='https://evil.example.org/x')]
+    with pytest.raises(ValueError, match='allowed hosts'):
+        http_utils.request_bounded(
+            sess,
+            'https://api.example.com/start',
+            allow_redirects=True,
+            allowed_hosts={'api.example.com'},
+        )
+    assert sess.get.call_count == 1
+    assert closed == 5
+
+    # Session with _disable_redirects=True ignores allow_redirects=True.
+    sess._disable_redirects = True  # noqa: SLF001
+    sess.get.side_effect = [_mk(302, location='https://api.example.com/next')]
+    with pytest.raises(requests.HTTPError, match='302'):
+        http_utils.request_bounded(
+            sess, 'https://api.example.com/start', allow_redirects=True
+        )
