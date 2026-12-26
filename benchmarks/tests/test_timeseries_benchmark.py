@@ -24,6 +24,7 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 import shapely.geometry
 import xarray as xr
 
@@ -1138,6 +1139,51 @@ def test_verify_gesdisc_access_security_and_session_lifecycle(
     assert ok3 is True
     assert status3 == 200
     assert closed_count == 4
+
+
+def test_verify_gesdisc_access_handles_cmr_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Return (False, status, msg) when query_cmr_granules raises."""
+
+    class _FakeSession:
+        def __init__(self, **_kw: object) -> None:
+            self.token = 'test-bearer'  # noqa: S105
+            self.username = None
+            self.password = None
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    monkeypatch.setattr(grid_bench, 'EarthdataSession', _FakeSession)
+
+    resp_401 = requests.Response()
+    resp_401.status_code = 401
+
+    def _raise_http(*_a: object, **_kw: object) -> list[str]:
+        raise requests.HTTPError('401 Unauthorized', response=resp_401)
+
+    monkeypatch.setattr(grid_bench, 'query_cmr_granules', _raise_http)
+    ok, status, msg = grid_bench.verify_gesdisc_access(
+        pd.Timestamp('2024-01-01')
+    )
+    assert ok is False
+    assert status == 401
+    assert 'CMR granule query failed' in msg
+
+    def _raise_conn(*_a: object, **_kw: object) -> list[str]:
+        raise requests.ConnectionError('connection reset')
+
+    monkeypatch.setattr(grid_bench, 'query_cmr_granules', _raise_conn)
+    ok_c, status_c, msg_c = grid_bench.verify_gesdisc_access(
+        pd.Timestamp('2024-01-01')
+    )
+    assert ok_c is False
+    assert status_c == 0
+    assert 'CMR granule query failed' in msg_c
 
 
 def test_compare_gridded_archives_precision_alignment_dates_and_cli(

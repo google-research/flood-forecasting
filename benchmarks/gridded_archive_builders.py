@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
+import requests
 
 from benchmarks._common import (
     MaskErrorSpec,
@@ -235,11 +236,14 @@ def verify_gesdisc_access(  # noqa: PLR0913
         cmr_kw: dict[str, Any] = {'timeout': timeout, 'session': session}
         if version is not None:
             cmr_kw['version'] = version
-        urls = [
-            u
-            for u in query_cmr_granules(short_name, sample_ts, **cmr_kw)
-            if u.endswith(('.nc4', '.nc'))
-        ]
+        try:
+            cmr_urls = query_cmr_granules(short_name, sample_ts, **cmr_kw)
+        except requests.HTTPError as exc:
+            status = int(getattr(exc.response, 'status_code', 0) or 0)
+            return False, status, f'CMR granule query failed: {exc}'
+        except requests.RequestException as exc:
+            return False, 0, f'CMR granule query failed: {exc}'
+        urls = [u for u in cmr_urls if u.endswith(('.nc4', '.nc'))]
         if not urls:
             msg = (
                 f'No CMR NetCDF granules for {short_name} on '
