@@ -16,8 +16,6 @@
 
 from __future__ import annotations
 
-import json
-import math
 import re
 import shutil
 import tempfile
@@ -33,7 +31,10 @@ from openhydronet.multimet.utils.gcs import (
     upload_file_to_gcs,
     validate_gcs_uri,
 )
-from openhydronet.utils.file_paths import WINDOWS_RESERVED_NAMES
+from openhydronet.utils.file_paths import (
+    WINDOWS_RESERVED_NAMES,
+    dumps_strict_json,
+)
 
 _LAT_COLUMN_ALLOWLIST: tuple[str, ...] = (
     'latitude',
@@ -265,24 +266,6 @@ def load_coords_from_file(
 load_coords_from_csv = load_coords_from_file
 
 
-def _sanitize_json_value(obj: Any) -> Any:  # noqa: ANN401 - recursive JSON tree
-    """Replace non-finite floats with None for strict RFC 8259 JSON export."""
-    if isinstance(obj, float):
-        return None if not math.isfinite(obj) else obj
-    if isinstance(obj, dict):
-        return {k: _sanitize_json_value(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_sanitize_json_value(v) for v in obj]
-    return obj
-
-
-def _dumps_geojson(payload: Any, *, indent: int | None = None) -> str:  # noqa: ANN401
-    """Serialize a GeoJSON payload strictly per RFC 8259 (no bare NaN)."""
-    return json.dumps(
-        _sanitize_json_value(payload), indent=indent, allow_nan=False
-    )
-
-
 def _sanitize_feature_for_export(feat: dict[str, Any]) -> dict[str, Any]:
     """Validate and normalize a Feature without substituting 0.0 defaults."""
     props = dict(feat.get('properties') or {})
@@ -467,7 +450,7 @@ def _write_vector_file(
         return
 
     fc = {'type': 'FeatureCollection', 'features': sanitized_features}
-    text = _dumps_geojson(fc, indent=indent) + '\n'
+    text = dumps_strict_json(fc, sanitize=True, indent=indent) + '\n'
     if remote:
         with fsspec.open(out_str, 'w', encoding='utf-8') as handle:
             handle.write(text)

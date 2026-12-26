@@ -2273,3 +2273,38 @@ def test_batch_runner_clean_staging_preserved_on_upload_error(
 
     preserved = staging_dir / 'output_csvs' / 'attributes_caravan_basins.csv'
     assert preserved.exists()
+
+
+def test_clean_created_cache_refuses_symlinked_downloaded_gdb(
+    tmp_path: Path,
+) -> None:
+    """Verify clean_created_cache never deletes through a symlinked GDB."""
+    shp_path, era5_cache, _ = _build_synthetic_hydroatlas_env(
+        tmp_path, include_native_pet=False
+    )
+    extractor = StaticAttributesExtractor(
+        gdb_path=shp_path, era5_cache_dir=era5_cache, era5_source='hybas'
+    )
+
+    victim_dir = tmp_path / 'external_target_dir'
+    victim_dir.mkdir()
+    sentinel = victim_dir / 'important.txt'
+    sentinel.write_text('must-survive', encoding='utf-8')
+    gdb_symlink = tmp_path / 'BasinATLAS_v10.gdb'
+    gdb_symlink.symlink_to(victim_dir, target_is_directory=True)
+
+    extractor._downloaded_gdb_path = gdb_symlink  # noqa: SLF001
+    extractor.clean_created_cache()
+
+    assert extractor._downloaded_gdb_path is None  # noqa: SLF001
+    assert gdb_symlink.is_symlink()
+    assert victim_dir.is_dir()
+    assert sentinel.read_text(encoding='utf-8') == 'must-survive'
+
+    # A real non-symlink downloaded directory is cleaned up normally.
+    real_gdb = tmp_path / 'real_downloaded.gdb'
+    real_gdb.mkdir()
+    (real_gdb / 'a.gdbtable').write_bytes(b'123')
+    extractor._downloaded_gdb_path = real_gdb  # noqa: SLF001
+    extractor.clean_created_cache()
+    assert not real_gdb.exists()

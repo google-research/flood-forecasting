@@ -35,7 +35,6 @@ from typing import Any
 import shapely.errors
 
 from openhydronet.multimet.catchment_delineation._io import (
-    _dumps_geojson,
     _extract_caravan_subdataset,
     _features_to_geodataframe,
     _load_coords_table,
@@ -72,6 +71,7 @@ from openhydronet.multimet.catchment_delineation.vector_delineator import (
     UnitCatchmentDelineator,
 )
 from openhydronet.multimet.utils.gcs import is_gcs_path, validate_gcs_uri
+from openhydronet.utils.file_paths import dumps_strict_json
 
 __all__ = [
     'load_coords_from_csv',
@@ -169,27 +169,20 @@ def _normalize_negative_coords_argv(raw_argv: list[str]) -> list[str]:
     out: list[str] = []
     i = 0
     while i < len(raw_argv):
-        tok = raw_argv[i]
-        if tok == '--coords':
+        if raw_argv[i] != '--coords':
+            out.append(raw_argv[i])
             i += 1
-            coords_seen = 0
-            while i < len(raw_argv):
-                nxt = raw_argv[i]
-                if _NEG_COORD_RE.match(nxt.strip()):
-                    out.append(f'--coords={nxt}')
-                    coords_seen += 1
-                    i += 1
-                elif nxt.startswith('-'):
-                    break
-                else:
-                    out.append(f'--coords={nxt}')
-                    coords_seen += 1
-                    i += 1
-            if coords_seen == 0:
-                out.append('--coords')
-        else:
-            out.append(tok)
+            continue
+        i += 1
+        start_len = len(out)
+        while i < len(raw_argv):
+            nxt = raw_argv[i]
+            if nxt.startswith('-') and not _NEG_COORD_RE.match(nxt.strip()):
+                break
+            out.append(f'--coords={nxt}')
             i += 1
+        if len(out) == start_len:
+            out.append('--coords')
     return out
 
 
@@ -203,67 +196,38 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
-    coord_group = parser.add_argument_group('Coordinate Input Options')
-    coord_group.add_argument(
-        '--lat', type=float, help='Latitude of outlet pour point.'
-    )
-    coord_group.add_argument(
-        '--lon', type=float, help='Longitude of outlet pour point.'
-    )
-    coord_group.add_argument(
+    cg = parser.add_argument_group('Coordinate Input Options')
+    cg.add_argument('--lat', type=float, help='Latitude of outlet pour point.')
+    cg.add_argument('--lon', type=float, help='Longitude of outlet pour point.')
+    cg.add_argument(
         '--coords',
         action='extend',
         nargs='+',
         help="One or more coordinate pairs as 'lat,lon' strings.",
     )
-    coord_group.add_argument(
-        '--csv',
-        type=str,
-        help='Explicit path (local or gs://) to CSV/Parquet coordinate file.',
-    )
-    coord_group.add_argument(
-        '--id',
-        type=str,
-        default=None,
-        help='Custom catchment ID (for single-coordinate delineation).',
-    )
-    coord_group.add_argument(
+    cg.add_argument(
         '--workers',
         '-w',
         type=int,
         default=1,
-        help='Number of parallel worker processes for batch delineation.',
+        help='Parallel worker processes for batch delineation.',
     )
-    coord_group.add_argument(
-        '--lat-col',
-        type=str,
-        default=None,
-        help='Explicit latitude column name in CSV/Parquet file.',
-    )
-    coord_group.add_argument(
-        '--lon-col',
-        type=str,
-        default=None,
-        help='Explicit longitude column name in CSV/Parquet file.',
-    )
-    coord_group.add_argument(
-        '--id-col',
-        type=str,
-        default=None,
-        help='Explicit catchment/gauge ID column name in CSV/Parquet file.',
-    )
+    for flag, help_text in (
+        ('--csv', 'Local or gs:// path to CSV/Parquet coordinate file.'),
+        ('--id', 'Custom catchment ID (single-coordinate delineation).'),
+        ('--lat-col', 'Latitude column name in CSV/Parquet file.'),
+        ('--lon-col', 'Longitude column name in CSV/Parquet file.'),
+        ('--id-col', 'Catchment/gauge ID column name in CSV/Parquet file.'),
+    ):
+        cg.add_argument(flag, help=help_text)
 
-    config_group = parser.add_argument_group('Algorithm & Tile Settings')
-    config_group.add_argument(
+    ag = parser.add_argument_group('Algorithm & Tile Settings')
+    ag.add_argument(
         '--dem',
-        type=str,
         default='hydrosheds_90m',
-        help=(
-            'DEM dataset identifier or alias (e.g. hydrosheds_90m, '
-            'merit_hydro_90m; default: hydrosheds_90m).'
-        ),
+        help='DEM dataset ID/alias (hydrosheds_90m, merit_hydro_90m).',
     )
-    config_group.add_argument(
+    ag.add_argument(
         '--mode',
         choices=[
             'dem',
@@ -274,134 +238,71 @@ def _build_parser() -> argparse.ArgumentParser:
         ],
         default='dem',
         help=(
-            'Delineation mode: dem (pure 90m D8 flow-direction), hybrid '
-            '(vector reach snap + 90m D8), ridgeline (dissolved upstream '
-            'unit catchments), exact_pour_point (upstream unit catchments + '
-            'clipped outlet unit), or unit_catchment (local unit polygon).'
+            'Delineation mode: dem, hybrid, ridgeline, exact_pour_point, '
+            'or unit_catchment.'
         ),
     )
-    config_group.add_argument(
-        '--tiles-dir',
-        type=str,
-        default=None,
-        help=(
-            'Directory containing 5x5 degree DEM flow-direction .npy tiles '
-            '(local directory path or gs:// URI).'
-        ),
-    )
-    config_group.add_argument(
-        '--gcs-uri',
-        type=str,
-        default=None,
-        help='Explicit GCS URI containing 5x5 degree DEM .npy tiles.',
-    )
-    config_group.add_argument(
-        '--cache-dir',
-        type=str,
-        default=None,
-        help='Explicit local cache directory when downloading from --gcs-uri.',
-    )
-    config_group.add_argument(
+    ag.add_argument(
         '--hydrorivers-shp',
-        type=str,
-        default=None,
         help='Explicit path to HydroRIVERS_v10.shp (for hybrid/vector modes).',
     )
-    config_group.add_argument(
-        '--hydrobasins-dir',
-        type=str,
-        default=None,
-        help=(
-            'Explicit directory containing HydroBASINS Level 12 shapefiles '
-            '(for ridgeline/exact_pour_point/unit_catchment modes).'
-        ),
-    )
-    config_group.add_argument(
-        '--merit-rivers-dir',
-        type=str,
-        default=None,
-        help='Explicit directory containing MERIT-Basins riv_pfaf_*.shp files.',
-    )
-    config_group.add_argument(
-        '--merit-catchments-dir',
-        type=str,
-        default=None,
-        help='Explicit directory containing MERIT-Basins cat_pfaf_*.shp files.',
-    )
-    config_group.add_argument(
+    for flag, help_text in (
+        ('--tiles-dir', 'Local dir or gs:// URI with 5x5 deg DEM .npy tiles.'),
+        ('--gcs-uri', 'GCS URI containing 5x5 deg DEM .npy tiles.'),
+        ('--cache-dir', 'Local cache dir when downloading from --gcs-uri.'),
+        ('--hydrobasins-dir', 'Dir with HydroBASINS Level 12 shapefiles.'),
+        ('--merit-rivers-dir', 'Dir with MERIT-Basins riv_pfaf_*.shp files.'),
+        ('--merit-catchments-dir', 'Dir with MERIT-Basins cat_pfaf_*.shp.'),
+        ('--area-col', 'CSV/Parquet column with expected area in km2.'),
+    ):
+        ag.add_argument(flag, help=help_text)
+    ag.add_argument(
         '--snap-window',
         type=int,
         default=_DEFAULT_SNAP_WINDOW,
         help='Snap search window half-width in cells (default: 12).',
     )
-    config_group.add_argument(
-        '--max-cells',
-        type=int,
-        default=None,
-        help='Optional upstream cell limit (default: None, no truncation).',
+    ag.add_argument(
+        '--max-cells', type=int, help='Optional upstream cell limit.'
     )
-    config_group.add_argument(
+    ag.add_argument(
         '--expected-area',
         type=float,
-        default=None,
         help='Optional expected drainage area in km2 for single pour point.',
     )
-    config_group.add_argument(
-        '--area-col',
-        type=str,
-        default=None,
-        help='Optional column name in CSV/Parquet with expected area in km2.',
-    )
-    config_group.add_argument(
+    ag.add_argument(
         '--area-tolerance',
         type=float,
         default=_DEFAULT_AREA_TOLERANCE,
         help='Relative tolerance around expected area (default: 0.50).',
     )
 
-    output_group = parser.add_argument_group('Output Options')
-    output_group.add_argument(
+    og = parser.add_argument_group('Output Options')
+    og.add_argument(
         '-o',
         '--output',
-        type=str,
-        default=None,
         help='Output file path (.geojson, .geoparquet, .parquet, .shp).',
     )
-    output_group.add_argument(
+    og.add_argument(
         '--output-dir',
-        type=str,
-        default=None,
         help='Output root directory for partitioned Caravan outputs.',
     )
-    output_group.add_argument(
-        '--preserve-caravan-dirs',
-        action='store_true',
-        help=(
-            'Write partitioned outputs into standard Caravan '
-            'shapefiles/<subdataset>/<subdataset>_basin_shapes.* layout.'
-        ),
-    )
-    output_group.add_argument(
+    og.add_argument(
         '--format',
         choices=['all', 'geoparquet', 'parquet', 'geojson', 'shp'],
         default='all',
         help='Output format(s) for --output-dir (default: all).',
     )
-    output_group.add_argument(
-        '--clean-cache',
-        action='store_true',
-        help='Delete only the tile files downloaded during this run.',
-    )
-    output_group.add_argument(
-        '--pretty',
-        action='store_true',
-        help='Format output JSON with indentation.',
-    )
-    output_group.add_argument(
-        '--list-tiles',
-        action='store_true',
-        help='List available DEM tiles in --tiles-dir and exit.',
-    )
+    for flag, help_text in (
+        (
+            '--preserve-caravan-dirs',
+            'Write Caravan shapefiles/<subdataset>/<subdataset>_basin_shapes.*',
+        ),
+        ('--clean-cache', 'Delete only tile files downloaded during this run.'),
+        ('--pretty', 'Format output JSON with indentation.'),
+        ('--list-tiles', 'List available DEM tiles in --tiles-dir and exit.'),
+    ):
+        og.add_argument(flag, action='store_true', help=help_text)
     return parser
 
 
@@ -415,43 +316,40 @@ def _build_hydrography_for_cli(
         'exact_pour_point',
         'unit_catchment',
     )
-    network: RiverNetwork | None = None
-    vec_delin: UnitCatchmentDelineator | None = None
-
     if is_merit:
-        if need_river or (need_vector and args.merit_rivers_dir):
-            if not args.merit_rivers_dir:
-                raise ValueError(
-                    f'--merit-rivers-dir is required for --mode {args.mode} '
-                    'with MERIT-Hydro.'
-                )
-            network = RiverNetwork.from_merit_basins(args.merit_rivers_dir)
-        if need_vector:
-            cat_dir = args.merit_catchments_dir or args.merit_rivers_dir
-            riv_dir = args.merit_rivers_dir or args.merit_catchments_dir
-            if not cat_dir:
-                raise ValueError(
-                    '--merit-catchments-dir (or --merit-rivers-dir) is '
-                    f'required for --mode {args.mode} with MERIT-Hydro.'
-                )
-            layer = MeritBasinsLayer(cat_dir, rivers_dir=riv_dir)
-            vec_delin = UnitCatchmentDelineator(layer)
+        riv_path, riv_flag = args.merit_rivers_dir, '--merit-rivers-dir'
+        riv_factory = RiverNetwork.from_merit_basins
+        cat_path = args.merit_catchments_dir or args.merit_rivers_dir
+        cat_flag = '--merit-catchments-dir (or --merit-rivers-dir)'
+        label = 'MERIT-Hydro'
     else:
-        if need_river or (need_vector and args.hydrorivers_shp):
-            if not args.hydrorivers_shp:
-                raise ValueError(
-                    f'--hydrorivers-shp is required for --mode {args.mode} '
-                    'with HydroSHEDS.'
-                )
-            network = RiverNetwork.from_hydrorivers(args.hydrorivers_shp)
-        if need_vector:
-            if not args.hydrobasins_dir:
-                raise ValueError(
-                    f'--hydrobasins-dir is required for --mode {args.mode} '
-                    'with HydroSHEDS.'
-                )
-            layer = HydroBasinsLayer(args.hydrobasins_dir)
-            vec_delin = UnitCatchmentDelineator(layer)
+        riv_path, riv_flag = args.hydrorivers_shp, '--hydrorivers-shp'
+        riv_factory = RiverNetwork.from_hydrorivers
+        cat_path, cat_flag = args.hydrobasins_dir, '--hydrobasins-dir'
+        label = 'HydroSHEDS'
+
+    network: RiverNetwork | None = None
+    if need_river or (need_vector and riv_path):
+        if not riv_path:
+            raise ValueError(
+                f'{riv_flag} is required for --mode {args.mode} with {label}.'
+            )
+        network = riv_factory(riv_path)
+
+    vec_delin: UnitCatchmentDelineator | None = None
+    if need_vector:
+        if not cat_path:
+            raise ValueError(
+                f'{cat_flag} is required for --mode {args.mode} with {label}.'
+            )
+        layer = (
+            MeritBasinsLayer(
+                cat_path, rivers_dir=args.merit_rivers_dir or cat_path
+            )
+            if is_merit
+            else HydroBasinsLayer(cat_path)
+        )
+        vec_delin = UnitCatchmentDelineator(layer)
 
     return network, vec_delin
 
@@ -544,18 +442,14 @@ def _delineate_non_dem_single(
 
 def _warn_unsupported_non_dem_flags(args: argparse.Namespace) -> None:
     """Warn if DEM-only CLI options are passed in hybrid or vector modes."""
-    ignored: list[str] = []
-    if args.workers > 1:
-        ignored.append('--workers')
-    if args.expected_area is not None:
-        ignored.append('--expected-area')
-    if args.area_col is not None:
-        ignored.append('--area-col')
-    if args.area_tolerance != _DEFAULT_AREA_TOLERANCE:
-        ignored.append('--area-tolerance')
-    if args.snap_window != _DEFAULT_SNAP_WINDOW:
-        ignored.append('--snap-window')
-    if ignored:
+    checks = (
+        (args.workers > 1, '--workers'),
+        (args.expected_area is not None, '--expected-area'),
+        (args.area_col is not None, '--area-col'),
+        (args.area_tolerance != _DEFAULT_AREA_TOLERANCE, '--area-tolerance'),
+        (args.snap_window != _DEFAULT_SNAP_WINDOW, '--snap-window'),
+    )
+    if ignored := [flag for active, flag in checks if active]:
         logger.warning(
             'Ignoring DEM-only option(s) %s in --mode %s.',
             ', '.join(ignored),
@@ -672,6 +566,19 @@ def _run_parallel_dem_batch(
     }
 
 
+def _is_single_point_cli(
+    args: argparse.Namespace, batch: _CliBatchInputs
+) -> bool:
+    """Return True when CLI input is a single --lat/--lon pour point."""
+    return len(batch.coords) == 1 and not args.coords and not args.csv
+
+
+def _abort_single_cli(err_msg: str | None) -> tuple[None, int]:
+    """Write a single-point abort message to stderr and return exit code 1."""
+    sys.stderr.write(f'\nCatchment Delineation Aborted: {err_msg}\n')
+    return None, 1
+
+
 def _run_non_dem_cli(
     args: argparse.Namespace,
     dataset: DemDataset,
@@ -693,23 +600,14 @@ def _run_non_dem_cli(
         ValueError,
         shapely.errors.GEOSException,
     )
-    is_single = len(batch.coords) == 1 and not args.coords and not args.csv
-    if is_single:
-        lat, lon = batch.coords[0]
-        try:
-            feat = _delineate_non_dem_single(
-                args, engines, lat, lon, batch.ids[0]
-            )
-        except non_dem_errors as exc:
-            sys.stderr.write(f'\nCatchment Delineation Aborted: {exc}\n')
-            return None, 1
-        return feat, 0
-
+    is_single = _is_single_point_cli(args, batch)
     features: list[dict[str, Any]] = []
     for (lat, lon), cid in zip(batch.coords, batch.ids, strict=True):
         try:
             feat = _delineate_non_dem_single(args, engines, lat, lon, cid)
         except non_dem_errors as exc:
+            if is_single:
+                return _abort_single_cli(str(exc))
             logger.warning(
                 'Non-DEM delineation failed for %s (%s, %s): %s',
                 cid or f'{lat},{lon}',
@@ -726,6 +624,8 @@ def _run_non_dem_cli(
                 delineation_mode=args.mode,
             )
         features.append(feat)
+    if is_single:
+        return features[0], 0
     return {'type': 'FeatureCollection', 'features': features}, 0
 
 
@@ -737,7 +637,7 @@ def _run_dem_cli(
     created_cache_files: set[Path],
 ) -> tuple[dict[str, Any] | None, int]:
     """Run pure DEM mode for single-point, parallel, or sequential batches."""
-    if len(batch.coords) == 1 and not args.coords and not args.csv:
+    if _is_single_point_cli(args, batch):
         lat, lon = batch.coords[0]
         try:
             feat, err_msg = delineator.delineate_safe(
@@ -752,10 +652,7 @@ def _run_dem_cli(
         except (CatchmentCoverageError, FileNotFoundError) as exc:
             feat, err_msg = None, str(exc)
         created_cache_files.update(delineator.created_cache_files)
-        if feat is None:
-            sys.stderr.write(f'\nCatchment Delineation Aborted: {err_msg}\n')
-            return None, 1
-        return feat, 0
+        return (feat, 0) if feat is not None else _abort_single_cli(err_msg)
 
     if args.workers > 1 and len(batch.coords) > 1:
         return (
@@ -913,37 +810,62 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
+def _normalize_output_target(raw_target: str) -> tuple[str, bool]:
+    """Normalize a local or GCS output target path."""
+    if is_gcs_path(raw_target):
+        return validate_gcs_uri(raw_target).rstrip('/'), True
+    return str(Path(raw_target).expanduser()), False
+
+
+def _join_caravan_subdir(
+    base_out: str, subdataset: str, *, is_gcs: bool
+) -> str:
+    """Append ``shapefiles/<subdataset>`` without duplicating ``shapefiles``."""
+    if is_gcs:
+        has_shp = base_out.endswith('/shapefiles') or base_out == 'shapefiles'
+        return f'{base_out}/{"" if has_shp else "shapefiles/"}{subdataset}'
+    base = Path(base_out)
+    return str(
+        base / subdataset
+        if base.name == 'shapefiles'
+        else base / 'shapefiles' / subdataset
+    )
+
+
 def _write_cli_outputs(
     args: argparse.Namespace, result: dict[str, Any]
 ) -> None:
     """Write single-file, Caravan-partitioned, or stdout CLI output."""
+    indent = 2 if args.pretty else None
+    if not (args.preserve_caravan_dirs or args.output_dir) and (
+        not args.output or args.output == '-'
+    ):
+        sys.stdout.write(
+            dumps_strict_json(result, sanitize=True, indent=indent) + '\n'
+        )
+        return
+
+    raw_feats = (
+        result['features']
+        if result.get('type') == 'FeatureCollection'
+        else [result]
+    )
+    sanitized_features = [_sanitize_feature_for_export(f) for f in raw_feats]
+
     if args.preserve_caravan_dirs or args.output_dir:
         raw_target = args.output_dir or args.output
         if not raw_target:
             raise ValueError('An explicit --output-dir or -o path is required.')
-        is_gcs_out = is_gcs_path(raw_target)
-        base_out = (
-            validate_gcs_uri(raw_target).rstrip('/')
-            if is_gcs_out
-            else str(Path(raw_target).expanduser())
-        )
+        base_out, is_gcs_out = _normalize_output_target(raw_target)
         resolved_base = None if is_gcs_out else Path(base_out).resolve()
-        feats = (
-            result['features']
-            if result.get('type') == 'FeatureCollection'
-            else [result]
-        )
-
         grouped: dict[str, list[dict[str, Any]]] = {}
-        for feat in feats:
-            sanitized = _sanitize_feature_for_export(feat)
-            gid = sanitized['properties']['gauge_id']
+        for feat in sanitized_features:
             subdataset = (
-                _extract_caravan_subdataset(gid)
+                _extract_caravan_subdataset(feat['properties']['gauge_id'])
                 if args.preserve_caravan_dirs
                 else 'catchments'
             )
-            grouped.setdefault(subdataset, []).append(sanitized)
+            grouped.setdefault(subdataset, []).append(feat)
 
         formats = (
             ['geoparquet', 'geojson', 'shp']
@@ -951,27 +873,11 @@ def _write_cli_outputs(
             else [args.format]
         )
         for subdataset, group_feats in sorted(grouped.items()):
-            if args.preserve_caravan_dirs:
-                if is_gcs_out:
-                    is_shp_dir = (
-                        base_out.endswith('/shapefiles')
-                        or base_out == 'shapefiles'
-                    )
-                    target_folder = (
-                        f'{base_out}/{subdataset}'
-                        if is_shp_dir
-                        else f'{base_out}/shapefiles/{subdataset}'
-                    )
-                else:
-                    base_path = Path(base_out)
-                    target_folder = str(
-                        base_path / subdataset
-                        if base_path.name == 'shapefiles'
-                        else base_path / 'shapefiles' / subdataset
-                    )
-            else:
-                target_folder = base_out
-
+            target_folder = (
+                _join_caravan_subdir(base_out, subdataset, is_gcs=is_gcs_out)
+                if args.preserve_caravan_dirs
+                else base_out
+            )
             _write_partition_outputs(
                 target_folder,
                 subdataset,
@@ -981,34 +887,17 @@ def _write_cli_outputs(
             )
         return
 
-    if args.output and args.output != '-':
-        out_str = (
-            validate_gcs_uri(args.output)
-            if is_gcs_path(args.output)
-            else str(Path(args.output).expanduser())
-        )
-        feats = (
-            result['features']
-            if result.get('type') == 'FeatureCollection'
-            else [result]
-        )
-        sanitized_features = [_sanitize_feature_for_export(f) for f in feats]
-        gdf = _features_to_geodataframe(sanitized_features)
-        indent = 2 if args.pretty else None
-        _write_vector_file(out_str, gdf, sanitized_features, indent=indent)
-
-        n_valid = sum(
-            1 for f in sanitized_features if f.get('geometry') is not None
-        )
-        n_missing = len(sanitized_features) - n_valid
-        sys.stderr.write(
-            f'Delineated {n_valid}/{len(sanitized_features)} catchment(s) '
-            f'({n_missing} missing/out-of-coverage) to {out_str}\n'
-        )
-        return
-
-    indent = 2 if args.pretty else None
-    sys.stdout.write(_dumps_geojson(result, indent=indent) + '\n')
+    out_str, _ = _normalize_output_target(args.output)
+    gdf = _features_to_geodataframe(sanitized_features)
+    _write_vector_file(out_str, gdf, sanitized_features, indent=indent)
+    n_valid = sum(
+        1 for f in sanitized_features if f.get('geometry') is not None
+    )
+    sys.stderr.write(
+        f'Delineated {n_valid}/{len(sanitized_features)} catchment(s) '
+        f'({len(sanitized_features) - n_valid} missing/out-of-coverage) '
+        f'to {out_str}\n'
+    )
 
 
 if __name__ == '__main__':

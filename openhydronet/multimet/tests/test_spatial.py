@@ -24,6 +24,7 @@ import xarray as xr
 
 from openhydronet.multimet.utils.spatial import (
     BoundingBox,
+    bboxes_intersect,
     find_lat_lon_dims,
     slice_coordinates_by_bounds,
     slice_dataset_by_bounds,
@@ -153,8 +154,22 @@ def test_find_lat_lon_dims() -> None:
         'latitude',
         'longitude',
     )
+    assert find_lat_lon_dims({'latitude': [1], 'longitude': [2]}) == (
+        'latitude',
+        'longitude',
+    )
+    assert find_lat_lon_dims({'lat': [1], 'lon': [2]}) == ('lat', 'lon')
     with pytest.raises(ValueError, match='Could not automatically detect'):
         find_lat_lon_dims(xr.Dataset(coords={'a': [1], 'b': [2]}))
+
+
+def test_bboxes_intersect() -> None:
+    """Verify 2D bounding-box intersection checks."""
+    box = (0.0, 0.0, 10.0, 10.0)
+    assert bboxes_intersect(box, (5.0, 5.0, 15.0, 15.0)) is True
+    assert bboxes_intersect(box, (10.0, 0.0, 20.0, 10.0)) is True
+    assert bboxes_intersect(box, (10.1, 0.0, 20.0, 10.0)) is False
+    assert bboxes_intersect(box, (0.0, 10.1, 10.0, 20.0)) is False
 
 
 def test_slice_coordinates_by_bounds_standard_and_subgrid_wraps() -> None:

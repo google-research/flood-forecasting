@@ -22,7 +22,6 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Final
 
-import gcsfs
 import geopandas as gpd
 import pandas as pd
 import pyarrow.parquet as pq
@@ -31,13 +30,17 @@ import pyogrio
 from openhydronet.multimet.static_extractor.config import CONTINENT_BBOXES
 from openhydronet.multimet.utils.gcs import (
     is_gcs_path,
+    make_gcs_filesystem,
     read_bytes_from_gcs,
     strip_gcs_prefix,
     validate_gcs_uri,
 )
+from openhydronet.multimet.utils.spatial import bboxes_intersect
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    import gcsfs
 
 logger = logging.getLogger(__name__)
 
@@ -54,13 +57,15 @@ def normalize_hybas_id_series(s: pd.Series) -> pd.Series:
     return s.astype('int64')
 
 
-def bboxes_intersect(
-    b1: tuple[float, float, float, float],
-    b2: tuple[float, float, float, float],
-) -> bool:
-    """Return True if two (minx, miny, maxx, maxy) bounding boxes intersect."""
-    return not (
-        b1[2] < b2[0] or b1[0] > b2[2] or b1[3] < b2[1] or b1[1] > b2[3]
+def _open_parquet_source(
+    path: str | Path, *, is_gcs: bool
+) -> io.BytesIO | str | Path:
+    """Return a local path or in-memory GCS buffer for Parquet readers."""
+    if not is_gcs:
+        return path
+    uri = str(path)
+    return io.BytesIO(
+        read_bytes_from_gcs(uri if is_gcs_path(uri) else f'gs://{uri}')
     )
 
 
@@ -88,11 +93,11 @@ class HydroATLASStore:
         else:
             self._init_local(Path(active_source))
 
-    def _load_in_memory_parquet(self, source: Path | bytes) -> None:
-        """Load a single GeoParquet file or buffer into an indexed GDF."""
-        gdf = gpd.read_parquet(
-            io.BytesIO(source) if isinstance(source, bytes) else source
-        )
+    def _load_in_memory_parquet(
+        self, path: str | Path, *, is_gcs: bool = False
+    ) -> None:
+        """Load a single local or GCS GeoParquet file into an indexed GDF."""
+        gdf = gpd.read_parquet(_open_parquet_source(path, is_gcs=is_gcs))
         gdf['HYBAS_ID'] = normalize_hybas_id_series(gdf['HYBAS_ID'])
         _ = gdf.sindex
         self._in_memory_gdf = gdf
@@ -136,7 +141,7 @@ class HydroATLASStore:
     def _init_gcs(self, active_source: str) -> None:
         """Initialize HydroATLAS metadata from a GCS URI."""
         normalized_uri = validate_gcs_uri(active_source)
-        fs = gcsfs.GCSFileSystem()
+        fs = make_gcs_filesystem()
         clean_src = strip_gcs_prefix(normalized_uri).rstrip('/')
         if clean_src.endswith(('.parquet', '.geoparquet')):
             if not fs.exists(clean_src):
@@ -144,9 +149,7 @@ class HydroATLASStore:
                     f'Cloud HydroATLAS parquet file not found at '
                     f'{active_source}.'
                 )
-            self._load_in_memory_parquet(
-                read_bytes_from_gcs(f'gs://{clean_src}')
-            )
+            self._load_in_memory_parquet(clean_src, is_gcs=True)
             return
 
         clean_base = (
@@ -242,14 +245,10 @@ class HydroATLASStore:
                 self._attr_parquet_bytes = read_bytes_from_gcs(
                     f'gs://{self._attr_pq_path}'
                 )
-            attr_df = pq.read_table(
-                io.BytesIO(self._attr_parquet_bytes),
-                columns=dedup_cols,
-            ).to_pandas()
+            source: io.BytesIO | str = io.BytesIO(self._attr_parquet_bytes)
         else:
-            attr_df = pq.read_table(
-                self._attr_pq_path, columns=dedup_cols
-            ).to_pandas()
+            source = self._attr_pq_path
+        attr_df = pq.read_table(source, columns=dedup_cols).to_pandas()
         attr_df['HYBAS_ID'] = normalize_hybas_id_series(attr_df['HYBAS_ID'])
         return attr_df
 
@@ -267,18 +266,17 @@ class HydroATLASStore:
             ]
             attr_df = self._read_partitioned_attrs(cols_to_read)
             subpoly_path = self._subpolygon_files[cont]
-            if self.mode == 'gcs_partitioned':
+            is_gcs = self.mode == 'gcs_partitioned'
+            if is_gcs:
                 logger.info(
                     "Streaming HydroATLAS '%s' sub-basin geometries in memory "
                     'from gs://%s...',
                     cont,
                     subpoly_path,
                 )
-                gdf_sub = gpd.read_parquet(
-                    io.BytesIO(read_bytes_from_gcs(f'gs://{subpoly_path}'))
-                )
-            else:
-                gdf_sub = gpd.read_parquet(subpoly_path)
+            gdf_sub = gpd.read_parquet(
+                _open_parquet_source(subpoly_path, is_gcs=is_gcs)
+            )
 
             gdf_sub['HYBAS_ID'] = normalize_hybas_id_series(gdf_sub['HYBAS_ID'])
             merged = gdf_sub[['HYBAS_ID', 'geometry']].merge(

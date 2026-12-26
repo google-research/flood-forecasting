@@ -38,6 +38,7 @@ from openhydronet.multimet.catchment_delineation.tiles import (
     tile_key_to_filename,
 )
 from openhydronet.utils.file_paths import atomic_write_path
+from openhydronet.utils.http import close_response, read_bounded_bytes
 
 MERIT_HYDRO_EE_ASSET = 'MERIT/Hydro/v1_0_1'
 EE_MERIT_GET_PIXELS_URL = (
@@ -133,45 +134,6 @@ def _get_access_token(
         return str(token)
 
 
-def _read_bounded_response(resp: object, max_bytes: int) -> bytes:
-    """Read an HTTP response body while enforcing a strict byte cap."""
-    headers = getattr(resp, 'headers', None) or {}
-    content_length = headers.get('Content-Length') or headers.get(
-        'content-length'
-    )
-    if content_length is not None:
-        try:
-            parsed_len = int(content_length)
-        except (TypeError, ValueError):
-            parsed_len = -1
-        if parsed_len > max_bytes:
-            raise ValueError(
-                f'Earth Engine response Content-Length {parsed_len} exceeds '
-                f'limit of {max_bytes} bytes.'
-            )
-
-    iter_content = getattr(resp, 'iter_content', None)
-    if callable(iter_content):
-        buf = bytearray()
-        for chunk in iter_content(chunk_size=_RESPONSE_CHUNK_BYTES):
-            if not chunk:
-                continue
-            buf.extend(chunk)
-            if len(buf) > max_bytes:
-                raise ValueError(
-                    f'Earth Engine response exceeded limit of '
-                    f'{max_bytes} bytes.'
-                )
-        return bytes(buf)
-
-    raw_bytes = bytes(getattr(resp, 'content', b''))
-    if len(raw_bytes) > max_bytes:
-        raise ValueError(
-            f'Earth Engine response exceeded limit of {max_bytes} bytes.'
-        )
-    return raw_bytes
-
-
 def _build_merit_pixels_payload(lat_top: float, lon_left: float) -> bytes:
     """Encode the Earth Engine getPixels JSON payload for one half-tile."""
     return json.dumps(
@@ -192,12 +154,6 @@ def _build_merit_pixels_payload(lat_top: float, lon_left: float) -> bytes:
             },
         }
     ).encode('utf-8')
-
-
-def _close_response(resp: object | None) -> None:
-    """Close an HTTP response object if it exposes a close method."""
-    if resp is not None and callable(close_fn := getattr(resp, 'close', None)):
-        close_fn()
 
 
 def fetch_merit_d8_half_tile(
@@ -256,7 +212,11 @@ def fetch_merit_d8_half_tile(
                 continue
 
             resp.raise_for_status()
-            raw_bytes = _read_bounded_response(resp, _MAX_RESPONSE_BYTES)
+            raw_bytes = read_bounded_bytes(
+                resp,
+                max_bytes=_MAX_RESPONSE_BYTES,
+                chunk_size=_RESPONSE_CHUNK_BYTES,
+            )
         except requests.HTTPError:
             raise
         except requests.RequestException:
@@ -265,7 +225,7 @@ def fetch_merit_d8_half_tile(
                 continue
             raise
         finally:
-            _close_response(resp)
+            close_response(resp)
 
         raw = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
         return np.asarray(raw['dir'])
