@@ -34,6 +34,7 @@ from openhydronet.return_periods import (
     evaluate_forecast_return_periods,
     get_up_crossing_indices,
 )
+from openhydronet.return_periods import forecast_evaluation as fe
 
 _DATES_12Y = pd.date_range('2000-01-01', '2011-12-31', freq='1D')
 
@@ -761,3 +762,54 @@ def test_evaluate_rejects_invalid_obs_with_precomputed_thresholds(
         evaluate_forecast_return_periods(
             obs_2d, sim_2d, _DATES_12Y, obs_thresholds_gema=thresholds
         )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('bad_val', [-1.0, np.inf, -np.inf])
+@pytest.mark.parametrize('use_precomputed', [False, True])
+def test_evaluate_obs_validation_consistent_across_threshold_modes(
+    bad_val: float,
+    *,
+    use_precomputed: bool,
+) -> None:
+    """Selected-lead invalid obs raises and unselected-lead is ignored."""
+    rng = np.random.default_rng(11)
+    base = rng.lognormal(mean=1.0, sigma=0.5, size=len(_DATES_12Y))
+    thresholds = dict.fromkeys(RETURN_PERIODS, 5.0) if use_precomputed else None
+
+    # Invalid value in a selected non-reference lead raises in both modes.
+    obs_sel = np.column_stack([base, base.copy(), base])
+    sim_sel = np.column_stack([base, base, base])
+    obs_sel[10, 1] = bad_val
+    with pytest.raises(InvalidFlowValueError):
+        evaluate_forecast_return_periods(
+            obs_sel,
+            sim_sel,
+            _DATES_12Y,
+            lead_indices=[0, 1],
+            obs_thresholds_gema=thresholds,
+        )
+
+    # Invalid value in an unselected lead column is ignored in both modes.
+    obs_unsel = np.column_stack([base, base, base.copy()])
+    obs_unsel[10, 2] = bad_val
+    out = evaluate_forecast_return_periods(
+        obs_unsel,
+        sim_sel,
+        _DATES_12Y,
+        lead_indices=[0, 1],
+        obs_thresholds_gema=thresholds,
+    )
+    assert 'ObsThresh_RP2' in out
+
+
+@pytest.mark.unit
+def test_filter_pre_onset_sim_events_empty_obs_returns_empty() -> None:
+    """Empty obs array returns an empty slice even with nonempty events."""
+    events = np.array([0, 3], dtype=np.intp)
+    kept, n_active = fe._filter_pre_onset_sim_events(  # noqa: SLF001
+        events, np.empty(0, dtype=np.float64), obs_thresh=5.0, lead_day=1
+    )
+    assert kept.size == 0
+    assert kept.dtype == np.intp
+    assert n_active == 0
