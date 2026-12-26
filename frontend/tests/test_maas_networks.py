@@ -1017,3 +1017,21 @@ def test_merit_rivers_dir_rejects_symlink_and_nonregular_sidecars(
     make_symlink(dangling_dir / 'riv_pfaf_74.dbf', tmp_path / 'missing.dbf')
     with pytest.raises(ValueError, match='symlink'):
         build_river_pyramids._validate_merit_rivers_dir(dangling_dir)  # noqa: SLF001
+
+    from frontend.maas_pyramids import find_hydrorivers_shp  # noqa: PLC0415
+
+    for suffix in ('.DBF', '.SHX', '.PRJ', '.CPG', '.Dbf'):
+        upper_dir = tmp_path / f'merit_upper_{suffix.lstrip(".")}'
+        upper_dir.mkdir()
+        (upper_dir / 'riv_pfaf_74.shp').write_bytes(b'shp')
+        make_symlink(upper_dir / f'riv_pfaf_74{suffix}', outside)
+        with pytest.raises(ValueError, match='symlink'):
+            build_river_pyramids._validate_merit_rivers_dir(upper_dir)  # noqa: SLF001
+
+        hr_root = tmp_path / f'hr_upper_{suffix.lstrip(".")}'
+        hr_dir = hr_root / 'hydrorivers'
+        hr_dir.mkdir(parents=True)
+        (hr_dir / 'HydroRIVERS_v10.shp').write_bytes(b'shp')
+        make_symlink(hr_dir / f'HydroRIVERS_v10{suffix}', outside)
+        with pytest.raises(ValueError, match='symlink'):
+            find_hydrorivers_shp([hr_root])

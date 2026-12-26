@@ -29,6 +29,7 @@ import threading
 import time
 import zipfile
 import zlib
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -72,7 +73,6 @@ from openhydronet.utils.safety import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
-    from pathlib import Path
     from typing import BinaryIO
 
     from shapely.geometry.base import BaseGeometry
@@ -1401,7 +1401,7 @@ def build_floodhub_pyramid(
         ValueError: If `shp_path` or `lut_path` traverses a symlink or is
             not a regular file.
     """
-    resolved_shp = validate_regular_file(
+    resolved_shp = validate_shapefile_sidecars(
         shp_path, label='HydroRIVERS shapefile'
     )
 
@@ -1945,6 +1945,36 @@ def resolve_cross_network_click(  # noqa: PLR0913, PLR0917
     return resolved
 
 
+SHAPEFILE_SIDECAR_SUFFIXES: frozenset[str] = frozenset(
+    {'.dbf', '.shx', '.prj', '.cpg', '.qix', '.sbn', '.sbx'}
+)
+
+
+def validate_shapefile_sidecars(
+    path: Path, *, label: str = 'shapefile'
+) -> Path:
+    """Validate a `.shp` file and any case-variant sibling sidecar files."""
+    if path.suffix.lower() != '.shp':
+        return path
+    resolved = validate_regular_file(path, label=label)
+    try:
+        with os.scandir(resolved.parent) as it:
+            entries = sorted(it, key=lambda entry: entry.name)
+    except FileNotFoundError:
+        return resolved
+    for entry in entries:
+        entry_path = Path(entry.path)
+        if (
+            entry_path.stem == resolved.stem
+            and entry_path.suffix.lower() in SHAPEFILE_SIDECAR_SUFFIXES
+        ):
+            validate_regular_file(
+                entry_path,
+                label=f'{label} sidecar ({entry_path.suffix})',
+            )
+    return resolved
+
+
 def find_hydrorivers_shp(search_dirs: Sequence[Path]) -> Path | None:
     """Locate `HydroRIVERS_v10.shp` across `search_dirs`.
 
@@ -1968,6 +1998,7 @@ def find_hydrorivers_shp(search_dirs: Sequence[Path]) -> Path | None:
                 assert_no_symlink_components(
                     cand, label='HydroRIVERS shapefile'
                 )
+                validate_shapefile_sidecars(cand, label='HydroRIVERS shapefile')
                 return cand
     return None
 
