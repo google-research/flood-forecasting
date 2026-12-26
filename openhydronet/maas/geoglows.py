@@ -1110,7 +1110,6 @@ def _fetch_forecast_from_cloudfront_zarr(
 
 
 _RP_TABLE_NDIM = 2
-_MAX_EXACT_FLOAT64_INT = float(2**53)
 
 
 def _validate_rp_periods(
@@ -1138,7 +1137,11 @@ def _validate_rp_periods(
         is_float
         and (
             bool(np.any(periods != np.trunc(periods)))
-            or bool(np.any(periods > _MAX_EXACT_FLOAT64_INT))
+            or bool(
+                np.any(
+                    periods > float(1 << (np.finfo(periods.dtype).nmant + 1))
+                )
+            )
         )
     ):
         raise ValueError(
