@@ -182,8 +182,9 @@ def pearson3_cdf(
     if abs(skew) < _WH_LIMIT_ABS_SKEW:
         y, inside = _wilson_hilferty_z_to_y(z, skew)
         out_of_support = 0.0 if skew > 0.0 else 1.0
+        result = np.where(inside, scipy_special.ndtr(y), out_of_support)
         return np.asarray(
-            np.where(inside, scipy_special.ndtr(y), out_of_support),
+            np.where(np.isnan(arr), np.nan, result),
             dtype=float,
         )
 
