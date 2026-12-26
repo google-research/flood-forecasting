@@ -527,3 +527,17 @@ class TestHttpEarthdataAndCpcUtilities:
         assert captured_params['temporal'] == (
             '2025-01-02T00:00:00Z,2025-01-02T23:59:59Z'
         )
+
+    def test_validate_psl_cpc_dataset_and_shared_netcdf_header(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify validate_psl_cpc_dataset and has_valid_netcdf_header."""
+        import xarray as xr  # noqa: PLC0415
+
+        dates = pd.date_range('2024-01-01', '2024-01-03', freq='D')
+        nc_path = write_psl_netcdf(tmp_path, 2024, dates)
+        assert earthdata_utils.has_valid_netcdf_header(nc_path) is True
+        assert cpc_utils._has_valid_cpc_header(nc_path) is True  # noqa: SLF001
+        with xr.open_dataset(nc_path, decode_timedelta=False) as ds:
+            parsed = cpc_utils.validate_psl_cpc_dataset(ds, nc_path)
+            assert list(parsed) == list(dates)

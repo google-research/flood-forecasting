@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         ensure_psl_cpc_netcdf,
         is_cached_cpc_netcdf_usable,
         process_cpc_netcdf_to_dataset,
+        validate_psl_cpc_dataset,
     )
     from openhydronet.multimet.utils.earthdata import (
         DEFAULT_GESDISC_URL,
@@ -54,9 +55,11 @@ if TYPE_CHECKING:
         LON_COUNT,
         MIN_IMERG_BYTES,
         NETCDF_LOCK,
+        NETCDF_MAGIC_HEADERS,
         accumulate_imerg_h5_day,
         download_daily_imerg,
         has_valid_imerg_header,
+        has_valid_netcdf_header,
         parse_imerg_netcdf_to_grid,
     )
     from openhydronet.multimet.utils.gcs import (
@@ -152,6 +155,7 @@ _MODULE_EXPORTS: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(
             'ensure_psl_cpc_netcdf',
             'is_cached_cpc_netcdf_usable',
             'process_cpc_netcdf_to_dataset',
+            'validate_psl_cpc_dataset',
         ),
         'earthdata': (
             'DEFAULT_GESDISC_URL',
@@ -165,9 +169,11 @@ _MODULE_EXPORTS: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(
             'LON_COUNT',
             'MIN_IMERG_BYTES',
             'NETCDF_LOCK',
+            'NETCDF_MAGIC_HEADERS',
             'accumulate_imerg_h5_day',
             'download_daily_imerg',
             'has_valid_imerg_header',
+            'has_valid_netcdf_header',
             'parse_imerg_netcdf_to_grid',
         ),
         'gcs': (
@@ -271,6 +277,7 @@ __all__ = [
     'MIN_IMERG_BYTES',
     'MIN_VALID_COVERAGE_FRACTION',
     'NETCDF_LOCK',
+    'NETCDF_MAGIC_HEADERS',
     'NOAA_PSL_URL_TEMPLATE',
     'SUPPORTED_GEOMETRY_EXTENSIONS',
     'BoundingBox',
@@ -307,6 +314,7 @@ __all__ = [
     'get_earthdata_credentials_from_netrc',
     'get_zarr_mapper',
     'has_valid_imerg_header',
+    'has_valid_netcdf_header',
     'inspect_zarr_store',
     'is_cached_cpc_netcdf_usable',
     'is_dangerous_root',
@@ -338,6 +346,7 @@ __all__ = [
     'upload_file_to_gcs',
     'upload_to_gcs',
     'validate_gcs_uri',
+    'validate_psl_cpc_dataset',
     'weighted_mean_valid',
     'weighted_mean_valid_with_coverage',
     'write_dataset_batch_in_place',

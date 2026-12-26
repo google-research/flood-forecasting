@@ -19,9 +19,8 @@ from __future__ import annotations
 import logging
 import os
 import re
-import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, override
+from typing import TYPE_CHECKING, override
 
 import numpy as np
 import pandas as pd
@@ -30,11 +29,15 @@ import xarray as xr
 
 from openhydronet.multimet.timeseries_extractors._common import (
     DEFAULT_BBOX_BUFFER_DEGREES,
-    _has_missing_geometries,
     align_or_build_weights,
     ensure_private_cache_dir,
+    extract_archive_day,
+    has_missing_geometries,
+    narrow_dataset_to_weights,
     normalize_source_mode,
     normalize_utc_date,
+    resolve_grid_subset_for_weights,
+    validate_date_bounds,
 )
 from openhydronet.multimet.timeseries_extractors.base import BaseExtractor
 from openhydronet.multimet.timeseries_extractors.config import (
@@ -55,11 +58,7 @@ from openhydronet.multimet.utils.earthdata import (
     download_daily_imerg,
     has_valid_imerg_header,
 )
-from openhydronet.multimet.utils.http import check_http_url_exists
-from openhydronet.multimet.utils.spatial import (
-    slice_coordinates_by_bounds,
-    slice_dataset_by_bounds,
-)
+from openhydronet.multimet.utils.spatial import slice_dataset_by_bounds
 from openhydronet.multimet.utils.zonal import (
     ZonalWeightCalculator,
     ZonalWeightMatrix,
@@ -68,10 +67,9 @@ from openhydronet.multimet.utils.zonal import (
     weighted_mean_valid_with_coverage as _weighted_mean_valid_with_coverage,
 )
 from openhydronet.utils.file_paths import get_cache_root
+from openhydronet.utils.http import ThreadLocalSessionMixin
 
 if TYPE_CHECKING:
-    from types import TracebackType
-
     import geopandas as gpd
 
 logger = logging.getLogger(__name__)
@@ -85,71 +83,9 @@ IMERG_V07C_CUTOVER_DATE = '20260304'
 MAX_PUBLICATION_LAG_DAYS = 7
 
 _IMERG_RES_DEG = 0.1
-_COORD_MATCH_ATOL = 1e-3
-_FULL_CIRCLE_DEG = 360.0
-_HALF_CIRCLE_DEG = 180.0
 _LOCAL_DAILY_SUFFIXES = ('.nc4', '.nc', '.HDF5', '.h5')
 _CACHE_DAILY_SUFFIXES = ('.nc4', '.nc')
 _H5_SUFFIXES = ('.RT-H5', '.HDF5', '.h5')
-
-
-def _match_coord_mask(
-    coords: np.ndarray,
-    target_coords: np.ndarray,
-    *,
-    circular: bool = False,
-) -> np.ndarray:
-    """Return boolean mask of ``coords`` present in ``target_coords``."""
-    if circular:
-        diff = (
-            coords[:, None] - target_coords[None, :] + _HALF_CIRCLE_DEG
-        ) % _FULL_CIRCLE_DEG - _HALF_CIRCLE_DEG
-        return np.any(np.abs(diff) <= _COORD_MATCH_ATOL, axis=1)
-    return np.any(
-        np.abs(coords[:, None] - target_coords[None, :]) <= _COORD_MATCH_ATOL,
-        axis=1,
-    )
-
-
-def _resolve_imerg_grid_subset(
-    full_lats: np.ndarray,
-    full_lons: np.ndarray,
-    basins_gdf: gpd.GeoDataFrame,
-    *,
-    weights_matrix: ZonalWeightMatrix | None,
-    use_bounding_box: bool,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Resolve IMERG coordinate subset and index arrays for zonal reduction."""
-    lat_idx: np.ndarray | None = None
-    lon_idx: np.ndarray | None = None
-    if use_bounding_box and not _has_missing_geometries(basins_gdf):
-        sub_lats, sub_lons, lat_idx, lon_idx = slice_coordinates_by_bounds(
-            full_lats,
-            full_lons,
-            bounds=basins_gdf,
-            buffer_degrees=DEFAULT_BBOX_BUFFER_DEGREES,
-        )
-    else:
-        sub_lats, sub_lons = full_lats, full_lons
-
-    if weights_matrix is not None:
-        wm_lats = np.asarray(weights_matrix.lats, dtype=np.float64)
-        wm_lons = np.asarray(weights_matrix.lons, dtype=np.float64)
-        lat_mask = _match_coord_mask(sub_lats, wm_lats, circular=False)
-        lon_mask = _match_coord_mask(sub_lons, wm_lons, circular=True)
-        if (
-            np.any(lat_mask)
-            and np.any(lon_mask)
-            and (not np.all(lat_mask) or not np.all(lon_mask))
-        ):
-            rel_lat = np.where(lat_mask)[0]
-            rel_lon = np.where(lon_mask)[0]
-            sub_lats = sub_lats[rel_lat]
-            sub_lons = sub_lons[rel_lon]
-            lat_idx = lat_idx[rel_lat] if lat_idx is not None else rel_lat
-            lon_idx = lon_idx[rel_lon] if lon_idx is not None else rel_lon
-
-    return sub_lats, sub_lons, lat_idx, lon_idx
 
 
 def _matches_date_token(filename: str, date_str: str) -> bool:
@@ -186,7 +122,7 @@ def resolve_date_to_imerg_files(
     ]
 
 
-class IMERGExtractor(BaseExtractor):
+class IMERGExtractor(ThreadLocalSessionMixin, BaseExtractor):
     """Extractor for NASA GPM IMERG Early Precipitation (0.1 deg global)."""
 
     def __init__(  # noqa: PLR0913, PLR0917 - flat explicit constructor kwargs
@@ -200,7 +136,8 @@ class IMERGExtractor(BaseExtractor):
         imerg_version: str | None = None,
     ):
         """Initialize the IMERG extractor for archive, GES DISC, or HDF5."""
-        super().__init__(Product.IMERG, data_dir)
+        BaseExtractor.__init__(self, Product.IMERG, data_dir)
+        ThreadLocalSessionMixin.__init__(self)
         self.imerg_version = (
             str(imerg_version).strip() if imerg_version is not None else None
         )
@@ -245,9 +182,6 @@ class IMERGExtractor(BaseExtractor):
             'token': token,
             'netrc_path': netrc_path,
         }
-        self._thread_local = threading.local()
-        self._sessions_lock = threading.Lock()
-        self._sessions: list[EarthdataSession] = []
 
         # Standard IMERG grid: 1800 lats x 3600 lons (0.1 deg)
         self.lats = np.linspace(-89.95, 89.95, LAT_COUNT, dtype=np.float64)
@@ -262,46 +196,9 @@ class IMERGExtractor(BaseExtractor):
             tuple[tuple[str, ...], ZonalWeightMatrix] | None
         ) = None
 
-    @property
-    def session(self) -> EarthdataSession:
-        """Return a thread-local Earthdata HTTP session, creating if needed."""
-        sess: EarthdataSession | None = getattr(
-            self._thread_local, 'session', None
-        )
-        if sess is None:
-            sess = EarthdataSession(**self._session_kwargs)
-            self._thread_local.session = sess
-            with self._sessions_lock:
-                self._sessions.append(sess)
-        return sess
-
-    @session.setter
-    def session(self, value: EarthdataSession) -> None:
-        """Override the current thread's Earthdata session (e.g. in tests)."""
-        self._thread_local.session = value
-
-    def close(self) -> None:
-        """Close all thread-local Earthdata HTTP sessions."""
-        with self._sessions_lock:
-            sessions = list(self._sessions)
-            self._sessions.clear()
-        for sess in sessions:
-            sess.close()
-        self._thread_local = threading.local()
-
-    def __enter__(self) -> Self:
-        """Return ``self`` for context-managed session cleanup."""
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        """Close the underlying Earthdata HTTP session on context exit."""
-        del exc_type, exc_val, exc_tb
-        self.close()
+    def _create_session(self) -> EarthdataSession:
+        """Create a new thread-local ``EarthdataSession``."""
+        return EarthdataSession(**self._session_kwargs)
 
     def _resolve_gesdisc_base_url(self) -> str:
         """Return the validated HTTPS base URL for NASA GES DISC downloads."""
@@ -342,6 +239,11 @@ class IMERGExtractor(BaseExtractor):
                 return str(entry)
         return None
 
+    def _daily_filename(self, date_str: str) -> str:
+        """Return the canonical daily IMERG NetCDF-4 filename."""
+        ver = self._resolve_imerg_version_for_date(date_str)
+        return f'3B-DAY-E.MS.MRG.3IMERG.{date_str}-S000000-E235959.{ver}.nc4'
+
     def _find_local_daily_file(self, dt: str | pd.Timestamp) -> str | None:
         """Return a locally cached or stored daily IMERG file if present."""
         dt_norm = normalize_utc_date(dt)
@@ -349,24 +251,18 @@ class IMERGExtractor(BaseExtractor):
 
         data_path = Path(self.data_dir)
         if data_path.is_dir():
-            hit = self._scan_dir_for_date(
-                data_path, date_str, _LOCAL_DAILY_SUFFIXES
-            )
-            if hit is not None:
-                return hit
-            ym_dir = data_path / str(dt_norm.year) / f'{dt_norm.month:02d}'
-            hit = self._scan_dir_for_date(
-                ym_dir, date_str, _LOCAL_DAILY_SUFFIXES
-            )
-            if hit is not None:
-                return hit
+            for search_dir in (
+                data_path,
+                data_path / str(dt_norm.year) / f'{dt_norm.month:02d}',
+            ):
+                hit = self._scan_dir_for_date(
+                    search_dir, date_str, _LOCAL_DAILY_SUFFIXES
+                )
+                if hit is not None:
+                    return hit
 
         cache_dir = _resolve_imerg_cache_dir()
-        ver = self._resolve_imerg_version_for_date(date_str)
-        candidate = (
-            f'3B-DAY-E.MS.MRG.3IMERG.{date_str}-S000000-E235959.{ver}.nc4'
-        )
-        cached_path = cache_dir / candidate
+        cached_path = cache_dir / self._daily_filename(date_str)
         if (
             cached_path.is_file()
             and cached_path.stat().st_size >= MIN_IMERG_BYTES
@@ -376,25 +272,6 @@ class IMERGExtractor(BaseExtractor):
 
         return self._scan_dir_for_date(
             cache_dir, date_str, _CACHE_DAILY_SUFFIXES
-        )
-
-    def _has_daily_file(self, dt: str | pd.Timestamp) -> bool:
-        """Return True if the daily IMERG granule exists locally or upstream."""
-        dt_norm = normalize_utc_date(dt)
-        if self._find_local_daily_file(dt_norm) is not None:
-            return True
-        date_str = dt_norm.strftime('%Y%m%d')
-        ver = self._resolve_imerg_version_for_date(date_str)
-        filename = (
-            f'3B-DAY-E.MS.MRG.3IMERG.{date_str}-S000000-E235959.{ver}.nc4'
-        )
-        base_url = self._resolve_gesdisc_base_url()
-        url = (
-            f'{base_url.rstrip("/")}/{dt_norm.year}/'
-            f'{dt_norm.month:02d}/{filename}'
-        )
-        return check_http_url_exists(
-            url, session=self.session, resource_label='IMERG daily NetCDF'
         )
 
     def get_daily_file(self, dt: str | pd.Timestamp) -> str:
@@ -407,16 +284,14 @@ class IMERGExtractor(BaseExtractor):
         date_str = dt_norm.strftime('%Y%m%d')
         cache_dir = _resolve_imerg_cache_dir()
         base_url = self._resolve_gesdisc_base_url()
-        ver = self._resolve_imerg_version_for_date(date_str)
-        filename = (
-            f'3B-DAY-E.MS.MRG.3IMERG.{date_str}-S000000-E235959.{ver}.nc4'
-        )
-        cached_path = str(cache_dir / filename)
+        filename = self._daily_filename(date_str)
         url = (
             f'{base_url.rstrip("/")}/{dt_norm.year}/'
             f'{dt_norm.month:02d}/{filename}'
         )
-        return download_daily_imerg(url, cached_path, session=self.session)
+        return download_daily_imerg(
+            url, str(cache_dir / filename), session=self.session
+        )
 
     def _get_or_build_nc4_matrix(
         self,
@@ -480,7 +355,7 @@ class IMERGExtractor(BaseExtractor):
             if da.dims == ('lon', 'lat'):
                 da = da.transpose('lat', 'lon')
 
-            if use_bounding_box and not _has_missing_geometries(basins_gdf):
+            if use_bounding_box and not has_missing_geometries(basins_gdf):
                 sub_da = slice_dataset_by_bounds(
                     da,
                     bounds=basins_gdf,
@@ -492,28 +367,9 @@ class IMERGExtractor(BaseExtractor):
             else:
                 sub_da = da
 
-            if weights_matrix is not None:
-                cur_lats = np.asarray(
-                    sub_da['lat'].to_numpy(), dtype=np.float64
-                )
-                cur_lons = np.asarray(
-                    sub_da['lon'].to_numpy(), dtype=np.float64
-                )
-                wm_lats = np.asarray(weights_matrix.lats, dtype=np.float64)
-                wm_lons = np.asarray(weights_matrix.lons, dtype=np.float64)
-                lat_mask = _match_coord_mask(cur_lats, wm_lats, circular=False)
-                lon_mask = _match_coord_mask(cur_lons, wm_lons, circular=True)
-                if (
-                    np.any(lat_mask)
-                    and np.any(lon_mask)
-                    and (not np.all(lat_mask) or not np.all(lon_mask))
-                ):
-                    sub_da = sub_da.isel(
-                        lat=np.where(lat_mask)[0],
-                        lon=np.where(lon_mask)[0],
-                    )
-
-            sub_da = sub_da.load()
+            sub_da = narrow_dataset_to_weights(
+                sub_da, weights_matrix, lat_dim='lat', lon_dim='lon'
+            ).load()
             sub_lats = np.asarray(sub_da['lat'].to_numpy(), dtype=np.float64)
             sub_lons = np.asarray(sub_da['lon'].to_numpy(), dtype=np.float64)
             raw_vals = np.asarray(sub_da.to_numpy(), dtype=np.float32)
@@ -581,19 +437,14 @@ class IMERGExtractor(BaseExtractor):
         """Extract 1 day of IMERG precipitation across basins."""
         dt_norm = normalize_utc_date(dt)
         if self.source == 'archive':
-            ds_day = extract_nowcast_from_archive(
+            return extract_archive_day(
                 Product.IMERG,
                 self.data_dir,
+                dt_norm,
                 basins_gdf,
-                start_date=dt_norm,
-                end_date=dt_norm,
-                weights_matrix=matrix,
+                matrix=matrix,
                 use_bounding_box=use_bounding_box,
             )
-            return {
-                var: ds_day[var].to_numpy()[:, 0].astype(np.float32)
-                for var in ds_day.data_vars
-            }
         if self.source == 'gesdisc':
             preexisting_path = self._find_local_daily_file(dt_norm)
             nc_path = self.get_daily_file(dt_norm)
@@ -656,7 +507,14 @@ class IMERGExtractor(BaseExtractor):
         for d_idx, dt in enumerate(
             tqdm.tqdm(date_idx, desc=desc, unit='day', leave=True)
         ):
-            if not self._has_daily_file(dt):
+            try:
+                day_res = self.extract_day(
+                    dt,
+                    basins_gdf,
+                    matrix=weights_matrix,
+                    use_bounding_box=use_bounding_box,
+                )
+            except FileNotFoundError as exc:
                 if dt > lag_cutoff_dt:
                     logger.warning(
                         'IMERG daily file within %d-day publication lag '
@@ -669,13 +527,7 @@ class IMERGExtractor(BaseExtractor):
                     f'Missing IMERG daily file for '
                     f'{dt.strftime("%Y-%m-%d")} (outside '
                     f'{MAX_PUBLICATION_LAG_DAYS}-day publication lag).'
-                )
-            day_res = self.extract_day(
-                dt,
-                basins_gdf,
-                matrix=weights_matrix,
-                use_bounding_box=use_bounding_box,
-            )
+                ) from exc
             ver = self._resolve_imerg_version_for_date(dt.strftime('%Y%m%d'))
             if ver not in versions_used:
                 versions_used.append(ver)
@@ -704,7 +556,7 @@ class IMERGExtractor(BaseExtractor):
         precip_matrix = np.full((n_basins, n_dates), np.nan, dtype=np.float32)
         missing_matrix = np.ones((n_basins, n_dates), dtype=np.float32)
 
-        sub_lats, sub_lons, lat_idx, lon_idx = _resolve_imerg_grid_subset(
+        sub_lats, sub_lons, lat_idx, lon_idx = resolve_grid_subset_for_weights(
             self.lats,
             self.lons,
             basins_gdf,
@@ -766,17 +618,12 @@ class IMERGExtractor(BaseExtractor):
     ) -> xr.Dataset:
         """Extract daily accumulated IMERG precipitation for given basins."""
         del kwargs
-        if start_date is None or end_date is None:
-            raise ValueError(
-                'IMERGExtractor.extract_for_basins requires both start_date '
-                'and end_date to be explicitly provided.'
-            )
-        start_dt = normalize_utc_date(start_date)
-        end_dt = normalize_utc_date(end_date)
-        if end_dt < start_dt:
-            raise ValueError(
-                f'end_date ({end_dt}) must be >= start_date ({start_dt}).'
-            )
+        start_dt, end_dt, date_idx = validate_date_bounds(
+            start_date,
+            end_date,
+            caller_name='IMERGExtractor.extract_for_basins',
+            return_index=True,
+        )
 
         if self.source == 'archive':
             return extract_nowcast_from_archive(
@@ -790,7 +637,6 @@ class IMERGExtractor(BaseExtractor):
             )
 
         basin_ids = list(basins_gdf.index)
-        date_idx = pd.date_range(start_dt, end_dt, freq='D')
         versions_used: list[str] = []
         if self.source == 'gesdisc':
             precip_matrix, missing_matrix, versions_used = (

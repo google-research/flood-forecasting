@@ -43,12 +43,18 @@ from scipy import sparse
 
 from openhydronet.multimet.timeseries_extractors._common import (
     align_or_build_weights,
+    narrow_dataset_to_weights,
     normalize_source_mode,
     normalize_utc_date,
+    validate_date_bounds,
+)
+from openhydronet.multimet.timeseries_extractors._common import (
+    normalize_utc_index as _normalize_utc_index,
 )
 from openhydronet.multimet.timeseries_extractors.base import BaseExtractor
 from openhydronet.multimet.timeseries_extractors.config import (
     ENSEMBLE_MISSING_FRACTION_VAR,
+    ENSEMBLE_STAT_SUFFIXES,
     FORECAST_LEAD_DAYS,
     MISSING_FRACTION_VAR,
     PRODUCT_BANDS,
@@ -66,6 +72,15 @@ if importlib.util.find_spec('dynamical_catalog') is not None:
     import dynamical_catalog
 else:
     dynamical_catalog = None
+
+type WatershedInput = (
+    gpd.GeoDataFrame
+    | shapely.geometry.base.BaseGeometry
+    | Sequence[float]
+    | tuple[float, float, float, float]
+    | str
+    | Path
+)
 
 _FULL_CIRCLE_DEG = 360.0
 _SECONDS_PER_DAY = 86400.0
@@ -357,35 +372,15 @@ def _align_or_build_weights_matrix(  # noqa: PLR0913, PLR0917
         if np.isclose(wm_dlat, dlat, atol=_COORD_MATCH_ATOL) and np.isclose(
             wm_dlon, dlon, atol=_COORD_MATCH_ATOL
         ):
-            lat_min = float(np.min(weights_matrix.lats)) - _COORD_MATCH_ATOL
-            lat_max = float(np.max(weights_matrix.lats)) + _COORD_MATCH_ATOL
-            lat_mask = (sub_lats >= lat_min) & (sub_lats <= lat_max)
-
-            wm_lons_360 = np.asarray(weights_matrix.lons, dtype=np.float64) % (
-                _FULL_CIRCLE_DEG
+            sub_ds = narrow_dataset_to_weights(
+                sub_ds, weights_matrix, lat_dim=lat_coord, lon_dim=lon_coord
             )
-            sub_lons_360 = sub_lons % _FULL_CIRCLE_DEG
-            lon_diffs = np.abs(sub_lons_360[:, None] - wm_lons_360[None, :])
-            circ_diffs = np.minimum(lon_diffs, _FULL_CIRCLE_DEG - lon_diffs)
-            lon_mask = np.min(circ_diffs, axis=1) <= _COORD_MATCH_ATOL
-
-            if (
-                np.any(lat_mask)
-                and np.any(lon_mask)
-                and (not np.all(lat_mask) or not np.all(lon_mask))
-            ):
-                sub_ds = sub_ds.isel(
-                    {
-                        lat_coord: np.where(lat_mask)[0],
-                        lon_coord: np.where(lon_mask)[0],
-                    }
-                )
-                sub_lats = np.asarray(
-                    sub_ds[lat_coord].to_numpy(), dtype=np.float64
-                )
-                sub_lons = np.asarray(
-                    sub_ds[lon_coord].to_numpy(), dtype=np.float64
-                )
+            sub_lats = np.asarray(
+                sub_ds[lat_coord].to_numpy(), dtype=np.float64
+            )
+            sub_lons = np.asarray(
+                sub_ds[lon_coord].to_numpy(), dtype=np.float64
+            )
 
     matrix = align_or_build_weights(
         basins_gdf,
@@ -408,6 +403,19 @@ def _ensure_trailing_spatial_dims(
     return da.transpose(*leading, lat_coord, lon_coord)
 
 
+def _merge_block_runs(
+    unique_blocks: list[tuple[int, int]],
+) -> list[tuple[int, int, int]]:
+    """Coalesce contiguous ``(row, col)`` chunk blocks into horizontal runs."""
+    runs: list[tuple[int, int, int]] = []
+    for br, bc in unique_blocks:
+        if runs and runs[-1][0] == br and runs[-1][2] == bc:
+            runs[-1] = (br, runs[-1][1], bc + 1)
+        else:
+            runs.append((br, bc, bc + 1))
+    return runs
+
+
 def _gather_active_cells(  # noqa: PLR0913, PLR0917
     sub_ds: xr.Dataset,
     variables: Sequence[str],
@@ -418,15 +426,11 @@ def _gather_active_cells(  # noqa: PLR0913, PLR0917
 ) -> dict[str, np.ndarray]:
     """Load only spatial chunks intersecting ``active_cols`` and gather."""
     k_active = len(active_cols)
-    active_r = active_cols // n_lons
-    active_c = active_cols % n_lons
-
+    active_r, active_c = active_cols // n_lons, active_cols % n_lons
     aligned_ds = xr.Dataset(
         {
-            var_name: _ensure_trailing_spatial_dims(
-                sub_ds[var_name], lat_coord, lon_coord
-            )
-            for var_name in variables
+            v: _ensure_trailing_spatial_dims(sub_ds[v], lat_coord, lon_coord)
+            for v in variables
         },
         coords=sub_ds.coords,
         attrs=sub_ds.attrs,
@@ -440,12 +444,8 @@ def _gather_active_cells(  # noqa: PLR0913, PLR0917
         and lon_coord in first_da.dims
         and k_active > 0
     ):
-        lat_axis = first_da.dims.index(lat_coord)
-        lon_axis = first_da.dims.index(lon_coord)
-        lat_chunks = chunks[lat_axis]
-        lon_chunks = chunks[lon_axis]
-        total_blocks = len(lat_chunks) * len(lon_chunks)
-
+        lat_chunks = chunks[first_da.dims.index(lat_coord)]
+        lon_chunks = chunks[first_da.dims.index(lon_coord)]
         lat_edges = np.concatenate([[0], np.cumsum(lat_chunks)])
         lon_edges = np.concatenate([[0], np.cumsum(lon_chunks)])
         b_r = np.searchsorted(lat_edges[1:], active_r, side='right')
@@ -453,46 +453,33 @@ def _gather_active_cells(  # noqa: PLR0913, PLR0917
         unique_blocks = sorted(
             set(zip(b_r.tolist(), b_c.tolist(), strict=True))
         )
-
-        if len(unique_blocks) < total_blocks:
-            merged_runs: list[tuple[int, int, int]] = []
-            for br, bc in unique_blocks:
-                if (
-                    merged_runs
-                    and merged_runs[-1][0] == br
-                    and merged_runs[-1][2] == bc
-                ):
-                    prev_br, prev_c0, _ = merged_runs[-1]
-                    merged_runs[-1] = (prev_br, prev_c0, bc + 1)
-                else:
-                    merged_runs.append((br, bc, bc + 1))
-
-            run_slices: list[xr.Dataset] = []
-            run_masks: list[tuple[np.ndarray, int, int]] = []
-            for br, bc_start, bc_end in merged_runs:
-                r0 = int(lat_edges[br])
-                r1 = int(lat_edges[br + 1])
-                c0 = int(lon_edges[bc_start])
-                c1 = int(lon_edges[bc_end])
-                mask = (b_r == br) & (b_c >= bc_start) & (b_c < bc_end)
-                run_slices.append(
-                    aligned_ds.isel(
-                        {lat_coord: slice(r0, r1), lon_coord: slice(c0, c1)}
-                    )
+        if len(unique_blocks) < len(lat_chunks) * len(lon_chunks):
+            run_specs = [
+                (
+                    (b_r == br) & (b_c >= bc0) & (b_c < bc1),
+                    int(lat_edges[br]),
+                    int(lat_edges[br + 1]),
+                    int(lon_edges[bc0]),
+                    int(lon_edges[bc1]),
                 )
-                run_masks.append((mask, r0, c0))
-
+                for br, bc0, bc1 in _merge_block_runs(unique_blocks)
+            ]
+            run_slices = [
+                aligned_ds.isel(
+                    {lat_coord: slice(r0, r1), lon_coord: slice(c0, c1)}
+                )
+                for _, r0, r1, c0, c1 in run_specs
+            ]
             with dask.config.set(scheduler='threads'):
                 computed_runs = dask.compute(*run_slices)
-
             out: dict[str, np.ndarray] = {}
             for var_name in variables:
-                leading_shape = aligned_ds[var_name].shape[:-2]
                 gathered = np.empty(
-                    (*leading_shape, k_active), dtype=np.float32
+                    (*aligned_ds[var_name].shape[:-2], k_active),
+                    dtype=np.float32,
                 )
-                for comp_ds, (mask, r0, c0) in zip(
-                    computed_runs, run_masks, strict=True
+                for comp_ds, (mask, r0, _, c0, _) in zip(
+                    computed_runs, run_specs, strict=True
                 ):
                     block_vals = np.asarray(
                         comp_ds[var_name].values, dtype=np.float32
@@ -505,12 +492,11 @@ def _gather_active_cells(  # noqa: PLR0913, PLR0917
 
     with dask.config.set(scheduler='threads'):
         computed_ds = aligned_ds.compute()
-
     return {
-        var_name: np.asarray(computed_ds[var_name].values, dtype=np.float32)[
+        v: np.asarray(computed_ds[v].values, dtype=np.float32)[
             ..., active_r, active_c
         ]
-        for var_name in variables
+        for v in variables
     }
 
 
@@ -641,14 +627,7 @@ class DynamicalDataLoader:
 
     def compute_spatial_slices(
         self,
-        watersheds: (
-            gpd.GeoDataFrame
-            | shapely.geometry.base.BaseGeometry
-            | Sequence[float]
-            | tuple[float, float, float, float]
-            | str
-            | Path
-        ),
+        watersheds: WatershedInput,
         buffer: float | None = None,
     ) -> dict[str, slice | np.ndarray]:
         """Compute coordinate index slices bounding ``watersheds``."""
@@ -683,14 +662,7 @@ class DynamicalDataLoader:
 
     def load_spatial_subset(  # noqa: PLR0913, PLR0917
         self,
-        watersheds: (
-            gpd.GeoDataFrame
-            | shapely.geometry.base.BaseGeometry
-            | Sequence[float]
-            | tuple[float, float, float, float]
-            | str
-            | Path
-        ),
+        watersheds: WatershedInput,
         variables: str | Sequence[str] | None = None,
         start_date: str | pd.Timestamp | None = None,
         end_date: str | pd.Timestamp | None = None,
@@ -909,6 +881,7 @@ class _DynamicalBaseExtractor(BaseExtractor):
             )
         self.source = resolved
         self.dataset_id = dataset_id
+        self._owns_loader: bool = loader is None
         self.loader: DynamicalDataLoader = (
             loader
             if loader is not None
@@ -927,8 +900,9 @@ class _DynamicalBaseExtractor(BaseExtractor):
             self.lons = ds[self.loader.lon_coord].to_numpy()
 
     def close(self) -> None:
-        """Close the underlying dynamical.org loader dataset if owned."""
-        self.loader.close()
+        """Close the underlying dynamical.org loader if owned by extractor."""
+        if self._owns_loader:
+            self.loader.close()
 
     def extract_day(
         self,
@@ -1053,19 +1027,13 @@ class DynamicalIMERGExtractor(_DynamicalBaseExtractor):
     ) -> xr.Dataset:
         """Extract daily accumulated dynamical.org IMERG precipitation."""
         del kwargs
-        if start_date is None or end_date is None:
-            raise ValueError(
-                'DynamicalIMERGExtractor.extract_for_basins requires both '
-                'start_date and end_date to be explicitly provided.'
-            )
+        start_dt, end_dt, date_idx = validate_date_bounds(
+            start_date,
+            end_date,
+            caller_name='DynamicalIMERGExtractor.extract_for_basins',
+            return_index=True,
+        )
         basin_ids = [str(b) for b in basins_gdf.index]
-        start_dt = normalize_utc_date(start_date)
-        end_dt = normalize_utc_date(end_date)
-        if end_dt < start_dt:
-            raise ValueError(
-                f'end_date ({end_dt}) must be >= start_date ({start_dt}).'
-            )
-        date_idx = pd.date_range(start_dt, end_dt, freq='D')
 
         precip_matrix = np.full(
             (len(basin_ids), len(date_idx)), np.nan, dtype=np.float32
@@ -1117,9 +1085,7 @@ class DynamicalIMERGExtractor(_DynamicalBaseExtractor):
                 lat_coord=self.loader.lat_coord,
                 lon_coord=self.loader.lon_coord,
             )['precipitation_surface']
-            raw_times = pd.DatetimeIndex(
-                pd.to_datetime(sub_ds[time_dim].to_numpy()).tz_localize(None)
-            )
+            raw_times = _normalize_utc_index(sub_ds[time_dim].to_numpy())
             self._aggregate_imerg_days(
                 gathered,
                 raw_times,
@@ -1265,9 +1231,7 @@ def find_latest_dynamical_forecast_date(  # noqa: PLR0913, PLR0917
         )
         probe_vars = [v for v in all_source_vars if v in ds.data_vars]
 
-        raw_times = pd.DatetimeIndex(
-            pd.to_datetime(ds[time_dim].to_numpy()).tz_localize(None)
-        )
+        raw_times = _normalize_utc_index(ds[time_dim].to_numpy())
         if len(raw_times) == 0:
             raise FileNotFoundError(
                 f'No timestamps found in {time_dim!r} of {dataset_id!r}.'
@@ -1552,38 +1516,28 @@ class DynamicalForecastExtractor(_DynamicalBaseExtractor):
         has_one = valid_counts >= 1
         has_two = valid_counts >= _MIN_ENSEMBLE_STD_COUNT
 
-        out_mean = np.full(n_rows, np.nan, dtype=np.float32)
-        out_std = np.full(n_rows, np.nan, dtype=np.float32)
-        out_min = np.full(n_rows, np.nan, dtype=np.float32)
-        out_max = np.full(n_rows, np.nan, dtype=np.float32)
-        out_p10 = np.full(n_rows, np.nan, dtype=np.float32)
-        out_p50 = np.full(n_rows, np.nan, dtype=np.float32)
-        out_p90 = np.full(n_rows, np.nan, dtype=np.float32)
-
+        out = {
+            name: np.full(n_rows, np.nan, dtype=np.float32)
+            for name in ENSEMBLE_STAT_SUFFIXES
+        }
         if np.any(has_one):
             sub1 = flat[has_one]
-            out_mean[has_one] = np.nanmean(sub1, axis=1).astype(np.float32)
-            out_min[has_one] = np.nanmin(sub1, axis=1).astype(np.float32)
-            out_max[has_one] = np.nanmax(sub1, axis=1).astype(np.float32)
-            p10, p50, p90 = np.nanpercentile(sub1, [10.0, 50.0, 90.0], axis=1)
-            out_p10[has_one] = np.asarray(p10, dtype=np.float32)
-            out_p50[has_one] = np.asarray(p50, dtype=np.float32)
-            out_p90[has_one] = np.asarray(p90, dtype=np.float32)
+            out['mean'][has_one] = np.nanmean(sub1, axis=1).astype(np.float32)
+            out['min'][has_one] = np.nanmin(sub1, axis=1).astype(np.float32)
+            out['max'][has_one] = np.nanmax(sub1, axis=1).astype(np.float32)
+            for q_name, q_vals in zip(
+                ('p10', 'p50', 'p90'),
+                np.nanpercentile(sub1, [10.0, 50.0, 90.0], axis=1),
+                strict=True,
+            ):
+                out[q_name][has_one] = np.asarray(q_vals, dtype=np.float32)
 
         if np.any(has_two):
-            out_std[has_two] = np.nanstd(flat[has_two], axis=1, ddof=1).astype(
-                np.float32
-            )
+            out['std'][has_two] = np.nanstd(
+                flat[has_two], axis=1, ddof=1
+            ).astype(np.float32)
 
-        return {
-            'mean': out_mean.reshape(leading_shape),
-            'std': out_std.reshape(leading_shape),
-            'min': out_min.reshape(leading_shape),
-            'max': out_max.reshape(leading_shape),
-            'p10': out_p10.reshape(leading_shape),
-            'p50': out_p50.reshape(leading_shape),
-            'p90': out_p90.reshape(leading_shape),
-        }
+        return {name: arr.reshape(leading_shape) for name, arr in out.items()}
 
     def _reduce_window_vars(  # noqa: PLR0913, PLR0917
         self,
@@ -1600,6 +1554,17 @@ class DynamicalForecastExtractor(_DynamicalBaseExtractor):
         n_lead = len(sub_ds['lead_time'])
         has_ens = 'ensemble_member' in sub_ds.dims
         n_ens = int(sub_ds.sizes['ensemble_member']) if has_ens else 1
+        target_order = (
+            [time_dim, 'ensemble_member', 'lead_time']
+            if has_ens
+            else [time_dim, 'lead_time']
+        )
+        out_shape: tuple[int, ...] = (
+            (n_basins, n_time, n_ens, n_lead)
+            if has_ens
+            else (n_basins, n_time, n_lead)
+        )
+        n_flat = n_time * n_ens * n_lead
 
         reduced_vars: dict[str, np.ndarray] = {}
         reduced_miss: dict[str, np.ndarray] = {}
@@ -1611,32 +1576,17 @@ class DynamicalForecastExtractor(_DynamicalBaseExtractor):
             )
             arr = gathered_vars[spec.source_var]
             non_sp_dims = list(da.dims[:-2])
-            if has_ens:
-                target_order = [time_dim, 'ensemble_member', 'lead_time']
-                if non_sp_dims != target_order:
-                    perm = [
-                        *[non_sp_dims.index(d) for d in target_order],
-                        len(non_sp_dims),
-                    ]
-                    arr = np.transpose(arr, perm)
-                flat_3d = arr.reshape(n_time * n_ens * n_lead, k_active, 1)
-                red_flat, miss_flat = comp_wm.reduce_3d_with_coverage(flat_3d)
-                red = red_flat.reshape(n_basins, n_time, n_ens, n_lead)
-                miss = miss_flat.reshape(n_basins, n_time, n_ens, n_lead)
-            else:
-                target_order = [time_dim, 'lead_time']
-                if non_sp_dims != target_order:
-                    perm = [
-                        *[non_sp_dims.index(d) for d in target_order],
-                        len(non_sp_dims),
-                    ]
-                    arr = np.transpose(arr, perm)
-                flat_3d = arr.reshape(n_time * n_lead, k_active, 1)
-                red_flat, miss_flat = comp_wm.reduce_3d_with_coverage(flat_3d)
-                red = red_flat.reshape(n_basins, n_time, n_lead)
-                miss = miss_flat.reshape(n_basins, n_time, n_lead)
-            reduced_vars[spec.base_name] = red
-            reduced_miss[spec.base_name] = miss
+            if non_sp_dims != target_order:
+                perm = [
+                    *(non_sp_dims.index(d) for d in target_order),
+                    len(non_sp_dims),
+                ]
+                arr = np.transpose(arr, perm)
+            red_flat, miss_flat = comp_wm.reduce_3d_with_coverage(
+                arr.reshape(n_flat, k_active, 1)
+            )
+            reduced_vars[spec.base_name] = red_flat.reshape(out_shape)
+            reduced_miss[spec.base_name] = miss_flat.reshape(out_shape)
 
         return reduced_vars, reduced_miss, n_ens
 
@@ -1798,7 +1748,7 @@ class DynamicalForecastExtractor(_DynamicalBaseExtractor):
             use_bounding_box=use_bounding_box,
         )
         if time_dim in sub_ds.dims and len(sub_ds[time_dim]) > 0:
-            init_times = pd.to_datetime(sub_ds[time_dim].to_numpy())
+            init_times = _normalize_utc_index(sub_ds[time_dim].to_numpy())
             is_00z = (init_times.hour == 0) & (init_times.minute == 0)
             sub_ds = sub_ds.isel({time_dim: is_00z})
         if (
@@ -1889,13 +1839,13 @@ class DynamicalForecastExtractor(_DynamicalBaseExtractor):
             len(active_cols),
         )
 
-        sub_init_times = pd.to_datetime(
+        sub_init_times = _normalize_utc_index(
             sub_ds[self.loader.time_dim].to_numpy()
-        ).tz_localize(None)
+        )
         pairs = [
-            (t_idx, int(date_idx.get_loc(normalize_utc_date(t_val))))
-            for t_idx, t_val in enumerate(sub_init_times)
-            if normalize_utc_date(t_val) in date_idx
+            (t_idx, int(date_idx.get_loc(t_day)))
+            for t_idx, t_day in enumerate(sub_init_times.normalize())
+            if t_day in date_idx
         ]
         if not pairs:
             return matrix
@@ -1997,19 +1947,13 @@ class DynamicalForecastExtractor(_DynamicalBaseExtractor):
     ) -> xr.Dataset:
         """Extract daily forecasts (lead days 1..D) for given basins."""
         del kwargs
-        if start_date is None or end_date is None:
-            raise ValueError(
-                f'{self.__class__.__name__}.extract_for_basins requires both '
-                'start_date and end_date to be explicitly provided.'
-            )
+        start_dt, end_dt, date_idx = validate_date_bounds(
+            start_date,
+            end_date,
+            caller_name=f'{self.__class__.__name__}.extract_for_basins',
+            return_index=True,
+        )
         basin_ids = [str(b) for b in basins_gdf.index]
-        start_dt = normalize_utc_date(start_date)
-        end_dt = normalize_utc_date(end_date)
-        if end_dt < start_dt:
-            raise ValueError(
-                f'end_date ({end_dt}) must be >= start_date ({start_dt}).'
-            )
-        date_idx = pd.date_range(start_dt, end_dt, freq='D')
         lead_steps = self.lead_days
         lead_time_idx = pd.to_timedelta(range(1, lead_steps + 1), unit='D')
 

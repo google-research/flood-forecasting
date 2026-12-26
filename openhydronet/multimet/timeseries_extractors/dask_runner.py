@@ -25,6 +25,8 @@ race conditions and scheduler memory bottlenecks.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import dataclasses
 import gc
 import logging
 import os
@@ -46,10 +48,11 @@ import xarray as xr
 import zarr
 
 from openhydronet.multimet.timeseries_extractors._common import (
-    DEFAULT_BBOX_BUFFER_DEGREES,
+    BasinInput,
     add_common_extraction_args,
-    parse_product_uri_pairs,
-    weights_match_extractor,
+    load_or_build_cached_weights,
+    run_extraction_cli,
+    validate_date_bounds,
 )
 from openhydronet.multimet.timeseries_extractors.config import (
     DYNAMICAL_PRODUCTS,
@@ -69,12 +72,9 @@ from openhydronet.multimet.timeseries_extractors.gridded_archive import (
 )
 from openhydronet.multimet.timeseries_extractors.runner import (
     PRODUCT_MAP,
-    BasinInput,
-    configure_gcs_if_needed,
     normalize_product_list,
-    parse_cli_data_dirs,
+    prepare_multimet_run,
     resolve_product_source_and_uri,
-    validate_date_bounds,
 )
 from openhydronet.multimet.timeseries_extractors.zarr_writer import (
     MultiMetZarrWriter,
@@ -85,13 +85,12 @@ from openhydronet.multimet.timeseries_extractors.zarr_writer import (
 )
 from openhydronet.multimet.utils.gcs import configure_gcp_project
 from openhydronet.multimet.utils.geometry import load_basin_geometries
-from openhydronet.multimet.utils.spatial import slice_coordinates_by_bounds
-from openhydronet.multimet.utils.zonal import ZonalWeightMatrix
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from openhydronet.multimet.timeseries_extractors.base import BaseExtractor
+    from openhydronet.multimet.utils.zonal import ZonalWeightMatrix
 
 logger = logging.getLogger(__name__)
 
@@ -246,9 +245,10 @@ def _extract_and_write_chunk_task(  # noqa: PLR0913, PLR0917 - Dask task payload
     if gcp_project or store_path.startswith(('gs://', 'gcs://')):
         configure_gcp_project(gcp_project)
 
-    extractor = extractor_cls(**extractor_kwargs)
-
-    with dask.config.set(scheduler='threads'):
+    with (
+        extractor_cls(**extractor_kwargs) as extractor,
+        dask.config.set(scheduler='threads'),
+    ):
         ds = extractor.extract_for_basins(
             basins_gdf,
             start_date=start_date_str,
@@ -386,89 +386,37 @@ def _build_provenance_attrs(
     return provenance_attrs
 
 
-def _load_or_build_dask_weights(  # noqa: PLR0913 - explicit weight builder
-    weights_cache: str | None,
-    prod_name: str,
-    basins_gdf: gpd.GeoDataFrame,
-    sample_extractor: BaseExtractor,
-    *,
-    use_bounding_box: bool,
-    num_workers: int | None,
-) -> ZonalWeightMatrix | None:
-    """Precompute or load validated zonal weights once on the driver."""
-    ext_lats = getattr(sample_extractor, 'lats', None)
-    ext_lons = getattr(sample_extractor, 'lons', None)
+@dataclasses.dataclass(frozen=True)
+class _DaskRunConfig:
+    """Bundled Dask execution & extractor options for internal forwarding."""
 
-    prod_weights_path: Path | None = None
-    if weights_cache is not None:
-        cache_path = Path(weights_cache)
-        prod_weights_path = (
-            cache_path / f'weights_{prod_name.lower()}.npz'
-            if cache_path.is_dir()
-            else cache_path
-        )
-
-    weights_matrix: ZonalWeightMatrix | None = None
-    if prod_weights_path is not None and prod_weights_path.exists():
-        candidate = ZonalWeightMatrix.load(str(prod_weights_path))
-        matched = (
-            [str(b) for b in candidate.basin_ids]
-            == [str(b) for b in basins_gdf.index]
-            if ext_lats is None or ext_lons is None
-            else weights_match_extractor(
-                candidate,
-                basins_gdf,
-                ext_lats,
-                ext_lons,
-                use_bounding_box=use_bounding_box,
-            )
-        )
-        if matched:
-            logger.info(
-                'Loaded precomputed weights matrix from %s', prod_weights_path
-            )
-            return candidate
-        logger.warning(
-            'Cached weights matrix at %s does not match basins or %s grid '
-            '(cached shape=%s, basins=%d); recomputing fresh weights.',
-            prod_weights_path,
-            prod_name,
-            candidate.grid_shape,
-            len(candidate.basin_ids),
-        )
-
-    if ext_lats is None or ext_lons is None:
-        return None
-
-    w_workers = (
-        max(1, int(num_workers))
-        if num_workers is not None
-        else min(16, os.cpu_count() or 4)
+    client: distributed.Client | None = None
+    num_workers: int | None = None
+    threads_per_worker: int | None = None
+    dask_scheduler: str | None = None
+    batch_days: int | None = None
+    memory_limit: str | float | None = 'auto'
+    source: str = 'public'
+    id_column: str | None = None
+    use_bounding_box: bool = True
+    earthdata_username: str | None = None
+    earthdata_password: str | None = None
+    earthdata_token: str | None = None
+    netrc_path: str | None = None
+    gcp_project: str | None = None
+    show_progress: bool = True
+    include_ensemble_members: bool = False
+    extractor_extra_kwargs: Mapping[str, Any] = dataclasses.field(
+        default_factory=dict
     )
-    res_lat = float(abs(ext_lats[1] - ext_lats[0]))
-    res_lon = float(abs(ext_lons[1] - ext_lons[0]))
-    if use_bounding_box:
-        target_lats, target_lons, _, _ = slice_coordinates_by_bounds(
-            ext_lats,
-            ext_lons,
-            bounds=basins_gdf,
-            buffer_degrees=DEFAULT_BBOX_BUFFER_DEGREES,
-        )
-    else:
-        target_lats, target_lons = ext_lats, ext_lons
 
-    weights_matrix = ZonalWeightMatrix.from_geodataframe(
-        basins_gdf,
-        target_lats,
-        target_lons,
-        cell_res_lat=res_lat,
-        cell_res_lon=res_lon,
-        num_workers=w_workers,
-    )
-    if prod_weights_path is not None and not prod_weights_path.exists():
-        weights_matrix.save(str(prod_weights_path))
-        logger.info('Saved computed weights matrix to %s', prod_weights_path)
-    return weights_matrix
+    def as_extract_kwargs(self) -> dict[str, Any]:
+        """Return keyword arguments suitable for ``extract_product_dask``."""
+        return {
+            f.name: getattr(self, f.name)
+            for f in dataclasses.fields(self)
+            if f.name != 'extractor_extra_kwargs'
+        } | dict(self.extractor_extra_kwargs)
 
 
 def _partition_date_batches(
@@ -650,9 +598,8 @@ def _plan_existing_store_dates(  # noqa: PLR0913 - store update planner
     basin_ids: Sequence[str],
     all_dates: pd.DatetimeIndex,
     resume: bool,
-    include_ensemble_members: bool = False,
 ) -> tuple[gpd.GeoDataFrame, pd.DatetimeIndex, list[int]]:
-    """Validate basin & schema alignment and compute missing date indices."""
+    """Validate basin alignment and compute missing date indices."""
     store_basins_list = list(store_info['basins'])
     store_basins = set(store_basins_list)
     requested_set = set(basin_ids)
@@ -665,13 +612,6 @@ def _plan_existing_store_dates(  # noqa: PLR0913 - store update planner
             f'basins (missing e.g. {missing_from_request[:5]}). Pass '
             'all store basins or use overwrite=True.'
         )
-
-    _validate_existing_ensemble_setting(
-        prod_enum,
-        prod_name,
-        store_path,
-        include_ensemble_members=include_ensemble_members,
-    )
 
     # Reindex to exact store basin order so reordered input polygons
     # never scramble per-basin forcings during lock-free writes.
@@ -704,7 +644,140 @@ def _plan_existing_store_dates(  # noqa: PLR0913 - store update planner
     return aligned_gdf, all_store_dates, missing_indices
 
 
-def extract_product_dask(  # noqa: C901, PLR0913, PLR0915, PLR0917 - public Dask API
+def _reconcile_store_for_dask(  # noqa: PLR0913 - store reconciliation
+    *,
+    writer: MultiMetZarrWriter,
+    prod_enum: Product,
+    prod_name: str,
+    store_path: str,
+    output_dir: str | os.PathLike[str],
+    basins_gdf: gpd.GeoDataFrame,
+    basin_ids: list[str],
+    all_dates: pd.DatetimeIndex,
+    overwrite: bool,
+    append: bool,
+    resume: bool,
+    cfg: _DaskRunConfig,
+    provenance_attrs: Mapping[str, Any],
+    unavailable_bands: tuple[str, ...],
+    resolve_ensemble_members: Callable[[], Sequence[int] | None],
+) -> tuple[gpd.GeoDataFrame, pd.DatetimeIndex, list[int] | None]:
+    """Initialize or reconcile an existing Zarr store; ``None`` means done."""
+    store_exists = check_zarr_store_exists(store_path)
+    if append and not store_exists:
+        raise FileNotFoundError(
+            f'Cannot append to {prod_name} store: store does not exist at '
+            f'{store_path}'
+        )
+    if overwrite and store_exists:
+        logger.info(
+            'Overwrite requested: removing existing store %s', store_path
+        )
+        remove_store_path(store_path)
+        if check_zarr_store_exists(store_path):
+            raise RuntimeError(
+                f'Failed to overwrite/remove existing store at {store_path}. '
+                'Please verify storage permissions and quota project.'
+            )
+        store_exists = False
+
+    store_info = writer.get_store_info(prod_enum) if store_exists else None
+    if store_info is None:
+        logger.info(
+            'Initializing skeleton Zarr store for %s at %s...',
+            prod_name,
+            store_path,
+        )
+        writer.initialize_zarr_store(
+            prod_enum,
+            basin_ids,
+            list(all_dates),
+            extra_attrs=provenance_attrs,
+            include_ensemble_members=cfg.include_ensemble_members,
+            ensemble_members=resolve_ensemble_members(),
+            unavailable_bands=unavailable_bands,
+        )
+        return basins_gdf, all_dates, list(range(len(all_dates)))
+
+    store_basins = set(store_info['basins'])
+    store_dates = pd.DatetimeIndex(store_info['dates'])
+    new_basins = [b for b in basin_ids if b not in store_basins]
+    new_dates = [d for d in all_dates if d not in set(store_dates)]
+    if new_basins and new_dates:
+        raise ValueError(
+            f'Cannot append both new basins ({len(new_basins)}) and '
+            f'new dates ({len(new_dates)}) simultaneously to existing '
+            f'Zarr store at {store_path}. Zarr arrays require a dense '
+            'rectangular coordinate grid; please run two sequential '
+            'steps: first update dates for existing basins, then '
+            'append new basins for the full date range (or vice versa).'
+        )
+
+    _validate_existing_ensemble_setting(
+        prod_enum,
+        prod_name,
+        store_path,
+        include_ensemble_members=cfg.include_ensemble_members,
+    )
+    if new_basins:
+        _append_new_basins_dask(
+            prod_enum=prod_enum,
+            prod_name=prod_name,
+            writer=writer,
+            store_path=store_path,
+            store_dates=store_dates,
+            basins_gdf=basins_gdf,
+            new_basins=new_basins,
+            output_dir=output_dir,
+            cfg=cfg,
+        )
+        store_info = writer.get_store_info(prod_enum)
+        if store_info is None or not (
+            set(basin_ids) >= set(store_info['basins'])
+        ):
+            return basins_gdf, all_dates, None
+
+    return _plan_existing_store_dates(
+        writer=writer,
+        prod_enum=prod_enum,
+        prod_name=prod_name,
+        store_path=store_path,
+        store_info=store_info,
+        basins_gdf=basins_gdf,
+        basin_ids=basin_ids,
+        all_dates=all_dates,
+        resume=resume,
+    )
+
+
+def _resolve_unavailable_bands(
+    prod_enum: Product, resolved_source: str, end_dt: pd.Timestamp
+) -> tuple[str, ...]:
+    """Return bands unavailable from ``resolved_source`` through ``end_dt``."""
+    if prod_enum == Product.HRES and (
+        resolved_source == 'wb2'
+        or (
+            resolved_source == 'public'
+            and end_dt < _HRES_OPEN_DATA_RADIATION_START_DATE
+        )
+    ):
+        return _HRES_WB2_UNAVAILABLE_BANDS
+    return ()
+
+
+def _precheck_archive_source(
+    prod_enum: Product, extractor_kwargs: Mapping[str, Any]
+) -> None:
+    """Open archive once on the driver so missing-band warnings log once."""
+    if extractor_kwargs.get('source') == 'archive' and extractor_kwargs.get(
+        'data_dir'
+    ):
+        arch_uri = str(extractor_kwargs['data_dir'])
+        with open_gridded_archive(arch_uri) as ds_pre:
+            resolve_band_sources(ds_pre, get_archive_spec(prod_enum), arch_uri)
+
+
+def extract_product_dask(  # noqa: PLR0913, PLR0917 - public Dask API
     product: str | Product,
     basins: BasinInput,
     output_dir: str | os.PathLike[str],
@@ -744,10 +817,12 @@ def extract_product_dask(  # noqa: C901, PLR0913, PLR0915, PLR0917 - public Dask
 
     prod_name = normalize_product_list([product])[0]
     prod_enum, extractor_cls = PRODUCT_MAP[prod_name]
-    start_dt, end_dt = validate_date_bounds(
-        start_date, end_date, caller_name='extract_product_dask'
+    start_dt, end_dt, all_dates = validate_date_bounds(
+        start_date,
+        end_date,
+        caller_name='extract_product_dask',
+        return_index=True,
     )
-
     effective_batch_days = (
         int(batch_days)
         if batch_days is not None
@@ -769,62 +844,34 @@ def extract_product_dask(  # noqa: C901, PLR0913, PLR0915, PLR0917 - public Dask
 
     basins_gdf = load_basin_geometries(basins, id_column=id_column)
     basin_ids = [str(b) for b in basins_gdf.index]
-    all_dates = pd.date_range(start_dt, end_dt, freq='D')
-
     writer = MultiMetZarrWriter(output_dir)
     store_path = writer.get_store_path(prod_enum)
     if gcp_project or store_path.startswith(('gs://', 'gcs://')):
         gcp_project = configure_gcp_project(gcp_project)
 
     inc_ens = bool(extractor_kwargs.get('include_ensemble_members', False))
-    sample_extractor: BaseExtractor | None = None
-
-    def _get_sample_extractor() -> BaseExtractor:
-        nonlocal sample_extractor
-        if sample_extractor is None:
-            sample_extractor = extractor_cls(**extractor_kwargs)
-        return sample_extractor
-
-    def _resolve_ensemble_members() -> Sequence[int] | None:
-        if not inc_ens or prod_enum not in ENSEMBLE_MEMBER_COUNTS:
-            return None
-        ext = _get_sample_extractor()
-        loader = getattr(ext, 'loader', None)
-        if loader is not None and 'ensemble_member' in loader.ds.coords:
-            return [int(x) for x in loader.ds['ensemble_member'].to_numpy()]
-        return None
-
-    unavailable_bands: tuple[str, ...] = (
-        _HRES_WB2_UNAVAILABLE_BANDS
-        if prod_enum == Product.HRES
-        and (
-            resolved_source == 'wb2'
-            or (
-                resolved_source == 'public'
-                and end_dt < _HRES_OPEN_DATA_RADIATION_START_DATE
-            )
-        )
-        else ()
+    cfg = _DaskRunConfig(
+        client=client,
+        num_workers=num_workers,
+        threads_per_worker=threads_per_worker,
+        dask_scheduler=dask_scheduler,
+        batch_days=batch_days,
+        memory_limit=memory_limit,
+        source=source,
+        id_column=id_column,
+        use_bounding_box=use_bounding_box,
+        earthdata_username=earthdata_username,
+        earthdata_password=earthdata_password,
+        earthdata_token=earthdata_token,
+        netrc_path=netrc_path,
+        gcp_project=gcp_project,
+        show_progress=show_progress,
+        include_ensemble_members=inc_ens,
+        extractor_extra_kwargs=extractor_extra_kwargs,
     )
-
-    store_already_exists = check_zarr_store_exists(store_path)
-    if append and not store_already_exists:
-        raise FileNotFoundError(
-            f'Cannot append to {prod_name} store: store does not exist at '
-            f'{store_path}'
-        )
-    if overwrite and store_already_exists:
-        logger.info(
-            'Overwrite requested: removing existing store %s', store_path
-        )
-        remove_store_path(store_path)
-        if check_zarr_store_exists(store_path):
-            raise RuntimeError(
-                f'Failed to overwrite/remove existing store at {store_path}. '
-                'Please verify storage permissions and quota project.'
-            )
-        store_already_exists = False
-
+    unavailable_bands = _resolve_unavailable_bands(
+        prod_enum, resolved_source, end_dt
+    )
     provenance_attrs = _build_provenance_attrs(
         all_dates,
         resolved_source,
@@ -832,134 +879,77 @@ def extract_product_dask(  # noqa: C901, PLR0913, PLR0915, PLR0917 - public Dask
         basins,
     )
 
-    store_info = (
-        writer.get_store_info(prod_enum) if store_already_exists else None
-    )
-    if store_info is None:
-        logger.info(
-            'Initializing skeleton Zarr store for %s at %s...',
-            prod_name,
-            store_path,
-        )
-        writer.initialize_zarr_store(
-            prod_enum,
-            basin_ids,
-            list(all_dates),
-            extra_attrs=provenance_attrs,
-            include_ensemble_members=inc_ens,
-            ensemble_members=_resolve_ensemble_members(),
-            unavailable_bands=unavailable_bands,
-        )
-        missing_indices = list(range(len(all_dates)))
-    else:
-        store_basins_list = list(store_info['basins'])
-        store_basins = set(store_basins_list)
-        store_dates = pd.DatetimeIndex(store_info['dates'])
-        new_basins = [b for b in basin_ids if b not in store_basins]
-        new_dates = [d for d in all_dates if d not in set(store_dates)]
+    with contextlib.ExitStack() as stack:
+        sample_extractor: BaseExtractor | None = None
 
-        if new_basins and new_dates:
-            raise ValueError(
-                f'Cannot append both new basins ({len(new_basins)}) and '
-                f'new dates ({len(new_dates)}) simultaneously to existing '
-                f'Zarr store at {store_path}. Zarr arrays require a dense '
-                'rectangular coordinate grid; please run two sequential '
-                'steps: first update dates for existing basins, then '
-                'append new basins for the full date range (or vice versa).'
-            )
+        def _get_sample_extractor() -> BaseExtractor:
+            nonlocal sample_extractor
+            if sample_extractor is None:
+                sample_extractor = stack.enter_context(
+                    extractor_cls(**extractor_kwargs)
+                )
+            return sample_extractor
 
-        _validate_existing_ensemble_setting(
-            prod_enum,
-            prod_name,
-            store_path,
-            include_ensemble_members=inc_ens,
-        )
+        def _resolve_ensemble_members() -> Sequence[int] | None:
+            if not inc_ens or prod_enum not in ENSEMBLE_MEMBER_COUNTS:
+                return None
+            loader = getattr(_get_sample_extractor(), 'loader', None)
+            if loader is not None and 'ensemble_member' in loader.ds.coords:
+                return [int(x) for x in loader.ds['ensemble_member'].to_numpy()]
+            return None
 
-        if new_basins:
-            _append_new_basins_dask(
-                prod_enum=prod_enum,
-                prod_name=prod_name,
-                writer=writer,
-                store_path=store_path,
-                store_dates=store_dates,
-                basins_gdf=basins_gdf,
-                new_basins=new_basins,
-                output_dir=output_dir,
-                client=client,
-                num_workers=num_workers,
-                threads_per_worker=threads_per_worker,
-                dask_scheduler=dask_scheduler,
-                batch_days=batch_days,
-                memory_limit=memory_limit,
-                source=source,
-                id_column=id_column,
-                use_bounding_box=use_bounding_box,
-                earthdata_username=earthdata_username,
-                earthdata_password=earthdata_password,
-                earthdata_token=earthdata_token,
-                netrc_path=netrc_path,
-                gcp_project=gcp_project,
-                show_progress=show_progress,
-                include_ensemble_members=inc_ens,
-                extractor_extra_kwargs=extractor_extra_kwargs,
-            )
-            store_info = writer.get_store_info(prod_enum)
-            if store_info is None or not (
-                set(basin_ids) >= set(store_info['basins'])
-            ):
-                return store_path
-
-        basins_gdf, all_dates, missing_indices = _plan_existing_store_dates(
+        basins_gdf, all_dates, missing_indices = _reconcile_store_for_dask(
             writer=writer,
             prod_enum=prod_enum,
             prod_name=prod_name,
             store_path=store_path,
-            store_info=store_info,
+            output_dir=output_dir,
             basins_gdf=basins_gdf,
             basin_ids=basin_ids,
             all_dates=all_dates,
+            overwrite=overwrite,
+            append=append,
             resume=resume,
-            include_ensemble_members=inc_ens,
+            cfg=cfg,
+            provenance_attrs=provenance_attrs,
+            unavailable_bands=unavailable_bands,
+            resolve_ensemble_members=_resolve_ensemble_members,
         )
+        if missing_indices is None:
+            return store_path
+        if not missing_indices:
+            logger.info(
+                'Product %s is already 100%% complete. Consolidating '
+                'metadata...',
+                prod_name,
+            )
+            writer.consolidate_metadata(prod_enum)
+            return store_path
 
-    if not missing_indices:
-        logger.info(
-            'Product %s is already 100%% complete. Consolidating metadata...',
+        sample_ext = _get_sample_extractor()
+        batches = _partition_date_batches(
+            missing_indices,
+            all_dates,
+            prod_name=prod_name,
+            effective_batch_days=effective_batch_days,
+            sample_extractor=sample_ext,
+        )
+        writer.validate_date_chunk_alignment(
+            prod_enum,
+            batch_size=effective_batch_days,
+            batches=batches,
+        )
+        weights_matrix = load_or_build_cached_weights(
+            weights_cache,
             prod_name,
+            basins_gdf,
+            sample_ext,
+            use_bounding_box=use_bounding_box,
+            num_workers=num_workers,
+            build_if_missing=True,
         )
-        writer.consolidate_metadata(prod_enum)
-        return store_path
 
-    sample_extractor = _get_sample_extractor()
-    batches = _partition_date_batches(
-        missing_indices,
-        all_dates,
-        prod_name=prod_name,
-        effective_batch_days=effective_batch_days,
-        sample_extractor=sample_extractor,
-    )
-    writer.validate_date_chunk_alignment(
-        prod_enum,
-        batch_size=effective_batch_days,
-        batches=batches,
-    )
-    weights_matrix = _load_or_build_dask_weights(
-        weights_cache,
-        prod_name,
-        basins_gdf,
-        sample_extractor,
-        use_bounding_box=use_bounding_box,
-        num_workers=num_workers,
-    )
-
-    # Pre-check archive in the parent process so any missing-variable warning
-    # is emitted strictly once before Dask workers start.
-    if extractor_kwargs.get('source') == 'archive' and extractor_kwargs.get(
-        'data_dir'
-    ):
-        arch_uri = str(extractor_kwargs['data_dir'])
-        ds_pre = open_gridded_archive(arch_uri)
-        resolve_band_sources(ds_pre, get_archive_spec(prod_enum), arch_uri)
+    _precheck_archive_source(prod_enum, extractor_kwargs)
 
     had_active_client = _get_active_global_client() is not None
     owns_client = client is None and (
@@ -1008,23 +998,7 @@ def _append_new_basins_dask(  # noqa: PLR0913 - recursive basin append helper
     basins_gdf: gpd.GeoDataFrame,
     new_basins: Sequence[str],
     output_dir: str | os.PathLike[str],
-    client: distributed.Client | None,
-    num_workers: int | None,
-    threads_per_worker: int | None,
-    dask_scheduler: str | None,
-    batch_days: int | None,
-    memory_limit: str | float | None,
-    source: str,
-    id_column: str | None,
-    use_bounding_box: bool,
-    earthdata_username: str | None,
-    earthdata_password: str | None,
-    earthdata_token: str | None,
-    netrc_path: str | None,
-    gcp_project: str | None,
-    show_progress: bool,
-    include_ensemble_members: bool,
-    extractor_extra_kwargs: Mapping[str, Any],
+    cfg: _DaskRunConfig,
 ) -> str:
     """Extract newly added basins into a staging store and append them."""
     logger.info(
@@ -1044,26 +1018,10 @@ def _append_new_basins_dask(  # noqa: PLR0913 - recursive basin append helper
             output_dir=tmp_output_dir,
             start_date=store_dates[0],
             end_date=store_dates[-1],
-            client=client,
-            num_workers=num_workers,
-            threads_per_worker=threads_per_worker,
-            dask_scheduler=dask_scheduler,
-            batch_days=batch_days,
-            memory_limit=memory_limit,
-            source=source,
-            id_column=id_column,
             overwrite=True,
             resume=False,
             weights_cache=None,
-            use_bounding_box=use_bounding_box,
-            earthdata_username=earthdata_username,
-            earthdata_password=earthdata_password,
-            earthdata_token=earthdata_token,
-            netrc_path=netrc_path,
-            gcp_project=gcp_project,
-            show_progress=show_progress,
-            include_ensemble_members=include_ensemble_members,
-            **extractor_extra_kwargs,
+            **cfg.as_extract_kwargs(),
         )
         tmp_writer = MultiMetZarrWriter(tmp_output_dir)
         tmp_store = tmp_writer.get_store_path(prod_enum)
@@ -1141,54 +1099,28 @@ def extract_multimet_dask(  # noqa: PLR0913, PLR0917 - public Dask API
     Validates all products, source modes, dates, credentials, and basin
     geometries upfront before spawning a Dask cluster.
     """
-    start_dt, end_dt = validate_date_bounds(
-        start_date, end_date, caller_name='extract_multimet_dask'
-    )
-    if overwrite and append:
-        raise ValueError('Cannot specify both overwrite=True and append=True.')
     _validate_dask_credentials(
         earthdata_password=earthdata_password,
         earthdata_token=earthdata_token,
     )
-
-    target_prods = normalize_product_list(products)
-    norm_archive_stores: dict[str, str] = {
-        (k.value if isinstance(k, Product) else str(k).strip().upper()): str(v)
-        for k, v in (archive_stores or {}).items()
-    }
-    norm_data_dirs: dict[str, str] = {
-        (k.value if isinstance(k, Product) else str(k).strip().upper()): str(v)
-        for k, v in (data_dirs or {}).items()
-    }
-
-    gcp_project = configure_gcs_if_needed(
-        output_dir,
+    plan = prepare_multimet_run(
         basins,
+        output_dir,
+        products,
+        start_date,
+        end_date,
+        caller_name='extract_multimet_dask',
+        source=source,
+        archive_stores=archive_stores,
+        data_dirs=data_dirs,
+        id_column=id_column,
+        overwrite=overwrite,
+        append=append,
         weights_cache=weights_cache,
-        archive_stores=norm_archive_stores,
-        data_dirs=norm_data_dirs,
         gcp_project=gcp_project,
     )
-
-    # Validate basin geometries, sources, archive URIs, and append targets
-    # BEFORE spawning a LocalCluster.
-    basins_gdf = load_basin_geometries(basins, id_column=id_column)
-    basin_ids = [str(b) for b in basins_gdf.index]
-    all_dates = pd.date_range(start_dt, end_dt, freq='D')
-    writer = MultiMetZarrWriter(output_dir)
-    for prod_name in target_prods:
-        prod_enum, _ = PRODUCT_MAP[prod_name]
-        resolve_product_source_and_uri(
-            prod_name,
-            source,
-            archive_stores=norm_archive_stores,
-            data_dirs=norm_data_dirs,
-        )
-        if append and not writer.store_exists(prod_enum):
-            raise FileNotFoundError(
-                f'Cannot append to {prod_name} store: store does not exist at '
-                f'{writer.get_store_path(prod_enum)}'
-            )
+    basin_ids = [str(b) for b in plan.basins_gdf.index]
+    all_dates = pd.date_range(plan.start_dt, plan.end_dt, freq='D')
 
     skip_cluster = (
         resume
@@ -1196,7 +1128,7 @@ def extract_multimet_dask(  # noqa: PLR0913, PLR0917 - public Dask API
         and not dask_scheduler
         and _get_active_global_client() is None
         and _all_products_already_complete(
-            writer, target_prods, basin_ids, all_dates
+            plan.writer, plan.target_prods, basin_ids, all_dates
         )
     )
     if skip_cluster:
@@ -1212,44 +1144,50 @@ def extract_multimet_dask(  # noqa: PLR0913, PLR0917 - public Dask API
             memory_limit=memory_limit,
         )
 
+    base_cfg = _DaskRunConfig(
+        client=client,
+        num_workers=num_workers,
+        threads_per_worker=threads_per_worker,
+        batch_days=batch_days,
+        memory_limit=memory_limit,
+        id_column=id_column,
+        use_bounding_box=use_bounding_box,
+        earthdata_username=earthdata_username,
+        earthdata_password=earthdata_password,
+        earthdata_token=earthdata_token,
+        netrc_path=netrc_path,
+        gcp_project=plan.gcp_project,
+        include_ensemble_members=include_ensemble_members,
+    )
     output_stores: dict[str, str] = {}
     try:
-        for prod_name in target_prods:
-            prod_data_dir = norm_archive_stores.get(
-                prod_name, norm_data_dirs.get(prod_name)
+        for prod_name in plan.target_prods:
+            prod_data_dir = plan.norm_archive_stores.get(
+                prod_name, plan.norm_data_dirs.get(prod_name)
             )
-            prod_source = (
-                'archive' if prod_name in norm_archive_stores else source
+            prod_cfg = dataclasses.replace(
+                base_cfg,
+                source=(
+                    'archive'
+                    if prod_name in plan.norm_archive_stores
+                    else source
+                ),
+                extractor_extra_kwargs=(
+                    {'data_dir': prod_data_dir} if prod_data_dir else {}
+                ),
             )
-            extra_kw = {'data_dir': prod_data_dir} if prod_data_dir else {}
-
-            store_path = extract_product_dask(
+            output_stores[prod_name] = extract_product_dask(
                 product=prod_name,
                 basins=basins,
                 output_dir=output_dir,
-                start_date=start_dt,
-                end_date=end_dt,
-                client=client,
-                num_workers=num_workers,
-                threads_per_worker=threads_per_worker,
-                batch_days=batch_days,
-                memory_limit=memory_limit,
-                source=prod_source,
-                id_column=id_column,
+                start_date=plan.start_dt,
+                end_date=plan.end_dt,
                 overwrite=overwrite,
                 resume=resume,
                 append=append,
                 weights_cache=weights_cache,
-                use_bounding_box=use_bounding_box,
-                earthdata_username=earthdata_username,
-                earthdata_password=earthdata_password,
-                earthdata_token=earthdata_token,
-                netrc_path=netrc_path,
-                gcp_project=gcp_project,
-                include_ensemble_members=include_ensemble_members,
-                **extra_kw,
+                **prod_cfg.as_extract_kwargs(),
             )
-            output_stores[prod_name] = store_path
     finally:
         if owns_client and client is not None:
             _close_dask_client(client)
@@ -1270,22 +1208,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for ``extract-multimet-dask``."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
-    )
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-
-    try:
-        prods = [p.strip() for p in args.products.split(',') if p.strip()]
-        archive_stores = parse_product_uri_pairs(
-            args.archive_stores, flag_name='--archive-store'
-        )
-        data_dirs = parse_cli_data_dirs(args.data_dir, prods)
-        t0 = time.time()
-        logger.info('Starting MultiMet Dask parallel extraction for: %s', prods)
-        stores = extract_multimet_dask(
+    return run_extraction_cli(
+        _build_parser(),
+        argv,
+        lambda args, prods, archive_stores, data_dirs: extract_multimet_dask(
             basins=args.basins_path,
             output_dir=args.output_dir,
             products=prods,
@@ -1309,19 +1235,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             netrc_path=args.netrc_path,
             gcp_project=args.gcp_project,
             include_ensemble_members=args.include_ensemble_members,
-        )
-    except (ValueError, KeyError, FileNotFoundError, OSError) as exc:
-        print(f'Error: {exc}', file=sys.stderr)  # noqa: T201 - CLI error output
-        return 1
-
-    logger.info(
-        'Completed extraction of %d product(s) in %.2fs:',
-        len(stores),
-        time.time() - t0,
+        ),
+        start_label='Dask parallel extraction',
     )
-    for prod, store_path in stores.items():
-        logger.info('  - %-12s -> %s', prod, store_path)
-    return 0
 
 
 if __name__ == '__main__':

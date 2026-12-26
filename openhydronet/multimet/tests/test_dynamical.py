@@ -1066,3 +1066,73 @@ def test_load_spatial_subset_preserves_subdaily_timestamps() -> None:
         end_date='2025-01-01',
     )
     assert len(sub_date_only['time']) == 4
+
+
+def test_dynamical_non_utc_timezone_converted_to_utc() -> None:
+    """Non-UTC tz-aware timestamps convert to UTC rather than stripping tz."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        dynamical as dyn_mod,
+    )
+
+    # 2025-01-01 19:00-05:00 == 2025-01-02 00:00 UTC
+    ny_times = pd.date_range(
+        '2025-01-01 19:00:00', periods=1, freq='D', tz='America/New_York'
+    )
+    converted = dyn_mod._normalize_utc_index(ny_times.to_numpy())  # noqa: SLF001
+    assert converted.tz is None
+    assert converted[0] == pd.Timestamp('2025-01-02 00:00:00')
+
+    leads = pd.to_timedelta([0, 24, 240], unit='h')
+    shape = (1, 3, 4, 4)
+    ds = xr.Dataset(
+        {
+            v: (
+                ('init_time', 'lead_time', 'latitude', 'longitude'),
+                np.ones(shape, dtype=np.float32),
+            )
+            for v in (
+                'temperature_2m',
+                'precipitation_surface',
+                'wind_u_10m',
+                'wind_v_10m',
+            )
+        },
+        coords={
+            'init_time': ny_times.to_numpy(),
+            'lead_time': leads,
+            'latitude': np.linspace(40.0, 40.75, 4),
+            'longitude': np.linspace(-120.0, -119.25, 4),
+        },
+    )
+    loader = DynamicalDataLoader('synthetic-tz', ds=ds)
+    latest = dyn_mod.find_latest_dynamical_forecast_date(
+        'synthetic-tz', reference_date='2025-01-02', loader=loader
+    )
+    assert latest == pd.Timestamp('2025-01-02')
+
+
+def test_dynamical_extractor_does_not_close_injected_loader() -> None:
+    """Context-exiting an extractor closes only a loader it owns."""
+    closed = {'count': 0}
+
+    class _FakeLoader:
+        time_dim = 'init_time'
+        lat_coord = 'latitude'
+        lon_coord = 'longitude'
+        ds = xr.Dataset(
+            coords={
+                'latitude': np.array([40.0, 40.25]),
+                'longitude': np.array([-120.0, -119.75]),
+            }
+        )
+
+        def close(self) -> None:
+            closed['count'] += 1
+
+    from openhydronet.multimet.timeseries_extractors.dynamical import (  # noqa: PLC0415
+        AIFSExtractor,
+    )
+
+    with AIFSExtractor(loader=_FakeLoader()):  # type: ignore[arg-type]
+        pass
+    assert closed['count'] == 0

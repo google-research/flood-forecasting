@@ -30,8 +30,9 @@ from typing import TYPE_CHECKING, override
 import numpy as np
 
 from openhydronet.multimet.timeseries_extractors._common import (
+    extract_archive_day,
     normalize_source_mode,
-    normalize_utc_date,
+    validate_date_bounds,
 )
 from openhydronet.multimet.timeseries_extractors.base import BaseExtractor
 from openhydronet.multimet.timeseries_extractors.config import Product
@@ -105,21 +106,14 @@ class ERA5LandExtractor(BaseExtractor):
     ) -> dict[str, np.ndarray]:
         """Extract 1 day of ERA5-Land across basins from the archive."""
         del weights_dict
-        uri = self._require_archive_uri()
-        dt_ts = normalize_utc_date(dt)
-        ds_day = extract_nowcast_from_archive(
+        return extract_archive_day(
             Product.ERA5_LAND,
-            uri,
+            self._require_archive_uri(),
+            dt,
             basins_gdf,
-            start_date=dt_ts,
-            end_date=dt_ts,
-            weights_matrix=matrix,
+            matrix=matrix,
             use_bounding_box=True,
         )
-        return {
-            var: ds_day[var].to_numpy()[:, 0].astype(np.float32)
-            for var in ds_day.data_vars
-        }
 
     @override
     def extract_for_basins(
@@ -134,17 +128,17 @@ class ERA5LandExtractor(BaseExtractor):
         """Extract ERA5-Land daily surface variables from the archive."""
         del kwargs
         uri = self._require_archive_uri()
-        if start_date is None or end_date is None:
-            raise ValueError(
-                'ERA5LandExtractor.extract_for_basins requires both '
-                'start_date and end_date to be explicitly provided.'
-            )
+        start_dt, end_dt = validate_date_bounds(
+            start_date,
+            end_date,
+            caller_name='ERA5LandExtractor.extract_for_basins',
+        )
         return extract_nowcast_from_archive(
             Product.ERA5_LAND,
             uri,
             basins_gdf,
-            start_date=start_date,
-            end_date=end_date,
+            start_date=start_dt,
+            end_date=end_dt,
             weights_matrix=weights_matrix,
             use_bounding_box=use_bounding_box,
         )

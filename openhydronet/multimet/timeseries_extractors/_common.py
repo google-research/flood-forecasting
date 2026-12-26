@@ -19,9 +19,10 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-import stat
+import sys
+import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final, Literal, overload
 
 import numpy as np
 import pandas as pd
@@ -31,13 +32,25 @@ from openhydronet.multimet.timeseries_extractors.config import (
     Product,
 )
 from openhydronet.multimet.utils.spatial import slice_coordinates_by_bounds
+from openhydronet.multimet.utils.storage import (
+    normalize_utc_date,
+    positive_int,
+)
 from openhydronet.multimet.utils.zonal import ZonalWeightMatrix
+from openhydronet.utils.file_paths import (
+    ensure_private_cache_dir as _shared_ensure_private_cache_dir,
+)
 
 if TYPE_CHECKING:
     import datetime
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     import geopandas as gpd
+    import xarray as xr
+
+type BasinInput = (
+    str | os.PathLike[str] | gpd.GeoDataFrame | dict[str, Any] | Sequence[Any]
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,72 +58,96 @@ DEFAULT_PUBLIC_PRODUCTS: tuple[str, ...] = ('CPC', 'IMERG', 'HRES')
 DEFAULT_BBOX_BUFFER_DEGREES: Final[float] = 0.5
 
 _COORD_MATCH_ATOL = 1e-4
+_SUBSET_MATCH_ATOL = 1e-3
+_HALF_CIRCLE_DEG = 180.0
 _FULL_CIRCLE_DEG = 360.0
-_PRIVATE_DIR_MODE = 0o700
-_GROUP_OTHER_MASK = 0o077
 
 
-def positive_int(value: str) -> int:
-    """Parse a strictly positive integer CLI argument."""
-    try:
-        parsed = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f'invalid positive integer value: {value!r}'
-        ) from exc
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError(
-            f'expected a positive integer (> 0), got {parsed}.'
+def normalize_utc_index(values: Any) -> pd.DatetimeIndex:  # noqa: ANN401 - datetime-like
+    """Convert datetime-like values to a tz-naive UTC ``DatetimeIndex``."""
+    return pd.DatetimeIndex(pd.to_datetime(values, utc=True)).tz_localize(None)
+
+
+@overload
+def validate_date_bounds(
+    start_date: str | datetime.date | pd.Timestamp | None,
+    end_date: str | datetime.date | pd.Timestamp | None,
+    *,
+    caller_name: str | None = None,
+    return_index: Literal[False] = False,
+) -> tuple[pd.Timestamp, pd.Timestamp]: ...
+
+
+@overload
+def validate_date_bounds(
+    start_date: str | datetime.date | pd.Timestamp | None,
+    end_date: str | datetime.date | pd.Timestamp | None,
+    *,
+    caller_name: str | None = None,
+    return_index: Literal[True],
+) -> tuple[pd.Timestamp, pd.Timestamp, pd.DatetimeIndex]: ...
+
+
+def validate_date_bounds(
+    start_date: str | datetime.date | pd.Timestamp | None,
+    end_date: str | datetime.date | pd.Timestamp | None,
+    *,
+    caller_name: str | None = None,
+    return_index: bool = False,
+) -> (
+    tuple[pd.Timestamp, pd.Timestamp]
+    | tuple[pd.Timestamp, pd.Timestamp, pd.DatetimeIndex]
+):
+    """Validate and normalize required ``start_date`` and ``end_date``."""
+    if start_date is None or end_date is None:
+        if caller_name:
+            raise ValueError(
+                f'{caller_name} requires both start_date and end_date to be '
+                'explicitly provided; default placeholder dates are not '
+                'permitted.'
+            )
+        raise ValueError(
+            'Both start_date and end_date must be explicitly provided; '
+            'default placeholder dates are not permitted.'
         )
-    return parsed
-
-
-def normalize_utc_date(
-    value: str | datetime.date | pd.Timestamp,
-) -> pd.Timestamp:
-    """Normalize a date-like value to a timezone-naive UTC midnight Timestamp.
-
-    Timezone-aware inputs are converted to UTC before stripping timezone info;
-    timezone-naive inputs are assumed to be UTC and floored to midnight.
-    """
-    ts = pd.Timestamp(value)
-    if ts.tzinfo is not None:
-        ts = ts.tz_convert('UTC').tz_localize(None)
-    return ts.floor('D')
+    start_dt = normalize_utc_date(start_date)
+    end_dt = normalize_utc_date(end_date)
+    if end_dt < start_dt:
+        raise ValueError(
+            f'end_date ({end_dt.strftime("%Y-%m-%d")}) cannot be before '
+            f'start_date ({start_dt.strftime("%Y-%m-%d")}).'
+        )
+    if return_index:
+        return start_dt, end_dt, pd.date_range(start_dt, end_dt, freq='D')
+    return start_dt, end_dt
 
 
 def ensure_private_cache_dir(path: str | Path) -> Path:
-    """Create or validate a private owner-only cache directory (mode ``0o700``).
+    """Create or validate a private owner-only cache directory (``0o700``)."""
+    try:
+        return _shared_ensure_private_cache_dir(path, auto_chmod=True)
+    except ValueError as exc:
+        if 'symlink' in str(exc).lower():
+            raise PermissionError(str(exc)) from exc
+        raise
 
-    Refuses symlinks, non-directories, directories owned by another user, or
-    directories whose permissions cannot be restricted to ``0o700`` on POSIX.
-    """
-    cache_path = Path(path)
-    cache_path.mkdir(mode=_PRIVATE_DIR_MODE, parents=True, exist_ok=True)
 
-    st = cache_path.lstat()
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise PermissionError(
-            f'Refusing to use non-directory or symlink cache path: {cache_path}'
-        )
-
-    if hasattr(os, 'getuid'):
-        uid = os.getuid()
-        if st.st_uid != uid:
-            raise PermissionError(
-                f'Cache directory {cache_path} is owned by uid {st.st_uid}, '
-                f'expected current uid {uid}.'
-            )
-        if stat.S_IMODE(st.st_mode) & _GROUP_OTHER_MASK:
-            cache_path.chmod(_PRIVATE_DIR_MODE)
-            st = cache_path.lstat()
-            if stat.S_IMODE(st.st_mode) & _GROUP_OTHER_MASK:
-                raise PermissionError(
-                    f'Failed to tighten permissions on cache directory '
-                    f'{cache_path} (mode={oct(stat.S_IMODE(st.st_mode))}).'
-                )
-
-    return cache_path
+def match_coord_mask(
+    coords: np.ndarray,
+    target_coords: np.ndarray,
+    *,
+    circular: bool = False,
+    atol: float = _SUBSET_MATCH_ATOL,
+) -> np.ndarray:
+    """Return boolean mask of ``coords`` present in ``target_coords``."""
+    coords_arr = np.asarray(coords, dtype=np.float64)
+    target_arr = np.asarray(target_coords, dtype=np.float64)
+    if target_arr.size == 0:
+        return np.zeros(coords_arr.shape, dtype=bool)
+    diff = coords_arr[:, None] - target_arr[None, :]
+    if circular:
+        diff = (diff + _HALF_CIRCLE_DEG) % _FULL_CIRCLE_DEG - _HALF_CIRCLE_DEG
+    return np.any(np.abs(diff) <= atol, axis=1)
 
 
 def _coords_match(
@@ -129,12 +166,88 @@ def _coords_match(
     return bool(np.all(circ_diff <= _COORD_MATCH_ATOL))
 
 
-def _has_missing_geometries(basins_gdf: gpd.GeoDataFrame) -> bool:
+def has_missing_geometries(basins_gdf: gpd.GeoDataFrame) -> bool:
     """Return True if ``basins_gdf`` lacks valid geometries for rebuilding."""
     if 'geometry' not in basins_gdf.columns or len(basins_gdf) == 0:
         return True
     geoms = basins_gdf.geometry
     return bool(geoms.isna().any() or any(g is None for g in geoms))
+
+
+_has_missing_geometries = has_missing_geometries
+
+
+def resolve_grid_subset_for_weights(  # noqa: PLR0913 - explicit grid options
+    full_lats: np.ndarray,
+    full_lons: np.ndarray,
+    basins_gdf: gpd.GeoDataFrame,
+    *,
+    weights_matrix: ZonalWeightMatrix | None = None,
+    use_bounding_box: bool = True,
+    buffer_degrees: float = DEFAULT_BBOX_BUFFER_DEGREES,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Resolve 1D coordinate subset and index arrays for zonal reduction."""
+    lat_idx: np.ndarray | None = None
+    lon_idx: np.ndarray | None = None
+    if use_bounding_box and not has_missing_geometries(basins_gdf):
+        sub_lats, sub_lons, lat_idx, lon_idx = slice_coordinates_by_bounds(
+            full_lats,
+            full_lons,
+            bounds=basins_gdf,
+            buffer_degrees=buffer_degrees,
+        )
+    else:
+        sub_lats, sub_lons = full_lats, full_lons
+
+    if weights_matrix is not None:
+        lat_mask = match_coord_mask(
+            sub_lats, weights_matrix.lats, circular=False
+        )
+        lon_mask = match_coord_mask(
+            sub_lons, weights_matrix.lons, circular=True
+        )
+        if (
+            np.any(lat_mask)
+            and np.any(lon_mask)
+            and (not np.all(lat_mask) or not np.all(lon_mask))
+        ):
+            rel_lat = np.where(lat_mask)[0]
+            rel_lon = np.where(lon_mask)[0]
+            sub_lats = sub_lats[rel_lat]
+            sub_lons = sub_lons[rel_lon]
+            lat_idx = lat_idx[rel_lat] if lat_idx is not None else rel_lat
+            lon_idx = lon_idx[rel_lon] if lon_idx is not None else rel_lon
+
+    return sub_lats, sub_lons, lat_idx, lon_idx
+
+
+def narrow_dataset_to_weights[T: (xr.Dataset, xr.DataArray)](
+    obj: T,
+    weights_matrix: ZonalWeightMatrix | None,
+    *,
+    lat_dim: str = 'latitude',
+    lon_dim: str = 'longitude',
+    require_overlap: bool = False,
+) -> T:
+    """Narrow a sliced ``Dataset`` or ``DataArray`` to ``weights_matrix``."""
+    if weights_matrix is None:
+        return obj
+    cur_lats = np.asarray(obj[lat_dim].to_numpy(), dtype=np.float64)
+    cur_lons = np.asarray(obj[lon_dim].to_numpy(), dtype=np.float64)
+    lat_mask = match_coord_mask(cur_lats, weights_matrix.lats, circular=False)
+    lon_mask = match_coord_mask(cur_lons, weights_matrix.lons, circular=True)
+    if not np.any(lat_mask) or not np.any(lon_mask):
+        if require_overlap:
+            raise ValueError(
+                'Precomputed ZonalWeightMatrix cannot be aligned: no spatial '
+                'overlap with archive grid coordinates.'
+            )
+        return obj
+    if not np.all(lat_mask) or not np.all(lon_mask):
+        return obj.isel(
+            {lat_dim: np.where(lat_mask)[0], lon_dim: np.where(lon_mask)[0]}
+        )
+    return obj
 
 
 def align_or_build_weights(  # noqa: PLR0913 - explicit alignment & build options
@@ -266,6 +379,150 @@ def weights_match_extractor(  # noqa: PLR0913 - explicit grid/buffer options
                 return True
 
     return False
+
+
+def resolve_weights_cache_path(
+    weights_cache: str | None, prod_name: str
+) -> Path | None:
+    """Resolve the ``.npz`` cache file path for ``prod_name``, or ``None``."""
+    if weights_cache is None:
+        return None
+    cache_path = Path(weights_cache)
+    return (
+        cache_path / f'weights_{prod_name.lower()}.npz'
+        if cache_path.is_dir()
+        else cache_path
+    )
+
+
+def validate_cached_weights(
+    weights_matrix: ZonalWeightMatrix | None,
+    basins_gdf: gpd.GeoDataFrame,
+    extractor: object,
+    prod_name: str,
+    *,
+    use_bounding_box: bool = True,
+) -> ZonalWeightMatrix | None:
+    """Return ``weights_matrix`` if valid for ``basins_gdf`` and extractor."""
+    if weights_matrix is None:
+        return None
+    ext_lats = getattr(extractor, 'lats', None)
+    ext_lons = getattr(extractor, 'lons', None)
+    if ext_lats is None or ext_lons is None:
+        if [str(b) for b in weights_matrix.basin_ids] == [
+            str(b) for b in basins_gdf.index
+        ]:
+            return weights_matrix
+    elif weights_match_extractor(
+        weights_matrix,
+        basins_gdf,
+        ext_lats,
+        ext_lons,
+        use_bounding_box=use_bounding_box,
+    ):
+        return weights_matrix
+    logger.warning(
+        'Cached weight matrix does not match basins or %s grid '
+        '(cached shape=%s, basins=%d); recomputing fresh weights.',
+        prod_name,
+        weights_matrix.grid_shape,
+        len(weights_matrix.basin_ids),
+    )
+    return None
+
+
+def load_or_build_cached_weights(  # noqa: PLR0913 - explicit weight options
+    weights_cache: str | None,
+    prod_name: str,
+    basins_gdf: gpd.GeoDataFrame,
+    extractor: object,
+    *,
+    use_bounding_box: bool = True,
+    num_workers: int | None = 1,
+    build_if_missing: bool = True,
+) -> ZonalWeightMatrix | None:
+    """Load, validate, or optionally build and persist zonal weights."""
+    prod_weights_path = resolve_weights_cache_path(weights_cache, prod_name)
+    if prod_weights_path is not None and prod_weights_path.exists():
+        candidate = ZonalWeightMatrix.load(str(prod_weights_path))
+        validated = validate_cached_weights(
+            candidate,
+            basins_gdf,
+            extractor,
+            prod_name,
+            use_bounding_box=use_bounding_box,
+        )
+        if validated is not None:
+            logger.info(
+                'Loaded precomputed weight matrix from %s', prod_weights_path
+            )
+            return validated
+
+    if not build_if_missing:
+        return None
+
+    ext_lats = getattr(extractor, 'lats', None)
+    ext_lons = getattr(extractor, 'lons', None)
+    if ext_lats is None or ext_lons is None:
+        return None
+
+    w_workers = (
+        max(1, int(num_workers))
+        if num_workers is not None
+        else min(16, os.cpu_count() or 4)
+    )
+    if use_bounding_box:
+        target_lats, target_lons, _, _ = slice_coordinates_by_bounds(
+            ext_lats,
+            ext_lons,
+            bounds=basins_gdf,
+            buffer_degrees=DEFAULT_BBOX_BUFFER_DEGREES,
+        )
+    else:
+        target_lats, target_lons = ext_lats, ext_lons
+
+    weights = ZonalWeightMatrix.from_geodataframe(
+        basins_gdf,
+        target_lats,
+        target_lons,
+        cell_res_lat=float(abs(ext_lats[1] - ext_lats[0])),
+        cell_res_lon=float(abs(ext_lons[1] - ext_lons[0])),
+        num_workers=w_workers,
+    )
+    if prod_weights_path is not None and not prod_weights_path.exists():
+        weights.save(str(prod_weights_path))
+        logger.info('Saved computed weight matrix to %s', prod_weights_path)
+    return weights
+
+
+def extract_archive_day(  # noqa: PLR0913 - explicit single-day archive call
+    product: Product,
+    uri: str,
+    dt: str | pd.Timestamp,
+    basins_gdf: gpd.GeoDataFrame,
+    *,
+    matrix: ZonalWeightMatrix | None = None,
+    use_bounding_box: bool = True,
+) -> dict[str, np.ndarray]:
+    """Extract 1 nowcast day from a gridded archive as ``float32`` arrays."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        gridded_archive,
+    )
+
+    dt_ts = normalize_utc_date(dt)
+    ds_day = gridded_archive.extract_nowcast_from_archive(
+        product,
+        uri,
+        basins_gdf,
+        start_date=dt_ts,
+        end_date=dt_ts,
+        weights_matrix=matrix,
+        use_bounding_box=use_bounding_box,
+    )
+    return {
+        str(var): ds_day[var].to_numpy()[:, 0].astype(np.float32)
+        for var in ds_day.data_vars
+    }
 
 
 def _looks_like_zarr_archive(path: str | None) -> bool:
@@ -427,12 +684,41 @@ def parse_product_uri_pairs(
     return out
 
 
-def add_common_extraction_args(
+def parse_cli_data_dirs(
+    raw_data_dir: str | None,
+    products: Sequence[str],
+) -> dict[str, str]:
+    """Parse ``--data-dir`` supporting ``PRODUCT=PATH`` pairs or single path."""
+    if not raw_data_dir or not raw_data_dir.strip():
+        return {}
+    cleaned = raw_data_dir.strip()
+    if '=' in cleaned:
+        parts = [p.strip() for p in cleaned.split(',') if p.strip()]
+        return parse_product_uri_pairs(parts, flag_name='--data-dir')
+    if len(products) == 1:
+        return {products[0].strip().upper(): cleaned}
+    raise ValueError(
+        'When extracting multiple products, pass --data-dir as PRODUCT=PATH '
+        '(comma-separated for multiple products), e.g. '
+        '--data-dir CPC=/path/to/cpc.'
+    )
+
+
+def add_shared_cli_args(  # noqa: PLR0913 - shared CLI help/default overrides
     parser: argparse.ArgumentParser,
     *,
-    include_dask: bool = False,
+    products_default: str = ','.join(DEFAULT_PUBLIC_PRODUCTS),
+    products_help: str = 'Comma-separated list of products to extract.',
+    output_dir_help: str = (
+        'Directory or GCS URI to save extracted consolidated Zarr stores.'
+    ),
+    ensemble_help: str = (
+        'Include 4D per-member variables alongside 3D ensemble summary '
+        'statistics for ensemble forecast products.'
+    ),
+    overwrite_help: str = 'Overwrite existing Zarr store or existing basins.',
 ) -> None:
-    """Register standardized CLI arguments for MultiMet extraction runners."""
+    """Register the 10 CLI flags shared across extraction & realtime CLIs."""
     parser.add_argument(
         '--basins-path',
         '--basins_path',
@@ -451,62 +737,13 @@ def add_common_extraction_args(
         dest='output_dir',
         type=str,
         required=True,
-        help='Directory or GCS URI to save extracted consolidated Zarr stores.',
-    )
-    parser.add_argument(
-        '--start-date',
-        '--start_date',
-        dest='start_date',
-        type=str,
-        required=True,
-        help='Inclusive start date (YYYY-MM-DD).',
-    )
-    parser.add_argument(
-        '--end-date',
-        '--end_date',
-        dest='end_date',
-        type=str,
-        required=True,
-        help='Inclusive end date (YYYY-MM-DD).',
+        help=output_dir_help,
     )
     parser.add_argument(
         '--products',
         type=str,
-        default=','.join(DEFAULT_PUBLIC_PRODUCTS),
-        help='Comma-separated list of products to extract.',
-    )
-    parser.add_argument(
-        '--source',
-        type=str,
-        default='public',
-        help=(
-            "Source mode: 'public'/'upstream', 'archive' (gridded Zarr via "
-            "--archive-store), 'open_data', 'wb2', or 'local'."
-        ),
-    )
-    parser.add_argument(
-        '--archive-store',
-        '--archive_store',
-        dest='archive_stores',
-        action='append',
-        default=None,
-        metavar='PRODUCT=URI',
-        help=(
-            'Explicit gridded archive Zarr store URI for a product '
-            '(repeatable), e.g. --archive-store CPC=gs://.../daily.zarr.'
-        ),
-    )
-    parser.add_argument(
-        '--data-dir',
-        '--data_dir',
-        dest='data_dir',
-        type=str,
-        default=None,
-        help=(
-            'Optional local data directory, single-product archive URI, or '
-            'comma-separated PRODUCT=PATH pairs for multiple products '
-            '(e.g. CPC=/data/cpc,IMERG=/data/imerg).'
-        ),
+        default=products_default,
+        help=products_help,
     )
     parser.add_argument(
         '--id-column',
@@ -558,16 +795,71 @@ def add_common_extraction_args(
         dest='include_ensemble_members',
         action='store_true',
         default=False,
-        help=(
-            'Include 4D per-member variables alongside 3D ensemble summary '
-            'statistics for ensemble forecast products.'
-        ),
+        help=ensemble_help,
     )
     parser.add_argument(
         '--overwrite',
         action='store_true',
         default=False,
-        help='Overwrite existing Zarr store or existing basins.',
+        help=overwrite_help,
+    )
+
+
+def add_common_extraction_args(
+    parser: argparse.ArgumentParser,
+    *,
+    include_dask: bool = False,
+) -> None:
+    """Register standardized CLI arguments for MultiMet extraction runners."""
+    add_shared_cli_args(parser)
+    parser.add_argument(
+        '--start-date',
+        '--start_date',
+        dest='start_date',
+        type=str,
+        required=True,
+        help='Inclusive start date (YYYY-MM-DD).',
+    )
+    parser.add_argument(
+        '--end-date',
+        '--end_date',
+        dest='end_date',
+        type=str,
+        required=True,
+        help='Inclusive end date (YYYY-MM-DD).',
+    )
+    parser.add_argument(
+        '--source',
+        type=str,
+        default='public',
+        help=(
+            "Source mode: 'public'/'upstream', 'archive' (gridded Zarr via "
+            "--archive-store), 'open_data', 'wb2', or 'local'."
+        ),
+    )
+    parser.add_argument(
+        '--archive-store',
+        '--archive_store',
+        dest='archive_stores',
+        action='append',
+        default=None,
+        metavar='PRODUCT=URI',
+        help=(
+            'Explicit gridded archive Zarr store URI for a product '
+            '(repeatable), e.g. --archive-store CPC=gs://.../daily.zarr.'
+        ),
+    )
+    parser.add_argument(
+        '--data-dir',
+        '--data_dir',
+        dest='data_dir',
+        type=str,
+        default=None,
+        help=(
+            'Optional local data directory, single-product archive URI, or '
+            'comma-separated PRODUCT=PATH pairs for multiple products '
+            '(e.g. CPC=/data/cpc,IMERG=/data/imerg).'
+        ),
     )
     parser.add_argument(
         '--append',
@@ -632,3 +924,42 @@ def add_common_extraction_args(
             default=None,
             help='Number of consecutive days processed per worker task.',
         )
+
+
+def run_extraction_cli(
+    parser: argparse.ArgumentParser,
+    argv: Sequence[str] | None,
+    run_fn: Callable[
+        [argparse.Namespace, list[str], dict[str, str], dict[str, str]],
+        dict[str, str],
+    ],
+    *,
+    start_label: str,
+) -> int:
+    """Shared CLI entry-point wrapper for serial and Dask extraction runners."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
+    )
+    args = parser.parse_args(argv)
+    try:
+        prods = [p.strip() for p in args.products.split(',') if p.strip()]
+        archive_stores = parse_product_uri_pairs(
+            args.archive_stores, flag_name='--archive-store'
+        )
+        data_dirs = parse_cli_data_dirs(args.data_dir, prods)
+        t0 = time.time()
+        logger.info('Starting MultiMet %s for: %s', start_label, prods)
+        stores = run_fn(args, prods, archive_stores, data_dirs)
+    except (ValueError, KeyError, FileNotFoundError, OSError) as exc:
+        print(f'Error: {exc}', file=sys.stderr)  # noqa: T201 - CLI error output
+        return 1
+
+    logger.info(
+        'Completed extraction of %d product(s) in %.2fs:',
+        len(stores),
+        time.time() - t0,
+    )
+    for prod, store_path in stores.items():
+        logger.info('  - %-12s -> %s', prod, store_path)
+    return 0

@@ -69,6 +69,7 @@ from openhydronet.multimet.utils.zonal import ZonalWeightMatrix
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from typing import Self
 
 pytestmark = pytest.mark.unit
 
@@ -1173,3 +1174,128 @@ def test_extract_multimet_dask_skips_cluster_when_resume_complete(
         resume=True,
     )
     assert 'CPC' in stores
+
+
+def test_runners_and_realtime_close_extractors_and_archive_handles(
+    us_basins_gdf: gpd.GeoDataFrame,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Serial, Dask worker/precheck, and realtime runners close resources."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        dask_runner,
+        realtime,
+        runner,
+    )
+    from openhydronet.multimet.timeseries_extractors.base import (  # noqa: PLC0415
+        BaseExtractor,
+    )
+
+    events: list[str] = []
+
+    class _TrackedExtractor(BaseExtractor):
+        lats = np.array([35.0, 35.5])
+        lons = np.array([-80.0, -79.5])
+
+        def __init__(self, **_kwargs: object) -> None:
+            super().__init__(Product.CPC)
+
+        def extract_for_basins(
+            self,
+            basins_gdf: gpd.GeoDataFrame,
+            start_date: object = None,
+            end_date: object = None,
+            **_kwargs: object,
+        ) -> xr.Dataset:
+            del start_date, end_date
+            n_b = len(basins_gdf)
+            return xr.Dataset(
+                {
+                    'cpc_precipitation': (
+                        ['basin', 'date'],
+                        np.ones((n_b, 1), dtype=np.float32),
+                    ),
+                    'cpc_missing_fraction': (
+                        ['basin', 'date'],
+                        np.zeros((n_b, 1), dtype=np.float32),
+                    ),
+                },
+                coords={
+                    'basin': list(basins_gdf.index),
+                    'date': pd.date_range('2020-01-01', periods=1).to_numpy(),
+                },
+            )
+
+        def close(self) -> None:
+            events.append('extractor_closed')
+
+    # 1. Serial runner
+    monkeypatch.setattr(
+        runner, '_build_serial_extractor', lambda *_a, **_k: _TrackedExtractor()
+    )
+    extract_multimet_serial(
+        basins=us_basins_gdf,
+        output_dir=tmp_path / 'serial',
+        products=['CPC'],
+        start_date='2020-01-01',
+        end_date='2020-01-01',
+    )
+    assert events == ['extractor_closed']
+
+    # 2. Dask worker task
+    events.clear()
+    writer = MultiMetZarrWriter(tmp_path / 'worker')
+    store_path = writer.initialize_zarr_store(
+        Product.CPC,
+        list(us_basins_gdf.index),
+        [pd.Timestamp('2020-01-01')],
+    )
+    dask_runner._extract_and_write_chunk_task(  # noqa: SLF001
+        store_path,
+        'CPC',
+        _TrackedExtractor,
+        {},
+        us_basins_gdf,
+        None,
+        '2020-01-01',
+        '2020-01-01',
+        0,
+        1,
+    )
+    assert events == ['extractor_closed']
+
+    # 3. Dask archive pre-check closes dataset handle
+    class _TrackedDS:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            events.append('archive_closed')
+
+    events.clear()
+    monkeypatch.setattr(
+        dask_runner, 'open_gridded_archive', lambda _u: _TrackedDS()
+    )
+    monkeypatch.setattr(
+        dask_runner, 'resolve_band_sources', lambda *_a, **_k: ({}, ())
+    )
+    dask_runner._precheck_archive_source(  # noqa: SLF001
+        Product.CPC,
+        {'source': 'archive', 'data_dir': '/tmp/fake.zarr'},  # noqa: S108
+    )
+    assert events == ['archive_closed']
+
+    # 4. Realtime fetcher closes non-cached extractor
+    events.clear()
+    fetcher = realtime.RealtimeForcingFetcher(tmp_path / 'rt')
+    monkeypatch.setattr(
+        fetcher, '_build_realtime_extractor', lambda _p: _TrackedExtractor()
+    )
+    fetcher._extract_product_dataset(  # noqa: SLF001
+        'CPC',
+        us_basins_gdf,
+        pd.Timestamp('2020-01-01'),
+        pd.Timestamp('2020-01-01'),
+        pd.Timestamp('2020-01-01'),
+    )
+    assert events == ['extractor_closed']

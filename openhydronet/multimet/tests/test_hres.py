@@ -932,3 +932,36 @@ def test_hres_public_concat_clears_unavailable_radiation_attrs(
     ):
         assert 'status' not in ds_pub[rad_band].attrs
         assert 'comment' not in ds_pub[rad_band].attrs
+
+
+def test_hres_open_data_prefix_and_bounded_index_reader() -> None:
+    """Verify exported hres_open_data_prefix and bounded index reader."""
+    import io  # noqa: PLC0415
+
+    from openhydronet.multimet.timeseries_extractors.hres import (  # noqa: PLC0415
+        hres_open_data_prefix,
+        read_ecmwf_index_bytes,
+    )
+
+    assert (
+        hres_open_data_prefix('2025-03-04', bucket='gs://ecmwf-open-data/')
+        == 'ecmwf-open-data/20250304/00z/ifs/0p25/oper/20250304000000'
+    )
+
+    class _FakeOpenFS:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def open(self, _path: str, _mode: str = 'rb') -> io.BytesIO:
+            return io.BytesIO(self._payload)
+
+    assert (
+        read_ecmwf_index_bytes('x.index', fs=_FakeOpenFS(b'ok'), max_bytes=16)  # type: ignore[arg-type]
+        == b'ok'
+    )
+    with pytest.raises(ValueError, match='exceeds maximum allowed size'):
+        read_ecmwf_index_bytes(
+            'x.index',
+            fs=_FakeOpenFS(b'x' * 32),  # type: ignore[arg-type]
+            max_bytes=16,
+        )

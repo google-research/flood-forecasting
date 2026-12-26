@@ -29,12 +29,13 @@ import tqdm
 import xarray as xr
 
 from openhydronet.multimet.timeseries_extractors._common import (
-    DEFAULT_BBOX_BUFFER_DEGREES,
-    _has_missing_geometries,
     align_or_build_weights,
     ensure_private_cache_dir,
+    extract_archive_day,
     normalize_source_mode,
     normalize_utc_date,
+    resolve_grid_subset_for_weights,
+    validate_date_bounds,
 )
 from openhydronet.multimet.timeseries_extractors.base import BaseExtractor
 from openhydronet.multimet.timeseries_extractors.config import (
@@ -50,7 +51,6 @@ from openhydronet.multimet.utils.cpc import (
     is_cached_cpc_netcdf_usable,
 )
 from openhydronet.multimet.utils.earthdata import NETCDF_LOCK
-from openhydronet.multimet.utils.spatial import slice_coordinates_by_bounds
 from openhydronet.multimet.utils.zonal import (
     ZonalWeightCalculator,
     ZonalWeightMatrix,
@@ -61,6 +61,8 @@ from openhydronet.multimet.utils.zonal import (
 from openhydronet.utils.file_paths import get_cache_root
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     import geopandas as gpd
 
 logger = logging.getLogger(__name__)
@@ -77,9 +79,16 @@ _CPC_RES_DEG = 0.5
 _MAX_PUBLICATION_LAG_DAYS = 7
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 _COORD_MATCH_ATOL = 1e-3
-_FULL_CIRCLE_DEG = 360.0
-_HALF_CIRCLE_DEG = 180.0
 _WARNED_PSL_MISSING_STATIONS: set[str] = set()
+
+
+def _empty_cpc_day(num_basins: int) -> dict[str, np.ndarray]:
+    """Return an all-NaN single-day CPC result with ``missing_fraction=1``."""
+    return {
+        'cpc_precipitation': np.full(num_basins, np.nan, dtype=np.float32),
+        'cpc_num_stations': np.full(num_basins, np.nan, dtype=np.float32),
+        'cpc_missing_fraction': np.ones(num_basins, dtype=np.float32),
+    }
 
 
 def _warn_psl_missing_stations_once(source_label: str) -> None:
@@ -93,65 +102,6 @@ def _warn_psl_missing_stations_once(source_label: str) -> None:
         'out).',
         source_label,
     )
-
-
-def _match_coord_mask(
-    coords: np.ndarray,
-    target_coords: np.ndarray,
-    *,
-    circular: bool = False,
-) -> np.ndarray:
-    """Return boolean mask of ``coords`` present in ``target_coords``."""
-    if circular:
-        diff = (
-            coords[:, None] - target_coords[None, :] + _HALF_CIRCLE_DEG
-        ) % _FULL_CIRCLE_DEG - _HALF_CIRCLE_DEG
-        return np.any(np.abs(diff) <= _COORD_MATCH_ATOL, axis=1)
-    return np.any(
-        np.abs(coords[:, None] - target_coords[None, :]) <= _COORD_MATCH_ATOL,
-        axis=1,
-    )
-
-
-def _resolve_cpc_grid_subset(
-    full_lats: np.ndarray,
-    full_lons: np.ndarray,
-    basins_gdf: gpd.GeoDataFrame,
-    *,
-    weights_matrix: ZonalWeightMatrix | None,
-    use_bounding_box: bool,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Resolve CPC coordinate subset and index arrays for zonal reduction."""
-    lat_idx: np.ndarray | None = None
-    lon_idx: np.ndarray | None = None
-    if use_bounding_box and not _has_missing_geometries(basins_gdf):
-        sub_lats, sub_lons, lat_idx, lon_idx = slice_coordinates_by_bounds(
-            full_lats,
-            full_lons,
-            bounds=basins_gdf,
-            buffer_degrees=DEFAULT_BBOX_BUFFER_DEGREES,
-        )
-    else:
-        sub_lats, sub_lons = full_lats, full_lons
-
-    if weights_matrix is not None:
-        wm_lats = np.asarray(weights_matrix.lats, dtype=np.float64)
-        wm_lons = np.asarray(weights_matrix.lons, dtype=np.float64)
-        lat_mask = _match_coord_mask(sub_lats, wm_lats, circular=False)
-        lon_mask = _match_coord_mask(sub_lons, wm_lons, circular=True)
-        if (
-            np.any(lat_mask)
-            and np.any(lon_mask)
-            and (not np.all(lat_mask) or not np.all(lon_mask))
-        ):
-            rel_lat = np.where(lat_mask)[0]
-            rel_lon = np.where(lon_mask)[0]
-            sub_lats = sub_lats[rel_lat]
-            sub_lons = sub_lons[rel_lon]
-            lat_idx = lat_idx[rel_lat] if lat_idx is not None else rel_lat
-            lon_idx = lon_idx[rel_lon] if lon_idx is not None else rel_lon
-
-    return sub_lats, sub_lons, lat_idx, lon_idx
 
 
 def resolve_date_to_cpc_file(
@@ -443,6 +393,96 @@ class CPCExtractor(BaseExtractor):
             'cpc_missing_fraction': res_missing,
         }
 
+    def _extract_cpc_grid_loop(
+        self,
+        basins_gdf: gpd.GeoDataFrame,
+        date_idx: pd.DatetimeIndex,
+        day_grids: Iterator[tuple[int, np.ndarray, np.ndarray | None]],
+        *,
+        weights_matrix: ZonalWeightMatrix | None,
+        use_bounding_box: bool,
+    ) -> tuple[xr.Dataset, int]:
+        """Reduce yielded ``(d_idx, precip_2d, stations_2d)`` grids to a DS."""
+        basin_ids = list(basins_gdf.index)
+        sub_lats, sub_lons, lat_idx, lon_idx = resolve_grid_subset_for_weights(
+            self.lats,
+            self.lons,
+            basins_gdf,
+            weights_matrix=weights_matrix,
+            use_bounding_box=use_bounding_box,
+        )
+        matrix = align_or_build_weights(
+            basins_gdf,
+            sub_lats,
+            sub_lons,
+            weights_matrix=weights_matrix,
+            strict_weights=weights_matrix is not None,
+            default_res=_CPC_RES_DEG,
+        )
+        shape = (len(basin_ids), len(date_idx))
+        precip_matrix = np.full(shape, np.nan, dtype=np.float32)
+        stations_matrix = np.full(shape, np.nan, dtype=np.float32)
+        missing_matrix = np.ones(shape, dtype=np.float32)
+
+        populated = 0
+        for d_idx, raw_precip, raw_stations in day_grids:
+            populated += 1
+            precip_2d = (
+                raw_precip[lat_idx, :][:, lon_idx]
+                if lat_idx is not None and lon_idx is not None
+                else raw_precip
+            )
+            p_vals, miss = matrix.reduce_2d_with_coverage(precip_2d)
+            precip_matrix[:, d_idx] = p_vals
+            missing_matrix[:, d_idx] = miss
+            if raw_stations is not None:
+                stations_2d = (
+                    raw_stations[lat_idx, :][:, lon_idx]
+                    if lat_idx is not None and lon_idx is not None
+                    else raw_stations
+                )
+                stations_matrix[:, d_idx], _ = matrix.reduce_2d_with_coverage(
+                    stations_2d
+                )
+
+        ds = xr.Dataset(
+            data_vars={
+                'cpc_precipitation': (['basin', 'date'], precip_matrix),
+                'cpc_num_stations': (['basin', 'date'], stations_matrix),
+                'cpc_missing_fraction': (['basin', 'date'], missing_matrix),
+            },
+            coords={'basin': basin_ids, 'date': date_idx.to_numpy()},
+        )
+        return ds, populated
+
+    def _iter_psl_day_grids(
+        self, date_idx: pd.DatetimeIndex
+    ) -> Iterator[tuple[int, np.ndarray, np.ndarray | None]]:
+        """Yield ``(d_idx, precip_2d, None)`` across NOAA PSL yearly files."""
+        date_to_idx = {d: idx for idx, d in enumerate(date_idx)}
+        for yr in sorted({d.year for d in date_idx}):
+            days_in_year = [d for d in date_idx if d.year == yr]
+            nc_path = self._resolve_psl_netcdf_for_year(
+                yr,
+                required_end_date=max(days_in_year) if days_in_year else None,
+            )
+            if nc_path is None:
+                continue
+            with NETCDF_LOCK, netCDF4.Dataset(nc_path, 'r') as nc:
+                precip_var = nc.variables['precip']
+                date_map = _build_psl_date_map(nc.variables['time'])
+                for dt in tqdm.tqdm(
+                    days_in_year,
+                    desc=f'CPC PSL {yr} [{len(days_in_year)} days]',
+                    unit='day',
+                ):
+                    if dt in date_map:
+                        yield (
+                            date_to_idx[dt],
+                            _read_psl_day_slice(precip_var, date_map[dt]),
+                            None,
+                        )
+
     def extract_for_basins_psl(
         self,
         basins_gdf: gpd.GeoDataFrame,
@@ -452,81 +492,18 @@ class CPCExtractor(BaseExtractor):
         use_bounding_box: bool = True,  # noqa: FBT001, FBT002 - positional flag
     ) -> xr.Dataset:
         """Extract CPC daily precipitation from NOAA PSL yearly NetCDF."""
-        start_norm = normalize_utc_date(start_dt)
-        end_norm = normalize_utc_date(end_dt)
-        basin_ids = list(basins_gdf.index)
-        date_idx = pd.date_range(start_norm, end_norm, freq='D')
-        date_to_idx = {d: idx for idx, d in enumerate(date_idx)}
-
-        sub_lats, sub_lons, lat_idx, lon_idx = _resolve_cpc_grid_subset(
-            self.lats,
-            self.lons,
+        date_idx = pd.date_range(
+            normalize_utc_date(start_dt), normalize_utc_date(end_dt), freq='D'
+        )
+        _warn_psl_missing_stations_once(self.data_dir)
+        ds, _ = self._extract_cpc_grid_loop(
             basins_gdf,
+            date_idx,
+            self._iter_psl_day_grids(date_idx),
             weights_matrix=weights_matrix,
             use_bounding_box=use_bounding_box,
         )
-
-        matrix = align_or_build_weights(
-            basins_gdf,
-            sub_lats,
-            sub_lons,
-            weights_matrix=weights_matrix,
-            strict_weights=weights_matrix is not None,
-            default_res=_CPC_RES_DEG,
-        )
-
-        precip_matrix = np.full(
-            (len(basin_ids), len(date_idx)), np.nan, dtype=np.float32
-        )
-        stations_matrix = np.full(
-            (len(basin_ids), len(date_idx)), np.nan, dtype=np.float32
-        )
-        missing_matrix = np.ones(
-            (len(basin_ids), len(date_idx)), dtype=np.float32
-        )
-        _warn_psl_missing_stations_once(self.data_dir)
-
-        years = sorted({d.year for d in date_idx})
-        for yr in years:
-            days_in_year = [d for d in date_idx if d.year == yr]
-            nc_path = self._resolve_psl_netcdf_for_year(
-                yr,
-                required_end_date=max(days_in_year) if days_in_year else None,
-            )
-            if nc_path is None:
-                continue
-
-            with NETCDF_LOCK, netCDF4.Dataset(nc_path, 'r') as nc:
-                precip_var = nc.variables['precip']
-                date_map = _build_psl_date_map(nc.variables['time'])
-
-                for dt in tqdm.tqdm(
-                    days_in_year,
-                    desc=f'CPC PSL {yr} [{len(days_in_year)} days]',
-                    unit='day',
-                ):
-                    if dt not in date_map:
-                        continue
-                    d_idx = date_to_idx[dt]
-                    day_shifted = _read_psl_day_slice(precip_var, date_map[dt])
-                    if lat_idx is not None and lon_idx is not None:
-                        day_shifted = day_shifted[lat_idx, :][:, lon_idx]
-
-                    vals, miss = matrix.reduce_2d_with_coverage(day_shifted)
-                    precip_matrix[:, d_idx] = vals
-                    missing_matrix[:, d_idx] = miss
-
-        return xr.Dataset(
-            data_vars={
-                'cpc_precipitation': (['basin', 'date'], precip_matrix),
-                'cpc_num_stations': (['basin', 'date'], stations_matrix),
-                'cpc_missing_fraction': (['basin', 'date'], missing_matrix),
-            },
-            coords={
-                'basin': basin_ids,
-                'date': date_idx.to_numpy(),
-            },
-        )
+        return ds
 
     def extract_day_from_psl(
         self,
@@ -584,34 +561,43 @@ class CPCExtractor(BaseExtractor):
         """Extract 1 day of CPC precipitation across basins."""
         dt_norm = normalize_utc_date(dt)
         if self.source == 'archive':
-            ds_day = extract_nowcast_from_archive(
+            return extract_archive_day(
                 Product.CPC,
                 self.data_dir,
+                dt_norm,
                 basins_gdf,
-                start_date=dt_norm,
-                end_date=dt_norm,
-                weights_matrix=matrix,
+                matrix=matrix,
                 use_bounding_box=True,
             )
-            return {
-                var: ds_day[var].to_numpy()[:, 0].astype(np.float32)
-                for var in ds_day.data_vars
-            }
         if self.source == 'binary':
             cpc_file = resolve_date_to_cpc_file(self.data_dir, dt_norm)
-            if cpc_file and weights_dict is not None:
+            if not cpc_file:
+                return _empty_cpc_day(len(basins_gdf))
+            if weights_dict is not None:
                 return self.extract_day_from_cpc_file(
                     cpc_file, list(basins_gdf.index), weights_dict
                 )
-            num_basins = len(basins_gdf)
+            if matrix is None:
+                matrix = ZonalWeightMatrix.from_geodataframe(
+                    basins_gdf,
+                    self.lats,
+                    self.lons,
+                    cell_res_lat=_CPC_RES_DEG,
+                    cell_res_lon=_CPC_RES_DEG,
+                )
+            precip_2d, stations_2d = self.parse_cpc_file_fields(cpc_file)
+            precip_sub = _subset_cpc_grid_to_matrix(
+                precip_2d, self.lats, self.lons, matrix
+            )
+            stations_sub = _subset_cpc_grid_to_matrix(
+                stations_2d, self.lats, self.lons, matrix
+            )
+            p_vals, miss = matrix.reduce_2d_with_coverage(precip_sub)
+            s_vals, _ = matrix.reduce_2d_with_coverage(stations_sub)
             return {
-                'cpc_precipitation': np.full(
-                    num_basins, np.nan, dtype=np.float32
-                ),
-                'cpc_num_stations': np.full(
-                    num_basins, np.nan, dtype=np.float32
-                ),
-                'cpc_missing_fraction': np.ones(num_basins, dtype=np.float32),
+                'cpc_precipitation': p_vals,
+                'cpc_num_stations': s_vals,
+                'cpc_missing_fraction': miss,
             }
         if matrix is None:
             matrix = ZonalWeightMatrix.from_geodataframe(
@@ -622,6 +608,25 @@ class CPCExtractor(BaseExtractor):
                 cell_res_lon=_CPC_RES_DEG,
             )
         return self.extract_day_from_psl(dt_norm, matrix)
+
+    def _iter_binary_day_grids(
+        self,
+        start_dt: pd.Timestamp,
+        end_dt: pd.Timestamp,
+        date_idx: pd.DatetimeIndex,
+    ) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:
+        """Yield ``(d_idx, precip_2d, stations_2d)`` for present binaries."""
+        desc = (
+            f'CPC [{start_dt.strftime("%Y-%m-%d")} to '
+            f'{end_dt.strftime("%Y-%m-%d")}]'
+        )
+        for d_idx, dt in enumerate(
+            tqdm.tqdm(date_idx, desc=desc, unit='day', leave=True)
+        ):
+            fpath = resolve_date_to_cpc_file(self.data_dir, dt)
+            if fpath:
+                precip_2d, stations_2d = self.parse_cpc_file_fields(fpath)
+                yield d_idx, precip_2d, stations_2d
 
     @override
     def extract_for_basins(
@@ -635,17 +640,12 @@ class CPCExtractor(BaseExtractor):
     ) -> xr.Dataset:
         """Extract CPC daily precipitation and station count for basins."""
         del kwargs
-        if start_date is None or end_date is None:
-            raise ValueError(
-                'CPCExtractor.extract_for_basins requires both start_date and '
-                'end_date to be explicitly provided.'
-            )
-        start_dt = normalize_utc_date(start_date)
-        end_dt = normalize_utc_date(end_date)
-        if end_dt < start_dt:
-            raise ValueError(
-                f'end_date ({end_dt}) must be >= start_date ({start_dt}).'
-            )
+        start_dt, end_dt, date_idx = validate_date_bounds(
+            start_date,
+            end_date,
+            caller_name='CPCExtractor.extract_for_basins',
+            return_index=True,
+        )
 
         if self.source == 'archive':
             return extract_nowcast_from_archive(
@@ -657,7 +657,6 @@ class CPCExtractor(BaseExtractor):
                 weights_matrix=weights_matrix,
                 use_bounding_box=use_bounding_box,
             )
-
         if self.source == 'psl':
             return self.extract_for_basins_psl(
                 basins_gdf,
@@ -666,81 +665,22 @@ class CPCExtractor(BaseExtractor):
                 weights_matrix=weights_matrix,
                 use_bounding_box=use_bounding_box,
             )
-
         if not Path(self.data_dir).is_dir():
             raise FileNotFoundError(
                 f'CPC local data directory does not exist: {self.data_dir!r}'
             )
 
-        basin_ids = list(basins_gdf.index)
-        date_idx = pd.date_range(start_dt, end_dt, freq='D')
-
-        sub_lats, sub_lons, lat_idx, lon_idx = _resolve_cpc_grid_subset(
-            self.lats,
-            self.lons,
+        ds, files_found = self._extract_cpc_grid_loop(
             basins_gdf,
+            date_idx,
+            self._iter_binary_day_grids(start_dt, end_dt, date_idx),
             weights_matrix=weights_matrix,
             use_bounding_box=use_bounding_box,
         )
-        matrix = align_or_build_weights(
-            basins_gdf,
-            sub_lats,
-            sub_lons,
-            weights_matrix=weights_matrix,
-            strict_weights=weights_matrix is not None,
-            default_res=_CPC_RES_DEG,
-        )
-
-        precip_matrix = np.full(
-            (len(basin_ids), len(date_idx)), np.nan, dtype=np.float32
-        )
-        stations_matrix = np.full(
-            (len(basin_ids), len(date_idx)), np.nan, dtype=np.float32
-        )
-        missing_matrix = np.ones(
-            (len(basin_ids), len(date_idx)), dtype=np.float32
-        )
-
-        files_found = 0
-        for d_idx, dt in enumerate(
-            tqdm.tqdm(
-                date_idx,
-                desc=(
-                    f'CPC [{start_dt.strftime("%Y-%m-%d")} to '
-                    f'{end_dt.strftime("%Y-%m-%d")}]'
-                ),
-                unit='day',
-                leave=True,
-            )
-        ):
-            fpath = resolve_date_to_cpc_file(self.data_dir, dt)
-            if fpath:
-                files_found += 1
-                precip_2d, stations_2d = self.parse_cpc_file_fields(fpath)
-                if lat_idx is not None and lon_idx is not None:
-                    precip_2d = precip_2d[lat_idx, :][:, lon_idx]
-                    stations_2d = stations_2d[lat_idx, :][:, lon_idx]
-                p_vals, miss = matrix.reduce_2d_with_coverage(precip_2d)
-                s_vals, _ = matrix.reduce_2d_with_coverage(stations_2d)
-                precip_matrix[:, d_idx] = p_vals
-                stations_matrix[:, d_idx] = s_vals
-                missing_matrix[:, d_idx] = miss
-
         if files_found == 0:
             raise FileNotFoundError(
                 f'No CPC binary files found in {self.data_dir!r} for date '
                 f'range [{start_dt.strftime("%Y-%m-%d")}, '
                 f'{end_dt.strftime("%Y-%m-%d")}].'
             )
-
-        return xr.Dataset(
-            data_vars={
-                'cpc_precipitation': (['basin', 'date'], precip_matrix),
-                'cpc_num_stations': (['basin', 'date'], stations_matrix),
-                'cpc_missing_fraction': (['basin', 'date'], missing_matrix),
-            },
-            coords={
-                'basin': basin_ids,
-                'date': date_idx.to_numpy(),
-            },
-        )
+        return ds

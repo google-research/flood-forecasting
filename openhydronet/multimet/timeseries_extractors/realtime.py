@@ -37,10 +37,14 @@ import pandas as pd
 import xarray as xr
 
 from openhydronet.multimet.timeseries_extractors._common import (
+    BasinInput,
+    add_shared_cli_args,
     ensure_private_cache_dir,
     normalize_utc_date,
+    normalize_utc_index,
     positive_int,
-    weights_match_extractor,
+    resolve_weights_cache_path,
+    validate_cached_weights,
 )
 from openhydronet.multimet.timeseries_extractors.config import (
     MISSING_FRACTION_VAR,
@@ -581,7 +585,7 @@ class RealtimeForcingFetcher:
 
         self.writer = MultiMetZarrWriter(self.output_dir)
 
-    def resolve_reference_date(  # noqa: C901 - multi-provider discovery
+    def resolve_reference_date(
         self,
         reference_date: str | pd.Timestamp | None = None,
         *,
@@ -625,10 +629,9 @@ class RealtimeForcingFetcher:
 
             for prod_name in dyn_forecast_prods:
                 ext_cls = DYNAMICAL_FORECAST_EXTRACTOR_CLASSES[prod_name]
-                loader = self.dynamical_loaders.get(prod_name)
-                if loader is None:
-                    loader = DynamicalDataLoader(ext_cls.DEFAULT_DATASET_ID)
-                    self.dynamical_loaders[prod_name] = loader
+                loader = self._get_dynamical_loader(
+                    prod_name, ext_cls.DEFAULT_DATASET_ID
+                )
                 t_prod = find_latest_dynamical_forecast_date(
                     ext_cls.DEFAULT_DATASET_ID,
                     require_full_10d=require_full_10d,
@@ -648,17 +651,13 @@ class RealtimeForcingFetcher:
                 return t0
 
             if 'DYNAMICAL_IMERG' in norm_prods:
-                loader = self.dynamical_loaders.get('DYNAMICAL_IMERG')
-                if loader is None:
-                    loader = DynamicalDataLoader(
-                        DynamicalIMERGExtractor.DEFAULT_DATASET_ID
-                    )
-                    self.dynamical_loaders['DYNAMICAL_IMERG'] = loader
-                raw_times = pd.DatetimeIndex(
-                    pd.to_datetime(loader.ds[loader.time_dim].values)
+                loader = self._get_dynamical_loader(
+                    'DYNAMICAL_IMERG',
+                    DynamicalIMERGExtractor.DEFAULT_DATASET_ID,
                 )
-                if raw_times.tz is not None:
-                    raw_times = raw_times.tz_convert('UTC').tz_localize(None)
+                raw_times = normalize_utc_index(
+                    loader.ds[loader.time_dim].values
+                )
                 last_day = raw_times[-1].floor('D')
                 if (
                     int(np.sum(raw_times.floor('D') == last_day))
@@ -775,6 +774,16 @@ class RealtimeForcingFetcher:
         )
         return (ref_dt - pd.Timedelta(days=lb), ref_dt)
 
+    def _get_dynamical_loader(
+        self, prod_name: str, dataset_id: str
+    ) -> DynamicalDataLoader:
+        """Return or create and cache the ``DynamicalDataLoader`` for prod."""
+        loader = self.dynamical_loaders.get(prod_name)
+        if loader is None:
+            loader = DynamicalDataLoader(dataset_id)
+            self.dynamical_loaders[prod_name] = loader
+        return loader
+
     @staticmethod
     def _validate_weights_for_extractor(
         weights_matrix: ZonalWeightMatrix | None,
@@ -783,37 +792,13 @@ class RealtimeForcingFetcher:
         prod_name: str,
     ) -> ZonalWeightMatrix | None:
         """Validate cached weights against exact basin IDs and grid shape."""
-        if weights_matrix is None:
-            return None
-        ext_lats = getattr(extractor, 'lats', None)
-        ext_lons = getattr(extractor, 'lons', None)
-        if ext_lats is None or ext_lons is None:
-            if [str(b) for b in weights_matrix.basin_ids] == [
-                str(b) for b in basins_gdf.index
-            ]:
-                return weights_matrix
-            logger.warning(
-                'Cached weight matrix basin IDs do not match requested basins '
-                'for %s; recomputing fresh weights.',
-                prod_name,
-            )
-            return None
-        if weights_match_extractor(
+        return validate_cached_weights(
             weights_matrix,
             basins_gdf,
-            ext_lats,
-            ext_lons,
-            use_bounding_box=True,
-        ):
-            return weights_matrix
-        logger.warning(
-            'Cached weight matrix does not match basins or %s grid '
-            '(cached shape=%s, basins=%d); recomputing fresh weights.',
+            extractor,
             prod_name,
-            weights_matrix.grid_shape,
-            len(weights_matrix.basin_ids),
+            use_bounding_box=True,
         )
-        return None
 
     def _build_realtime_extractor(self, prod_name: str) -> BaseExtractor:
         """Instantiate the live upstream extractor for ``prod_name``."""
@@ -825,8 +810,10 @@ class RealtimeForcingFetcher:
             )
         if prod_name in DYNAMICAL_FORECAST_EXTRACTOR_CLASSES:
             extractor_cls = DYNAMICAL_FORECAST_EXTRACTOR_CLASSES[prod_name]
-            loader = self.dynamical_loaders.get(prod_name)
-            ext = (
+            loader = self._get_dynamical_loader(
+                prod_name, extractor_cls.DEFAULT_DATASET_ID
+            )
+            return (
                 extractor_cls(
                     loader=loader,
                     include_ensemble_members=self.include_ensemble_members,
@@ -834,14 +821,13 @@ class RealtimeForcingFetcher:
                 if extractor_cls.DEFAULT_IS_ENSEMBLE
                 else extractor_cls(loader=loader)
             )
-            self.dynamical_loaders[prod_name] = ext.loader
-            return ext
         if prod_name == 'DYNAMICAL_IMERG':
-            ext = DynamicalIMERGExtractor(
-                loader=self.dynamical_loaders.get('DYNAMICAL_IMERG')
+            return DynamicalIMERGExtractor(
+                loader=self._get_dynamical_loader(
+                    'DYNAMICAL_IMERG',
+                    DynamicalIMERGExtractor.DEFAULT_DATASET_ID,
+                )
             )
-            self.dynamical_loaders['DYNAMICAL_IMERG'] = ext.loader
-            return ext
         if prod_name == 'IMERG':
             return IMERGExtractor(
                 source='gesdisc',
@@ -876,36 +862,32 @@ class RealtimeForcingFetcher:
             if spinup_only_lead_1d
             else None
         )
-        extractor = self._build_realtime_extractor(prod_name)
-        valid_weights = self._validate_weights_for_extractor(
-            weights_matrix, basins_gdf, extractor, prod_name
-        )
-
-        if prod_name == 'HRES' and isinstance(extractor, HRESExtractor):
-            return extractor.extract_for_basins_open_data(
-                basins_gdf,
-                start_date=start_dt,
-                end_date=end_dt,
-                weights_matrix=valid_weights,
-                use_bounding_box=True,
-                spinup_only_before=spinup_cutoff,
+        with self._build_realtime_extractor(prod_name) as extractor:
+            valid_weights = self._validate_weights_for_extractor(
+                weights_matrix, basins_gdf, extractor, prod_name
             )
-        if prod_name in DYNAMICAL_FORECAST_EXTRACTOR_CLASSES:
+            if prod_name == 'HRES' and isinstance(extractor, HRESExtractor):
+                return extractor.extract_for_basins_open_data(
+                    basins_gdf,
+                    start_date=start_dt,
+                    end_date=end_dt,
+                    weights_matrix=valid_weights,
+                    use_bounding_box=True,
+                    spinup_only_before=spinup_cutoff,
+                )
+            extra = (
+                {'spinup_only_before': spinup_cutoff}
+                if prod_name in DYNAMICAL_FORECAST_EXTRACTOR_CLASSES
+                else {}
+            )
             return extractor.extract_for_basins(
                 basins_gdf,
                 start_date=start_dt,
                 end_date=end_dt,
                 weights_matrix=valid_weights,
                 use_bounding_box=True,
-                spinup_only_before=spinup_cutoff,
+                **extra,
             )
-        return extractor.extract_for_basins(
-            basins_gdf,
-            start_date=start_dt,
-            end_date=end_dt,
-            weights_matrix=valid_weights,
-            use_bounding_box=True,
-        )
 
     @staticmethod
     def _load_product_weights(
@@ -913,15 +895,14 @@ class RealtimeForcingFetcher:
         prod_name: str,
     ) -> ZonalWeightMatrix | None:
         """Load cached weights for ``prod_name`` from a file or directory."""
-        if weights_cache is None:
+        prod_file = resolve_weights_cache_path(weights_cache, prod_name)
+        if prod_file is None or (
+            weights_cache is not None
+            and Path(weights_cache).is_dir()
+            and not prod_file.exists()
+        ):
             return None
-        cache_path = Path(weights_cache)
-        if cache_path.is_dir():
-            prod_file = cache_path / f'weights_{prod_name.lower()}.npz'
-            if not prod_file.exists():
-                return None
-            return ZonalWeightMatrix.load(str(prod_file))
-        return ZonalWeightMatrix.load(str(cache_path))
+        return ZonalWeightMatrix.load(str(prod_file))
 
     def _backfill_new_basins(  # noqa: PLR0913 - explicit backfill planner
         self,
@@ -1019,13 +1000,9 @@ class RealtimeForcingFetcher:
         )
         return present_start, effective_window_start
 
-    def fetch(  # noqa: C901, PLR0913 - public real-time fetch API
+    def fetch(  # noqa: PLR0913 - public real-time fetch API
         self,
-        basins: str
-        | os.PathLike[str]
-        | gpd.GeoDataFrame
-        | dict[str, Any]
-        | Sequence[Any],
+        basins: BasinInput,
         *,
         mode: str = 'hotstart',
         reference_date: str | pd.Timestamp | None = None,
@@ -1080,16 +1057,17 @@ class RealtimeForcingFetcher:
         overall_start = ref_dt
         overall_end = ref_dt
 
-        if progress_callback is not None:
-            progress_callback(
-                {
-                    'event': 'init',
-                    'products': list(target_prods),
-                    'reference_date': ref_dt.strftime('%Y-%m-%d'),
-                    'mode': mode.lower().strip(),
-                    'basins': list(basin_ids),
-                }
-            )
+        def _emit(event: str, **payload: Any) -> None:  # noqa: ANN401
+            if progress_callback is not None:
+                progress_callback({'event': event, **payload})
+
+        _emit(
+            'init',
+            products=list(target_prods),
+            reference_date=ref_dt.strftime('%Y-%m-%d'),
+            mode=mode.lower().strip(),
+            basins=list(basin_ids),
+        )
 
         for prod_idx, prod_name in enumerate(target_prods):
             prod_enum = Product[prod_name]
@@ -1126,19 +1104,15 @@ class RealtimeForcingFetcher:
             overall_start = min(overall_start, reported_start_dt)
             overall_end = max(overall_end, end_dt)
             window_days = max(1, int((end_dt - reported_start_dt).days) + 1)
-
-            if progress_callback is not None:
-                progress_callback(
-                    {
-                        'event': 'product_start',
-                        'product': prod_name,
-                        'product_index': prod_idx,
-                        'total_products': len(target_prods),
-                        'start_date': reported_start_dt.strftime('%Y-%m-%d'),
-                        'end_date': end_dt.strftime('%Y-%m-%d'),
-                        'window_days': window_days,
-                    }
-                )
+            _emit(
+                'product_start',
+                product=prod_name,
+                product_index=prod_idx,
+                total_products=len(target_prods),
+                start_date=reported_start_dt.strftime('%Y-%m-%d'),
+                end_date=end_dt.strftime('%Y-%m-%d'),
+                window_days=window_days,
+            )
 
             logger.info(
                 '[%s] Fetching %s from %s to %s (reference_date=%s)...',
@@ -1160,16 +1134,12 @@ class RealtimeForcingFetcher:
                 full_forecast_days=full_forecast_days,
                 weights_matrix=prod_weights,
             )
-
-            if progress_callback is not None:
-                progress_callback(
-                    {
-                        'event': 'product_writing',
-                        'product': prod_name,
-                        'product_index': prod_idx,
-                        'total_products': len(target_prods),
-                    }
-                )
+            _emit(
+                'product_writing',
+                product=prod_name,
+                product_index=prod_idx,
+                total_products=len(target_prods),
+            )
 
             store_path = self.writer.write_or_append(
                 ds,
@@ -1182,29 +1152,22 @@ class RealtimeForcingFetcher:
             self.writer.consolidate_metadata(prod_enum)
             stores[prod_name] = store_path
             logger.info('Updated %s Zarr store at %s', prod_name, store_path)
-
-            if progress_callback is not None:
-                progress_callback(
-                    {
-                        'event': 'product_complete',
-                        'product': prod_name,
-                        'product_index': prod_idx,
-                        'total_products': len(target_prods),
-                        'store_path': str(store_path),
-                        'start_date': reported_start_dt.strftime('%Y-%m-%d'),
-                        'end_date': end_dt.strftime('%Y-%m-%d'),
-                    }
-                )
-
-        if progress_callback is not None:
-            progress_callback(
-                {
-                    'event': 'complete',
-                    'products': list(target_prods),
-                    'stores': dict(stores),
-                    'elapsed_seconds': time.time() - t_start,
-                }
+            _emit(
+                'product_complete',
+                product=prod_name,
+                product_index=prod_idx,
+                total_products=len(target_prods),
+                store_path=str(store_path),
+                start_date=reported_start_dt.strftime('%Y-%m-%d'),
+                end_date=end_dt.strftime('%Y-%m-%d'),
             )
+
+        _emit(
+            'complete',
+            products=list(target_prods),
+            stores=dict(stores),
+            elapsed_seconds=time.time() - t_start,
+        )
 
         return RealtimeFetchResult(
             stores=stores,
@@ -1219,11 +1182,7 @@ class RealtimeForcingFetcher:
 
 
 def fetch_realtime_multimet(  # noqa: PLR0913 - public convenience entry point
-    basins: str
-    | os.PathLike[str]
-    | gpd.GeoDataFrame
-    | dict[str, Any]
-    | Sequence[Any],
+    basins: BasinInput,
     output_dir: str | os.PathLike[str],
     *,
     mode: str = 'hotstart',
@@ -1290,21 +1249,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument(
-        '--basins-path',
-        '--basins_path',
-        dest='basins_path',
-        nargs='+',
-        required=True,
-        help='Path(s) to GeoJSON or Shapefile catchment boundaries.',
-    )
-    parser.add_argument(
-        '--output-dir',
-        '--output_dir',
-        dest='output_dir',
-        type=str,
-        required=True,
-        help='Destination directory for <PRODUCT>/timeseries.zarr stores.',
+    add_shared_cli_args(
+        parser,
+        products_default=','.join(DEFAULT_REALTIME_PRODUCTS),
+        products_help=(
+            'Comma-separated list of real-time products to fetch '
+            f'({",".join(SUPPORTED_REALTIME_PRODUCTS)}).'
+        ),
+        output_dir_help=(
+            'Destination directory for <PRODUCT>/timeseries.zarr stores.'
+        ),
+        ensemble_help=(
+            'Also emit raw 4D (basin, date, ensemble_member, lead_time) '
+            'variables for ensemble products (IFS_ENS, GEFS, AIFS_ENS).'
+        ),
+        overwrite_help=(
+            'Overwrite existing destination Zarr stores from scratch.'
+        ),
     )
     parser.add_argument(
         '--mode',
@@ -1337,26 +1298,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             'Optional override for spin-up / catch-up lookback days before '
             'reference-date (defaults to 365 for coldstart, 7 for hotstart).'
-        ),
-    )
-    parser.add_argument(
-        '--products',
-        type=str,
-        default=','.join(DEFAULT_REALTIME_PRODUCTS),
-        help=(
-            'Comma-separated list of real-time products to fetch '
-            f'({",".join(SUPPORTED_REALTIME_PRODUCTS)}).'
-        ),
-    )
-    parser.add_argument(
-        '--include-ensemble-members',
-        '--include_ensemble_members',
-        dest='include_ensemble_members',
-        action='store_true',
-        default=False,
-        help=(
-            'Also emit raw 4D (basin, date, ensemble_member, lead_time) '
-            'variables for ensemble products (IFS_ENS, GEFS, AIFS_ENS).'
         ),
     )
     parser.add_argument(
@@ -1417,56 +1358,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
             'Number of trailing initialization dates up to reference-date for '
             'which all 10 forecast lead days are fetched.'
         ),
-    )
-    parser.add_argument(
-        '--id-column',
-        '--id_column',
-        dest='id_column',
-        type=str,
-        default=None,
-        help='Optional column name for basin ID in the input geometry file.',
-    )
-    parser.add_argument(
-        '--overwrite',
-        action='store_true',
-        default=False,
-        help='Overwrite existing destination Zarr stores from scratch.',
-    )
-    parser.add_argument(
-        '--weights-cache',
-        '--weights_cache',
-        dest='weights_cache',
-        type=str,
-        default=None,
-        help='Optional path to precomputed .npz zonal weight matrix or dir.',
-    )
-    parser.add_argument(
-        '--earthdata-username',
-        '--earthdata_username',
-        dest='earthdata_username',
-        type=str,
-        default=None,
-        help=(
-            'Optional NASA Earthdata Login username. Supply secrets via '
-            'EARTHDATA_TOKEN or EARTHDATA_PASSWORD env vars or ~/.netrc.'
-        ),
-    )
-    parser.add_argument(
-        '--netrc-path',
-        '--netrc_path',
-        dest='netrc_path',
-        type=str,
-        default=None,
-        help='Optional path to .netrc file for NASA Earthdata credentials.',
-    )
-    parser.add_argument(
-        '--gcp-project',
-        '--gcp_project',
-        '--project',
-        dest='gcp_project',
-        type=str,
-        default=None,
-        help='Optional GCP project ID for GCS operations.',
     )
     return parser
 

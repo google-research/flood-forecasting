@@ -34,6 +34,7 @@ from openhydronet.multimet.utils.http import (
     EarthdataSession,
     download_http_file,
 )
+from openhydronet.multimet.utils.storage import normalize_utc_date
 
 if TYPE_CHECKING:
     import datetime
@@ -58,7 +59,7 @@ IMERG_LONS.setflags(write=False)
 IMERG_VARIABLE = 'imerg_precipitation'
 
 MIN_IMERG_BYTES = 1025
-_IMERG_MAGIC_HEADERS = (b'\x89HDF', b'CDF')
+NETCDF_MAGIC_HEADERS = (b'\x89HDF', b'CDF')
 
 # All 48 half-hour start tokens (HHMMSS) in a complete UTC day.
 EXPECTED_HHR_START_TOKENS: frozenset[str] = frozenset(
@@ -70,14 +71,16 @@ _H5_EXPECTED_3D_NDIM = 3
 NETCDF_LOCK = threading.Lock()
 
 
-def has_valid_imerg_header(path: Path) -> bool:
+def has_valid_netcdf_header(path: Path) -> bool:
     """Return True if ``path`` starts with an HDF5 or NetCDF magic header."""
     try:
         with path.open('rb') as handle:
-            header = handle.read(4)
+            return handle.read(4).startswith(NETCDF_MAGIC_HEADERS)
     except OSError:
         return False
-    return header.startswith(_IMERG_MAGIC_HEADERS)
+
+
+has_valid_imerg_header = has_valid_netcdf_header
 
 
 def download_daily_imerg(  # noqa: PLR0913 - flat explicit download kwargs
@@ -133,7 +136,7 @@ def download_daily_imerg(  # noqa: PLR0913 - flat explicit download kwargs
             max_bytes=max_bytes,
             max_retries=max_retries,
             reject_html=True,
-            expected_magic=_IMERG_MAGIC_HEADERS,
+            expected_magic=NETCDF_MAGIC_HEADERS,
             allow_http=allow_http,
             resource_label='NASA IMERG granule',
         )
@@ -181,24 +184,9 @@ def _extract_imerg_file_date(
     t0 = arr.item()
     if hasattr(t0, 'year') and hasattr(t0, 'month') and hasattr(t0, 'day'):
         if getattr(t0, 'tzinfo', None) is not None:
-            return (
-                pd.Timestamp(t0).tz_convert('UTC').tz_localize(None).normalize()
-            )
+            return normalize_utc_date(t0)
         return pd.Timestamp(int(t0.year), int(t0.month), int(t0.day))
-    ts = pd.Timestamp(t0)
-    if ts.tzinfo is not None:
-        ts = ts.tz_convert('UTC').tz_localize(None)
-    return ts.normalize()
-
-
-def _normalize_expected_date(
-    expected_date: pd.Timestamp | datetime.date | str,
-) -> pd.Timestamp:
-    """Normalize an expected UTC date to a tz-naive midnight Timestamp."""
-    ts = pd.Timestamp(expected_date)
-    if ts.tzinfo is not None:
-        ts = ts.tz_convert('UTC').tz_localize(None)
-    return ts.normalize()
+    return normalize_utc_date(t0)
 
 
 def _validate_imerg_time_coord(
@@ -210,7 +198,7 @@ def _validate_imerg_time_coord(
     if 'time' in ds.coords or 'time' in ds:
         file_date = _extract_imerg_file_date(ds['time'].to_numpy(), nc_path)
         if expected_date is not None:
-            exp_date = _normalize_expected_date(expected_date)
+            exp_date = normalize_utc_date(expected_date)
             if file_date != exp_date:
                 raise ValueError(
                     f'IMERG NetCDF {nc_path} internal time '
@@ -396,9 +384,11 @@ __all__ = [
     'LON_COUNT',
     'MIN_IMERG_BYTES',
     'NETCDF_LOCK',
+    'NETCDF_MAGIC_HEADERS',
     'EarthdataSession',
     'accumulate_imerg_h5_day',
     'download_daily_imerg',
     'has_valid_imerg_header',
+    'has_valid_netcdf_header',
     'parse_imerg_netcdf_to_grid',
 ]

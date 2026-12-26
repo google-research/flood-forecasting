@@ -26,6 +26,8 @@ from openhydronet.multimet.timeseries_extractors.config import (
 )
 
 if TYPE_CHECKING:
+    from typing import Self
+
     import geopandas as gpd
     import pandas as pd
     import xarray as xr
@@ -42,6 +44,17 @@ class BaseExtractor(abc.ABC):
         self.product_type = PRODUCT_TYPES[product]
         self.expected_bands = PRODUCT_BANDS[product]
         self.data_dir = data_dir
+
+    def close(self) -> None:  # noqa: B027 - optional hook for subclasses
+        """Release any resources held by the extractor."""
+
+    def __enter__(self) -> Self:
+        """Enter context manager and return ``self``."""
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        """Close extractor resources on context-manager exit."""
+        self.close()
 
     @abc.abstractmethod
     def extract_for_basins(

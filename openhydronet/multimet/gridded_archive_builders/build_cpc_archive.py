@@ -35,7 +35,6 @@ import functools
 import logging
 import multiprocessing as mp
 import os
-import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -43,6 +42,11 @@ from typing import TYPE_CHECKING
 import pandas as pd
 import tqdm
 
+from openhydronet.multimet.gridded_archive_builders._cli import (
+    add_common_archive_args,
+    preflight_zarr_store,
+    run_archive_cli,
+)
 from openhydronet.multimet.utils import storage
 from openhydronet.multimet.utils.cpc import (
     CPC_LATS,
@@ -96,26 +100,6 @@ __all__ = [
 def _default_num_workers() -> int:
     """Return a bounded default worker count to cap memory prefetch."""
     return min(8, os.cpu_count() or 1)
-
-
-def _positive_int(value: str) -> int:
-    """Argparse type validator requiring an integer >= 1."""
-    parsed = int(value)
-    if parsed < 1:
-        raise argparse.ArgumentTypeError(
-            f'must be a positive integer (>= 1), got {parsed}'
-        )
-    return parsed
-
-
-def _normalize_utc_date(value: str | pd.Timestamp) -> pd.Timestamp:
-    """Parse a date-like value into a tz-naive UTC midnight Timestamp."""
-    ts = pd.Timestamp(value)
-    if pd.isna(ts):
-        raise ValueError(f'Invalid date value: {value!r}')
-    if ts.tzinfo is not None:
-        ts = ts.tz_convert('UTC').tz_localize(None)
-    return ts.normalize()
 
 
 def write_batch_to_zarr(
@@ -323,8 +307,8 @@ def _resolve_year_bounds(
             f'start_year ({start_year}).'
         )
 
-    t_start = _normalize_utc_date(start_date) if start_date else None
-    t_end = _normalize_utc_date(end_date) if end_date else None
+    t_start = storage.normalize_utc_date(start_date) if start_date else None
+    t_end = storage.normalize_utc_date(end_date) if end_date else None
     if t_start is not None and t_end is not None and t_end < t_start:
         raise ValueError(
             f'end_date ({end_date}) must be >= start_date ({start_date}).'
@@ -481,9 +465,8 @@ def build_cpc_archive(  # noqa: PLR0913 - flat explicit public API kwargs
         raise ValueError(
             '--extend-archive and --overwrite cannot be used together.'
         )
-
     ref_ts = (
-        _normalize_utc_date(reference_date)
+        storage.normalize_utc_date(reference_date)
         if reference_date is not None
         else pd.Timestamp(datetime.datetime.now(datetime.UTC).date())
     )
@@ -496,15 +479,13 @@ def build_cpc_archive(  # noqa: PLR0913 - flat explicit public API kwargs
     )
 
     full_target_url, _, store_exists, has_consolidated, mapper = (
-        storage.inspect_zarr_store(
-            target_zarr, project=project, overwrite=overwrite
+        preflight_zarr_store(
+            target_zarr,
+            project=project,
+            overwrite=overwrite,
+            extend_archive=extend_archive,
         )
     )
-    if extend_archive and not store_exists:
-        raise FileNotFoundError(
-            f'Cannot run --extend-archive: target store {full_target_url} '
-            'does not exist.'
-        )
 
     resolved_workers = (
         _default_num_workers()
@@ -619,13 +600,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description='Build the unified CPC daily precipitation archive.',
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument(
-        '--target-zarr',
-        '--target_zarr',
-        dest='target_zarr',
-        type=str,
-        required=True,
-        help='Destination Zarr store (local path or explicit gs:// URI).',
+    add_common_archive_args(
+        parser,
+        start_date_default=None,
+        start_date_help=(
+            'Optional lower bound date filter within the year range.'
+        ),
+        end_date_help='Optional upper bound date filter within the year range.',
+        num_workers_default=_default_num_workers(),
+        num_workers_help='Number of parallel extraction worker processes.',
+        cache_dir_help=(
+            'Local directory used to cache downloaded NOAA PSL NetCDF files.'
+        ),
+        cleanup_cache_help='Delete newly downloaded NetCDF files once written.',
+        extend_archive_help=(
+            'Extend an existing archive from its last date to the latest '
+            'published data, ignoring any pre-cached files.'
+        ),
     )
     parser.add_argument(
         '--start-year',
@@ -647,39 +638,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        '--start-date',
-        '--start_date',
-        dest='start_date',
-        type=str,
-        default=None,
-        help='Optional lower bound date filter within the year range.',
-    )
-    parser.add_argument(
-        '--end-date',
-        '--end_date',
-        dest='end_date',
-        type=str,
-        default=None,
-        help='Optional upper bound date filter within the year range.',
-    )
-    parser.add_argument(
-        '--gcp-project',
-        '--gcp_project',
-        '--project',
-        dest='project',
-        type=str,
-        default=None,
-        help='Optional GCP project used for billing/auth of gs:// requests.',
-    )
-    parser.add_argument(
-        '--cache-dir',
-        '--cache_dir',
-        dest='cache_dir',
-        type=str,
-        default=None,
-        help='Local directory used to cache downloaded NOAA PSL NetCDF files.',
-    )
-    parser.add_argument(
         '--source-url-template',
         '--source_url_template',
         dest='source_url_template',
@@ -687,47 +645,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=NOAA_PSL_URL_TEMPLATE,
         help='Upstream NOAA PSL URL template containing {year}.',
     )
-    parser.add_argument(
-        '--cleanup-cache',
-        '--cleanup_cache',
-        dest='cleanup_cache',
-        action='store_true',
-        help='Delete newly downloaded NetCDF files once written.',
-    )
-    parser.add_argument(
-        '--overwrite',
-        action='store_true',
-        help='Delete and rebuild the target store instead of resuming it.',
-    )
-    parser.add_argument(
-        '--extend-archive',
-        '--extend_archive',
-        dest='extend_archive',
-        action='store_true',
-        help=(
-            'Extend an existing archive from its last date to the latest '
-            'published data, ignoring any pre-cached files.'
-        ),
-    )
-    parser.add_argument(
-        '--num-workers',
-        '--num_workers',
-        dest='num_workers',
-        type=_positive_int,
-        default=_default_num_workers(),
-        help='Number of parallel extraction worker processes.',
-    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for ``build-cpc-archive``."""
-    logging.basicConfig(
-        level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s'
-    )
-    args = build_arg_parser().parse_args(argv)
-    try:
-        build_cpc_archive(
+    return run_archive_cli(
+        build_arg_parser(),
+        argv,
+        lambda args: build_cpc_archive(
             target_zarr=args.target_zarr,
             start_year=args.start_year,
             end_year=args.end_year,
@@ -740,11 +666,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             overwrite=args.overwrite,
             extend_archive=args.extend_archive,
             num_workers=args.num_workers,
-        )
-    except (ValueError, FileNotFoundError, OSError) as err:
-        sys.stderr.write(f'Error: {err}\n')
-        return 1
-    return 0
+        ),
+    )
 
 
 if __name__ == '__main__':
