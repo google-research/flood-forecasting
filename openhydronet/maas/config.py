@@ -230,7 +230,10 @@ def ensure_utc(dt: datetime | None = None) -> datetime:
     """Return a UTC-aware `datetime`, defaulting to `datetime.now(UTC)`."""
     if dt is None:
         return datetime.now(UTC)
-    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    if math.isnan(dt.year):
+        raise ValueError(f'Cannot convert {dt!r} to a UTC datetime.')
+    is_naive = dt.tzinfo is None or dt.utcoffset() is None
+    return dt.replace(tzinfo=UTC) if is_naive else dt.astimezone(UTC)
 
 
 def parse_iso_utc(raw: object, *, strict: bool = False) -> datetime | None:

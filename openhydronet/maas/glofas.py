@@ -315,8 +315,12 @@ def compute_glofas_reanalysis_return_periods(
     ):
         return None
     daily = payload['daily']
-    raw_times = daily.get('time') or ()
-    raw_values = daily.get('river_discharge') or ()
+    raw_times = daily.get('time')
+    if raw_times is None:
+        raw_times = ()
+    raw_values = daily.get('river_discharge')
+    if raw_values is None:
+        raw_values = ()
     times = (
         raw_times
         if isinstance(raw_times, (list, tuple, np.ndarray))
@@ -446,6 +450,7 @@ class GloFASClient(ThreadLocalSessionMixin):
         super().__init__(
             session=session,
             mount_http=not self.base_url.lower().startswith('https://'),
+            disable_redirects=True,
         )
 
     def _get_json(

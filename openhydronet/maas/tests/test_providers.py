@@ -1027,13 +1027,16 @@ class TestFloodHubProvider:
                 tmp_path / 'endless.npz', api_key='catalog-secret', max_pages=2
             )
 
-        # OS system symlink exemption allows /tmp even when symlinked.
+        # macOS OS system symlink exemption allows /tmp when symlinked.
         expected_tmp = Path('/tmp/maas_safe/catalog.npz').resolve()  # noqa: S108
-        with mock.patch.object(
-            Path,
-            'is_symlink',
-            autospec=True,
-            side_effect=lambda p: str(p) == '/tmp',  # noqa: S108
+        with (
+            mock.patch('openhydronet.utils.safety.sys.platform', 'darwin'),
+            mock.patch.object(
+                Path,
+                'is_symlink',
+                autospec=True,
+                side_effect=lambda p: p == Path('/tmp'),  # noqa: S108
+            ),
         ):
             assert (
                 assert_no_symlink_components('/tmp/maas_safe/catalog.npz')  # noqa: S108
@@ -1776,5 +1779,193 @@ class TestGeoGLOWSProvider:
         race_dir.mkdir()
         (race_dir / 'as_dir').mkdir()
         assert _resolve_geoglows_cache_file(race_dir, 'as_dir') is None
-        with mock.patch.object(Path, 'stat', side_effect=OSError('vanished')):
+        with mock.patch.object(Path, 'lstat', side_effect=OSError('vanished')):
             assert _resolve_geoglows_cache_file(race_dir, 'gone.npz') is None
+
+
+def test_maas_redirects_ok_statuses_and_cache_symlinks(
+    tmp_path: Path,
+) -> None:
+    """Verify HTTP 200-only _get_bounded, disabled redirects, & symlink skip."""
+    from openhydronet.maas import (  # noqa: PLC0415
+        geoglows as gg_mod,
+    )
+    from openhydronet.maas import (  # noqa: PLC0415
+        glofas as gf_mod,
+    )
+
+    for status in (204, 302, 304):
+        sess = mock.MagicMock()
+        sess.get.return_value = mock_response(status, json_payload={'a': 1})
+        assert (
+            gg_mod._get_bounded(  # noqa: SLF001
+                sess,
+                'https://example.com/x.json',
+                timeout_s=5.0,
+                as_json=True,
+                max_bytes=1024,
+            )
+            is None
+        )
+
+    redirect_resp = requests.Response()
+    redirect_resp.status_code = 302
+    redirect_resp.headers['Location'] = 'https://evil.example/next'
+    with GeoGLOWSClient() as gg_client, gf_mod.GloFASClient() as gf_client:
+        assert gg_client.session.get_redirect_target(redirect_resp) is None
+        assert gf_client.session.get_redirect_target(redirect_resp) is None
+
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    real_file = outside / 'geoglows_return_periods_v1.npz'
+    real_file.write_bytes(b'data')
+    cache_dir = tmp_path / 'cache'
+    (cache_dir / 'geoglows_v2').mkdir(parents=True)
+    (cache_dir / 'geoglows_v2' / 'geoglows_return_periods_v1.npz').symlink_to(
+        real_file
+    )
+    assert (
+        _resolve_geoglows_cache_file(
+            cache_dir, 'geoglows_return_periods_v1.npz'
+        )
+        is None
+    )
+
+    sym_parent_cache = tmp_path / 'sym_parent_cache'
+    sym_parent_cache.mkdir()
+    (sym_parent_cache / 'geoglows_v2').symlink_to(
+        outside, target_is_directory=True
+    )
+    assert (
+        _resolve_geoglows_cache_file(
+            sym_parent_cache, 'geoglows_return_periods_v1.npz'
+        )
+        is None
+    )
+
+
+def test_maas_sqlite_series_ndarray_sorted_utc_and_cache_clear(
+    tmp_path: Path,
+) -> None:
+    """Verify SQLite validation, dtype parity, ndarray, NaT, & cache clear."""
+    import sqlite3  # noqa: PLC0415
+
+    import openhydronet.maas as maas_pkg  # noqa: PLC0415
+    from openhydronet.maas import (  # noqa: PLC0415
+        fetcher as fetcher_mod,
+    )
+    from openhydronet.maas import (  # noqa: PLC0415
+        geoglows as gg_mod,
+    )
+
+    assert set(maas_pkg.__all__) == set(maas_pkg._SYMBOL_TO_MODULE)  # noqa: SLF001
+
+    bad_rp = tmp_path / 'bad_rp.npz'
+    np.savez(
+        bad_rp,
+        river_id=np.array([[1, 2]]),
+        return_periods=np.array([2, 5]),
+        gumbel_daily=np.array([[10.0, 20.0]]),
+    )
+    with pytest.raises(ValueError, match='1-D river_id'):
+        gg_mod._load_geoglows_rp_table(bad_rp)  # noqa: SLF001
+
+    cache = fetcher_mod.SQLiteCache(tmp_path / 'cache.db')
+    with pytest.raises(TypeError, match='cache_key must be a str'):
+        cache.put(123, {'v': 1})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match='max_entries'):
+        cache.put('k', {'v': 1}, max_entries=1 << 63)
+    cache.put('k1', {'v': 1}, max_entries=2)
+    cache.put('k2', {'v': 2}, max_entries=2)
+    cache.put('k3', {'v': 3}, max_entries=2)
+    assert cache.get('k1', 60.0) is None
+    assert cache.get('k3', 60.0) == {'v': 3}
+
+    journal = tmp_path / 'cache.db-journal'
+    journal.write_bytes(b'')
+    with mock.patch.object(
+        cache, '_connect', side_effect=sqlite3.OperationalError('readonly')
+    ):
+        assert cache._read_row_ro_locked('k3') is None  # noqa: SLF001
+    journal.unlink()
+    with mock.patch.object(
+        cache,
+        '_connect',
+        side_effect=sqlite3.OperationalError('database is locked'),
+    ):
+        assert cache._read_row_ro_locked('k3') is None  # noqa: SLF001
+
+    empty_s = fetcher_mod._to_discharge_series([], [])  # noqa: SLF001
+    nonempty_s = fetcher_mod._to_discharge_series(  # noqa: SLF001
+        ['2025-01-01T00:00:00.123456Z'], [4.2]
+    )
+    assert empty_s.index.dtype == nonempty_s.index.dtype == 'datetime64[ns]'
+
+
+def test_maas_ndarray_sorted_utc_and_cache_clear(tmp_path: Path) -> None:
+    """Verify ndarray GloFAS inputs, index_of_sorted, NaT, & cache clear."""
+    from datetime import timedelta, tzinfo  # noqa: PLC0415
+
+    import pandas as pd  # noqa: PLC0415
+
+    from openhydronet.maas import (  # noqa: PLC0415
+        geoglows as gg_mod,
+    )
+    from openhydronet.maas import (  # noqa: PLC0415
+        glofas as gf_mod,
+    )
+    from openhydronet.maas import (  # noqa: PLC0415
+        networks as net_mod,
+    )
+
+    assert (
+        gf_mod.compute_glofas_reanalysis_return_periods(
+            {
+                'daily': {
+                    'time': np.array(['2025-01-01', '2025-01-02']),
+                    'river_discharge': np.array([1.0, 2.0]),
+                }
+            },
+            2025,
+        )
+        is None
+    )
+
+    res_2d = net_mod.index_of_sorted(np.array([], dtype=np.int64), [[1, 2]])  # type: ignore[arg-type]
+    assert res_2d.shape == (1, 2)
+    assert res_2d.tolist() == [[-1, -1]]
+    assert int(net_mod.index_of_sorted(np.array([10, 20]), np.array(20))) == 1
+
+    class _NullOffsetTZ(tzinfo):
+        def utcoffset(self, dt: object) -> timedelta | None:
+            del dt
+            return None
+
+        def dst(self, dt: object) -> timedelta | None:
+            del dt
+            return None
+
+        def tzname(self, dt: object) -> str | None:
+            del dt
+            return None
+
+    naive_like = datetime(2026, 4, 1, 12, 0, tzinfo=_NullOffsetTZ())
+    assert ensure_utc(naive_like) == datetime(2026, 4, 1, 12, 0, tzinfo=UTC)
+    with pytest.raises(ValueError, match='Cannot convert'):
+        ensure_utc(pd.NaT)  # type: ignore[arg-type]
+
+    mtime_cache = type(gg_mod._GEOGLOWS_RP_TABLE)()  # noqa: SLF001
+    sample = tmp_path / 'sample.txt'
+    sample.write_text('x', encoding='utf-8')
+    calls = {'n': 0}
+
+    def _loader(p: Path) -> str:
+        del p
+        calls['n'] += 1
+        if calls['n'] == 1:
+            mtime_cache.clear()
+            return 'stale'
+        return 'fresh'
+
+    assert mtime_cache.get_or_load(sample, _loader) == 'stale'
+    assert mtime_cache.get_or_load(sample, _loader) == 'fresh'

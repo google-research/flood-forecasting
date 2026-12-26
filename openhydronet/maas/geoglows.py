@@ -72,6 +72,7 @@ from openhydronet.utils.http import (
     validate_https_url,
     validate_timeout,
 )
+from openhydronet.utils.safety import is_link_or_junction
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -903,6 +904,7 @@ def _get_bounded(
             timeout=timeout_s,
             require_https=url.lower().startswith('https://'),
             headers=None if as_json else _BINARY_HEADERS,
+            ok_statuses=(HTTPStatus.OK,),
         )
     except requests.HTTPError:
         return None
@@ -1100,26 +1102,40 @@ def _fetch_forecast_from_cloudfront_zarr(
     )
 
 
+_RP_TABLE_NDIM = 2
+
+
 def _load_geoglows_rp_table(npz_path: Path) -> dict[str, Any] | None:
     """Load, sort by `river_id`, and mtime-cache `geoglows_return_periods`."""
 
     def _load(path: Path) -> dict[str, Any]:
         with open_npz_archive(path) as z:
             rids = np.asarray(z['river_id'], dtype=np.int64)
+            if rids.ndim != 1:
+                raise ValueError(
+                    f'Expected 1-D river_id array in {path}, got shape '
+                    f'{rids.shape}.'
+                )
             periods = (
                 z['return_periods']
                 if 'return_periods' in z.files
                 else z['periods']
             )
-            vals = (
-                z['gumbel_daily']
-                if 'gumbel_daily' in z.files
-                else (
-                    z['gumbel']
-                    if z['gumbel'].shape[0] == len(rids)
-                    else z['gumbel'].T
+            if 'gumbel_daily' in z.files:
+                vals = np.asarray(z['gumbel_daily'])
+            else:
+                gumbel = np.asarray(z['gumbel'])
+                if gumbel.ndim != _RP_TABLE_NDIM:
+                    raise ValueError(
+                        f'Expected 2-D gumbel array in {path}, got shape '
+                        f'{gumbel.shape}.'
+                    )
+                vals = gumbel if gumbel.shape[0] == len(rids) else gumbel.T
+            if vals.ndim != _RP_TABLE_NDIM or vals.shape[0] != len(rids):
+                raise ValueError(
+                    f'Expected 2-D return-period array aligned with '
+                    f'{len(rids)} river IDs in {path}, got shape {vals.shape}.'
                 )
-            )
             order = np.argsort(rids)
             return {
                 'path': str(path),
@@ -1174,7 +1190,9 @@ def _resolve_geoglows_cache_file(
         return None
     for cand in (cache_dir / 'geoglows_v2' / filename, cache_dir / filename):
         try:
-            st = cand.stat()
+            if is_link_or_junction(cand.parent) or is_link_or_junction(cand):
+                continue
+            st = cand.lstat()
         except OSError:
             continue
         if stat.S_ISREG(st.st_mode) and st.st_size > 0:
@@ -1220,6 +1238,7 @@ class GeoGLOWSClient(ThreadLocalSessionMixin):
                 self.base_url.lower().startswith('https://')
                 and self.cloudfront_base_url.lower().startswith('https://')
             ),
+            disable_redirects=True,
         )
 
     def _get_json(
@@ -1289,21 +1308,27 @@ class GeoGLOWSClient(ThreadLocalSessionMixin):
             else None
         )
         if npz_path is not None:
+            snapped = None
             try:
                 net = load_snap_index(npz_path)
-            except (OSError, ValueError) as exc:
+                if net:
+                    snapped = snap_geoglows_reach_from_network(
+                        net, float(lat), float(lon), None, radius_deg=0.15
+                    )
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                IndexError,
+                TypeError,
+            ) as exc:
                 logger.warning(
                     'Ignoring corrupt local GEOGLOWS snap index %s: %s',
                     npz_path,
                     exc,
                 )
-                net = None
-            if net:
-                snapped = snap_geoglows_reach_from_network(
-                    net, float(lat), float(lon), None, radius_deg=0.15
-                )
-                if snapped and snapped.get('river_id'):
-                    return int(snapped['river_id'])
+            if snapped and snapped.get('river_id'):
+                return int(snapped['river_id'])
 
         payload = self._get_json('/getriverid', params={'lat': lat, 'lon': lon})
         return (
@@ -1347,7 +1372,13 @@ class GeoGLOWSClient(ThreadLocalSessionMixin):
         if rp_npz is not None:
             try:
                 cached_rp = lookup_cached_geoglows_return_periods(rid, rp_npz)
-            except (OSError, ValueError, KeyError) as exc:
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                IndexError,
+                TypeError,
+            ) as exc:
                 logger.warning(
                     'Ignoring corrupt local GEOGLOWS return-period cache '
                     '%s: %s',

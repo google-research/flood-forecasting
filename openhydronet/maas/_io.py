@@ -68,6 +68,7 @@ class MtimeFileCache[T]:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._entries: dict[str, tuple[tuple[int, int, int], T]] = {}
+        self._generation: int = 0
 
     def get_or_load(
         self,
@@ -93,17 +94,20 @@ class MtimeFileCache[T]:
 
         token = (st.st_mtime_ns, st.st_size, st.st_ino)
         with self._lock:
+            gen = self._generation
             cached = self._entries.get(key)
             if cached is not None and cached[0] == token:
                 return cached[1]
         value = loader(resolved)
         with self._lock:
-            self._entries[key] = (token, value)
+            if self._generation == gen:
+                self._entries[key] = (token, value)
         return value
 
     def clear(self) -> None:
         """Clear all cached entries."""
         with self._lock:
+            self._generation += 1
             self._entries.clear()
 
 

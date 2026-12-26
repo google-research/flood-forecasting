@@ -104,10 +104,12 @@ def _wrap_dlon(lon_arr: np.ndarray, lon: float | np.ndarray) -> np.ndarray:
 
 def index_of_sorted(sorted_keys: np.ndarray, keys: np.ndarray) -> np.ndarray:
     """Return index of each key in ascending `sorted_keys`, or `-1`."""
-    if not len(sorted_keys) or not len(keys):
-        return np.full(len(keys), -1, dtype=np.int64)
-    pos = np.minimum(np.searchsorted(sorted_keys, keys), len(sorted_keys) - 1)
-    return np.where(sorted_keys[pos] == keys, pos, -1).astype(np.int64)
+    sorted_arr = np.asarray(sorted_keys)
+    key_arr = np.asarray(keys)
+    if sorted_arr.size == 0 or key_arr.size == 0:
+        return np.full(np.shape(key_arr), -1, dtype=np.int64)
+    pos = np.minimum(np.searchsorted(sorted_arr, key_arr), sorted_arr.size - 1)
+    return np.where(sorted_arr[pos] == key_arr, pos, -1).astype(np.int64)
 
 
 def _ensure_sorted_pair(
@@ -828,8 +830,17 @@ def resolve_cross_network_reaches(  # noqa: PLR0913
         )
 
     refined = False
-    if out[anchor_key] and out[anchor_key].get('upstream_area_km2') is not None:
-        out['target_area_km2'] = out[anchor_key]['upstream_area_km2']
+    if (
+        out[anchor_key]
+        and (
+            anchor_area := parse_finite_float(
+                out[anchor_key].get('upstream_area_km2')
+            )
+        )
+        is not None
+        and anchor_area > 0.0
+    ):
+        out['target_area_km2'] = anchor_area
         refined = snapped_anchor
     target_area = out['target_area_km2']
     cross_rng: dict[str, Any] = (
