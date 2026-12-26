@@ -1154,3 +1154,138 @@ def test_resolve_weights_cache_path_nonexistent_dir(tmp_path: Path) -> None:
         _common.resolve_weights_cache_path(str(missing_npz), 'CPC')
         == missing_npz
     )
+
+
+def test_is_date_chunk_written_4d_falls_back_to_3d_missing_fraction(
+    tmp_path: Path,
+) -> None:
+    """Verify 4D ensemble band falls back to 3D missing_fraction when absent."""
+    writer = MultiMetZarrWriter(tmp_path / 'ens_fallback')
+    dates = list(pd.date_range('2025-01-01', periods=1, freq='D'))
+    store_path = writer.initialize_zarr_store(
+        Product.AIFS_ENS,
+        ['b1'],
+        dates,
+        include_ensemble_members=True,
+        ensemble_members=[0, 1],
+    )
+    ens_miss = ENSEMBLE_MISSING_FRACTION_VAR[Product.AIFS_ENS]
+    assert ens_miss is not None
+    z_root = zarr.open_group(store_path, mode='r+')
+    del z_root[ens_miss]
+    writer.consolidate_metadata(Product.AIFS_ENS)
+    z_root = zarr.open_group(store_path, mode='r+')
+    assert ens_miss not in z_root
+    z_root['aifs_ens_missing_fraction'][:, 0, :] = 1.0
+    assert writer.is_date_chunk_written(Product.AIFS_ENS, 0) is True
+
+    z_root['aifs_ens_missing_fraction'][:, 0, :] = 0.0
+    assert writer.is_date_chunk_written(Product.AIFS_ENS, 0) is False
+
+
+def test_remove_store_path_dotdot_and_symlink_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify .. & symlink ancestors succeed while leaf symlinks fail."""
+    # 1. Prepend expand_date_range under a symlinked parent dir leaves no tmp.
+    real_root = tmp_path / 'real_root'
+    real_root.mkdir()
+    sym_root = tmp_path / 'sym_root'
+    sym_root.symlink_to(real_root, target_is_directory=True)
+    out_dir = sym_root / 'out'
+    writer = MultiMetZarrWriter(out_dir)
+    writer.write_or_append(
+        _make_cpc_ds(['b1'], pd.date_range('2020-01-10', periods=2), 2.0),
+        Product.CPC,
+        overwrite=True,
+    )
+    writer.expand_date_range(
+        Product.CPC, pd.date_range('2020-01-08', periods=2)
+    )
+    assert not list((real_root / 'out').glob('.tmp_swap_*'))
+    assert not list((real_root / 'out').glob('*.bak_*'))
+
+    # 2. Relative '../store.zarr' succeeds; leaf symlink is rejected.
+    work = tmp_path / 'work'
+    work.mkdir()
+    rel = tmp_path / 'rel.zarr'
+    rel.mkdir()
+    monkeypatch.chdir(work)
+    remove_store_path('../rel.zarr')
+    assert not rel.exists()
+
+    victim = tmp_path / 'victim.zarr'
+    victim.mkdir()
+    link = tmp_path / 'link.zarr'
+    link.symlink_to(victim, target_is_directory=True)
+    with pytest.raises(ValueError, match='symlink'):
+        remove_store_path(link)
+    assert victim.is_dir()
+
+
+def test_rollback_cleanup_failures_preserve_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify rollback restore/cleanup errors never mask original errors."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        zarr_writer as zw,
+    )
+
+    # 1. _swap_store_directory rollback errors do not mask original error.
+    target = tmp_path / 'target.zarr'
+    target.mkdir()
+    staging = tmp_path / 'staging'
+    staging.mkdir()
+    staged_store = staging / 'new.zarr'
+    staged_store.mkdir()
+
+    def _fail_remove(_path: object) -> None:
+        raise ValueError('cleanup failure')
+
+    orig_move = zw.shutil.move
+    calls = {'n': 0}
+
+    def _scripted_move(src: str, dst: str) -> str:
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return orig_move(src, dst)
+        if calls['n'] == 2:
+            raise RuntimeError('original swap failure')
+        raise OSError('restore failure')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(zw.shutil, 'move', _scripted_move)
+        mp.setattr(zw, 'remove_store_path', _fail_remove)
+        with pytest.raises(RuntimeError, match='original swap failure'):
+            zw._swap_store_directory(  # noqa: SLF001
+                str(staged_store), str(target), tmp_parent_dir=str(staging)
+            )
+
+    # 2. _rewrite_local_basin_coord rollback errors do not mask original error.
+    basin_store = tmp_path / 'basin_out'
+    basin_writer = MultiMetZarrWriter(basin_store)
+    sp = Path(
+        basin_writer.write_or_append(
+            _make_cpc_ds(['b1'], pd.date_range('2020-01-01', periods=1), 1.0),
+            Product.CPC,
+            overwrite=True,
+        )
+    )
+    orig_replace = Path.replace
+    rep_calls = {'n': 0}
+
+    def _scripted_replace(self: Path, dst: Path) -> Path:
+        rep_calls['n'] += 1
+        if rep_calls['n'] == 1:
+            return orig_replace(self, dst)
+        if rep_calls['n'] == 2:
+            raise RuntimeError('original replace failure')
+        raise OSError('restore replace failure')
+
+    monkeypatch.setattr(Path, 'replace', _scripted_replace)
+    monkeypatch.setattr(zw, 'remove_store_path', _fail_remove)
+    coord_ds = xr.Dataset(coords={'basin': np.array(['b1'], dtype='<U10')})
+    with pytest.raises(RuntimeError, match='original replace failure'):
+        basin_writer._rewrite_local_basin_coord(  # noqa: SLF001
+            Product.CPC, str(sp), coord_ds, 'suf'
+        )

@@ -602,3 +602,137 @@ class TestHttpEarthdataAndCpcUtilities:
         assert isinstance(second_headers, dict)
         assert 'Authorization' not in second_headers
         assert second_headers.get('X-Keep') == '1'
+
+    def test_open_http_stream_strips_session_creds_and_preserves_earthdata(
+        self,
+    ) -> None:
+        """Verify session headers/auth are stripped cross-origin, sticky."""
+        import io  # noqa: PLC0415
+
+        from requests.adapters import BaseAdapter  # noqa: PLC0415
+
+        class _RecordingAdapter(BaseAdapter):
+            def __init__(self, redirects: dict[str, str]) -> None:
+                super().__init__()
+                self.redirects = redirects
+                self.seen: list[tuple[str, dict[str, str]]] = []
+
+            def send(
+                self, request: requests.PreparedRequest, **_kwargs: object
+            ) -> requests.Response:
+                url = str(request.url)
+                self.seen.append((url, dict(request.headers)))
+                resp = requests.Response()
+                resp.url = url
+                resp.request = request
+                resp.raw = io.BytesIO(b'')
+                if url in self.redirects:
+                    resp.status_code = 302
+                    resp.headers['Location'] = self.redirects[url]
+                else:
+                    resp.status_code = 200
+                    resp._content = b'ok'  # noqa: SLF001
+                return resp
+
+            def close(self) -> None:
+                pass
+
+        # 1. Plain session: strip authorization, Cookie, Proxy-Auth, auth.
+        plain = requests.Session()
+        plain.headers['authorization'] = 'Bearer SECRET1'
+        plain.headers['Cookie'] = 'sid=SECRET2'
+        plain.headers['Proxy-Authorization'] = 'Basic PROXY'
+        plain.auth = ('user', 'pass')
+        plain_adapter = _RecordingAdapter(
+            {
+                'https://origin-a.example/start': (
+                    'https://evil-b.example/hop'
+                ),
+                'https://evil-b.example/hop': ('https://origin-a.example/back'),
+            }
+        )
+        plain.mount('https://', plain_adapter)
+        with http_utils._open_http_stream(  # noqa: SLF001
+            'https://origin-a.example/start',
+            session=plain,
+            headers={'Authorization': 'Bearer CALLER', 'X-Keep': '1'},
+            timeout=10,
+        ) as resp:
+            assert resp.status_code == 200
+        assert [u for u, _ in plain_adapter.seen] == [
+            'https://origin-a.example/start',
+            'https://evil-b.example/hop',
+            'https://origin-a.example/back',
+        ]
+        # Both cross-origin hop and return to origin-a stay stripped (sticky).
+        for _, hdrs in plain_adapter.seen[1:]:
+            lower = {k.lower() for k in hdrs}
+            assert 'authorization' not in lower
+            assert 'cookie' not in lower
+            assert 'proxy-authorization' not in lower
+            assert hdrs.get('X-Keep') == '1'
+
+        # 2. EarthdataSession retains token on NASA hosts, drops on S3 & leaks.
+        ed = http_utils.EarthdataSession(token='ed-secret')  # noqa: S106
+        ed.headers['Cookie'] = 'leaked=1'
+        ed.headers['Proxy-Authorization'] = 'Basic PROXY'
+        ed.auth = ('user', 'pass')
+        ed.cookies.set('urs_guid', 'ok', domain='gpm1.gesdisc.eosdis.nasa.gov')
+        ed_adapter = _RecordingAdapter(
+            {
+                'https://gpm1.gesdisc.eosdis.nasa.gov/start': (
+                    'https://urs.earthdata.nasa.gov/oauth'
+                ),
+                'https://urs.earthdata.nasa.gov/oauth': (
+                    'https://gpm1.gesdisc.eosdis.nasa.gov/data'
+                ),
+                'https://gpm1.gesdisc.eosdis.nasa.gov/data': (
+                    'https://data.s3.amazonaws.com/granule.nc4'
+                ),
+            }
+        )
+        ed.mount('https://', ed_adapter)
+        with http_utils._open_http_stream(  # noqa: SLF001
+            'https://gpm1.gesdisc.eosdis.nasa.gov/start',
+            session=ed,
+            headers=None,
+            timeout=10,
+        ) as resp:
+            assert resp.status_code == 200
+        by_url = dict(ed_adapter.seen)
+        assert (
+            by_url['https://urs.earthdata.nasa.gov/oauth']['Authorization']
+            == 'Bearer ed-secret'
+        )
+        gpm_back = by_url['https://gpm1.gesdisc.eosdis.nasa.gov/data']
+        assert gpm_back['Authorization'] == 'Bearer ed-secret'
+        assert gpm_back['Cookie'] == 'urs_guid=ok'
+        assert 'Proxy-Authorization' not in gpm_back
+        s3_hdrs = {
+            k.lower()
+            for k in by_url['https://data.s3.amazonaws.com/granule.nc4']
+        }
+        assert 'authorization' not in s3_hdrs
+        assert 'cookie' not in s3_hdrs
+        assert 'proxy-authorization' not in s3_hdrs
+
+        # 3. Fixed-signature fake session without `auth` works same-origin.
+        class _FixedSigSession:
+            def get(
+                self,
+                url: str,
+                *,
+                stream: bool,
+                timeout: int,
+                allow_redirects: bool,
+            ) -> _FakeHTTPResponse:
+                assert (stream, timeout, allow_redirects) == (True, 5, False)
+                return _FakeHTTPResponse(status_code=200, url=url)
+
+        resp_fixed = http_utils._open_http_stream(  # noqa: SLF001
+            'https://same.example/file',
+            session=_FixedSigSession(),  # type: ignore[arg-type]
+            headers=None,
+            timeout=5,
+        )
+        assert resp_fixed.status_code == 200

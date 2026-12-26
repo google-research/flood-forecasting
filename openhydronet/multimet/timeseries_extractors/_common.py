@@ -59,8 +59,54 @@ DEFAULT_BBOX_BUFFER_DEGREES: Final[float] = 0.5
 
 _COORD_MATCH_ATOL = 1e-4
 _SUBSET_MATCH_ATOL = 1e-3
+_STEP_EPS = 1e-9
+_MIN_SPACING_COORDS = 2
 _HALF_CIRCLE_DEG = 180.0
 _FULL_CIRCLE_DEG = 360.0
+
+
+def infer_coord_step(
+    coords: np.ndarray, *, circular: bool = False
+) -> float | None:
+    """Return positive 1D grid spacing in degrees, or ``None`` if < 2 points."""
+    arr = np.asarray(coords, dtype=np.float64)
+    if arr.size < _MIN_SPACING_COORDS:
+        return None
+    if circular:
+        wrapped = np.sort(arr % _FULL_CIRCLE_DEG)
+        diffs = np.diff(wrapped)
+        wrap_gap = _FULL_CIRCLE_DEG - (wrapped[-1] - wrapped[0])
+        candidates = (
+            np.append(diffs, wrap_gap) if wrap_gap > _STEP_EPS else diffs
+        )
+    else:
+        candidates = np.abs(np.diff(np.sort(arr)))
+    positive = candidates[candidates > _STEP_EPS]
+    return float(np.min(positive)) if positive.size > 0 else None
+
+
+def _describe_grid_spacing_mismatch(
+    cur_lats: np.ndarray,
+    cur_lons: np.ndarray,
+    weights_matrix: ZonalWeightMatrix,
+) -> str | None:
+    """Return a description if grid spacings differ beyond tolerance."""
+    for axis, cur, wm, circular in (
+        ('latitude', cur_lats, weights_matrix.lats, False),
+        ('longitude', cur_lons, weights_matrix.lons, True),
+    ):
+        cur_step = infer_coord_step(cur, circular=circular)
+        wm_step = infer_coord_step(wm, circular=circular)
+        if (
+            cur_step is not None
+            and wm_step is not None
+            and not np.isclose(cur_step, wm_step, atol=_COORD_MATCH_ATOL)
+        ):
+            return (
+                f'{axis} spacing mismatch: weights={wm_step:g} deg '
+                f'vs target={cur_step:g} deg'
+            )
+    return None
 
 
 def normalize_utc_index(values: Any) -> pd.DatetimeIndex:  # noqa: ANN401 - datetime-like
@@ -199,7 +245,11 @@ def resolve_grid_subset_for_weights(  # noqa: PLR0913 - explicit grid options
     else:
         sub_lats, sub_lons = full_lats, full_lons
 
-    if weights_matrix is not None:
+    if (
+        weights_matrix is not None
+        and _describe_grid_spacing_mismatch(sub_lats, sub_lons, weights_matrix)
+        is None
+    ):
         lat_mask = match_coord_mask(
             sub_lats, weights_matrix.lats, circular=False
         )
@@ -234,6 +284,16 @@ def narrow_dataset_to_weights[T: (xr.Dataset, xr.DataArray)](
         return obj
     cur_lats = np.asarray(obj[lat_dim].to_numpy(), dtype=np.float64)
     cur_lons = np.asarray(obj[lon_dim].to_numpy(), dtype=np.float64)
+    spacing_err = _describe_grid_spacing_mismatch(
+        cur_lats, cur_lons, weights_matrix
+    )
+    if spacing_err is not None:
+        if require_overlap:
+            raise ValueError(
+                'Precomputed ZonalWeightMatrix cannot be aligned: '
+                f'{spacing_err}.'
+            )
+        return obj
     lat_mask = match_coord_mask(cur_lats, weights_matrix.lats, circular=False)
     lon_mask = match_coord_mask(cur_lons, weights_matrix.lons, circular=True)
     if not np.any(lat_mask) or not np.any(lon_mask):
@@ -285,6 +345,20 @@ def align_or_build_weights(  # noqa: PLR0913 - explicit alignment & build option
             logger.warning(
                 '%s Rebuilding weights from catchment geometries.', msg
             )
+        elif (
+            spacing_err := _describe_grid_spacing_mismatch(
+                sub_lats_arr, sub_lons_arr, weights_matrix
+            )
+        ) is not None:
+            msg = (
+                'Precomputed ZonalWeightMatrix cannot be aligned: '
+                f'{spacing_err}.'
+            )
+            if strict_weights or _has_missing_geometries(basins_gdf):
+                raise ValueError(msg)
+            logger.warning(
+                '%s Rebuilding weights from catchment geometries.', msg
+            )
         else:
             if weights_matrix.grid_shape == (
                 len(sub_lats_arr),
@@ -297,7 +371,11 @@ def align_or_build_weights(  # noqa: PLR0913 - explicit alignment & build option
             ):
                 return weights_matrix
             try:
-                return weights_matrix.crop_to_coords(sub_lats_arr, sub_lons_arr)
+                return weights_matrix.crop_to_coords(
+                    sub_lats_arr,
+                    sub_lons_arr,
+                    allow_dropped_weights=not strict_weights,
+                )
             except ValueError as exc:
                 if strict_weights or _has_missing_geometries(basins_gdf):
                     raise ValueError(
@@ -488,8 +566,8 @@ def load_or_build_cached_weights(  # noqa: PLR0913 - explicit weight options
         basins_gdf,
         target_lats,
         target_lons,
-        cell_res_lat=float(abs(ext_lats[1] - ext_lats[0])),
-        cell_res_lon=float(abs(ext_lons[1] - ext_lons[0])),
+        cell_res_lat=infer_coord_step(ext_lats, circular=False),
+        cell_res_lon=infer_coord_step(ext_lons, circular=True),
         num_workers=w_workers,
     )
     if prod_weights_path is not None and not prod_weights_path.exists():

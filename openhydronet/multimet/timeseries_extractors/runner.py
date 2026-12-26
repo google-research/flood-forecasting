@@ -54,6 +54,9 @@ from openhydronet.multimet.timeseries_extractors.dynamical import (
 from openhydronet.multimet.timeseries_extractors.era5_land import (
     ERA5LandExtractor,
 )
+from openhydronet.multimet.timeseries_extractors.gridded_archive import (
+    precheck_archive_source,
+)
 from openhydronet.multimet.timeseries_extractors.hres import HRESExtractor
 from openhydronet.multimet.timeseries_extractors.imerg import IMERGExtractor
 from openhydronet.multimet.timeseries_extractors.zarr_writer import (
@@ -360,6 +363,20 @@ def extract_multimet_serial(  # noqa: PLR0913, PLR0917 - public extraction API
             netrc_path=netrc_path,
             include_ensemble_members=include_ensemble_members,
         ) as extractor:
+            if (
+                weights_cache is not None
+                and resolved_source == 'archive'
+                and data_uri
+                and (
+                    getattr(extractor, 'lats', None) is None
+                    or getattr(extractor, 'lons', None) is None
+                )
+            ):
+                archive_coords = precheck_archive_source(
+                    prod_enum, str(data_uri)
+                )
+                if archive_coords is not None:
+                    extractor.lats, extractor.lons = archive_coords  # type: ignore[attr-defined]
             weights_matrix = load_or_build_cached_weights(
                 weights_cache,
                 prod_name,
