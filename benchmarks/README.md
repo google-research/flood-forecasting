@@ -76,7 +76,7 @@ python -m benchmarks.catchment_delineation \
 | Flag | Required | Description |
 | :--- | :--- | :--- |
 | `--dataset` | Yes | Local path or `gs://`/fsspec URI to `benchmark_basins_500.parquet`. |
-| `--era5-source` | Yes | Climate extraction mode: `hybas`, `gridded`, or `none` (pure 196 HydroATLAS attributes). |
+| `--era5-source` | Yes | Climate extraction mode: `hybas`, `gridded`, or `none` (195 HydroATLAS Level 12 + 1 derived (`area_fraction_used_for_aggregation`) = 196 attributes, out of 210 benchmarked / 216 extracted). |
 | `--output-dir`, `-o` | Yes | Directory to write `benchmark_attribute_metrics.csv`, `benchmark_basin_metrics.csv`, and `benchmark_report.md`. |
 | `--gdb-path` | Conditional | Local path to `BasinATLAS_v10.gdb`, shapefile, or GeoParquet (required unless `--no-download` is paired with `--gcs-gdb-uri`). |
 | `--era5-cache-dir` | Conditional | Local directory containing `{continent}_climate_indices.txt` when `--era5-source hybas`. |
