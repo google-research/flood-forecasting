@@ -106,6 +106,9 @@ exclude = [
     "openhydronet.multimet.static_extractor.data",
 ]
 
+[tool.setuptools.package-data]
+"openhydronet.return_periods" = ["*.csv"]
+
 [tool.ruff]
 line-length = 80
 target-version = "py312"
@@ -138,6 +141,7 @@ minversion = "7.0"
 testpaths = [
     "openhydronet/model/tests",
     "openhydronet/multimet/tests",
+    "openhydronet/return_periods/tests",
     "openhydronet/utils/tests",
 ]
 python_files = ["test_*.py"]
