@@ -24,10 +24,8 @@ from __future__ import annotations
 import argparse
 import functools
 import math
-import multiprocessing
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -48,6 +46,9 @@ from benchmarks._common import (
     percentile_ladder,
     positive_float,
     positive_int,
+    render_ascii_table,
+    round_finite,
+    run_spawn_pool,
 )
 from openhydronet.multimet.catchment_delineation.datasets import (
     HYDROSHEDS_90M,
@@ -183,13 +184,11 @@ def _get_cached_river_network(
 ) -> RiverNetwork:
     """Load and cache a vector RiverNetwork per process."""
     net_p = Path(river_network_path)
-    if dataset_id == 'merit_hydro_90m' or net_p.is_dir():
+    if dataset_id == 'merit_hydro_90m' or (
+        net_p.is_dir() and any(net_p.glob('riv_pfaf_*.shp'))
+    ):
         return RiverNetwork.from_merit_basins(net_p)
     return RiverNetwork.from_hydrorivers(net_p)
-
-
-def _round_finite(value: float, ndigits: int) -> float:
-    return round(value, ndigits) if math.isfinite(value) else float('nan')
 
 
 def _clean_str(val: object, default: str) -> str:
@@ -386,7 +385,7 @@ def _build_basin_record(
         iou, dice, bias, abs_err = compute_iou_and_metrics(
             del_geom, ref_geom, basin.ref_area_km2, del_area
         )
-        iou_r, dice_r = _round_finite(iou, 4), _round_finite(dice, 4)
+        iou_r, dice_r = round_finite(iou, 4), round_finite(dice, 4)
         snap_m = float(props['outlet']['snap_distance_m'])
         record.update(
             del_area_km2=del_area,
@@ -394,8 +393,8 @@ def _build_basin_record(
             dice=dice_r,
             iou_unconditional=iou_r,
             dice_unconditional=dice_r,
-            area_bias_pct=_round_finite(bias, 2),
-            abs_area_err_pct=_round_finite(abs_err, 2),
+            area_bias_pct=round_finite(bias, 2),
+            abs_area_err_pct=round_finite(abs_err, 2),
             snap_dist_m=round(snap_m, 1),
             tiles_spanned=float(props['tiles_spanned_count']),
             status='SUCCESS',
@@ -508,21 +507,34 @@ def print_summary_table(
     """Print formatted unconditional and conditional metrics by group."""
     if group_col not in df.columns or df.empty:
         return
-    sys.stdout.write(f'\n{group_title}\n' + '-' * 108 + '\n')
+    rows: list[list[str]] = []
     for group_val, grp in df.groupby(group_col):
         is_succ = grp['status'] == 'SUCCESS'
         is_ooc = grp['status'].str.startswith('OUT_OF_COVERAGE')
         in_cov = grp[~is_ooc]
-        uncond_iou = in_cov['iou'].where(in_cov['status'] == 'SUCCESS', 0.0)
-        u_med, u_80 = _med_and_pct80(uncond_iou)
-        c_med, c_80 = _med_and_pct80(grp.loc[is_succ, 'iou'])
-        sys.stdout.write(
-            f'  {group_val!s:16s} | n={len(grp):4d} '
-            f'(in_cov={len(in_cov):4d}, succ={int(is_succ.sum()):4d}, '
-            f'fail={int((~is_succ & ~is_ooc).sum()):3d}) | '
-            f'uncond med IoU={u_med:.3f} (>=0.80: {u_80:5.1f}%) | '
-            f'cond med IoU={c_med:.3f} (>=0.80: {c_80:5.1f}%)\n'
+        u_med, u_80 = _med_and_pct80(
+            in_cov['iou'].where(in_cov['status'] == 'SUCCESS', 0.0)
         )
+        c_med, c_80 = _med_and_pct80(grp.loc[is_succ, 'iou'])
+        rows.append(
+            [
+                str(group_val),
+                (
+                    f'n={len(grp):4d} (in_cov={len(in_cov):4d}, '
+                    f'succ={int(is_succ.sum()):4d}, '
+                    f'fail={int((~is_succ & ~is_ooc).sum()):3d})'
+                ),
+                f'uncond med IoU={u_med:.3f} (>=0.80: {u_80:5.1f}%)',
+                f'cond med IoU={c_med:.3f} (>=0.80: {c_80:5.1f}%)',
+            ]
+        )
+    lines = render_ascii_table(
+        ('Group', 'Counts', 'Unconditional', 'Conditional'),
+        rows,
+        title=group_title,
+        right_align=set(),
+    )
+    sys.stdout.write('\n' + '\n'.join(lines) + '\n')
 
 
 def _iou_dice_summary(
@@ -684,49 +696,30 @@ def _evaluate_basins(  # noqa: PLR0913
     """Run basin evaluations in-process (workers<=1) or via spawn pool."""
     total = len(rows)
 
-    def _collect(
-        idx: int, done: int, pair: tuple[dict[str, Any], list[str]]
-    ) -> tuple[int, dict[str, Any]]:
-        item, files = pair
-        created_files.update(Path(p) for p in files)
+    def _on_result(done: int, pair: tuple[dict[str, Any], list[str]]) -> None:
+        created_files.update(Path(p) for p in pair[1])
         if done % _PROGRESS_INTERVAL == 0 or done == total:
             sys.stdout.write(
                 f'Progress: [{done}/{total}] basins evaluated '
                 f'({done / total * _PCT_MAX:.1f}%)\n'
             )
-        return idx, item
 
-    if workers <= 1:
-        indexed = [
-            _collect(
-                idx,
-                idx + 1,
-                _evaluate_single_basin(
-                    row,
-                    river_network=preloaded_net,
-                    delineator=delineator,
-                    **eval_kwargs,
-                ),
-            )
-            for idx, row in enumerate(rows)
-        ]
-    else:
-        with ProcessPoolExecutor(
-            max_workers=workers,
-            mp_context=multiprocessing.get_context('spawn'),
-            initializer=_init_worker_state,
-            initargs=(preloaded_net,),
-        ) as executor:
-            futures = {
-                executor.submit(_evaluate_single_basin, row, **eval_kwargs): idx
-                for idx, row in enumerate(rows)
-            }
-            indexed = [
-                _collect(futures[fut], done, fut.result())
-                for done, fut in enumerate(as_completed(futures), start=1)
-            ]
-        indexed.sort(key=lambda pair: pair[0])
-    return [r for _, r in indexed]
+    pairs = run_spawn_pool(
+        rows,
+        _evaluate_single_basin,
+        workers=workers,
+        worker_kwargs=eval_kwargs,
+        serial_fn=lambda row: _evaluate_single_basin(
+            row,
+            river_network=preloaded_net,
+            delineator=delineator,
+            **eval_kwargs,
+        ),
+        initializer=_init_worker_state,
+        initargs=(preloaded_net,),
+        on_result=_on_result,
+    )
+    return [item for item, _ in pairs]
 
 
 def run_benchmark(  # noqa: PLR0913

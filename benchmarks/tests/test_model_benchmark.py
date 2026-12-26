@@ -1156,3 +1156,31 @@ def test_round2_sanitize_json_np_bool_and_zero_overlap_mean_embedding(
     assert not any(
         isinstance(h, logging.FileHandler) for h in logging.root.handlers
     )
+
+
+def test_entrypoints_reject_unknown_spec_kwargs(tmp_path: Path) -> None:
+    """Strict ModelBenchSpec validation rejects unexpected kwargs."""
+    with pytest.raises(TypeError, match='bogus_flag'):
+        ModelBenchSpec.from_mapping(
+            {
+                'canonical_multimet_dir': tmp_path,
+                'caravan_dir': tmp_path,
+                'basin_file': tmp_path / 'b.txt',
+                'bogus_flag': 1,
+            },
+            strict=True,
+        )
+    for fn in (compare_forcings, benchmark_architectures):
+        with pytest.raises(TypeError, match='bogus_flag'):
+            fn(
+                tmp_path,
+                tmp_path,
+                tmp_path,
+                tmp_path / 'b.txt',
+                tmp_path,
+                bogus_flag=1,
+            )
+    with pytest.raises(TypeError, match='bogus_flag'):
+        benchmark_hot_start(
+            tmp_path, tmp_path, tmp_path / 'b.txt', tmp_path, bogus_flag=1
+        )

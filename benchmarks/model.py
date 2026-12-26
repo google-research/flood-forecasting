@@ -56,9 +56,12 @@ import torch
 import xarray as xr
 
 from benchmarks._common import (
+    MaskErrorSpec,
+    compute_mask_and_error_stats,
     non_negative_int,
     positive_int,
     safe_rmtree_within,
+    storage_locations_overlap,
 )
 from openhydronet.model.datasetzoo import get_dataset
 from openhydronet.model.datasetzoo.multimet import MultimetDataLoader
@@ -75,7 +78,12 @@ from openhydronet.model.utils import (
     safe_torch_load,
 )
 from openhydronet.model.utils.config import Config
-from openhydronet.utils.file_paths import validate_safe_path_segment
+from openhydronet.utils.file_paths import (
+    sanitize_json_value as _sanitize_json,
+)
+from openhydronet.utils.file_paths import (
+    validate_safe_path_segment,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -137,6 +145,10 @@ _PAIR_METRIC_SPECS: tuple[tuple[str, str, bool, bool], ...] = (
     ('FLV', 'FLV', True, False),
     ('FMS', 'FMS', True, False),
 )
+_InputSpec = dict[str, list[str]] | list[str]
+_PRED_DIFF_SPEC = MaskErrorSpec(
+    lhs_name='can', rhs_name='rec', min_corr_pts=_MIN_METRIC_SAMPLES
+)
 _ARCH_SUMMARY_KEYS: tuple[str, ...] = (
     'evaluated_basins',
     'failed_or_nan_basins',
@@ -185,15 +197,37 @@ class ModelBenchSpec:
     target_variables: list[str] | None = None
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> ModelBenchSpec:
-        """Build a spec from a mapping such as ``locals()`` or CLI args."""
-        vals = {f.name: data[f.name] for f in fields(cls) if f.name in data}
+    def from_mapping(
+        cls, data: Mapping[str, Any], *, strict: bool = False
+    ) -> ModelBenchSpec:
+        """Build a spec from a mapping; reject unknown keys if ``strict``."""
+        valid = {f.name for f in fields(cls)}
+        if strict and (unknown := sorted(set(data) - valid)):
+            raise TypeError(
+                f'Unexpected keyword argument(s): {", ".join(unknown)}.'
+            )
+        vals = {k: data[k] for k in valid if k in data}
         for key in ('canonical_multimet_dir', 'caravan_dir', 'basin_file'):
             if key in vals:
                 vals[key] = Path(vals[key])
         if vals.get('statics_dir') is not None:
             vals['statics_dir'] = Path(vals['statics_dir'])
         return cls(**vals)
+
+    def resolved_io(
+        self,
+    ) -> tuple[_InputSpec, _InputSpec, list[str], list[str]]:
+        """Return copied ``(hindcast, forecast, statics, targets)`` defaults."""
+        h = self.hindcast_inputs
+        f = self.forecast_inputs
+        s = self.static_attributes
+        t = self.target_variables
+        return (
+            copy.deepcopy(DEFAULT_HINDCAST_INPUTS if h is None else h),
+            copy.deepcopy(DEFAULT_FORECAST_INPUTS if f is None else f),
+            list(DEFAULT_STATIC_ATTRIBUTES if s is None else s),
+            ['streamflow'] if t is None else list(t),
+        )
 
     def as_kwargs(self, *, exclude: tuple[str, ...] = ()) -> dict[str, Any]:
         """Return spec fields as kwargs, optionally excluding named keys."""
@@ -223,14 +257,24 @@ def _clear_zarr_cache() -> None:
             open_zarr.cache_clear()
 
 
-def _paths_overlap(path_a: Path, path_b: Path) -> bool:
-    """Return True if two paths are equal or in a parent/child relationship."""
-    res_a, res_b = path_a.resolve(), path_b.resolve()
-    return (
-        res_a == res_b
-        or res_a.is_relative_to(res_b)
-        or res_b.is_relative_to(res_a)
-    )
+def _spec_with_paths(
+    canonical_multimet_dir: Path | str,
+    caravan_dir: Path | str,
+    basin_file: Path | str,
+    spec_kwargs: Mapping[str, Any],
+    *,
+    default_epochs: int | None = None,
+) -> ModelBenchSpec:
+    """Build a strictly validated ``ModelBenchSpec`` from required paths."""
+    data: dict[str, Any] = {
+        'canonical_multimet_dir': canonical_multimet_dir,
+        'caravan_dir': caravan_dir,
+        'basin_file': basin_file,
+        **spec_kwargs,
+    }
+    if default_epochs is not None and 'epochs' not in data:
+        data['epochs'] = default_epochs
+    return ModelBenchSpec.from_mapping(data, strict=True)
 
 
 @contextlib.contextmanager
@@ -398,26 +442,7 @@ def _build_base_config_dict(
         if dynamics_data_dir is None
         else Path(dynamics_data_dir)
     )
-    h_in = (
-        DEFAULT_HINDCAST_INPUTS
-        if spec.hindcast_inputs is None
-        else spec.hindcast_inputs
-    )
-    f_in = (
-        DEFAULT_FORECAST_INPUTS
-        if spec.forecast_inputs is None
-        else spec.forecast_inputs
-    )
-    s_attr = (
-        DEFAULT_STATIC_ATTRIBUTES
-        if spec.static_attributes is None
-        else spec.static_attributes
-    )
-    t_vars = (
-        ['streamflow']
-        if spec.target_variables is None
-        else spec.target_variables
-    )
+    h_in, f_in, s_attr, t_vars = spec.resolved_io()
     basin_str = str(spec.basin_file)
     cfg_dict: dict[str, Any] = {
         'experiment_name': experiment_name,
@@ -435,10 +460,10 @@ def _build_base_config_dict(
         'validation_end_date': spec.test_end_date,
         'test_start_date': spec.test_start_date,
         'test_end_date': spec.test_end_date,
-        'hindcast_inputs': copy.deepcopy(h_in),
-        'forecast_inputs': copy.deepcopy(f_in),
-        'static_attributes': list(s_attr),
-        'target_variables': list(t_vars),
+        'hindcast_inputs': h_in,
+        'forecast_inputs': f_in,
+        'static_attributes': s_attr,
+        'target_variables': t_vars,
         'model': eff_model,
         'hidden_size': spec.hidden_size,
         'head': eff_head,
@@ -534,18 +559,10 @@ def _copy_trained_run_for_eval(  # noqa: PLR0913
     statics_dir: Path | str | None = None,
 ) -> tuple[Config, Path]:
     """Create an isolated copy of trained checkpoint + scaler for eval."""
-    if eval_root_dir.is_symlink():
-        raise ValueError(f'Refusing symlink eval directory: {eval_root_dir}')
-    ev_res = eval_root_dir.resolve()
-    parent_res = allowed_parent.resolve()
-    if ev_res == parent_res or not ev_res.is_relative_to(parent_res):
+    if storage_locations_overlap(trained_run_dir, eval_root_dir):
         raise ValueError(
-            f'Refusing eval directory outside {parent_res}: {ev_res}'
-        )
-    if _paths_overlap(trained_run_dir, eval_root_dir):
-        raise ValueError(
-            f'Eval directory ({ev_res}) must not overlap trained run '
-            f'directory ({trained_run_dir.resolve()}).'
+            f'Eval directory ({eval_root_dir.resolve()}) must not overlap '
+            f'trained run directory ({trained_run_dir.resolve()}).'
         )
     safe_rmtree_within(eval_root_dir, allowed_parent)
     eval_root_dir.mkdir(parents=True, exist_ok=True)
@@ -622,24 +639,17 @@ def _compute_prediction_diff_stats(
     sim_c_vals: np.ndarray, sim_r_vals: np.ndarray
 ) -> tuple[float, float, float, float]:
     """Compute max/mean abs diff, RMSE, and Pearson r on finite pairs."""
-    finite = np.isfinite(sim_c_vals) & np.isfinite(sim_r_vals)
-    if int(finite.sum()) < _MIN_METRIC_SAMPLES:
+    stats = compute_mask_and_error_stats(
+        sim_c_vals, sim_r_vals, _PRED_DIFF_SPEC
+    )
+    if stats['both_valid_count'] < _MIN_METRIC_SAMPLES:
         nan = float('nan')
         return nan, nan, nan, nan
-    sc, sr = sim_c_vals[finite], sim_r_vals[finite]
-    diff = sc - sr
-    abs_diff = np.abs(diff)
-    max_abs = float(np.max(abs_diff))
-    pearson_r = (
-        float(np.corrcoef(sc, sr)[0, 1])
-        if float(np.std(sc)) > 0.0 and float(np.std(sr)) > 0.0
-        else (1.0 if max_abs == 0.0 else float('nan'))
-    )
     return (
-        max_abs,
-        float(np.mean(abs_diff)),
-        float(np.sqrt(np.mean(diff**2))),
-        pearson_r,
+        stats['max_abs_err'],
+        stats['mae'],
+        stats['rmse'],
+        stats['pearson_r'],
     )
 
 
@@ -834,31 +844,14 @@ def compare_forcings(  # noqa: PLR0913
     basin_file: Path | str,
     output_dir: Path | str,
     *,
-    statics_dir: Path | str | None = None,
-    device: str = 'cpu',
-    model_name: str = 'mean_embedding_forecast_lstm',
-    head: str = 'regression',
-    seq_length: int = 30,
-    lead_time: int = 7,
-    forecast_overlap: int | None = None,
-    predict_last_n: int | None = None,
-    hidden_size: int = 32,
-    batch_size: int = 32,
-    epochs: int = 2,
-    seed: int = 42,
-    train_start_date: str = '01/04/2018',
-    train_end_date: str = '15/05/2018',
-    test_start_date: str = '01/04/2018',
-    test_end_date: str = '20/06/2018',
-    hindcast_inputs: dict[str, list[str]] | list[str] | None = None,
-    forecast_inputs: dict[str, list[str]] | list[str] | None = None,
-    static_attributes: list[str] | None = None,
-    target_variables: list[str] | None = None,
     trained_run_dir: Path | str | None = None,
     epoch: int | None = None,
+    **spec_kwargs: Any,  # noqa: ANN401
 ) -> dict[str, Any]:
     """Compare model predictions across canonical vs. reconstructed forcings."""
-    spec = ModelBenchSpec.from_mapping(locals())
+    spec = _spec_with_paths(
+        canonical_multimet_dir, caravan_dir, basin_file, spec_kwargs
+    )
     rec_dir, out_dir = Path(reconstructed_multimet_dir), Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     for label, path in (
@@ -870,7 +863,9 @@ def compare_forcings(  # noqa: PLR0913
                 f'{label} MultiMet directory not found: {path}'
             )
 
-    arch_key, _, resolved_head = _resolve_architecture(model_name, head)
+    arch_key, _, resolved_head = _resolve_architecture(
+        spec.model_name, spec.head
+    )
     configured_basins = load_basin_file(spec.basin_file)
     total_basins = len(configured_basins)
 
@@ -1126,28 +1121,13 @@ def benchmark_architectures(  # noqa: PLR0913
     basin_file: Path | str,
     output_dir: Path | str,
     *,
-    statics_dir: Path | str | None = None,
-    device: str = 'cpu',
     architectures: list[str] | None = None,
-    seq_length: int = 30,
-    lead_time: int = 7,
-    forecast_overlap: int | None = None,
-    predict_last_n: int | None = None,
-    hidden_size: int = 32,
-    batch_size: int = 32,
-    epochs: int = 2,
-    seed: int = 42,
-    train_start_date: str = '01/04/2018',
-    train_end_date: str = '15/05/2018',
-    test_start_date: str = '01/04/2018',
-    test_end_date: str = '20/06/2018',
-    hindcast_inputs: dict[str, list[str]] | list[str] | None = None,
-    forecast_inputs: dict[str, list[str]] | list[str] | None = None,
-    static_attributes: list[str] | None = None,
-    target_variables: list[str] | None = None,
+    **spec_kwargs: Any,  # noqa: ANN401
 ) -> dict[str, Any]:
     """Benchmark model architectures for throughput, memory, and accuracy."""
-    spec = ModelBenchSpec.from_mapping(locals())
+    spec = _spec_with_paths(
+        canonical_multimet_dir, caravan_dir, basin_file, spec_kwargs
+    )
     out_dir, rec_dir = Path(output_dir), Path(reconstructed_multimet_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     arch_list = [
@@ -1284,25 +1264,8 @@ def _can_reuse_pretrained_run(
     if run_dir is None or not (cfg_path := run_dir / 'config.yml').is_file():
         return False
     pre_cfg = Config(cfg_path)
-    expected_targets = (
-        ['streamflow']
-        if spec.target_variables is None
-        else list(spec.target_variables)
-    )
-    expected_statics = (
-        list(DEFAULT_STATIC_ATTRIBUTES)
-        if spec.static_attributes is None
-        else list(spec.static_attributes)
-    )
-    expected_hindcast = (
-        DEFAULT_HINDCAST_INPUTS
-        if spec.hindcast_inputs is None
-        else spec.hindcast_inputs
-    )
-    expected_forecast = (
-        DEFAULT_FORECAST_INPUTS
-        if spec.forecast_inputs is None
-        else spec.forecast_inputs
+    expected_hindcast, expected_forecast, expected_statics, expected_targets = (
+        spec.resolved_io()
     )
     if (
         pre_cfg.model != model_name
@@ -1387,6 +1350,52 @@ def _run_hot_start_basin_loop(
     }
 
 
+def _prepare_or_reuse_run(  # noqa: PLR0913
+    out_dir: Path,
+    subdir: str,
+    *,
+    label: str,
+    model_name: str,
+    spec: ModelBenchSpec,
+    pretrained_run_dir: Path | None,
+    require_window_match: bool,
+    train_subdir: str,
+    experiment_name: str,
+    epochs: int | None = None,
+) -> tuple[Path, Path]:
+    """Reset ``out_dir / subdir`` safely and reuse or train a base run."""
+    root = out_dir / subdir
+    if pretrained_run_dir is not None and storage_locations_overlap(
+        pretrained_run_dir, root
+    ):
+        raise ValueError(
+            f'Pretrained run directory ({pretrained_run_dir.resolve()}) must '
+            f'not overlap {label} directory ({root.resolve()}).'
+        )
+    safe_rmtree_within(root, out_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    if pretrained_run_dir is not None and _can_reuse_pretrained_run(
+        pretrained_run_dir,
+        model_name=model_name,
+        spec=spec,
+        require_window_match=require_window_match,
+    ):
+        return root, pretrained_run_dir
+    train_root = root / train_subdir
+    run_dir = _train_fresh_run(
+        _build_base_config_dict(
+            spec,
+            experiment_name=experiment_name,
+            run_dir=train_root,
+            epochs=epochs,
+        ),
+        run_root=train_root,
+        parent_dir=root,
+        seed=spec.seed,
+    ).run_dir
+    return root, run_dir
+
+
 def _benchmark_state_handoff_for_model(
     model_name: str,
     spec: ModelBenchSpec,
@@ -1397,37 +1406,18 @@ def _benchmark_state_handoff_for_model(
 ) -> dict[str, Any]:
     """Benchmark LSTM state save/reload hot-start vs cold-start for 1 model."""
     arch_key, eff_model, _ = _resolve_architecture(model_name, 'regression')
-    hs_root = out_dir / f'hot_start_state_{arch_key}'
-    if pretrained_run_dir is not None and _paths_overlap(
-        pretrained_run_dir, hs_root
-    ):
-        raise ValueError(
-            f'Pretrained run directory ({pretrained_run_dir.resolve()}) must '
-            f'not overlap hot-start directory ({hs_root.resolve()}).'
-        )
-    safe_rmtree_within(hs_root, out_dir)
-    hs_root.mkdir(parents=True, exist_ok=True)
-
-    if pretrained_run_dir is not None and _can_reuse_pretrained_run(
-        pretrained_run_dir,
+    hs_root, actual_run_dir = _prepare_or_reuse_run(
+        out_dir,
+        f'hot_start_state_{arch_key}',
+        label='hot-start',
         model_name=eff_model,
-        spec=spec,
+        spec=replace(spec, model_name=arch_key, head='regression'),
+        pretrained_run_dir=pretrained_run_dir,
         require_window_match=True,
-    ):
-        actual_run_dir = pretrained_run_dir
-    else:
-        train_root = hs_root / 'train'
-        actual_run_dir = _train_fresh_run(
-            _build_base_config_dict(
-                replace(spec, model_name=arch_key, head='regression'),
-                experiment_name=f'hs_{arch_key}',
-                run_dir=train_root,
-                epochs=1,
-            ),
-            run_root=train_root,
-            parent_dir=hs_root,
-            seed=spec.seed,
-        ).run_dir
+        train_subdir='train',
+        experiment_name=f'hs_{arch_key}',
+        epochs=1,
+    )
 
     eval_cfg = Config(actual_run_dir / 'config.yml')
     eval_cfg.update_config(
@@ -1485,19 +1475,19 @@ def _benchmark_warm_start_convergence(
     pretrained_run_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Compare checkpoint warm-start fine-tuning vs cold-start convergence."""
-    conv_root = out_dir / 'hot_start_convergence'
-    if pretrained_run_dir is not None and _paths_overlap(
-        pretrained_run_dir, conv_root
-    ):
-        raise ValueError(
-            f'Pretrained run directory ({pretrained_run_dir.resolve()}) must '
-            f'not overlap warm-start directory ({conv_root.resolve()}).'
-        )
-    safe_rmtree_within(conv_root, out_dir)
-    conv_root.mkdir(parents=True, exist_ok=True)
-
     base_spec = replace(
         spec, model_name='mean_embedding_forecast_lstm', head='regression'
+    )
+    conv_root, base_run_dir = _prepare_or_reuse_run(
+        out_dir,
+        'hot_start_convergence',
+        label='warm-start',
+        model_name='mean_embedding_forecast_lstm',
+        spec=base_spec,
+        pretrained_run_dir=pretrained_run_dir,
+        require_window_match=False,
+        train_subdir='pretrain',
+        experiment_name='pretrain_base',
     )
 
     def _train(
@@ -1515,16 +1505,6 @@ def _benchmark_warm_start_convergence(
         return _train_fresh_run(
             cfg_d, run_root=root, parent_dir=conv_root, seed=sub_spec.seed
         )
-
-    if pretrained_run_dir is not None and _can_reuse_pretrained_run(
-        pretrained_run_dir,
-        model_name='mean_embedding_forecast_lstm',
-        spec=base_spec,
-        require_window_match=False,
-    ):
-        base_run_dir = pretrained_run_dir
-    else:
-        base_run_dir = _train('pretrain_base', 'pretrain', base_spec).run_dir
 
     next_seed = spec.seed + 1
     run_spec = replace(base_spec, seed=next_seed)
@@ -1586,34 +1566,23 @@ def _benchmark_warm_start_convergence(
     return rows
 
 
-def benchmark_hot_start(  # noqa: PLR0913
+def benchmark_hot_start(
     canonical_multimet_dir: Path | str,
     caravan_dir: Path | str,
     basin_file: Path | str,
     output_dir: Path | str,
     *,
-    statics_dir: Path | str | None = None,
-    device: str = 'cpu',
-    seq_length: int = 30,
-    lead_time: int = 7,
-    forecast_overlap: int | None = None,
-    predict_last_n: int | None = None,
-    hidden_size: int = 32,
-    batch_size: int = 32,
-    epochs: int = 3,
-    seed: int = 42,
-    train_start_date: str = '01/04/2018',
-    train_end_date: str = '15/05/2018',
-    test_start_date: str = '01/04/2018',
-    test_end_date: str = '20/06/2018',
-    hindcast_inputs: dict[str, list[str]] | list[str] | None = None,
-    forecast_inputs: dict[str, list[str]] | list[str] | None = None,
-    static_attributes: list[str] | None = None,
-    target_variables: list[str] | None = None,
     pretrained_run_dir: Path | str | None = None,
+    **spec_kwargs: Any,  # noqa: ANN401
 ) -> dict[str, Any]:
     """Benchmark LSTM state-handoff hot-start and checkpoint warm-start."""
-    spec = ModelBenchSpec.from_mapping(locals())
+    spec = _spec_with_paths(
+        canonical_multimet_dir,
+        caravan_dir,
+        basin_file,
+        spec_kwargs,
+        default_epochs=3,
+    )
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     configured_basins = load_basin_file(spec.basin_file)
@@ -1655,25 +1624,6 @@ def benchmark_hot_start(  # noqa: PLR0913
     }
 
 
-def _sanitize_json(obj: object) -> object:
-    """Recursively replace non-finite floats with ``None`` for RFC 8259."""
-    if isinstance(obj, np.bool_):
-        return bool(obj)
-    if isinstance(obj, (float, np.floating)):
-        return float(obj) if math.isfinite(float(obj)) else None
-    if isinstance(obj, np.integer):
-        return int(obj)
-    if isinstance(obj, Path):
-        return str(obj)
-    if isinstance(obj, dict):
-        return {k: _sanitize_json(v) for k, v in obj.items()}
-    return (
-        [_sanitize_json(v) for v in obj]
-        if isinstance(obj, (list, tuple))
-        else obj
-    )
-
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for ``benchmarks.model``."""
     parser = argparse.ArgumentParser(
@@ -1693,52 +1643,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default='all',
         help='Benchmark sub-suite to run.',
     )
-    parser.add_argument(
-        '--canonical-multimet-dir',
-        '--canonical-dynamics-dir',
-        dest='canonical_multimet_dir',
-        type=Path,
-        required=True,
-        help='Path to canonical MultiMet Zarr directory.',
-    )
-    parser.add_argument(
-        '--reconstructed-multimet-dir',
-        '--reconstructed-dynamics-dir',
-        dest='reconstructed_multimet_dir',
-        type=Path,
-        default=None,
-        help='Path to reconstructed MultiMet Zarr dir (skip in hot-start).',
-    )
-    parser.add_argument(
-        '--caravan-dir',
-        '--targets-dir',
-        dest='caravan_dir',
-        type=Path,
-        required=True,
-        help='Path to Caravan directory (streamflow.zarr and attributes.zarr).',
-    )
-    parser.add_argument(
-        '--statics-dir',
-        type=Path,
-        default=None,
-        help='Optional statics directory (defaults to --caravan-dir).',
-    )
-    parser.add_argument(
-        '--basin-file',
-        '--basins-file',
-        dest='basin_file',
-        type=Path,
-        required=True,
-        help='Path to text file listing gauge IDs.',
-    )
-    parser.add_argument(
-        '--output-dir',
-        '-o',
-        dest='output_dir',
-        type=Path,
-        required=True,
-        help='Directory to write benchmark CSV/JSON outputs.',
-    )
+    for flags, req, hlp in (
+        (
+            ('--canonical-multimet-dir', '--canonical-dynamics-dir'),
+            True,
+            'Path to canonical MultiMet Zarr directory.',
+        ),
+        (
+            ('--reconstructed-multimet-dir', '--reconstructed-dynamics-dir'),
+            False,
+            'Path to reconstructed MultiMet Zarr dir (skip in hot-start).',
+        ),
+        (
+            ('--caravan-dir', '--targets-dir'),
+            True,
+            'Path to Caravan dir (streamflow.zarr and attributes.zarr).',
+        ),
+        (
+            ('--statics-dir',),
+            False,
+            'Optional statics dir (defaults to --caravan-dir).',
+        ),
+        (
+            ('--basin-file', '--basins-file'),
+            True,
+            'Path to text file listing gauge IDs.',
+        ),
+        (
+            ('--output-dir', '-o'),
+            True,
+            'Directory to write benchmark CSV/JSON outputs.',
+        ),
+    ):
+        parser.add_argument(*flags, type=Path, required=req, help=hlp)
     for flag, typ, default, hlp in (
         ('--seq-length', positive_int, 30, 'Hindcast length in days.'),
         ('--lead-time', positive_int, 7, 'Forecast lead time in days.'),

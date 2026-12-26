@@ -44,7 +44,7 @@ Every benchmark in `benchmarks/` reports both **conditional** metrics (evaluated
 | `--dataset` | Yes | Explicit path or `gs://` URI to benchmark Parquet dataset (`benchmark_basins_1000.parquet` or `benchmark_basins_500.parquet`). |
 | `--dem` | No | DEM dataset identifier or alias (default: `hydrosheds_90m`; also supports `merit_hydro_90m`). |
 | `--mode` | No | Delineation mode: `dem` (default) or `hybrid`. |
-| `--river-network-path` | Conditional | Path to HydroRIVERS shapefile or MERIT-Basins river directory (used when `--mode hybrid`). |
+| `--river-network-path` | Conditional | Path to HydroRIVERS shapefile, CC-BY-4.0 RiverATLAS v1.0 dataset (e.g., `RiverATLAS_v10.gdb` or regional shapefile/directory), or MERIT-Basins river directory (`riv_pfaf_*.shp`) (used when `--mode hybrid`). |
 | `--tiles-dir` | Conditional | Local directory or `gs://` URI (paired with `--cache-dir`) containing `5° × 5°` `.npy` D8 flow-direction tiles (provide `--tiles-dir` or `--gcs-uri`). |
 | `--gcs-uri` | Conditional | Explicit `gs://` URI containing `5° × 5°` DEM `.npy` tiles (paired with `--cache-dir`; provide `--gcs-uri` or `--tiles-dir`). |
 | `--cache-dir` | Conditional | Local cache directory required when `--gcs-uri` is used or when `--tiles-dir` points to a `gs://` URI. |

@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import argparse
 import math
+import multiprocessing
 import os
 import posixpath
 import re
 import shutil
 import urllib.parse
 import urllib.request
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,10 +40,19 @@ from openhydronet.multimet.utils.gcs import (
     normalize_gcs_path,
     validate_gcs_uri,
 )
+from openhydronet.multimet.utils.storage import (
+    decode_basin_id as _storage_decode_basin_id,
+)
+from openhydronet.multimet.utils.storage import (
+    normalize_utc_date,
+)
+from openhydronet.multimet.utils.storage import (
+    positive_int as _storage_positive_int,
+)
 from openhydronet.utils.file_paths import is_dangerous_root
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 ALLOWED_REMOTE_PROTOCOLS: frozenset[str] = frozenset({'gs', 'gcs', 's3'})
 AREA_COLUMN_CANDIDATES: tuple[str, ...] = (
@@ -99,18 +110,24 @@ def configure_worker_env() -> None:
 
 def positive_int(value: str, *, max_value: int | None = None) -> int:
     """Parse a strictly positive integer CLI flag value."""
-    try:
-        parsed = int(value)
-    except ValueError as exc:
-        msg = f'Expected a positive integer, got {value!r}.'
-        raise argparse.ArgumentTypeError(msg) from exc
-    if parsed <= 0:
-        msg = f'Expected a positive integer (> 0), got {parsed}.'
-        raise argparse.ArgumentTypeError(msg)
+    parsed = _storage_positive_int(value)
     if max_value is not None and parsed > max_value:
         msg = f'Value {parsed} exceeds allowed maximum ({max_value}).'
         raise argparse.ArgumentTypeError(msg)
     return parsed
+
+
+def decode_basin_id(raw: object) -> str:
+    """Decode a Zarr basin ID (bytes/bytearray/str), stripping NUL bytes."""
+    return _storage_decode_basin_id(
+        bytes(raw) if isinstance(raw, bytearray) else raw
+    ).rstrip('\x00')
+
+
+def round_finite(value: float, ndigits: int) -> float:
+    """Round ``value`` to ``ndigits`` decimal places, preserving NaN."""
+    fval = float(value)
+    return round(fval, ndigits) if math.isfinite(fval) else float('nan')
 
 
 def non_negative_int(value: str) -> int:
@@ -159,12 +176,16 @@ def get_quadrant(lat: float, lon: float) -> str:
     return f'{ns}{ew}'
 
 
-def normalize_utc_date(val: str | pd.Timestamp) -> pd.Timestamp:
-    """Normalize a date string or timestamp to tz-naive UTC midnight."""
-    ts = pd.Timestamp(val)
-    if ts.tzinfo is not None:
-        ts = ts.tz_convert('UTC').tz_localize(None)
-    return ts.normalize()
+def parse_utc_date_range(
+    start_date: str | pd.Timestamp, end_date: str | pd.Timestamp
+) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Parse and validate an inclusive UTC midnight ``(start, end)`` pair."""
+    start_ts = normalize_utc_date(start_date)
+    end_ts = normalize_utc_date(end_date)
+    if end_ts < start_ts:
+        msg = f'end_date ({end_date}) must be >= start_date ({start_date}).'
+        raise ValueError(msg)
+    return start_ts, end_ts
 
 
 def normalize_time_index(
@@ -389,54 +410,47 @@ def load_benchmark_parquet(
 def normalize_storage_location(location: str | Path) -> str:
     """Normalize local paths, ``file://``, and remote URIs for alias checks."""
     raw = str(location).strip()
-    gcs_match = _GCS_PREFIX_RE.match(raw)
-    if gcs_match is not None:
-        canonical = _canonicalize_gcs_prefix(raw)
-        parsed = urllib.parse.urlparse(canonical)
-        norm_path = posixpath.normpath(parsed.path) if parsed.path else ''
-        norm_path = '' if norm_path in {'', '.', '/'} else norm_path
-        return f'gs://{parsed.netloc}{norm_path}'.rstrip('/')
+    if _GCS_PREFIX_RE.match(raw) is not None:
+        scheme, target = 'gs', _canonicalize_gcs_prefix(raw)
+    elif (scheme_match := _URI_SCHEME_RE.match(raw)) is not None:
+        scheme, target = scheme_match.group('scheme').lower(), raw
+    else:
+        return str(Path(raw).expanduser().resolve())
+    if scheme == 'file':
+        return str(Path(decode_file_uri(target)).expanduser().resolve())
+    parsed = urllib.parse.urlparse(target)
+    norm_path = posixpath.normpath(parsed.path) if parsed.path else ''
+    norm_path = '' if norm_path in {'', '.', '/'} else norm_path
+    return f'{scheme}://{parsed.netloc}{norm_path}'.rstrip('/')
 
-    scheme_match = _URI_SCHEME_RE.match(raw)
-    if scheme_match is not None:
-        scheme = scheme_match.group('scheme').lower()
-        if scheme == 'file':
-            return str(Path(decode_file_uri(raw)).expanduser().resolve())
-        parsed = urllib.parse.urlparse(raw)
-        norm_path = posixpath.normpath(parsed.path) if parsed.path else ''
-        norm_path = '' if norm_path in {'', '.', '/'} else norm_path
-        return f'{scheme}://{parsed.netloc}{norm_path}'.rstrip('/')
 
-    return str(Path(raw).expanduser().resolve())
+def _normalize_pair(
+    loc_a: str | Path | None, loc_b: str | Path | None
+) -> tuple[str, str] | None:
+    if loc_a is None or loc_b is None:
+        return None
+    a_str, b_str = str(loc_a).strip(), str(loc_b).strip()
+    if not a_str or not b_str:
+        return None
+    return normalize_storage_location(a_str), normalize_storage_location(b_str)
 
 
 def same_storage_location(
     loc_a: str | Path | None, loc_b: str | Path | None
 ) -> bool:
     """Return True if two storage locations refer to the same path or URI."""
-    if loc_a is None or loc_b is None:
-        return False
-    a_str = str(loc_a).strip()
-    b_str = str(loc_b).strip()
-    if not a_str or not b_str:
-        return False
-    return normalize_storage_location(a_str) == normalize_storage_location(
-        b_str
-    )
+    pair = _normalize_pair(loc_a, loc_b)
+    return pair is not None and pair[0] == pair[1]
 
 
 def storage_locations_overlap(
     loc_a: str | Path | None, loc_b: str | Path | None
 ) -> bool:
     """Return True if two storage locations are identical or parent/child."""
-    if loc_a is None or loc_b is None:
+    pair = _normalize_pair(loc_a, loc_b)
+    if pair is None:
         return False
-    a_str = str(loc_a).strip()
-    b_str = str(loc_b).strip()
-    if not a_str or not b_str:
-        return False
-    norm_a = normalize_storage_location(a_str)
-    norm_b = normalize_storage_location(b_str)
+    norm_a, norm_b = pair
     if norm_a == norm_b:
         return True
     a_remote = _URI_SCHEME_RE.match(norm_a) is not None
@@ -447,8 +461,7 @@ def storage_locations_overlap(
         return norm_a.startswith(f'{norm_b}/') or norm_b.startswith(
             f'{norm_a}/'
         )
-    pa = Path(norm_a)
-    pb = Path(norm_b)
+    pa, pb = Path(norm_a), Path(norm_b)
     return pa.is_relative_to(pb) or pb.is_relative_to(pa)
 
 
@@ -626,12 +639,33 @@ def _empty_error_metrics(spec: MaskErrorSpec) -> dict[str, float]:
     return metrics
 
 
+def pearson_from_moments(  # noqa: PLR0913
+    n_valid: int,
+    lhs_std: float,
+    rhs_std: float,
+    cov_mean: float,
+    *,
+    max_abs_err: float,
+    max_abs_val: float,
+    min_corr_pts: int = 2,
+) -> float:
+    """Compute scale-invariant Pearson r from centered moments."""
+    if n_valid < min_corr_pts:
+        return float('nan')
+    std_tol = max(_TINY_SCALE, _STD_RTOL * max(max_abs_val, _TINY_SCALE))
+    if lhs_std > std_tol and rhs_std > std_tol:
+        return float(np.clip(cov_mean / (lhs_std * rhs_std), -1.0, 1.0))
+    if lhs_std <= std_tol and rhs_std <= std_tol and max_abs_err <= std_tol:
+        return 1.0
+    return float('nan')
+
+
 def _compute_pearson_and_var_ratio(
     lv: np.ndarray,
     rv: np.ndarray,
     max_abs_err: float,
     spec: MaskErrorSpec,
-) -> dict[str, float]:
+) -> tuple[dict[str, float], float, float]:
     out: dict[str, float] = {}
     lhs_mean = float(np.mean(lv))
     rhs_mean = float(np.mean(rv))
@@ -641,13 +675,9 @@ def _compute_pearson_and_var_ratio(
     rhs_var = float(np.mean(rhs_centered * rhs_centered))
     lhs_std = math.sqrt(lhs_var)
     rhs_std = math.sqrt(rhs_var)
-
-    scale = max(
-        float(np.max(np.abs(lv))),
-        float(np.max(np.abs(rv))),
-        _TINY_SCALE,
-    )
-    std_tol = max(_TINY_SCALE, _STD_RTOL * scale)
+    cov_sum = float(np.dot(lhs_centered, rhs_centered))
+    max_abs_val = max(float(np.max(np.abs(lv))), float(np.max(np.abs(rv))))
+    std_tol = max(_TINY_SCALE, _STD_RTOL * max(max_abs_val, _TINY_SCALE))
     var_tol = std_tol * std_tol
 
     if spec.include_moments:
@@ -657,18 +687,15 @@ def _compute_pearson_and_var_ratio(
         out[f'{spec.rhs_name}_std'] = rhs_std
 
     if spec.include_pearson:
-        if lv.size < spec.min_corr_pts:
-            pearson_r = float('nan')
-        elif lhs_std > std_tol and rhs_std > std_tol:
-            cov = float(np.mean(lhs_centered * rhs_centered))
-            pearson_r = float(np.clip(cov / (lhs_std * rhs_std), -1.0, 1.0))
-        elif (
-            lhs_std <= std_tol and rhs_std <= std_tol and max_abs_err <= std_tol
-        ):
-            pearson_r = 1.0
-        else:
-            pearson_r = float('nan')
-        out['pearson_r'] = pearson_r
+        out['pearson_r'] = pearson_from_moments(
+            lv.size,
+            lhs_std,
+            rhs_std,
+            cov_sum / lv.size,
+            max_abs_err=max_abs_err,
+            max_abs_val=max_abs_val,
+            min_corr_pts=spec.min_corr_pts,
+        )
 
     if spec.include_var_ratio:
         if lv.size < spec.min_corr_pts:
@@ -681,15 +708,15 @@ def _compute_pearson_and_var_ratio(
             var_ratio = float('nan')
         out['var_ratio'] = float(var_ratio)
 
-    return out
+    return out, cov_sum, max_abs_val
 
 
-def compute_mask_and_error_stats(
+def compute_mask_and_error_stats_with_aux(
     lhs: np.ndarray,
     rhs: np.ndarray,
     spec: MaskErrorSpec,
-) -> dict[str, Any]:
-    """Compute exact 4-way NaN confusion matrix and pooled error statistics."""
+) -> tuple[dict[str, Any], np.ndarray, float, float]:
+    """Compute 4-way NaN mask, error stats, and ``(abs_err, cov, scale)``."""
     lhs_nd = np.asarray(lhs, dtype=np.float64)
     rhs_nd = np.asarray(rhs, dtype=np.float64)
     if lhs_nd.shape != rhs_nd.shape:
@@ -706,9 +733,11 @@ def compute_mask_and_error_stats(
     rhs_fin = np.isfinite(rhs_arr)
     both_valid = lhs_fin & rhs_fin
     n_valid = int(np.sum(both_valid))
-    n_both_nan = int(np.sum((~lhs_fin) & (~rhs_fin)))
-    n_lhs_only = int(np.sum((~lhs_fin) & rhs_fin))
-    n_rhs_only = int(np.sum(lhs_fin & (~rhs_fin)))
+    n_lhs_fin = int(np.sum(lhs_fin))
+    n_rhs_fin = int(np.sum(rhs_fin))
+    n_both_nan = total - n_lhs_fin - n_rhs_fin + n_valid
+    n_lhs_only = n_rhs_fin - n_valid
+    n_rhs_only = n_lhs_fin - n_valid
     pct_scale = _PCT_MAX / total if total > 0 else 0.0
 
     out: dict[str, Any] = {
@@ -725,7 +754,7 @@ def compute_mask_and_error_stats(
     }
     if n_valid == 0:
         out.update(_empty_error_metrics(spec))
-        return out
+        return out, np.empty(0, dtype=np.float64), 0.0, 0.0
 
     lv = lhs_arr[both_valid]
     rv = rhs_arr[both_valid]
@@ -750,8 +779,120 @@ def compute_mask_and_error_stats(
     for tol_key, tol in spec.tolerances:
         out[tol_key] = float(np.mean(abs_err <= tol))
 
-    out.update(_compute_pearson_and_var_ratio(lv, rv, max_abs_err, spec))
-    return out
+    moment_stats, cov_sum, max_abs_val = _compute_pearson_and_var_ratio(
+        lv, rv, max_abs_err, spec
+    )
+    out.update(moment_stats)
+    return out, abs_err, cov_sum, max_abs_val
+
+
+def compute_mask_and_error_stats(
+    lhs: np.ndarray,
+    rhs: np.ndarray,
+    spec: MaskErrorSpec,
+) -> dict[str, Any]:
+    """Compute exact 4-way NaN confusion matrix and pooled error statistics."""
+    return compute_mask_and_error_stats_with_aux(lhs, rhs, spec)[0]
+
+
+def make_mask_col_specs(  # noqa: PLR0913
+    lhs_key: str,
+    rhs_key: str,
+    lhs_label: str,
+    rhs_label: str,
+    *,
+    total_key: str = 'total_points',
+    total_label: str = 'Total Points',
+    flag_header: str = 'NaN Flag',
+    valid_decimals: int = 3,
+    only_decimals: int = 4,
+) -> dict[str, tuple[str, str, Callable[[pd.Series], str]]]:
+    """Build 4-way NaN mask column specs for ``render_df_markdown_table``."""
+    lhs_cnt = f'{lhs_key}_only_nan_count'
+    specs: dict[str, tuple[str, str, Callable[[pd.Series], str]]] = {
+        total_key: (total_label, '---:', lambda r: f'{int(r[total_key]):,}'),
+        **{
+            key: (
+                f'{lbl} (Count / %)',
+                '---:',
+                lambda r, c=f'{key}_count', p=f'{key}_pct', d=dec: (
+                    f'{int(r[c]):,} ({r[p]:.{d}f}%)'
+                ),
+            )
+            for key, lbl, dec in (
+                ('both_valid', 'Both Valid', valid_decimals),
+                ('both_nan', 'Both NaN', valid_decimals),
+                (f'{lhs_key}_only_nan', f'{lhs_label}-Only NaN', only_decimals),
+                (f'{rhs_key}_only_nan', f'{rhs_label}-Only NaN', only_decimals),
+            )
+        },
+        'nan_flag': (
+            flag_header,
+            ':---',
+            lambda r: (
+                f'`DISCREPANCY ({int(r[lhs_cnt]):,})`'
+                if int(r[lhs_cnt]) > 0
+                else '`OK (0)`'
+            ),
+        ),
+    }
+    return specs
+
+
+def render_df_markdown_table(
+    df: pd.DataFrame,
+    col_keys: Sequence[str],
+    col_specs: Mapping[str, tuple[str, str, Callable[[pd.Series], str]]],
+) -> list[str]:
+    """Render selected DataFrame columns as a GFM table via ``col_specs``."""
+    return render_markdown_table(
+        [col_specs[k][0] for k in col_keys],
+        [[col_specs[k][2](r) for k in col_keys] for _, r in df.iterrows()],
+        [col_specs[k][1] for k in col_keys],
+    )
+
+
+def run_spawn_pool[T, R](  # noqa: PLR0913
+    items: Sequence[T],
+    worker_fn: Callable[..., R],
+    *,
+    workers: int,
+    worker_kwargs: Mapping[str, Any] | None = None,
+    serial_fn: Callable[[T], R] | None = None,
+    initializer: Callable[..., Any] | None = configure_worker_env,
+    initargs: tuple[Any, ...] = (),
+    on_result: Callable[[int, R], None] | None = None,
+) -> list[R]:
+    """Run ``worker_fn`` serially (``workers<=1``) or in a spawn pool."""
+    if not items:
+        return []
+
+    def _record(done: int, res: R) -> R:
+        if on_result is not None:
+            on_result(done, res)
+        return res
+
+    kw = dict(worker_kwargs) if worker_kwargs else {}
+    if workers <= 1:
+        fn = serial_fn or (lambda item: worker_fn(item, **kw))
+        return [_record(i, fn(item)) for i, item in enumerate(items, start=1)]
+
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=multiprocessing.get_context('spawn'),
+        initializer=initializer,
+        initargs=initargs,
+    ) as executor:
+        futures = {
+            executor.submit(worker_fn, item, **kw): idx
+            for idx, item in enumerate(items)
+        }
+        ordered = [
+            (futures[fut], _record(i, fut.result()))
+            for i, fut in enumerate(as_completed(futures), start=1)
+        ]
+    ordered.sort(key=lambda pair: pair[0])
+    return [res for _, res in ordered]
 
 
 def render_markdown_table(
