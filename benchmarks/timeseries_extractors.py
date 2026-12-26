@@ -48,13 +48,20 @@ from benchmarks._common import (
     MaskErrorSpec,
     compute_mask_and_error_stats,
     get_size_tier,
+    make_mask_col_specs,
     normalize_time_index,
     normalize_utc_date,
+    parse_utc_date_range,
+    percentile_ladder,
     positive_int,
+    render_df_markdown_table,
     render_markdown_table,
     resolve_benchmark_dataset_path,
     storage_locations_overlap,
     wrap_longitudes_to_180,
+)
+from benchmarks._common import (
+    decode_basin_id as _decode_basin_id,
 )
 from openhydronet.multimet.timeseries_extractors.config import (
     FORECAST_LEAD_DAYS,
@@ -174,10 +181,6 @@ def classify_hres_upstream_tier(
 ) -> str:
     """Classify a date window into its HRES upstream source tier."""
     s, e = normalize_utc_date(start_date), normalize_utc_date(end_date)
-    if pd.isna(s) or pd.isna(e):
-        raise ValueError(
-            f'Invalid HRES tier date range: {start_date!r}..{end_date!r}.'
-        )
     if e <= HRES_TIER1_END:
         return 'Tier 1 (WB2: 2016-01-01..2023-01-10)'
     if s >= HRES_TIER2_START and e <= HRES_TIER2_END:
@@ -207,32 +210,15 @@ def parse_date_windows(
                 raise ValueError(
                     f'Invalid date window {tok!r}; use YYYY-MM-DD:YYYY-MM-DD.'
                 )
-            start_dt = normalize_utc_date(start_str.strip())
-            end_dt = normalize_utc_date(end_str.strip())
-            if pd.isna(start_dt) or pd.isna(end_dt):
-                raise ValueError(f'Invalid date window {tok!r}.')
-            if end_dt < start_dt:
-                raise ValueError(
-                    f'Invalid window {tok!r}: end < start ({end_str}).'
-                )
+            start_dt, end_dt = parse_utc_date_range(
+                start_str.strip(), end_str.strip()
+            )
             parsed.append(
                 (start_dt, end_dt, f'{start_dt:%Y-%m-%d}:{end_dt:%Y-%m-%d}')
             )
     if not parsed:
         raise ValueError('No valid date windows found in --date-windows.')
     return parsed
-
-
-def _resolve_and_check_dataset_path(
-    dataset_path: str, *, project: str | None = None
-) -> tuple[str, bool]:
-    resolved, is_remote, _ = resolve_benchmark_dataset_path(
-        dataset_path,
-        check_exists=True,
-        project=project,
-        gcs_exists_fn=gcs_path_exists,
-    )
-    return resolved, is_remote
 
 
 def _decode_geometry_value(val: object) -> BaseGeometry:
@@ -385,8 +371,11 @@ def load_benchmark_dataset(
     project: str | None = None,
 ) -> gpd.GeoDataFrame:
     """Load a benchmark basin dataset while preserving empty/None rows."""
-    resolved_path, is_remote = _resolve_and_check_dataset_path(
-        dataset_path, project=project
+    resolved_path, is_remote, _ = resolve_benchmark_dataset_path(
+        dataset_path,
+        check_exists=True,
+        project=project,
+        gcs_exists_fn=gcs_path_exists,
     )
     gdf = _read_raw_benchmark_gdf(
         resolved_path, is_remote=is_remote, dataset_path=dataset_path
@@ -504,14 +493,7 @@ def extract_window_with_chunking(  # noqa: PLR0913
     )
     if chunk_days < 1:
         raise ValueError(f'max_days_per_chunk must be >= 1, got {chunk_days}.')
-    start_dt, end_dt = (
-        normalize_utc_date(start_date),
-        normalize_utc_date(end_date),
-    )
-    if pd.isna(start_dt) or pd.isna(end_dt):
-        raise ValueError(
-            f'Invalid extraction window: {start_date!r}..{end_date!r}.'
-        )
+    start_dt, end_dt = parse_utc_date_range(start_date, end_date)
     all_dates = pd.date_range(start_dt, end_dt, freq='1D')
     if len(all_dates) <= chunk_days:
         return extract_from_archive(
@@ -557,45 +539,48 @@ def compute_per_basin_nse_kge(
     ext_2d: np.ndarray, can_2d: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute per-basin ``(pearson_r, nse, kge)`` for ``(N_basins, N_pts)``."""
-    n_basins = ext_2d.shape[0]
-    r_arr = np.full(n_basins, np.nan, dtype=np.float64)
-    nse_arr = np.full(n_basins, np.nan, dtype=np.float64)
-    kge_arr = np.full(n_basins, np.nan, dtype=np.float64)
+    ext = np.asarray(ext_2d, dtype=np.float64)
+    can = np.asarray(can_2d, dtype=np.float64)
+    valid = np.isfinite(ext) & np.isfinite(can)
+    n_pts = np.sum(valid, axis=1)
+    enough = n_pts >= _MIN_CORR_PTS
+    n_safe = np.where(enough, n_pts, 1).astype(np.float64)
 
-    for b in range(n_basins):
-        valid = np.isfinite(ext_2d[b]) & np.isfinite(can_2d[b])
-        if int(np.sum(valid)) < _MIN_CORR_PTS:
-            continue
-        ev, cv = (
-            ext_2d[b, valid].astype(np.float64),
-            can_2d[b, valid].astype(np.float64),
+    ext = np.where(valid, ext, 0.0)
+    can = np.where(valid, can, 0.0)
+    e_mean = np.sum(ext, axis=1) / n_safe
+    c_mean = np.sum(can, axis=1) / n_safe
+    mse = np.sum((ext - can) ** 2, axis=1) / n_safe
+    e_cent = np.where(valid, ext - e_mean[:, None], 0.0)
+    c_cent = np.where(valid, can - c_mean[:, None], 0.0)
+    e_var = np.sum(e_cent * e_cent, axis=1) / n_safe
+    c_var = np.sum(c_cent * c_cent, axis=1) / n_safe
+
+    const_match = enough & (c_var <= _VAR_EPS) & (mse <= _VAR_EPS)
+    has_c = enough & ~const_match & (c_var > _VAR_EPS)
+    has_both = has_c & (e_var > _VAR_EPS)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        e_std, c_std = np.sqrt(e_var), np.sqrt(c_var)
+        r_raw = np.clip(
+            np.sum(e_cent * c_cent, axis=1) / (n_safe * e_std * c_std),
+            -1.0,
+            1.0,
         )
-        mse = float(np.mean((ev - cv) ** 2))
-        c_mean, e_mean = float(np.mean(cv)), float(np.mean(ev))
-        c_cent, e_cent = cv - c_mean, ev - e_mean
-        c_var, e_var = (
-            float(np.mean(c_cent * c_cent)),
-            float(np.mean(e_cent * e_cent)),
+        r_arr = np.where(const_match, 1.0, np.where(has_both, r_raw, np.nan))
+        nse = np.where(
+            const_match, 1.0, np.where(has_c, 1.0 - mse / c_var, np.nan)
         )
-        if c_var <= _VAR_EPS and mse <= _VAR_EPS:
-            r_arr[b] = nse_arr[b] = kge_arr[b] = 1.0
-            continue
-        if c_var > _VAR_EPS:
-            nse_arr[b] = 1.0 - (mse / c_var)
-        if c_var > _VAR_EPS and e_var > _VAR_EPS:
-            c_std, e_std = math.sqrt(c_var), math.sqrt(e_var)
-            r_val = float(
-                np.clip(
-                    float(np.mean(e_cent * c_cent)) / (e_std * c_std), -1.0, 1.0
-                )
-            )
-            r_arr[b] = r_val
-            if abs(c_mean) > _VAR_EPS:
-                alpha, beta = e_std / c_std, e_mean / c_mean
-                kge_arr[b] = 1.0 - math.sqrt(
-                    (r_val - 1.0) ** 2 + (alpha - 1.0) ** 2 + (beta - 1.0) ** 2
-                )
-    return r_arr, nse_arr, kge_arr
+        kge_raw = 1.0 - np.sqrt(
+            (r_raw - 1.0) ** 2
+            + (e_std / c_std - 1.0) ** 2
+            + (e_mean / c_mean - 1.0) ** 2
+        )
+        kge = np.where(
+            const_match,
+            1.0,
+            np.where(has_both & (np.abs(c_mean) > _VAR_EPS), kge_raw, np.nan),
+        )
+    return r_arr, nse, kge
 
 
 def _summarize_skill_distribution(
@@ -603,30 +588,23 @@ def _summarize_skill_distribution(
 ) -> dict[str, float]:
     finite_mask = np.isfinite(metric_arr)
     valid = metric_arr[finite_mask]
-    nan = float('nan')
-    pcts = (
-        [float(v) for v in np.percentile(valid, [0, 1, 5, 10, 25, 50])]
-        if valid.size > 0
-        else [nan] * 6
-    )
-    mean_val = float(np.mean(valid)) if valid.size > 0 else nan
-
+    ladder = percentile_ladder(metric_arr, (0, 1, 5, 10, 25, 50))
     uncond_mask = finite_mask | basin_failed
-    if np.any(uncond_mask):
-        uncond = np.where(
-            finite_mask[uncond_mask], metric_arr[uncond_mask], _UNCOND_PENALTY
-        )
-        u_p10, u_p50 = (float(v) for v in np.percentile(uncond, [10, 50]))
-    else:
-        u_p10 = u_p50 = nan
-
+    uncond = np.where(
+        finite_mask[uncond_mask], metric_arr[uncond_mask], _UNCOND_PENALTY
+    )
+    u_ladder = percentile_ladder(uncond, (10, 50))
     return {
-        f'min_{prefix}': pcts[0], f'p1_{prefix}': pcts[1],
-        f'p5_{prefix}': pcts[2], f'p10_{prefix}': pcts[3],
-        f'p25_{prefix}': pcts[4], f'median_{prefix}': pcts[5],
-        f'mean_{prefix}': mean_val,
-        f'uncond_p10_{prefix}': u_p10, f'uncond_median_{prefix}': u_p50,
-    }  # fmt: skip
+        **{
+            f'{("median" if k == "p50" else k)}_{prefix}': v
+            for k, v in ladder.items()
+        },
+        f'mean_{prefix}': float(np.mean(valid))
+        if valid.size > 0
+        else float('nan'),
+        f'uncond_p10_{prefix}': u_ladder['p10'],
+        f'uncond_median_{prefix}': u_ladder['p50'],
+    }
 
 
 def _remap_mask_stats(stats: dict[str, Any]) -> dict[str, Any]:
@@ -798,62 +776,25 @@ def _align_canonical_slice(  # noqa: PLR0913
     return ds_sub
 
 
-def _cnt_pct_fmt(
-    c_key: str, p_key: str, dec: int
-) -> Callable[[pd.Series], str]:
-    return lambda r: f'{int(r[c_key]):,} ({r[p_key]:.{dec}f}%)'
-
-
 def _build_col_specs() -> dict[
     str, tuple[str, str, Callable[[pd.Series], str]]
 ]:
-    specs: dict[str, tuple[str, str, Callable[[pd.Series], str]]] = {
-        'upstream_tier': (
-            'Upstream Tier',
-            ':---',
-            lambda r: str(r['upstream_tier']),
-        ),
-        'lead_time': ('Lead Day', '---:', lambda r: str(int(r['lead_time']))),
-        'n_basins': ('Basins', '---:', lambda r: str(int(r['n_basins']))),
-        'total_points': (
-            'Total Points',
-            '---:',
-            lambda r: f'{int(r["total_points"]):,}',
-        ),
-        'both_valid': (
-            'Both Valid (Count / %)',
-            '---:',
-            _cnt_pct_fmt('both_valid_count', 'both_valid_pct', 3),
-        ),
-        'both_nan': (
-            'Both NaN (Count / %)',
-            '---:',
-            _cnt_pct_fmt('both_nan_count', 'both_nan_pct', 3),
-        ),
-        'ext_only_nan': (
-            'Ext-Only NaN (Count / %)',
-            '---:',
-            _cnt_pct_fmt(
-                'extracted_only_nan_count', 'extracted_only_nan_pct', 4
+    specs = make_mask_col_specs('extracted', 'canonical', 'Ext', 'Canon')
+    specs.update(
+        {
+            'upstream_tier': (
+                'Upstream Tier',
+                ':---',
+                lambda r: str(r['upstream_tier']),
             ),
-        ),
-        'can_only_nan': (
-            'Canon-Only NaN (Count / %)',
-            '---:',
-            _cnt_pct_fmt(
-                'canonical_only_nan_count', 'canonical_only_nan_pct', 4
+            'lead_time': (
+                'Lead Day',
+                '---:',
+                lambda r: str(int(r['lead_time'])),
             ),
-        ),
-        'nan_flag': (
-            'NaN Flag',
-            ':---',
-            lambda r: (
-                f'`DISCREPANCY ({int(r["extracted_only_nan_count"]):,})`'
-                if int(r['extracted_only_nan_count']) > 0
-                else '`OK (0)`'
-            ),
-        ),
-    }
+            'n_basins': ('Basins', '---:', lambda r: str(int(r['n_basins']))),
+        }
+    )
     for k, hdr in (
         ('product', 'Product'),
         ('variable', 'Variable'),
@@ -890,7 +831,7 @@ def _build_col_specs() -> dict[
 _COL_SPECS = _build_col_specs()
 _MASK_COLS = (
     'n_basins', 'total_points', 'both_valid', 'both_nan',
-    'ext_only_nan', 'can_only_nan', 'nan_flag',
+    'extracted_only_nan', 'canonical_only_nan', 'nan_flag',
 )  # fmt: skip
 _CORE_SKILL = (
     'pearson_r', 'median_nse', 'mean_nse', 'median_kge',
@@ -906,14 +847,6 @@ _GROUP_SKILL = (
     'pearson_r', 'median_nse', 'mean_nse', 'median_kge',
     'bias', 'mae', 'rmse', 'p95_abs_err', 'max_abs_err',
 )  # fmt: skip
-
-
-def _render_df_table(df: pd.DataFrame, col_keys: Sequence[str]) -> list[str]:
-    return render_markdown_table(
-        [_COL_SPECS[k][0] for k in col_keys],
-        [[_COL_SPECS[k][2](r) for k in col_keys] for _, r in df.iterrows()],
-        [_COL_SPECS[k][1] for k in col_keys],
-    )
 
 
 def _select_all_matched(df: pd.DataFrame) -> pd.DataFrame:
@@ -1023,7 +956,7 @@ def _write_benchmark_markdown_report(  # noqa: PLR0913
                 '',
                 f'## {num}. {title} (`all_matched`, n={n_matched})',
                 '',
-                *_render_df_table(tbl_df, cols),
+                *render_df_markdown_table(tbl_df, cols, _COL_SPECS),
             ]
         )
 
@@ -1037,7 +970,7 @@ def _write_benchmark_markdown_report(  # noqa: PLR0913
                     f'(`all_matched`, n={n_matched})'
                 ),
                 '',
-                *_render_df_table(
+                *render_df_markdown_table(
                     _select_all_matched(hres_lead_df),
                     (
                         'variable',
@@ -1046,6 +979,7 @@ def _write_benchmark_markdown_report(  # noqa: PLR0913
                         *_MASK_COLS,
                         *_CORE_SKILL,
                     ),
+                    _COL_SPECS,
                 ),
             ]
         )
@@ -1060,7 +994,8 @@ def _write_benchmark_markdown_report(  # noqa: PLR0913
         ]  # fmt: skip
         subset_cols = (
             'product', 'variable', 'basin_subset', 'n_basins', 'total_points',
-            'both_valid', 'ext_only_nan', 'can_only_nan', *_CORE_SKILL,
+            'both_valid', 'extracted_only_nan', 'canonical_only_nan',
+            *_CORE_SKILL,
         )  # fmt: skip
         lines.extend(
             [
@@ -1094,18 +1029,12 @@ def _write_benchmark_markdown_report(  # noqa: PLR0913
                     '`unrevised_geometry` vs. `revised_geometry`)'
                 ),
                 '',
-                *_render_df_table(summary_df, subset_cols),
+                *render_df_markdown_table(summary_df, subset_cols, _COL_SPECS),
             ]
         )
 
     report_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     return str(report_path)
-
-
-def _decode_basin_id(raw: object) -> str:
-    if isinstance(raw, (bytes, bytearray, np.bytes_)):
-        return bytes(raw).decode('utf-8').rstrip('\x00')
-    return str(raw).rstrip('\x00')
 
 
 def _open_canonical_stores_and_intersect_basins(  # noqa: PLR0913

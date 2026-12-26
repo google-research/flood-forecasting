@@ -368,6 +368,65 @@ class TestCatchmentBenchmarkModule:
                 river_network_path=str(rivers_shp),
             )
 
+    def test_get_cached_river_network_routes_gdb_and_merit_dirs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Route RiverATLAS .gdb/dirs to from_hydrorivers, not MERIT."""
+        gdb_dir = tmp_path / 'RiverATLAS_v10.gdb'
+        gdb_dir.mkdir()
+        regional_dir = tmp_path / 'RiverATLAS_regional'
+        regional_dir.mkdir()
+        (regional_dir / 'RiverATLAS_v10_na.shp').write_bytes(b'')
+        shp_file = tmp_path / 'HydroRIVERS_v10_na.shp'
+        shp_file.write_bytes(b'')
+        merit_dir = tmp_path / 'merit_rivers'
+        merit_dir.mkdir()
+        (merit_dir / 'riv_pfaf_71_MERIT_Hydro_v07_Basins_v01.shp').write_bytes(
+            b''
+        )
+        merit_empty_dir = tmp_path / 'merit_empty'
+        merit_empty_dir.mkdir()
+
+        calls: list[tuple[str, Path]] = []
+
+        def _fake_hydro(path: str | Path) -> object:
+            calls.append(('hydrorivers', Path(path)))
+            return ('hydrorivers', Path(path))
+
+        def _fake_merit(path: str | Path) -> object:
+            calls.append(('merit', Path(path)))
+            return ('merit', Path(path))
+
+        monkeypatch.setattr(RiverNetwork, 'from_hydrorivers', _fake_hydro)
+        monkeypatch.setattr(RiverNetwork, 'from_merit_basins', _fake_merit)
+        cd_bench._get_cached_river_network.cache_clear()  # noqa: SLF001
+        try:
+            assert cd_bench._get_cached_river_network(  # noqa: SLF001
+                str(gdb_dir), 'hydrosheds_90m'
+            ) == ('hydrorivers', gdb_dir)
+            assert cd_bench._get_cached_river_network(  # noqa: SLF001
+                str(regional_dir), 'hydrosheds_90m'
+            ) == ('hydrorivers', regional_dir)
+            assert cd_bench._get_cached_river_network(  # noqa: SLF001
+                str(shp_file), 'hydrosheds_90m'
+            ) == ('hydrorivers', shp_file)
+            assert cd_bench._get_cached_river_network(  # noqa: SLF001
+                str(merit_dir), 'hydrosheds_90m'
+            ) == ('merit', merit_dir)
+            assert cd_bench._get_cached_river_network(  # noqa: SLF001
+                str(merit_empty_dir), 'merit_hydro_90m'
+            ) == ('merit', merit_empty_dir)
+        finally:
+            cd_bench._get_cached_river_network.cache_clear()  # noqa: SLF001
+
+        assert calls == [
+            ('hydrorivers', gdb_dir),
+            ('hydrorivers', regional_dir),
+            ('hydrorivers', shp_file),
+            ('merit', merit_dir),
+            ('merit', merit_empty_dir),
+        ]
+
     def test_gcs_precache_uses_dataset_cache_dir_merit_and_skips_missing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

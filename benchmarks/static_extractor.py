@@ -18,10 +18,8 @@ from __future__ import annotations
 
 import argparse
 import math
-import multiprocessing as mp
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -42,6 +40,8 @@ from benchmarks._common import (
     positive_int,
     render_ascii_table,
     render_markdown_table,
+    round_finite,
+    run_spawn_pool,
 )
 from openhydronet.multimet.catchment_delineation.datasets import HYDROSHEDS_90M
 from openhydronet.multimet.static_extractor.config import MAJORITY_PROPERTIES
@@ -178,10 +178,6 @@ def get_attribute_category(attr_name: str) -> str:
     return 'Other'
 
 
-def _round_or_nan(val: float, ndigits: int) -> float:
-    return round(float(val), ndigits) if math.isfinite(val) else np.nan
-
-
 def _finite_pairs(
     y_true: np.ndarray, y_pred: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, int, int, int]:
@@ -220,13 +216,13 @@ def _compute_relative_error_stats(
         else np.nan
     )
     return {
-        'med_rel_error_pct': _round_or_nan(pcts['p50'], 3),
-        'p75_rel_error_pct': _round_or_nan(pcts['p75'], 3),
-        'p90_rel_error_pct': _round_or_nan(pcts['p90'], 3),
-        'p95_rel_error_pct': _round_or_nan(pcts['p95'], 3),
-        'p99_rel_error_pct': _round_or_nan(pcts['p99'], 3),
-        'max_rel_error_pct': _round_or_nan(pcts['max'], 3),
-        'unconditional_within_1pct_pct': _round_or_nan(uncond_within, 2),
+        **{
+            f'{("med" if k == "p50" else k)}_rel_error_pct': round_finite(
+                pcts[k], 3
+            )
+            for k in ('p50', 'p75', 'p90', 'p95', 'p99', 'max')
+        },
+        'unconditional_within_1pct_pct': round_finite(uncond_within, 2),
     }
 
 
@@ -293,13 +289,13 @@ def compute_continuous_metrics(
 
     return {
         **counts,
-        'pearson_r': _round_or_nan(pearson_r_val, 5),
-        'penalized_pearson_r': _round_or_nan(penalized_r_val, 5),
-        'spearman_rho': _round_or_nan(spearman_rho_val, 5),
-        'r2': _round_or_nan(r2_val, 5),
-        'mae': _round_or_nan(float(np.mean(abs_diff)), 4),
-        'rmse': _round_or_nan(float(np.sqrt(np.mean(diff**2))), 4),
-        'max_abs_error': _round_or_nan(float(np.max(abs_diff)), 4),
+        'pearson_r': round_finite(pearson_r_val, 5),
+        'penalized_pearson_r': round_finite(penalized_r_val, 5),
+        'spearman_rho': round_finite(spearman_rho_val, 5),
+        'r2': round_finite(r2_val, 5),
+        'mae': round_finite(float(np.mean(abs_diff)), 4),
+        'rmse': round_finite(float(np.sqrt(np.mean(diff**2))), 4),
+        'max_abs_error': round_finite(float(np.max(abs_diff)), 4),
         **rel_stats,
     }
 
@@ -330,7 +326,7 @@ def compute_categorical_metrics(
     return {
         **counts,
         'accuracy_pct': round(float(matches / n * _PCT_SCALE), 2),
-        'unconditional_accuracy_pct': _round_or_nan(uncond_acc, 2),
+        'unconditional_accuracy_pct': round_finite(uncond_acc, 2),
         'classes_count': len(np.unique(np.concatenate([y_t, y_p]))),
     }
 
@@ -415,8 +411,8 @@ def _worker_evaluate_basin(
     base.update(
         {
             'calc_area_km2': round(calc_area, 2),
-            'area_bias_pct': _round_or_nan(bias, 2),
-            'abs_area_err_pct': _round_or_nan(abs(bias), 2),
+            'area_bias_pct': round_finite(bias, 2),
+            'abs_area_err_pct': round_finite(abs(bias), 2),
             'subbasins_count': int(res.n_subbasins),
             'elapsed_sec': round(time.time() - t0, 3),
             'extracted_attrs': attrs,
@@ -630,38 +626,25 @@ def _build_report_context(
     ooc = int(basin_df['status'].str.startswith('OUT_OF_COVERAGE').sum())
     total = len(basin_df)
     in_cov = total - ooc
-    in_cov_pct = (_PCT_SCALE * succ / in_cov) if in_cov else 0.0
     cont = attr_df[attr_df['type'] == 'continuous']
     cat = attr_df[attr_df['type'] == 'categorical']
     n_era5 = int((attr_df['category'] == 'Caravan ERA5 Climate').sum())
     n_hydro = len(attr_df) - n_era5
-
+    r_s = cont['pearson_r']
     pen_r = cont['penalized_pearson_r'].dropna()
-    pen_mean = float(pen_r.mean()) if not pen_r.empty else np.nan
-    r99_n = int((cont['pearson_r'] >= _R_HIGH_99).sum())
-    pct_r99 = float((cont['pearson_r'] >= _R_HIGH_99).mean() * _PCT_SCALE)
-    pct_r95 = float((cont['pearson_r'] >= _R_HIGH_95).mean() * _PCT_SCALE)
-    pct_r90 = float((cont['pearson_r'] >= _R_HIGH_90).mean() * _PCT_SCALE)
-    miss_cells = int(attr_df['pred_nan_when_ref_valid'].sum())
-    miss_attrs = int((attr_df['pred_nan_when_ref_valid'] > 0).sum())
-    ref_nans = int(attr_df['ref_nan_count'].sum())
-    cat_acc = float(cat['accuracy_pct'].mean())
-    cat_uacc = float(cat['unconditional_accuracy_pct'].mean())
-    mean_r = float(cont['pearson_r'].mean())
-    med_r = float(cont['pearson_r'].median())
-    med_rel = float(cont['med_rel_error_pct'].median())
-    max_rel = float(cont['max_rel_error_pct'].max())
-    max_abs = float(cont['max_abs_error'].max())
-    sec_per_b = total_wall_time / max(1, total)
+    miss_s = attr_df['pred_nan_when_ref_valid']
 
-    r_tail = format_percentile_tail(pen_r, _R_TAIL_QS, precision=4)
+    def _pct_ge(thr: float) -> float:
+        return float((r_s >= thr).mean() * _PCT_SCALE)
+
+    def _max_attr(col: str, fmt: str, suffix: str = '') -> str:
+        lbl = _idxmax_label(cont, col, 'attribute')
+        return f'{cont[col].max():{fmt}}{suffix} (Attribute: {lbl})'
+
+    in_cov_pct = (_PCT_SCALE * succ / in_cov) if in_cov else 0.0
     area_tail = format_percentile_tail(
         basin_df['abs_area_err_pct'], _REL_ERR_QS, precision=2, suffix='%'
     )
-    worst_area = _idxmax_label(basin_df, 'abs_area_err_pct', 'gauge_id')
-    worst_attr = _idxmax_label(cont, 'max_rel_error_pct', 'attribute')
-    worst_abs = _idxmax_label(cont, 'max_abs_error', 'attribute')
-
     summary_items = [
         (
             'Total Basins Evaluated',
@@ -669,7 +652,10 @@ def _build_report_context(
         ),
         (
             'Total Wall-Clock Time',
-            f'{total_wall_time:.2f}s ({sec_per_b:.3f}s / basin)',
+            (
+                f'{total_wall_time:.2f}s '
+                f'({total_wall_time / max(1, total):.3f}s / basin)'
+            ),
         ),
         (
             'In-Coverage Success Rate',
@@ -685,33 +671,52 @@ def _build_report_context(
         (
             'Missing Preds (Ref Valid)',
             (
-                f'{miss_cells} cells across {miss_attrs} / {len(attr_df)} '
-                f'attributes (Ref NaN={ref_nans})'
+                f'{int(miss_s.sum())} cells across {int((miss_s > 0).sum())} '
+                f'/ {len(attr_df)} attributes '
+                f'(Ref NaN={int(attr_df["ref_nan_count"].sum())})'
             ),
         ),
         (
             'Continuous Attributes Mean r',
-            f'{mean_r:.4f} (Penalized: {pen_mean:.4f})',
+            f'{r_s.mean():.4f} (Penalized: {pen_r.mean():.4f})',
         ),
-        ('Continuous Attributes Med r', f'{med_r:.5f}'),
-        ('Penalized Pearson r Tail', r_tail),
+        ('Continuous Attributes Med r', f'{r_s.median():.5f}'),
+        (
+            'Penalized Pearson r Tail',
+            format_percentile_tail(pen_r, _R_TAIL_QS, precision=4),
+        ),
         (
             'Attributes with r >= 0.99',
-            f'{pct_r99:.1f}% ({r99_n} / {len(cont)})',
+            (
+                f'{_pct_ge(_R_HIGH_99):.1f}% '
+                f'({int((r_s >= _R_HIGH_99).sum())} / {len(cont)})'
+            ),
         ),
-        ('Attributes with r >= 0.95', f'{pct_r95:.1f}%'),
-        ('Attributes with r >= 0.90', f'{pct_r90:.1f}%'),
+        ('Attributes with r >= 0.95', f'{_pct_ge(_R_HIGH_95):.1f}%'),
+        ('Attributes with r >= 0.90', f'{_pct_ge(_R_HIGH_90):.1f}%'),
         (
             'Categorical Majority Acc',
-            f'{cat_acc:.2f}% (Unconditional NaN=wrong: {cat_uacc:.2f}%)',
+            (
+                f'{cat["accuracy_pct"].mean():.2f}% (Unconditional NaN=wrong: '
+                f'{cat["unconditional_accuracy_pct"].mean():.2f}%)'
+            ),
         ),
-        ('Basin Area Error Tail (%)', f'{area_tail} (Worst: {worst_area})'),
-        ('Median Attribute Rel Error', f'{med_rel:.2f}%'),
+        (
+            'Basin Area Error Tail (%)',
+            (
+                f'{area_tail} (Worst: '
+                f'{_idxmax_label(basin_df, "abs_area_err_pct", "gauge_id")})'
+            ),
+        ),
+        (
+            'Median Attribute Rel Error',
+            f'{cont["med_rel_error_pct"].median():.2f}%',
+        ),
         (
             'Maximum Attribute Rel Error',
-            f'{max_rel:.2f}% (Attribute: {worst_attr})',
+            _max_attr('max_rel_error_pct', '.2f', '%'),
         ),
-        ('Maximum Absolute Error', f'{max_abs:.4f} (Attribute: {worst_abs})'),
+        ('Maximum Absolute Error', _max_attr('max_abs_error', '.4f')),
     ]
 
     def _group_rows(col: str) -> list[list[Any]]:
@@ -847,32 +852,21 @@ def _execute_tasks(
     pre_ext: StaticAttributesExtractor,
 ) -> list[dict[str, Any]]:
     """Evaluate tasks in-process (workers<=1) or across a spawn pool."""
-    tqdm_kw: dict[str, Any] = {
-        'total': len(tasks),
-        'desc': 'Evaluating basins',
-        'unit': 'basin',
-        'dynamic_ncols': True,
-    }
-    if workers <= 1:
-        return [
-            _worker_evaluate_basin(task, extractor=pre_ext)
-            for task in tqdm(tasks, **tqdm_kw)
-        ]
-    with ProcessPoolExecutor(
-        max_workers=workers,
-        mp_context=mp.get_context('spawn'),
-        initializer=configure_worker_env,
-    ) as executor:
-        futures = {
-            executor.submit(_worker_evaluate_basin, task): idx
-            for idx, task in enumerate(tasks)
-        }
-        indexed = [
-            (futures[fut], fut.result())
-            for fut in tqdm(as_completed(futures), **tqdm_kw)
-        ]
-    indexed.sort(key=lambda pair: pair[0])
-    return [r for _, r in indexed]
+    with tqdm(
+        total=len(tasks),
+        desc='Evaluating basins',
+        unit='basin',
+        dynamic_ncols=True,
+    ) as pbar:
+        return run_spawn_pool(
+            tasks,
+            _worker_evaluate_basin,
+            workers=workers,
+            serial_fn=lambda task: _worker_evaluate_basin(
+                task, extractor=pre_ext
+            ),
+            on_result=lambda _done, _res: pbar.update(1),
+        )
 
 
 def run_benchmark(  # noqa: PLR0913

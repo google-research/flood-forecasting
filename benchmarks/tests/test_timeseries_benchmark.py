@@ -1686,3 +1686,49 @@ def test_align_canonical_slice_rejects_duplicate_floored_dates() -> None:
             pd.date_range('2020-06-01', '2020-06-01', freq='1D'),
             is_forecast=False,
         )
+
+
+def test_compute_per_basin_nse_kge_edge_cases() -> None:
+    """Vectorized per-basin NSE/KGE preserves NaN, inf, and constant rules."""
+    ext = np.array(
+        [
+            [1.0, 2.0, 3.0, np.nan],  # exact match with NaN
+            [5.0, np.inf, 5.0, 5.0],  # constant match with inf
+            [6.0, 6.0, 6.0, 6.0],  # constant mismatch
+            [2.0, 2.0, 2.0, 2.0],  # constant ext, varying can
+            [-1.0, 0.0, 1.0, 0.0],  # zero-mean can -> KGE undefined
+            [1.0, np.nan, np.nan, np.nan],  # < 2 valid points
+            [2.0, 4.0, 6.0, 8.0],  # scaled 2x of can
+        ],
+        dtype=np.float64,
+    )
+    can = np.array(
+        [
+            [1.0, 2.0, 3.0, 99.0],
+            [5.0, 5.0, 5.0, 5.0],
+            [5.0, 5.0, 5.0, 5.0],
+            [1.0, 2.0, 3.0, 2.0],
+            [-1.0, 0.0, 1.0, 0.0],
+            [1.0, 2.0, 3.0, 4.0],
+            [1.0, 2.0, 3.0, 4.0],
+        ],
+        dtype=np.float64,
+    )
+    r_arr, nse, kge = ts_bench.compute_per_basin_nse_kge(ext, can)
+    assert np.allclose([r_arr[0], nse[0], kge[0]], 1.0)
+    assert np.allclose([r_arr[1], nse[1], kge[1]], 1.0)
+    assert all(np.isnan(v) for v in (r_arr[2], nse[2], kge[2]))
+    assert np.isnan(r_arr[3])
+    assert np.isclose(nse[3], 0.0)
+    assert np.isnan(kge[3])
+    assert np.isclose(r_arr[4], 1.0)
+    assert np.isclose(nse[4], 1.0)
+    assert np.isnan(kge[4])
+    assert all(np.isnan(v) for v in (r_arr[5], nse[5], kge[5]))
+    assert np.isclose(r_arr[6], 1.0)
+    assert np.isclose(kge[6], 1.0 - np.sqrt(2.0))
+
+    empty_r, empty_nse, empty_kge = ts_bench.compute_per_basin_nse_kge(
+        np.empty((0, 3)), np.empty((0, 3))
+    )
+    assert empty_r.shape == empty_nse.shape == empty_kge.shape == (0,)

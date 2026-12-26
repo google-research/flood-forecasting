@@ -40,7 +40,7 @@ import time
 import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import matplotlib as mpl
 import numpy as np
@@ -51,8 +51,12 @@ from matplotlib.figure import Figure
 
 from benchmarks._common import (
     AREA_COLUMN_CANDIDATES,
+    percentile_ladder,
     positive_float,
     positive_int,
+)
+from benchmarks._common import (
+    decode_basin_id as _decode_basin_id,
 )
 from openhydronet.return_periods.exceptions import (
     DistributionParameterError,
@@ -67,6 +71,11 @@ from openhydronet.return_periods.theoretical_distribution_utilities import (
     adjust_skew,
     pearson3_invcdf,
     sample_moments,
+)
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    is_link_or_junction,
+    validate_regular_file,
 )
 
 if TYPE_CHECKING:
@@ -159,11 +168,9 @@ _MGBT_R_FILES = (
 )
 
 # Static R scripts (zero string interpolation of filesystem paths).
-_FORTRAN_WORKER_R_SCRIPT = r"""args <- commandArgs(trailingOnly = TRUE)
+_R_WORKER_PREAMBLE = r"""args <- commandArgs(trailingOnly = TRUE)
 in_file <- args[1]; out_file <- args[2]; prog_file <- args[3]
 start_line <- as.integer(args[4])
-peakfq_so <- args[5]; main_r <- args[6]; wrappers_r <- args[7]
-dyn.load(peakfq_so); source(main_r); source(wrappers_r)
 write_prog <- function(msg) {
   tmp <- paste0(prog_file, ".tmp")
   writeLines(msg, tmp)
@@ -172,6 +179,12 @@ write_prog <- function(msg) {
     if (try_i < 3L) Sys.sleep(0.02)
   }
 }
+"""
+
+_FORTRAN_WORKER_R_SCRIPT = (
+    _R_WORKER_PREAMBLE
+    + r"""peakfq_so <- args[5]; main_r <- args[6]; wrappers_r <- args[7]
+dyn.load(peakfq_so); source(main_r); source(wrappers_r)
 aeps <- c(0.5, 0.2, 0.1, 0.04, 0.02, 0.01, 0.005, 0.002)
 fit_one <- function(x) {
   n <- length(x)
@@ -196,19 +209,11 @@ if (start_line <= n_lines) {
   }
 }
 """
+)
 
-_R_MGBT_WORKER_R_SCRIPT = r"""args <- commandArgs(trailingOnly = TRUE)
-in_file <- args[1]; out_file <- args[2]; prog_file <- args[3]
-start_line <- as.integer(args[4])
-if (length(args) >= 5L) for (rf in args[5:length(args)]) source(rf)
-write_prog <- function(msg) {
-  tmp <- paste0(prog_file, ".tmp")
-  writeLines(msg, tmp)
-  for (try_i in seq_len(3L)) {
-    if (isTRUE(suppressWarnings(file.rename(tmp, prog_file)))) break
-    if (try_i < 3L) Sys.sleep(0.02)
-  }
-}
+_R_MGBT_WORKER_R_SCRIPT = (
+    _R_WORKER_PREAMBLE
+    + r"""if (length(args) >= 5L) for (rf in args[5:length(args)]) source(rf)
 lines <- readLines(in_file); n_lines <- length(lines)
 if (start_line <= n_lines) {
   for (idx in start_line:n_lines) {
@@ -229,6 +234,7 @@ if (start_line <= n_lines) {
   }
 }
 """
+)
 
 
 @dataclass(frozen=True)
@@ -248,27 +254,25 @@ def _require_regular_file(
     path: Path, label: str, *, repo_root: Path | None = None
 ) -> Path:
     """Ensure ``path`` is a regular file with no symlink escape."""
-    if path.is_symlink():
-        raise ValueError(f'Refusing symlink for {label}: {path}')
-    root_resolved = repo_root.resolve() if repo_root is not None else None
-    if root_resolved is not None:
-        for parent in path.parents:
-            if parent in (repo_root, root_resolved):
-                break
-            if parent.is_symlink():
-                raise ValueError(
-                    f'Refusing symlink directory for {label}: {parent}'
-                )
-    if not path.is_file():
+    try:
+        resolved = validate_regular_file(path, label=label)
+    except FileNotFoundError as exc:
         raise FileNotFoundError(
             f'Missing {label} at {path}.\n{SETUP_INSTRUCTIONS}'
+        ) from exc
+    except ValueError as exc:
+        if 'symlink' in str(exc) and not str(exc).startswith('Refusing'):
+            raise ValueError(f'Refusing symlink: {exc}') from exc
+        raise
+    if repo_root is not None:
+        root_resolved = assert_no_symlink_components(
+            repo_root, label='repository root'
         )
-    resolved = path.resolve()
-    if root_resolved is not None and not resolved.is_relative_to(root_resolved):
-        raise ValueError(
-            f'Refusing {label} outside repository root {root_resolved}: '
-            f'{resolved}'
-        )
+        if not resolved.is_relative_to(root_resolved):
+            raise ValueError(
+                f'Refusing {label} outside repository root {root_resolved}: '
+                f'{resolved}'
+            )
     return resolved
 
 
@@ -508,13 +512,6 @@ def _compute_water_year_peaks(
     return ann_max, len(ann_max), n_neg, True
 
 
-def _decode_basin_id(raw: object) -> str:
-    """Decode Zarr basin coordinate (``bytes``/``np.bytes_``/``str``)."""
-    if isinstance(raw, (bytes, bytearray, np.bytes_)):
-        return bytes(raw).decode('utf-8', errors='replace').rstrip('\x00')
-    return str(raw).rstrip('\x00')
-
-
 def _load_zarr_areas(
     attributes_zarr: Path, existing: dict[str, float] | None = None
 ) -> dict[str, float]:
@@ -675,28 +672,22 @@ def extract_caravan_peaks(
     return data
 
 
+def _checked_repo_subdir(repo: Path, sub: str) -> tuple[Path, Path]:
+    """Resolve ``repo`` and verify ``repo / sub`` traverses no symlink."""
+    repo_dir = repo.resolve()
+    sub_dir = repo_dir / sub
+    if is_link_or_junction(sub_dir):
+        raise ValueError(f'Refusing symlink {sub} directory: {sub_dir}')
+    assert_no_symlink_components(sub_dir, label=f'{sub} directory')
+    return repo_dir, sub_dir
+
+
 def ensure_compiled_peakfq_so(peakfqr_repo: Path) -> Path:
     """Verify or compile ``peakfq`` shared lib from unmodified USGS Fortran."""
-    repo_dir = peakfqr_repo.resolve()
-    src_dir = repo_dir / 'src'
-    if src_dir.is_symlink():
-        raise ValueError(f'Refusing symlink src directory: {src_dir}')
-    if src_dir.exists() and not src_dir.resolve().is_relative_to(repo_dir):
-        raise ValueError(
-            f'Refusing src directory outside repository root {repo_dir}: '
-            f'{src_dir.resolve()}'
-        )
-    ext = (
-        '.dll'
-        if sys.platform == 'win32'
-        else '.dylib'
-        if sys.platform == 'darwin'
-        else '.so'
-    )
+    repo_dir, src_dir = _checked_repo_subdir(peakfqr_repo, 'src')
+    ext = {'win32': '.dll', 'darwin': '.dylib'}.get(sys.platform, '.so')
     so_path = src_dir / f'peakfq{ext}'
-    if so_path.is_symlink():
-        raise ValueError(f'Refusing symlink shared library: {so_path}')
-    if so_path.is_file():
+    if is_link_or_junction(so_path) or so_path.is_file():
         return _require_regular_file(
             so_path, 'peakfq shared library', repo_root=repo_dir
         )
@@ -912,22 +903,19 @@ def _advance_r_worker(
 
     if timed_out:
         _terminate_process(proc, force=True)
-        state, prog_idx, prog_bid, parts = _sync_worker_prog(worker)
-        if (
-            proc.returncode == 0
-            and state == 'DONE'
-            and prog_idx == worker['total']
-        ):
-            worker['proc'] = None
-            return False
-        reason = f'TIMEOUT_{cfg.basin_timeout_sec}s'
+        exit_code = proc.returncode
     else:
         proc.wait()
-        state, prog_idx, prog_bid, parts = _sync_worker_prog(worker)
-        if ret == 0 and state == 'DONE' and prog_idx == worker['total']:
-            worker['proc'] = None
-            return False
-        reason = _read_worker_stderr(worker, ret)
+        exit_code = ret
+    state, prog_idx, prog_bid, parts = _sync_worker_prog(worker)
+    if exit_code == 0 and state == 'DONE' and prog_idx == worker['total']:
+        worker['proc'] = None
+        return False
+    reason = (
+        f'TIMEOUT_{cfg.basin_timeout_sec}s'
+        if timed_out
+        else _read_worker_stderr(worker, ret)
+    )
 
     if prog_idx is None or state == 'DONE':
         worker['startup_failures'] += 1
@@ -1058,6 +1046,21 @@ def _run_r_worker_pool(  # noqa: PLR0913
         return _supervise_worker_pool(workers, run_cfg, r_script)
 
 
+def _resolve_repo_r_files(
+    repo: Path, filenames: Sequence[str], *, label_prefix: str = 'R'
+) -> tuple[str, ...]:
+    """Resolve required regular R files under ``repo/R`` without symlinks."""
+    repo_dir, r_dir = _checked_repo_subdir(repo, 'R')
+    return tuple(
+        str(
+            _require_regular_file(
+                r_dir / name, f'{label_prefix}/{name}', repo_root=repo_dir
+            )
+        )
+        for name in filenames
+    )
+
+
 def supervise_fortran_workers(  # noqa: PLR0913
     *,
     peakfqr_repo: Path,
@@ -1071,16 +1074,9 @@ def supervise_fortran_workers(  # noqa: PLR0913
     output_dir: Path | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, str]]:
     """Run parallel ``peakfqr`` (R wrapper + compiled ``peakfq``) workers."""
-    repo = peakfqr_repo.resolve()
-    r_dir = repo / 'R'
-    if r_dir.is_symlink():
-        raise ValueError(f'Refusing symlink R directory: {r_dir}')
     extra = (
         str(_require_regular_file(peakfq_so_path, 'peakfq shared library')),
-        *(
-            str(_require_regular_file(r_dir / f, f'R/{f}', repo_root=repo))
-            for f in ('main.R', 'fortranWrappers.R')
-        ),
+        *_resolve_repo_r_files(peakfqr_repo, ('main.R', 'fortranWrappers.R')),
     )
     cfg = _RWorkerPoolConfig(
         'fortran',
@@ -1112,17 +1108,8 @@ def run_r_mgbt_workers(  # noqa: PLR0913
     output_dir: Path | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, str]]:
     """Run parallel R workers calling CRAN ``MGBT`` functions on basins."""
-    repo = mgbt_repo.resolve()
-    r_dir = repo / 'R'
-    if r_dir.is_symlink():
-        raise ValueError(f'Refusing symlink R directory: {r_dir}')
-    extra = tuple(
-        str(
-            _require_regular_file(
-                r_dir / rf, f'CRAN MGBT R/{rf}', repo_root=repo
-            )
-        )
-        for rf in _MGBT_R_FILES
+    extra = _resolve_repo_r_files(
+        mgbt_repo, _MGBT_R_FILES, label_prefix='CRAN MGBT R'
     )
     cfg = _RWorkerPoolConfig(
         'r_mgbt',
@@ -1499,11 +1486,7 @@ def _collect_live_zarr_records(
 
 def _fmt_sci_pcts(vals: np.ndarray) -> str:
     """Format ``[P50, P75, P90, P95, P99, Max]`` in scientific notation."""
-    pcts = (
-        np.percentile(vals, (50, 75, 90, 95, 99, 100))
-        if len(vals)
-        else [float('nan')] * 6
-    )
+    pcts = percentile_ladder(vals, (50, 75, 90, 95, 99, 100)).values()
     return '[' + ', '.join(f'{x:.3e}' for x in pcts) + ']'
 
 
@@ -1616,6 +1599,19 @@ def _rel_diff_pct(
     return out
 
 
+def _finish_axis(
+    ax: Axes,
+    *,
+    axis: Literal['both', 'x', 'y'] = 'both',
+    which: Literal['major', 'minor', 'both'] = 'major',
+    legend: bool = False,
+) -> None:
+    """Attach optional non-empty legend and standard dotted grid to ``ax``."""
+    if legend and ax.get_legend_handles_labels()[0]:
+        ax.legend()
+    ax.grid(visible=True, axis=axis, which=which, linestyle=':', alpha=0.5)
+
+
 def _plot_fig1_outlier_comparison(
     df: pd.DataFrame, f_ok: pd.DataFrame
 ) -> Figure:
@@ -1657,7 +1653,7 @@ def _plot_fig1_outlier_comparison(
         xlabel='Exact PILF Count (klow) Match Rate (%)',
         title='A. PILF Screening Match vs. Python MGBT',
     )
-    ax1.grid(axis='x', linestyle=':', alpha=0.5)
+    _finish_axis(ax1, axis='x')
 
     diffs = (df['klow_r_17c_cfs'] - df['klow_py_cfs']).dropna()
     h17c, _ = np.histogram(
@@ -1671,8 +1667,7 @@ def _plot_fig1_outlier_comparison(
         ylabel='Number of Discrepant Basins',
         title='B. Direction of PILF Count Differences',
     )
-    ax2.legend()
-    ax2.grid(axis='y', linestyle=':', alpha=0.5)
+    _finish_axis(ax2, axis='y', legend=True)
     return fig
 
 
@@ -1702,7 +1697,6 @@ def _plot_fig2_quantile_agreement(f_ok: pd.DataFrame) -> Figure:
                 marker='o' if len(s_all) == 1 else None,
                 label=f'Unit-Consistent Basins (n = {len(s_all):,})',
             )
-            ax1.legend()
     ax1.set(
         xscale='log',
         xlim=(1e-13, 1e2),
@@ -1710,7 +1704,7 @@ def _plot_fig2_quantile_agreement(f_ok: pd.DataFrame) -> Figure:
         ylabel='Cumulative Percentage of Basins (%)',
         title='A. Python vs. Compiled Fortran Q100 CDF',
     )
-    ax1.grid(visible=True, which='both', linestyle=':', alpha=0.5)
+    _finish_axis(ax1, which='both', legend=True)
 
     ax2.scatter(
         f_ok['q100_fortran_cfs'],
@@ -1728,7 +1722,7 @@ def _plot_fig2_quantile_agreement(f_ok: pd.DataFrame) -> Figure:
         ylabel='Python GEMAFitter Q100 (cfs)',
         title='B. 100-Year Flood Quantile Parity',
     )
-    ax2.grid(visible=True, which='both', linestyle=':', alpha=0.5)
+    _finish_axis(ax2, which='both')
     return fig
 
 
@@ -1755,8 +1749,6 @@ def _plot_fig3_noniterative_switch(df: pd.DataFrame) -> Figure:
             ]
             if any(math.isfinite(m) for m in meds):
                 ax1.plot(rps, meds, marker='o', lw=2.0, color=clr, label=lbl)
-        if ax1.get_legend_handles_labels()[0]:
-            ax1.legend()
 
         bins = np.linspace(-60.0, 40.0, 51)
         for col, lbl, clr, alpha in (
@@ -1773,8 +1765,6 @@ def _plot_fig3_noniterative_switch(df: pd.DataFrame) -> Figure:
                     color=clr,
                     label=lbl,
                 )
-        if ax2.get_legend_handles_labels()[0]:
-            ax2.legend()
 
     ax1.set(
         xscale='log',
@@ -1783,14 +1773,14 @@ def _plot_fig3_noniterative_switch(df: pd.DataFrame) -> Figure:
         ylabel='Median Relative Error vs. Full Bulletin 17C EMA (%)',
         title=f'A. Median Error on PILF Basins (n = {len(pilf):,})',
     )
-    ax1.grid(visible=True, which='both', linestyle=':', alpha=0.5)
+    _finish_axis(ax1, which='both', legend=True)
     ax2.axvline(0, color='k', linestyle='--', lw=1.0)
     ax2.set(
         xlabel='Signed Relative Error in Q100 (%)',
         ylabel='Number of PILF Basins',
         title='B. Signed Q100 Bias on PILF Basins',
     )
-    ax2.grid(visible=True, linestyle=':', alpha=0.5)
+    _finish_axis(ax2, legend=True)
     return fig
 
 
@@ -1976,16 +1966,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.print_setup_instructions:
         sys.stdout.write(SETUP_INSTRUCTIONS + '\n')
         return 0
-    if args.caravan_dir is None:
-        parser.error(
-            '--caravan-dir is required unless --print-setup-instructions '
-            'is passed.'
-        )
-    if args.output_dir is None:
-        parser.error(
-            '--output-dir is required unless --print-setup-instructions '
-            'is passed.'
-        )
+    for flag, attr in (
+        ('--caravan-dir', 'caravan_dir'),
+        ('--output-dir', 'output_dir'),
+    ):
+        if getattr(args, attr) is None:
+            parser.error(
+                f'{flag} is required unless --print-setup-instructions '
+                'is passed.'
+            )
 
     output_dir: Path = args.output_dir.resolve()
     if args.mode == 'live':

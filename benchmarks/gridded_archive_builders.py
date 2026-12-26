@@ -36,10 +36,14 @@ import pandas as pd
 from benchmarks._common import (
     MaskErrorSpec,
     compute_mask_and_error_stats,
+    compute_mask_and_error_stats_with_aux,
+    make_mask_col_specs,
     normalize_time_index,
     normalize_utc_date,
+    parse_utc_date_range,
+    pearson_from_moments,
     positive_int,
-    render_markdown_table,
+    render_df_markdown_table,
     resolve_benchmark_dataset_path,
     storage_locations_overlap,
     wrap_longitudes_to_180,
@@ -65,7 +69,7 @@ from openhydronet.multimet.utils.http import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     import xarray as xr
 
@@ -79,7 +83,6 @@ PRODUCT_VARIABLES: dict[str, tuple[str, ...]] = {
 
 _HTTP_OK_MIN, _HTTP_OK_MAX = 200, 300
 _MIN_CORR_CELLS = 2
-_STD_RTOL, _TINY_SCALE = 1e-12, 1e-30
 _ABS_ERR_TOL, _COORD_ATOL, _PCT_SCALE = 1e-5, 1e-4, 100.0
 _PERCENTILE_QS = (50.0, 75.0, 90.0, 95.0, 99.0)
 _PCT_KEYS = (
@@ -119,18 +122,7 @@ def _validate_product_and_dates(
         )
     if not str(start_date or '').strip() or not str(end_date or '').strip():
         raise ValueError('Both --start-date and --end-date are required.')
-    start_ts = normalize_utc_date(start_date)
-    end_ts = normalize_utc_date(end_date)
-    if pd.isna(start_ts) or pd.isna(end_ts):
-        raise ValueError(
-            f'Invalid date range: start_date={start_date!r}, '
-            f'end_date={end_date!r}.'
-        )
-    if end_ts < start_ts:
-        raise ValueError(
-            f'end_date ({end_date}) must be >= start_date ({start_date}).'
-        )
-    return prod_key, start_ts, end_ts
+    return prod_key, *parse_utc_date_range(start_date, end_date)
 
 
 def _resolve_target_rebuilt_zarr(
@@ -234,8 +226,6 @@ def verify_gesdisc_access(  # noqa: PLR0913
             ver_part or None,
         )
     sample_ts = normalize_utc_date(sample_date)
-    if pd.isna(sample_ts):
-        raise ValueError(f'Invalid sample_date value: {sample_date!r}.')
 
     with EarthdataSession(
         username=username, password=password, token=token, netrc_path=netrc_path
@@ -277,107 +267,18 @@ def _empty_grid_stats() -> dict[str, Any]:
     )
 
 
-def _pearson_from_moments(  # noqa: PLR0913
-    n_valid: int,
-    sx: float,
-    sy: float,
-    cov_mean: float,
-    *,
-    max_abs_err: float,
-    max_abs_val: float,
-) -> float:
-    std_tol = max(_TINY_SCALE, _STD_RTOL * max(max_abs_val, _TINY_SCALE))
-    if n_valid < _MIN_CORR_CELLS:
-        return float('nan')
-    if sx > std_tol and sy > std_tol:
-        return float(np.clip(cov_mean / (sx * sy), -1.0, 1.0))
-    if sx <= std_tol and sy <= std_tol and max_abs_err <= std_tol:
-        return 1.0
-    return float('nan')
-
-
-def _compute_valid_stats(
-    lv: np.ndarray, rv: np.ndarray
-) -> tuple[dict[str, float], np.ndarray, float, float]:
-    diff = lv - rv
-    abs_err = np.abs(diff)
-    max_abs_err = float(np.max(abs_err))
-    mx, my = float(np.mean(lv)), float(np.mean(rv))
-    lc, rc = lv - mx, rv - my
-    sx = math.sqrt(float(np.mean(lc * lc)))
-    sy = math.sqrt(float(np.mean(rc * rc)))
-    cov_sum = float(np.dot(lc, rc))
-    max_val = max(float(np.max(np.abs(lv))), float(np.max(np.abs(rv))))
-    stats: dict[str, float] = {
-        'bias': float(np.mean(diff)),
-        'mae': float(np.mean(abs_err)),
-        'rmse': math.sqrt(float(np.mean(diff * diff))),
-        **dict(
-            zip(
-                _PCT_KEYS,
-                (float(v) for v in np.percentile(abs_err, _PERCENTILE_QS)),
-                strict=True,
-            )
-        ),
-        'max_abs_err': max_abs_err,
-        'frac_within_1e_5': float(np.mean(abs_err <= _ABS_ERR_TOL)),
-        'frac_exact_match': float(np.mean(abs_err <= 0.0)),
-        'rebuilt_mean': mx,
-        'rebuilt_std': sx,
-        'ref_mean': my,
-        'ref_std': sy,
-        'pearson_r': _pearson_from_moments(
-            lv.size,
-            sx,
-            sy,
-            cov_sum / lv.size,
-            max_abs_err=max_abs_err,
-            max_abs_val=max_val,
-        ),
-    }
-    return stats, abs_err, cov_sum, max_val
-
-
 def _compute_day_comparison(
     rebuilt_arr: np.ndarray, ref_arr: np.ndarray
 ) -> tuple[dict[str, Any], np.ndarray, float, float]:
     """Compute mask & error stats, abs_err, cov_sum, and scale in one pass."""
     lhs_nd = np.asarray(rebuilt_arr, dtype=np.float64)
     rhs_nd = np.asarray(ref_arr, dtype=np.float64)
-    if lhs_nd.shape != rhs_nd.shape:
-        raise ValueError(
-            f'Grid shape mismatch: {lhs_nd.shape} vs {rhs_nd.shape}.'
-        )
-    if lhs_nd.size == 0:
+    if lhs_nd.shape == rhs_nd.shape and lhs_nd.size == 0:
         raise ValueError('Cannot compare empty arrays.')
-    lhs_arr, rhs_arr = lhs_nd.ravel(), rhs_nd.ravel()
-    lhs_fin, rhs_fin = np.isfinite(lhs_arr), np.isfinite(rhs_arr)
-    both_valid = lhs_fin & rhs_fin
-    n_valid = int(np.sum(both_valid))
-    n_lhs_fin, n_rhs_fin = int(np.sum(lhs_fin)), int(np.sum(rhs_fin))
-    n_lhs_only = n_rhs_fin - n_valid
-    total = int(lhs_arr.size)
-    inv = _PCT_SCALE / float(total)
-    out = _empty_grid_stats()
-    out.update(
-        total_grid_cells=total,
-        both_valid_count=n_valid,
-        both_valid_pct=n_valid * inv,
-        both_nan_count=total - n_lhs_fin - n_rhs_fin + n_valid,
-        both_nan_pct=(total - n_lhs_fin - n_rhs_fin + n_valid) * inv,
-        rebuilt_only_nan_count=n_lhs_only,
-        rebuilt_only_nan_pct=n_lhs_only * inv,
-        ref_only_nan_count=n_lhs_fin - n_valid,
-        ref_only_nan_pct=(n_lhs_fin - n_valid) * inv,
-        has_rebuilt_only_nan_discrepancy=n_lhs_only > 0,
+    stats, abs_err, cov_sum, max_val = compute_mask_and_error_stats_with_aux(
+        lhs_nd, rhs_nd, _GRID_ERROR_SPEC
     )
-    if n_valid == 0:
-        return out, np.empty(0, dtype=np.float64), 0.0, 0.0
-    val_stats, abs_err, cov_sum, max_val = _compute_valid_stats(
-        lhs_arr[both_valid], rhs_arr[both_valid]
-    )
-    out.update(val_stats)
-    return out, abs_err, cov_sum, max_val
+    return _remap_grid_stats(stats), abs_err, cov_sum, max_val
 
 
 def _compute_grid_comparison_metrics(
@@ -528,13 +429,14 @@ def _aggregate_daily_metrics(
         rebuilt_std=sx,
         ref_mean=my,
         ref_std=sy,
-        pearson_r=_pearson_from_moments(
+        pearson_r=pearson_from_moments(
             n_bv,
             sx,
             sy,
             cxy / n,
             max_abs_err=max_err,
             max_abs_val=scale_val,
+            min_corr_pts=_MIN_CORR_CELLS,
         ),
     )
     return out
@@ -721,47 +623,85 @@ def compare_gridded_archives(  # noqa: PLR0913
     return pd.DataFrame(summary_rows), pd.DataFrame(daily_rows)
 
 
-def _mask_cells(
-    row: pd.Series, *, include_both_nan: bool = True, include_flag: bool = False
-) -> list[str]:
-    reb_nan, ref_nan = (
-        int(row['rebuilt_only_nan_count']),
-        int(row['ref_only_nan_count']),
-    )
-    cells = [
-        f'{int(row["total_grid_cells"]):,}',
-        f'{int(row["both_valid_count"]):,} ({row["both_valid_pct"]:.4f}%)',
-    ]
-    if include_both_nan:
-        cells.append(
-            f'{int(row["both_nan_count"]):,} ({row["both_nan_pct"]:.4f}%)'
-        )
-    cells.extend(
-        [
-            f'{reb_nan:,} ({row["rebuilt_only_nan_pct"]:.6f}%)',
-            f'{ref_nan:,} ({row["ref_only_nan_pct"]:.6f}%)',
-        ]
-    )
-    if include_flag:
-        cells.append(
-            f'`DISCREPANCY ({reb_nan:,})`' if reb_nan > 0 else '`OK (0)`'
-        )
-    return cells
-
-
-def _mask_headers(
-    *, total_label: str = 'Total Cells', include_both_nan: bool = True
-) -> list[str]:
-    hdrs = [total_label, 'Both Valid (Count / %)']
-    if include_both_nan:
-        hdrs.append('Both NaN (Count / %)')
-    return [*hdrs, 'Rebuilt-Only NaN (Count / %)', 'Ref-Only NaN (Count / %)']
+_GRID_MASK_COLS = (
+    'total_grid_cells', 'both_valid', 'both_nan',
+    'rebuilt_only_nan', 'ref_only_nan',
+)  # fmt: skip
+_COORD_COLS = (
+    'product', 'variable', 'date_window', 'n_days', 'grid_shape',
+    'time_parity', 'lat_parity', 'lon_parity',
+)  # fmt: skip
 
 
 def _fmt_parity(row: pd.Series, short: str) -> str:
     ok = bool(row[f'{short}_exact_match'])
-    diff = row[f'max_{short}_abs_diff']
-    return f'`{ok}` (`{diff:.2e}`)'
+    return f'`{ok}` (`{row[f"max_{short}_abs_diff"]:.2e}`)'
+
+
+def _build_grid_col_specs() -> dict[
+    str, tuple[str, str, Callable[[pd.Series], str]]
+]:
+    return {
+        **make_mask_col_specs(
+            'rebuilt',
+            'ref',
+            'Rebuilt',
+            'Ref',
+            total_key='total_grid_cells',
+            total_label='Total Cells',
+            flag_header='Discrepancy Flag',
+            valid_decimals=4,
+            only_decimals=6,
+        ),
+        'total_grid_cells_hdr': (
+            'Total Grid Cells',
+            '---:',
+            lambda r: f'{int(r["total_grid_cells"]):,}',
+        ),
+        'date_window': (
+            'Date Window',
+            ':---',
+            lambda r: f'`{r["start_date"]} .. {r["end_date"]}`',
+        ),
+        'n_days': ('Days', '---:', lambda r: str(int(r['n_days']))),
+        'grid_shape': (
+            'Grid Shape (`lat x lon`)',
+            ':---',
+            lambda r: f'`{int(r["n_lat"])} x {int(r["n_lon"])}`',
+        ),
+        'time_parity': (
+            'Time Parity',
+            ':---',
+            lambda r: f'`{bool(r["time_exact_match"])}`',
+        ),
+        'pearson_r': ('Pearson $r$', '---:', lambda r: f'{r["pearson_r"]:.8f}'),
+        **{
+            f'{s}_parity': (
+                f'{s.title()} Parity (`max diff`)',
+                ':---',
+                lambda r, ax=s: _fmt_parity(r, ax),
+            )
+            for s in ('lat', 'lon')
+        },
+        **{
+            k: (k.title(), ':---', lambda r, col=k: f'`{r[col]}`')
+            for k in ('product', 'variable', 'date')
+        },
+        **{
+            k: (hdr, '---:', lambda r, col=k: f'{r[col]:.6e}')
+            for k, hdr in _ERR_COLS
+        },
+        **{
+            k: (hdr, '---:', lambda r, col=k: f'{r[col] * _PCT_SCALE:.4f}%')
+            for k, hdr in (
+                ('frac_within_1e_5', 'Within `1e-5` (%)'),
+                ('frac_exact_match', 'Exact Match (%)'),
+            )
+        },
+    }
+
+
+_GRID_COL_SPECS = _build_grid_col_specs()
 
 
 def _write_markdown_report(  # noqa: PLR0913
@@ -781,11 +721,16 @@ def _write_markdown_report(  # noqa: PLR0913
         if tot_reb_nan > 0
         else 'PASS (0 rebuilt-only NaN cells; zero silent NaN masking)'
     )
-    coord_hdrs = [
-        'Product', 'Variable', 'Date Window', 'Days',
-        'Grid Shape (`lat x lon`)', 'Time Parity',
-        'Lat Parity (`max diff`)', 'Lon Parity (`max diff`)',
-    ]  # fmt: skip
+    tbl = render_df_markdown_table
+    acc_cols = (
+        'product', 'variable', 'total_grid_cells', 'both_valid',
+        'rebuilt_only_nan', 'ref_only_nan', 'pearson_r',
+        *(k for k, _ in _ERR_COLS), 'frac_within_1e_5', 'frac_exact_match',
+    )  # fmt: skip
+    day_cols = (
+        'date', 'variable', *_GRID_MASK_COLS,
+        'mae', 'rmse', 'max_abs_err', 'frac_within_1e_5',
+    )  # fmt: skip
     lines: list[str] = [
         '# Gridded Archive Builder Benchmark Report',
         '',
@@ -796,98 +741,32 @@ def _write_markdown_report(  # noqa: PLR0913
         '',
         '## 1. Coordinate & Dimension Parity',
         '',
-        *render_markdown_table(
-            coord_hdrs,
-            [
-                [
-                    f'`{r["product"]}`',
-                    f'`{r["variable"]}`',
-                    f'`{r["start_date"]} .. {r["end_date"]}`',
-                    str(int(r['n_days'])),
-                    f'`{int(r["n_lat"])} x {int(r["n_lon"])}`',
-                    f'`{bool(r["time_exact_match"])}`',
-                    _fmt_parity(r, 'lat'),
-                    _fmt_parity(r, 'lon'),
-                ]
-                for _, r in summary_df.iterrows()
-            ],
-            [':---', ':---', ':---', '---:', ':---', ':---', ':---', ':---'],
-        ),
+        *tbl(summary_df, _COORD_COLS, _GRID_COL_SPECS),
         '',
         '## 2. Valid / NaN Cell Mask Confusion Matrix (Unmasked Full Grid)',
         '',
         f'- **Missing-Data Audit Status**: **{banner}**',
         '- **Protocol**: Zero fallback, zero imputation, full grid evaluated.',
         '',
-        *render_markdown_table(
-            [
-                'Product',
-                'Variable',
-                *_mask_headers(total_label='Total Grid Cells'),
-                'Discrepancy Flag',
-            ],
-            [
-                [
-                    f'`{r["product"]}`',
-                    f'`{r["variable"]}`',
-                    *_mask_cells(r, include_flag=True),
-                ]
-                for _, r in summary_df.iterrows()
-            ],
-            [':---', ':---', '---:', '---:', '---:', '---:', '---:', ':---'],
+        *tbl(
+            summary_df,
+            (
+                'product',
+                'variable',
+                'total_grid_cells_hdr',
+                *_GRID_MASK_COLS[1:],
+                'nan_flag',
+            ),
+            _GRID_COL_SPECS,
         ),
         '',
         '## 3. Numerical Accuracy & Companion Mask Breakdown',
         '',
-        *render_markdown_table(
-            [
-                'Product',
-                'Variable',
-                *_mask_headers(include_both_nan=False),
-                'Pearson $r$',
-                *(hdr for _, hdr in _ERR_COLS),
-                'Within `1e-5` (%)',
-                'Exact Match (%)',
-            ],
-            [
-                [
-                    f'`{r["product"]}`',
-                    f'`{r["variable"]}`',
-                    *_mask_cells(r, include_both_nan=False),
-                    f'{r["pearson_r"]:.8f}',
-                    *(f'{r[k]:.6e}' for k, _ in _ERR_COLS),
-                    f'{r["frac_within_1e_5"] * _PCT_SCALE:.4f}%',
-                    f'{r["frac_exact_match"] * _PCT_SCALE:.4f}%',
-                ]
-                for _, r in summary_df.iterrows()
-            ],
-            [':---', ':---'] + ['---:'] * 16,
-        ),
+        *tbl(summary_df, acc_cols, _GRID_COL_SPECS),
         '',
         '## 4. Daily Breakdown (with 4-Way Mask Counts)',
         '',
-        *render_markdown_table(
-            [
-                'Date',
-                'Variable',
-                *_mask_headers(),
-                'MAE',
-                'RMSE',
-                'Max Abs Err',
-                'Within `1e-5` (%)',
-            ],
-            [
-                [
-                    f'`{r["date"]}`',
-                    f'`{r["variable"]}`',
-                    *_mask_cells(r),
-                    *(f'{r[k]:.6e}' for k in ('mae', 'rmse', 'max_abs_err')),
-                    f'{r["frac_within_1e_5"] * _PCT_SCALE:.4f}%',
-                ]
-                for _, r in daily_df.iterrows()
-            ],
-            [':---', ':---'] + ['---:'] * 9,
-        ),
+        *tbl(daily_df, day_cols, _GRID_COL_SPECS),
     ]
     report_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     return str(report_path)
