@@ -524,8 +524,9 @@
           <select id="basemapSelect" class="w-full bg-white border border-[#dadce0] text-xs rounded px-2.5 py-1.5 text-[#202124]">
             <option value="light" selected>Map</option>
             <option value="satellite">Satellite</option>
+            <option value="relief">Shaded Relief</option>
             <option value="osm">OpenStreetMap</option>
-            <option value="dem">HydroSHEDS 90m DEM</option>
+            <option value="dem">Local DEM</option>
             <option value="topo">OpenTopoMap</option>
           </select>
         </div>
@@ -4563,6 +4564,10 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         url: `${ESRI_TILES_ROOT}/World_Imagery/MapServer/tile/{z}/{y}/{x}`,
         labelsUrl: `${ESRI_TILES_ROOT}/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}`,
         opts: { attribution: 'Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community', maxZoom: 18 }
+      },
+      relief: {
+        url: `${ESRI_TILES_ROOT}/World_Shaded_Relief/MapServer/tile/{z}/{y}/{x}`,
+        opts: { attribution: 'Tiles &copy; Esri &mdash; Source: Esri', maxZoom: 18, maxNativeZoom: 13 }
       },
       osm: {
         url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
