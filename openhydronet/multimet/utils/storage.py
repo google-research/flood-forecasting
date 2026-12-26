@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -240,6 +241,45 @@ def _probe_zarr_store(
     return _probe_remote_zarr_store(mapper)
 
 
+def remove_local_store_dir(
+    local_path: Path | str, *, label: str = 'Zarr store'
+) -> None:
+    """Remove a local store directory without following a leaf symlink.
+
+    Tolerates relative ``..`` segments and symlinked ancestor directories while
+    rejecting empty paths, leaf symlinks or junctions, dangerous roots, and
+    non-directory targets.
+    """
+    if isinstance(local_path, str) and not local_path.strip():
+        raise ValueError(f'{label} must be a non-empty path.')
+    raw_str = str(local_path)
+    if not raw_str.strip():
+        raise ValueError(f'{label} must be a non-empty path.')
+    raw_target = Path(raw_str).expanduser()
+    if is_link_or_junction(raw_target):
+        raise ValueError(f'Refusing to remove symlink {label}: {local_path}')
+    if is_dangerous_root(raw_target):
+        raise ValueError(
+            f'Refusing to remove dangerous root {label}: {raw_target}'
+        )
+    resolved = raw_target.resolve()
+    if is_dangerous_root(resolved):
+        raise ValueError(
+            f'Refusing to remove dangerous root {label}: {resolved}'
+        )
+    try:
+        st = raw_target.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f'Refusing to remove symlink {label}: {local_path}')
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(
+            f'Refusing to remove non-directory {label}: {raw_target}'
+        )
+    shutil.rmtree(raw_target)
+
+
 def inspect_zarr_store(
     target_zarr_url: str,
     project: str | None = None,
@@ -267,11 +307,7 @@ def inspect_zarr_store(
         else:
             logger.info('Overwriting existing local store at %s...', full_url)
             local_path = Path(full_url)
-            if is_dangerous_root(local_path):
-                raise ValueError(
-                    f'Refusing to overwrite dangerous root: {local_path}'
-                )
-            safe_rmtree(local_path, label='Zarr store')
+            remove_local_store_dir(local_path, label='Zarr store')
         store_exists = False
         has_consolidated = False
 
@@ -836,6 +872,7 @@ __all__ = [
     'plan_archive_resume',
     'positive_int',
     'remove_created_cache_files',
+    'remove_local_store_dir',
     'resolve_zarr_target',
     'write_dataset_batch_in_place',
     'write_dataset_batch_to_zarr',

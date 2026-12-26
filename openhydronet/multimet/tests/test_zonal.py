@@ -301,6 +301,34 @@ def test_zonal_crop_to_coords_preserves_total_weights_for_coverage(
     assert np.isclose(miss_80[0], 0.20, atol=1e-4)
 
 
+def test_zonal_crop_to_coords_allow_dropped_weights_guard() -> None:
+    """Verify allow_dropped_weights=False rejects 0.25->0.5 deg subsampling."""
+    lats_025 = np.arange(49.0, 51.01, 0.25, dtype=np.float64)
+    lons_025 = np.arange(4.0, 6.01, 0.25, dtype=np.float64)
+    basin = shapely.geometry.box(4.8, 49.8, 5.2, 50.2)
+    gdf = gpd.GeoDataFrame({'geometry': [basin]}, index=['b1'])
+    matrix = ZonalWeightMatrix.from_geodataframe(
+        gdf, lats_025, lons_025, cell_res_lat=0.25, cell_res_lon=0.25
+    )
+
+    # Full-coverage subset dropping only zero-weight outer cells succeeds.
+    tight = matrix.crop_to_coords(
+        np.arange(49.5, 50.51, 0.25),
+        np.arange(4.5, 5.51, 0.25),
+        allow_dropped_weights=False,
+    )
+    assert np.allclose(tight.row_weight_sums, matrix.row_weight_sums)
+
+    # 0.5-deg GCD subsample is allowed by default, rejected when strict.
+    gcd_lats = np.arange(49.0, 51.01, 0.5, dtype=np.float64)
+    gcd_lons = np.arange(4.0, 6.01, 0.5, dtype=np.float64)
+    permissive = matrix.crop_to_coords(gcd_lats, gcd_lons)
+    assert permissive.row_weight_sums[0] < matrix.row_weight_sums[0]
+
+    with pytest.raises(ValueError, match=r'dropped nonzero weights.*1/1'):
+        matrix.crop_to_coords(gcd_lats, gcd_lons, allow_dropped_weights=False)
+
+
 def test_limited_domain_outside_grid_basin_reports_true_missing_fraction(
     tmp_path: Path,
 ) -> None:

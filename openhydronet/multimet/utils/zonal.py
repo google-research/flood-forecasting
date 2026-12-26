@@ -744,8 +744,16 @@ class ZonalWeightMatrix:
         sub_lats: np.ndarray,
         sub_lons: np.ndarray,
         atol: float = _GRID_SPACING_ATOL,
+        *,
+        allow_dropped_weights: bool = True,
     ) -> ZonalWeightMatrix:
-        """Crop this weight matrix onto ``(sub_lats, sub_lons)``."""
+        """Crop this weight matrix onto ``(sub_lats, sub_lons)``.
+
+        Preserves ``self.total_weights`` so partial-domain reductions retain
+        true missing-coverage fractions. Set ``allow_dropped_weights=False`` to
+        raise ``ValueError`` if any basin loses nonzero weight (for example,
+        due to a grid or resolution mismatch).
+        """
         sub_lats_arr = np.asarray(sub_lats, dtype=np.float64)
         sub_lons_arr = np.asarray(sub_lons, dtype=np.float64)
         lat_orig = _match_coord_indices(
@@ -761,11 +769,34 @@ class ZonalWeightMatrix:
         selected_cols = (
             lat_orig[:, None] * len(self.lons) + lon_orig[None, :]
         ).ravel()
+        cropped_matrix = self.matrix[:, selected_cols].tocsr()
+        if not allow_dropped_weights:
+            orig_sums = self.row_weight_sums
+            cropped_sums = (
+                np.asarray(cropped_matrix.sum(axis=1))
+                .ravel()
+                .astype(np.float64)
+            )
+            lost_mask = (orig_sums > _WEIGHT_EPS) & ~np.isclose(
+                cropped_sums, orig_sums, rtol=_COVERAGE_TOL, atol=_WEIGHT_EPS
+            )
+            if np.any(lost_mask):
+                dropped = np.maximum(
+                    orig_sums[lost_mask] - cropped_sums[lost_mask], 0.0
+                )
+                n_lost = int(np.sum(lost_mask))
+                max_frac = float(np.max(dropped / orig_sums[lost_mask]))
+                raise ValueError(
+                    'Cropping ZonalWeightMatrix dropped nonzero weights for '
+                    f'{n_lost}/{self.num_basins} basin(s) '
+                    f'(max dropped fraction={max_frac:.4f}); '
+                    'check for a grid or resolution mismatch.'
+                )
         return ZonalWeightMatrix(
             basin_ids=self.basin_ids,
             lats=sub_lats_arr,
             lons=sub_lons_arr,
-            matrix=self.matrix[:, selected_cols].tocsr(),
+            matrix=cropped_matrix,
             total_weights=self.total_weights.copy(),
         )
 

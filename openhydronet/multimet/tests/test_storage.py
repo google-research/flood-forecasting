@@ -314,7 +314,7 @@ class TestZarrStorageAndResume:
     def test_inspect_zarr_store_overwrite_refuses_symlink(
         self, tmp_path: Path
     ) -> None:
-        """Verify overwrite=True uses safe_rmtree and refuses symlinks."""
+        """Verify overwrite=True refuses deleting a leaf symlink store."""
         victim = tmp_path / 'victim.zarr'
         victim.mkdir()
         (victim / '.zgroup').write_text('{"zarr_format": 2}', encoding='utf-8')
@@ -326,6 +326,73 @@ class TestZarrStorageAndResume:
         with pytest.raises(ValueError, match='symlink'):
             storage.inspect_zarr_store(str(link), overwrite=True)
         assert sentinel.read_text(encoding='utf-8') == 'precious'
+
+    def test_remove_local_store_dir_dotdot_symlink_parent_and_guards(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify .. and symlinked ancestors succeed while unsafe paths fail."""
+        # 1. Relative '../daily.zarr' succeeds for overwrite and direct removal.
+        work = tmp_path / 'work'
+        work.mkdir()
+        rel_store = tmp_path / 'daily.zarr'
+        rel_store.mkdir()
+        (rel_store / '.zgroup').write_text(
+            '{"zarr_format": 2}', encoding='utf-8'
+        )
+        monkeypatch.chdir(work)
+        _, is_remote, exists, has_cons, _ = storage.inspect_zarr_store(
+            '../daily.zarr', overwrite=True
+        )
+        assert (is_remote, exists, has_cons) == (False, False, False)
+        assert not rel_store.exists()
+
+        # 2. Store under a symlinked ancestor directory succeeds.
+        real_parent = tmp_path / 'real_data'
+        real_parent.mkdir()
+        sym_parent = tmp_path / 'mnt_data'
+        sym_parent.symlink_to(real_parent, target_is_directory=True)
+        nested_store = real_parent / 'sym_daily.zarr'
+        nested_store.mkdir()
+        (nested_store / '.zgroup').write_text(
+            '{"zarr_format": 2}', encoding='utf-8'
+        )
+        storage.inspect_zarr_store(
+            str(sym_parent / 'sym_daily.zarr'), overwrite=True
+        )
+        assert not nested_store.exists()
+        assert real_parent.is_dir()
+
+        # 3. Missing path is a safe no-op.
+        storage.remove_local_store_dir(tmp_path / 'missing.zarr')
+
+        # 4. Leaf symlink, regular file, empty string, and roots are rejected.
+        victim = tmp_path / 'victim.zarr'
+        victim.mkdir()
+        (victim / 'keep.txt').write_text('safe', encoding='utf-8')
+        leaf_link = tmp_path / 'leaf_link.zarr'
+        leaf_link.symlink_to(victim, target_is_directory=True)
+        with pytest.raises(ValueError, match='symlink'):
+            storage.remove_local_store_dir(leaf_link)
+        assert (victim / 'keep.txt').read_text(encoding='utf-8') == 'safe'
+
+        reg_file = tmp_path / 'not_a_dir.zarr'
+        reg_file.write_text('file', encoding='utf-8')
+        with pytest.raises(ValueError, match='non-directory'):
+            storage.remove_local_store_dir(reg_file)
+        assert reg_file.is_file()
+
+        for bad in ('', '   '):
+            with pytest.raises(ValueError, match='non-empty'):
+                storage.remove_local_store_dir(bad)
+
+        for root in (
+            Path('/'),
+            Path.home(),
+            Path(tempfile.gettempdir()),
+            work,
+        ):
+            with pytest.raises(ValueError, match='dangerous root'):
+                storage.remove_local_store_dir(root)
 
     def test_non_axis_zero_time_chunk_order(self, tmp_path: Path) -> None:
         """Verify time_chunk_size applies to the time axis even when axis!=0."""

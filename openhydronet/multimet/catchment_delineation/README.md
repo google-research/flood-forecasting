@@ -68,7 +68,7 @@ For tile preparation, hybrid/vector modes, Caravan folder output layout, GCS str
 
 ## Third-Party Data Licenses
 
-OpenHydroNet does not bundle or redistribute third-party hydrography or elevation datasets (aside from a tiny 5-basin unit-test fixture under `tests/test_data/`). Obtain raw datasets directly from upstream providers and follow their license terms:
+OpenHydroNet does not bundle or redistribute third-party hydrography or elevation datasets (aside from a tiny 5-basin unit-test fixture under `openhydronet/multimet/tests/test_data/`). Obtain raw datasets directly from upstream providers and follow their license terms:
 
 - **HydroSHEDS / HydroBASINS / HydroRIVERS** (Lehner et al., 2008; Lehner & Grill, 2013): HydroSHEDS License Agreement (and CC BY 4.0 for newer v2 products).
 - **MERIT Hydro** (Yamazaki et al., 2019): **CC BY-NC 4.0 / ODbL 1.0**; programmatic downloads via `download-merit-d8-tiles` are additionally subject to the Google Earth Engine Terms of Service.
