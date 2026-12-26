@@ -94,6 +94,9 @@ learning_rate_epochs_drop: 5
 targets_data_dir: /path/to/your/Caravan-zarr
 statics_data_dir: /path/to/your/Caravan-zarr
 dynamics_data_dir: gs://caravan-multimet/v1.1
+# The base config's union_mapping fills gaps using ERA5_LAND; uncomment below
+# (and set nan_handling_method: masked_mean) if you omit ERA5_LAND.
+# union_mapping: {}
 
 train_basin_file: /path/to/your/local_finetune_basins.txt
 train_start_date: 01/01/1990
@@ -121,13 +124,15 @@ openhydronet-run finetune --config-file finetune_config.yml
 You can also add local historical weather observations (such as rain gauge or radar QPE), local weather forecasts (QPF), and local static catchment attributes alongside the global Caravan-MultiMet inputs:
 
 1. **Zarr / NetCDF Layout & Naming Contract:** Store each local dynamic product in `<local_dynamics_dir>/<PRODUCT>/timeseries.zarr` (or as NetCDF files in `<local_dynamics_dir>/<PRODUCT>/*.nc` / `*.nc4`), where `<PRODUCT>` is the canonical uppercase product name (e.g., `DAYMET`, `GEFS_REFORECAST`) and variable names start with the lowercase product prefix (`<product>_<band>`). For compound product names containing underscores (such as `gefs_reforecast`), use the dictionary form of `hindcast_inputs` / `forecast_inputs` (and prefer the dictionary form for `local_static_attributes` so group names match `finetune_modules` explicitly). All floating-point variables must have dtype `float32`, `date` must be daily `datetime64[ns]`, and forecast products must have a 1-indexed `lead_time` coordinate (`timedelta64[ns]`) starting at `1 day`.
-2. **Multi-Directory `dynamics_data_dir` and `statics_data_dir`:** Pass a list of per-product root directories to `dynamics_data_dir` (every local directory in the list must exist on disk; a list `dynamics_data_dir` cannot contain a single unified `.zarr` store). The loader resolves local Zarr and NetCDF product stores first and falls back to cloud paths (`gs://caravan-multimet/v1.1`) for global products. Similarly, `statics_data_dir` accepts a list of attribute Zarr stores or flat NetCDF directories (resolved in list order) when combining global Caravan attributes with local static attributes configured via `local_static_attributes`.
+2. **Multi-Directory `dynamics_data_dir` and `statics_data_dir`:** Pass a list of per-product root directories to `dynamics_data_dir` (every local directory in the list must exist on disk; a list `dynamics_data_dir` cannot contain a single unified `.zarr` store). The loader resolves local Zarr and NetCDF product stores first and falls back to cloud paths (`gs://caravan-multimet/v1.1`) for global products. If you omit `ERA5_LAND` from `dynamics_data_dir`, also set `union_mapping: {}` to clear the gap-fill mapping inherited from `base_run_dir/config.yml`. Similarly, `statics_data_dir` accepts a list of attribute Zarr stores or flat NetCDF directories (resolved in list order) when combining global Caravan attributes with local static attributes configured via `local_static_attributes`.
 3. **Preserve Base Products & Unfreeze New Embeddings:** Setting `hindcast_inputs` or `forecast_inputs` in `finetune_config.yml` **replaces** the lists from `base_run_dir/config.yml`. Include all retained base products with their exact band lists (and do not move a pretrained product between hindcast-only, forecast-only, and shared groups). Every newly added product or local static group key **must** be listed in `finetune_modules` (leaving a newly initialized embedding frozen raises a `ValueError`). Local static embeddings are added as a zero-initialized residual onto `static_embedding_fc`, preserving the pretrained global prior at epoch 0:
 
 ```yaml
 # Required for product-grouped hindcast_inputs / forecast_inputs and
 # partial-record local products or NaN-tolerant local_static_attributes.
 nan_handling_method: masked_mean
+# Clear inherited ERA5_LAND gap-filling if ERA5_LAND is omitted.
+# union_mapping: {}
 
 statics_data_dir:
   - /path/to/your/Caravan-zarr

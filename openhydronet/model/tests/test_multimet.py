@@ -26,6 +26,7 @@ import pandas as pd
 import pytest
 import torch
 import xarray as xr
+import zarr.errors
 from dask.callbacks import Callback
 
 from openhydronet.model.datasetzoo.caravan import (
@@ -2422,3 +2423,28 @@ def test_dataset_close_callbacks_and_union_mapping_and_gcs_errors(
                 raw_paths=[empty_dir, 'gs://bucket/dyn'],
                 local_roots=[empty_dir],
             )
+
+    # 4. Zarr v3 GroupNotFoundError subclasses (ValueError, FileNotFoundError)
+    #    and must still be wrapped with the local_roots + GCS URI diagnostic.
+    class _DualNotFoundError(ValueError, FileNotFoundError):
+        pass
+
+    for exc_obj in (
+        _DualNotFoundError('missing'),
+        zarr.errors.GroupNotFoundError('missing'),
+    ):
+        monkeypatch.setattr(
+            ds_u,
+            '_open_zarr_cached',
+            lambda _p, _err=exc_obj: (_ for _ in ()).throw(_err),
+        )
+        with pytest.raises(FileNotFoundError, match='gs://bucket/dyn') as ei:
+            ds_u._load_product_dynamics(  # noqa: SLF001
+                kind='hindcast',
+                product='MISSING_PROD',
+                bands=['missing_prod_x'],
+                require_lead_time=False,
+                raw_paths=[empty_dir, 'gs://bucket/dyn'],
+                local_roots=[empty_dir],
+            )
+        assert str(empty_dir) in str(ei.value)

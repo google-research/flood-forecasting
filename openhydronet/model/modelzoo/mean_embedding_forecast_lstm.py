@@ -397,15 +397,24 @@ class MeanEmbeddingForecastLSTM(BaseModel):
             *,
             append_nan: bool,
         ) -> list[torch.Tensor]:
-            return [
-                self._calc_dynamic_embedding(
-                    embedding_network=fc,
-                    dynamic_data=features[name],
-                    static_embedding=static_embedding,
-                    append_nan=append_nan,
+            out: list[torch.Tensor] = []
+            for name, fc in networks.items():
+                dyn = features[name]
+                if not append_nan and self.seq_length == 0:
+                    if self.lead_time > 0:
+                        if dyn.shape[1] > self.lead_time:
+                            dyn = dyn[:, -self.lead_time :, :]
+                    else:
+                        dyn = dyn[:, 0:0, :]
+                out.append(
+                    self._calc_dynamic_embedding(
+                        embedding_network=fc,
+                        dynamic_data=dyn,
+                        static_embedding=static_embedding,
+                        append_nan=append_nan,
+                    )
                 )
-                for name, fc in networks.items()
-            ]
+            return out
 
         hindcast = embed(
             self.hindcast_embeddings_fc,

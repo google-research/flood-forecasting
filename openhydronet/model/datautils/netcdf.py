@@ -204,9 +204,11 @@ def _decode_lead_time_coord(ds: xr.Dataset) -> xr.Dataset:
     coord = ds.coords['lead_time']
     if np.issubdtype(coord.dtype, np.timedelta64):
         return ds
-    decoded = CFTimedeltaCoder().decode(
-        ds.variables['lead_time'], name='lead_time'
-    )
+    try:
+        coder = CFTimedeltaCoder(decode_via_units=True)
+    except TypeError:
+        coder = CFTimedeltaCoder()
+    decoded = coder.decode(ds.variables['lead_time'], name='lead_time')
     if np.issubdtype(decoded.dtype, np.timedelta64):
         ds = ds.assign_coords(
             lead_time=(decoded.dims, np.asarray(decoded.data))

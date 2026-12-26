@@ -13,24 +13,32 @@
 # limitations under the License.
 
 import csv
+import io
 import logging
 import os
 import stat
+import struct
 import warnings
+import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 
-from openhydronet.model.evaluation.tester import BaseTester
+from openhydronet.model.datasetzoo.multimet import SampleIndexer
+from openhydronet.model.evaluation import tester as tester_mod
+from openhydronet.model.evaluation.tester import BaseTester, RegressionTester
+from openhydronet.model.modelzoo import basemodel
 from openhydronet.model.modelzoo.handoff_forecast_lstm import (
     HandoffForecastLSTM,
 )
 from openhydronet.model.modelzoo.mean_embedding_forecast_lstm import (
     MeanEmbeddingForecastLSTM,
 )
+from openhydronet.model.run import eval_run
 from openhydronet.model.utils.config import Config
 
 
@@ -1299,3 +1307,230 @@ def test_tester_evaluate_seq_length_zero_lead_time_seven(tmp_path: Path) -> None
     assert len(captured_xrs) == 1
     assert captured_xrs[0]['streamflow_sim'].shape == (2, 7)
     assert list(captured_xrs[0]['time_step'].to_numpy()) == [1, 2, 3, 4, 5, 6, 7]
+
+
+@pytest.mark.unit
+@patch('openhydronet.model.datautils.scaler.Scaler.load')
+@patch('openhydronet.model.datautils.scaler.Scaler.check_zero_scale')
+def test_npz_header_bomb_forged_size_and_dtypes(
+    _mock_check: MagicMock,  # noqa: PT019
+    _mock_load: MagicMock,  # noqa: PT019
+    tmp_path: Path,
+) -> None:
+    """Reject .npy header bombs, forged zip sizes, overflow, & longdouble."""
+    cfg = Config(get_base_cfg(tmp_path), dev_mode=True)
+    model = HandoffForecastLSTM(cfg)
+    ok = np.zeros((1, 1, cfg.hidden_size), dtype=np.float32)
+
+    # 1. Tiny .npz whose .npy header claims shape=(100_000_000,), dtype='<f4'.
+    hdr = b"{'descr': '<f4', 'fortran_order': False, 'shape': (100000000,), }"
+    hdr += b' ' * ((16 - (10 + len(hdr) + 1) % 16) % 16) + b'\n'
+    truncated_npy = b'\x93NUMPY\x01\x00' + struct.pack('<H', len(hdr)) + hdr
+    hdr_bomb = tmp_path / 'hdr_bomb.npz'
+    with zipfile.ZipFile(hdr_bomb, 'w', compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr('h_hindcast.npy', truncated_npy)
+    with pytest.raises(ValueError, match='declared payload size'):
+        model.load_state_from_disk(hdr_bomb)
+
+    # 2. Forged info.file_size smaller than actual deflated payload.
+    forged_buf = io.BytesIO()
+    with zipfile.ZipFile(
+        forged_buf, 'w', compression=zipfile.ZIP_DEFLATED
+    ) as zf:
+        zf.writestr('h_hindcast.npy', b'\x00' * 8192)
+    raw = forged_buf.getvalue().replace(
+        struct.pack('<I', 8192), struct.pack('<I', 4)
+    )
+    forged = tmp_path / 'forged.npz'
+    forged.write_bytes(raw)
+    with (
+        patch.object(basemodel, '_MAX_STATE_FILE_BYTES', 512),
+        pytest.raises(ValueError, match='Invalid or corrupted'),
+    ):
+        model.load_state_from_disk(forged)
+    # Directly verify cumulative chunked byte cap even when info.file_size == 4.
+    small = tmp_path / 'small.npz'
+    with zipfile.ZipFile(small, 'w', compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr('h_hindcast.npy', b'abcd')
+    with (
+        patch.object(basemodel, '_MAX_STATE_FILE_BYTES', 512),
+        patch.object(
+            zipfile.ZipFile,
+            'open',
+            return_value=io.BytesIO(b'\x00' * 1024),
+        ),
+        pytest.raises(ValueError, match='uncompressed size'),
+    ):
+        model.load_state_from_disk(small)
+
+    # 3. float64 value overflowing float32 raises ValueError (no NaN/inf leak).
+    ovf = np.full((1, 1, cfg.hidden_size), 1e308, dtype=np.float64)
+    ovf_path = tmp_path / 'ovf.npz'
+    np.savez(
+        ovf_path, h_hindcast=ovf, c_hindcast=ovf, h_forecast=ok, c_forecast=ok
+    )
+    with pytest.raises(ValueError, match='non-finite'):
+        model.load_state_from_disk(ovf_path)
+
+    # 4. Non-native big-endian float32 ('>f4') normalizes and decodes cleanly.
+    be = np.full((1, 1, cfg.hidden_size), 1.25, dtype='>f4')
+    be_path = tmp_path / 'be.npz'
+    np.savez(
+        be_path, h_hindcast=be, c_hindcast=be, h_forecast=be, c_forecast=be
+    )
+    model.load_state_from_disk(be_path)
+    h_hind, h_fore = model._decode_preloaded_lstm_states(  # noqa: SLF001
+        device=torch.device('cpu'), dtype=torch.float32
+    )
+    assert h_hind is not None
+    assert h_fore is not None
+    assert torch.allclose(h_hind[0], torch.full((1, 1, cfg.hidden_size), 1.25))
+
+    # 5. Extended-precision longdouble (>8 bytes) is rejected cleanly.
+    if np.dtype(np.longdouble).itemsize > 8:
+        ld = np.ones((1, 1, cfg.hidden_size), dtype=np.longdouble)
+        ld_path = tmp_path / 'ld.npz'
+        np.savez(
+            ld_path, h_hindcast=ld, c_hindcast=ld, h_forecast=ok, c_forecast=ok
+        )
+        with pytest.raises(ValueError, match='extended-precision'):
+            model.load_state_from_disk(ld_path)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('with_hindcast_only', [False, True])
+@pytest.mark.parametrize('predict_last_n', [7, 8])
+def test_mean_embedding_seq_length_zero_with_forecast_overlap_eval_parity(
+    tmp_path: Path,
+    with_hindcast_only: bool,  # noqa: FBT001
+    predict_last_n: int,
+) -> None:
+    """MeanEmbedding hot-start seq_length=0 trims overlap and matches cold."""
+    torch.manual_seed(0)
+    cold_seq, lead_time, overlap = 5, 7, 2
+    cfg_dict = get_base_cfg(tmp_path)
+    cfg_dict.update(
+        {
+            'model': 'mean_embedding_forecast_lstm',
+            'nan_handling_method': 'masked_mean',
+            'seq_length': cold_seq,
+            'lead_time': lead_time,
+            'forecast_overlap': cold_seq,
+            'predict_last_n': predict_last_n,
+            'n_distributions': 1,
+            'batch_size': 1,
+            'loss': 'mse',
+            'metrics': [],
+            'log_n_figures': 0,
+            'device': 'cpu',
+            'test_start_date': '01/01/2012',
+            'test_end_date': '02/01/2012',
+            'hindcast_inputs': (
+                {'cpc': ['cpc_p'], 'hres': ['hres_p']}
+                if with_hindcast_only
+                else {'hres': ['hres_p']}
+            ),
+            'forecast_inputs': {'hres': ['hres_p']},
+        }
+    )
+    cold_cfg = Config(cfg_dict, dev_mode=True)
+    with (
+        patch('openhydronet.model.datautils.scaler.Scaler.load'),
+        patch('openhydronet.model.datautils.scaler.Scaler.check_zero_scale'),
+    ):
+        model = MeanEmbeddingForecastLSTM(cold_cfg).eval()
+
+    x_s = torch.randn(1, len(cold_cfg.static_attributes))
+    hres_full = torch.randn(1, cold_seq + lead_time, 1)
+    cpc_hind = torch.randn(1, cold_seq, 1)
+    cold_data = {
+        'x_s': x_s,
+        'x_d_hindcast': (
+            {'cpc_p': cpc_hind, 'hres_p': hres_full[:, :cold_seq, :]}
+            if with_hindcast_only
+            else {'hres_p': hres_full[:, :cold_seq, :]}
+        ),
+        'x_d_forecast': {'hres_p': hres_full},
+    }
+    state_path = tmp_path / 'state_us_03338780.npz'
+    with torch.no_grad():
+        model.save_state(cold_data, state_path)
+        expected = model(cold_data)['y_hat'][:, -lead_time:, :].numpy()
+
+    ckpt = tmp_path / 'model_epoch001.pt'
+    torch.save(model.state_dict(), ckpt)
+
+    hot_cfg = Config(
+        {
+            **cfg_dict,
+            'seq_length': 0,
+            'forecast_overlap': overlap,
+            'hot_start_path': str(state_path),
+        },
+        dev_mode=True,
+    )
+    # Multimet supplies 0 hindcast and (overlap + lead_time) forecast steps.
+    batch = {
+        'basin_index': torch.tensor([0], dtype=torch.int64),
+        'date': (
+            pd.date_range('2012-01-01', periods=lead_time, freq='1D')
+            .to_numpy()[None, :]
+        ),
+        'x_s': x_s,
+        'x_d_hindcast': (
+            {'cpc_p': torch.empty(1, 0, 1), 'hres_p': torch.empty(1, 0, 1)}
+            if with_hindcast_only
+            else {'hres_p': torch.empty(1, 0, 1)}
+        ),
+        'x_d_forecast': {'hres_p': hres_full[:, -(overlap + lead_time) :, :]},
+        'y': torch.zeros(1, lead_time, 1),
+    }
+
+    class _FakeLoader:
+        def __init__(self) -> None:
+            self.dataset = MagicMock(
+                _basins=['us_03338780'],
+                _sample_index=SampleIndexer(
+                    (
+                        ('basin', np.array([0], dtype=np.int64)),
+                        ('date', np.array([0], dtype=np.int64)),
+                    )
+                ),
+                lead_time=lead_time,
+                min_lead_time=1,
+            )
+            self.dataset.scaler.unscale.side_effect = lambda ds: ds
+
+        def __iter__(self):
+            return iter([batch])
+
+        def __len__(self) -> int:
+            return 1
+
+    captured = []
+    orig_build = RegressionTester._build_basin_xarray  # noqa: SLF001
+
+    def _spy(
+        self: RegressionTester, y_hat: object, y: object, dates: object
+    ) -> object:
+        ds = orig_build(self, y_hat, y, dates)
+        captured.append(ds)
+        return ds
+
+    loader = _FakeLoader()
+    with (
+        patch('openhydronet.model.datautils.scaler.Scaler.load'),
+        patch('openhydronet.model.datautils.scaler.Scaler.check_zero_scale'),
+        patch.object(
+            RegressionTester, '_get_dataset_all', return_value=loader.dataset
+        ),
+        patch.object(RegressionTester, '_calc_exclude_basins', return_value=[]),
+        patch.object(tester_mod, 'MultimetDataLoader', return_value=loader),
+        patch.object(RegressionTester, '_build_basin_xarray', new=_spy),
+    ):
+        eval_run(hot_cfg, run_dir=tmp_path, period='test', epoch=1)
+
+    assert len(captured) == 1
+    sim = captured[0]['streamflow_sim'].to_numpy()
+    assert sim.shape == (1, lead_time)
+    np.testing.assert_allclose(sim, expected[:, :, 0], atol=1e-5)

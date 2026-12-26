@@ -107,3 +107,13 @@ def test_safe_torch_load_rejects_symlink_and_directory(tmp_path: Path) -> None:
         pytest.skip('Symlinks not permitted')
     with pytest.raises(ValueError, match='symlink'):
         safe_torch_load(link, map_location='cpu')
+    parent_link = tmp_path / 'parent_link'
+    real_dir = tmp_path / 'real_dir'
+    real_dir.mkdir()
+    nested = real_dir / 'model.pt'
+    torch.save({'w': torch.ones(1)}, nested)
+    parent_link.symlink_to(real_dir)
+    with pytest.raises(ValueError, match='symlink'):
+        safe_torch_load(parent_link / 'model.pt', map_location='cpu')
+    with pytest.raises(ValueError, match=r'parent traversal|\.\.'):
+        safe_torch_load(real_dir / '..' / 'model.pt', map_location='cpu')

@@ -24,7 +24,10 @@ import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from openhydronet.utils.safety import open_nofollow_regular_fd
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    open_nofollow_regular_fd,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -194,7 +197,9 @@ def safe_torch_load(
     ValueError
         If ``path`` is a TorchScript archive.
     """
-    checkpoint_path = Path(path)
+    checkpoint_path = assert_no_symlink_components(
+        Path(path), label='checkpoint path'
+    )
     fd = open_nofollow_regular_fd(checkpoint_path)
     try:
         fp = os.fdopen(fd, 'rb')

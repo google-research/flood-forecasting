@@ -41,6 +41,8 @@ from openhydronet.utils.safety import (
 
 _STATE_TENSOR_NDIM = 3
 _MAX_STATE_FILE_BYTES = 64 * 1024 * 1024
+_NPZ_CHUNK_BYTES = 65536
+_MAX_FLOAT_ITEMSIZE = 8
 _STATE_CSV_COLUMNS: tuple[str, ...] = (
     'state',
     'layer',
@@ -83,6 +85,170 @@ def validate_local_static_attributes_support(
             "'local_static_attributes' (only 'mean_embedding_forecast_lstm' "
             'supports them).'
         )
+
+
+def _read_bounded_zip_member(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    remaining: int,
+    max_bytes: int,
+    source: Path,
+) -> bytes:
+    """Read a zip member in bounded chunks enforcing actual decompressed cap."""
+    buf = bytearray()
+    with zf.open(info, 'r') as member:
+        while True:
+            chunk = member.read(min(_NPZ_CHUNK_BYTES, remaining - len(buf) + 1))
+            if not chunk:
+                break
+            if len(buf) + len(chunk) > remaining:
+                raise ValueError(
+                    f'Hot-start state NPZ {source} uncompressed size '
+                    f'exceeds maximum allowed size ({max_bytes} bytes).'
+                )
+            buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_validated_npy_bytes(
+    member_bytes: bytes,
+    *,
+    member_name: str,
+    max_bytes: int,
+    source: Path,
+) -> np.ndarray:
+    """Parse and validate an ``.npy`` header before allocating the array."""
+    bio = io.BytesIO(member_bytes)
+    version = np.lib.format.read_magic(bio)
+    if version == (1, 0):
+        shape, fortran_order, dtype = np.lib.format.read_array_header_1_0(bio)
+    elif version == (2, 0):
+        shape, fortran_order, dtype = np.lib.format.read_array_header_2_0(bio)
+    else:
+        raise ValueError(
+            f'Unsupported .npy format version {version} for member '
+            f'{member_name!r} in {source}.'
+        )
+    if dtype.hasobject:
+        raise ValueError(
+            f'Object arrays are not allowed in hot-start NPZ {source} '
+            f'(member {member_name!r}).'
+        )
+    if dtype.itemsize <= 0:
+        raise ValueError(
+            f'Unsupported zero-width dtype {dtype} for member '
+            f'{member_name!r} in {source}.'
+        )
+    if not all(
+        isinstance(dim, int) and not isinstance(dim, bool) and dim >= 0
+        for dim in shape
+    ):
+        raise ValueError(
+            f'Invalid array shape {shape!r} for member {member_name!r} '
+            f'in {source}.'
+        )
+    payload_offset = bio.tell()
+    actual_payload = len(member_bytes) - payload_offset
+    expected_payload = math.prod(shape) * dtype.itemsize
+    if expected_payload > max_bytes:
+        raise ValueError(
+            f'Hot-start state NPZ {source} array {member_name!r} declared '
+            f'payload size ({expected_payload} bytes) exceeds maximum allowed '
+            f'size ({max_bytes} bytes).'
+        )
+    if expected_payload != actual_payload:
+        raise ValueError(
+            f'Truncated or mismatched .npy payload for member {member_name!r} '
+            f'in {source}: header expects {expected_payload} bytes for shape '
+            f'{shape} and dtype {dtype}, got {actual_payload} bytes.'
+        )
+    order = 'F' if fortran_order else 'C'
+    return (
+        np.frombuffer(member_bytes, dtype=dtype, offset=payload_offset)
+        .reshape(shape, order=order)
+        .copy()
+    )
+
+
+def _validate_and_normalize_state_array(
+    arr: np.ndarray, slot_name: str, path: str | Path
+) -> np.ndarray:
+    """Validate dtype/rank/finiteness and normalize byte order to native."""
+    if not (
+        np.issubdtype(arr.dtype, np.floating)
+        or np.issubdtype(arr.dtype, np.integer)
+    ):
+        raise ValueError(
+            f'Hot-start state array {slot_name!r} in {path} must '
+            f'have a real numeric dtype, got {arr.dtype}.'
+        )
+    if arr.dtype.kind == 'f' and arr.dtype.itemsize > _MAX_FLOAT_ITEMSIZE:
+        raise ValueError(
+            f'Hot-start state array {slot_name!r} in {path} uses unsupported '
+            f'extended-precision float dtype {arr.dtype}.'
+        )
+    if not 1 <= arr.ndim <= _STATE_TENSOR_NDIM:
+        raise ValueError(
+            f'Hot-start state array {slot_name!r} in {path} must '
+            f'have 1 to {_STATE_TENSOR_NDIM} dimensions, got '
+            f'shape {arr.shape}.'
+        )
+    native = (
+        arr
+        if arr.dtype.isnative
+        else arr.astype(arr.dtype.newbyteorder('='), copy=True)
+    )
+    with np.errstate(over='ignore'):
+        arr_f32 = native.astype(np.float32, copy=False)
+    if not (np.isfinite(native).all() and np.isfinite(arr_f32).all()):
+        raise ValueError(
+            f'Hot-start state array {slot_name!r} in {path} '
+            'contains non-finite or float32-overflowing values.'
+        )
+    return native
+
+
+def _read_npz_archive_members(
+    zf: zipfile.ZipFile, *, max_bytes: int, source: Path
+) -> dict[str, np.ndarray]:
+    """Read and validate all ``.npy`` members of an open ``.npz`` archive."""
+    infos = zf.infolist()
+    total_uncompressed = sum(info.file_size for info in infos)
+    if total_uncompressed > max_bytes:
+        raise ValueError(
+            f'Hot-start state NPZ {source} uncompressed size '
+            f'({total_uncompressed} bytes) exceeds maximum allowed '
+            f'size ({max_bytes} bytes).'
+        )
+    arrays: dict[str, np.ndarray] = {}
+    total_read = 0
+    for info in infos:
+        if info.is_dir():
+            raise ValueError(
+                f'Unexpected directory entry {info.filename!r} in '
+                f'hot-start NPZ {source}.'
+            )
+        key = info.filename.removesuffix('.npy')
+        if key in arrays:
+            raise ValueError(
+                f'Duplicate array entry {key!r} in hot-start NPZ {source}.'
+            )
+        member_bytes = _read_bounded_zip_member(
+            zf,
+            info,
+            remaining=max_bytes - total_read,
+            max_bytes=max_bytes,
+            source=source,
+        )
+        total_read += len(member_bytes)
+        arrays[key] = _read_validated_npy_bytes(
+            member_bytes,
+            member_name=info.filename,
+            max_bytes=max_bytes,
+            source=source,
+        )
+    return arrays
 
 
 def _read_state_bytes(source: Path) -> bytes:
@@ -368,7 +534,27 @@ class BaseModel(nn.Module):
             return None, None
 
         def _to_3d(arr: np.ndarray) -> torch.Tensor:
-            tensor = torch.from_numpy(arr).to(device=device, dtype=dtype)
+            if (
+                arr.dtype.kind == 'f'
+                and arr.dtype.itemsize > _MAX_FLOAT_ITEMSIZE
+            ):
+                raise ValueError(
+                    'Hot-start state array uses unsupported extended-precision '
+                    f'float dtype {arr.dtype}.'
+                )
+            native = (
+                arr
+                if arr.dtype.isnative
+                else arr.astype(arr.dtype.newbyteorder('='), copy=True)
+            )
+            if not native.flags.writeable:
+                native = native.copy()
+            tensor = torch.from_numpy(native).to(device=device, dtype=dtype)
+            if not torch.isfinite(tensor).all():
+                raise ValueError(
+                    'Hot-start state array contains values that are non-finite '
+                    f'or overflow target dtype {dtype}.'
+                )
             while tensor.ndim < _STATE_TENSOR_NDIM:
                 tensor = tensor.unsqueeze(0)
             return tensor
@@ -650,29 +836,16 @@ class BaseModel(nn.Module):
     def _read_npz_state_file(source: Path) -> dict[str, np.ndarray]:
         """Read and validate a ``.npz`` hot-start state archive."""
         raw_bytes = _read_state_bytes(source)
-        try:
-            loaded = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
-        except (zipfile.BadZipFile, EOFError, OSError, ValueError) as exc:
-            raise ValueError(
-                f'Invalid or corrupted hot-start NPZ file {source}: {exc}'
-            ) from exc
-        if not hasattr(loaded, 'files'):
+        if raw_bytes.startswith(np.lib.format.MAGIC_PREFIX):
             raise ValueError(
                 f'Hot-start state file {source} is not a valid NPZ archive '
-                f'(loaded {type(loaded).__name__}).'
+                '(got a standalone .npy array).'
             )
         try:
-            with loaded as archive:
-                total_uncompressed = sum(
-                    info.file_size for info in archive.zip.infolist()
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), 'r') as zf:
+                arrays = _read_npz_archive_members(
+                    zf, max_bytes=_MAX_STATE_FILE_BYTES, source=source
                 )
-                if total_uncompressed > _MAX_STATE_FILE_BYTES:
-                    raise ValueError(
-                        f'Hot-start state NPZ {source} uncompressed size '
-                        f'({total_uncompressed} bytes) exceeds maximum allowed '
-                        f'size ({_MAX_STATE_FILE_BYTES} bytes).'
-                    )
-                arrays = {key: archive[key] for key in archive.files}
         except (
             zipfile.BadZipFile,
             zlib.error,
@@ -742,6 +915,7 @@ class BaseModel(nn.Module):
                 'Expected hindcast/forecast h and c states '
                 '(h_hindcast, c_hindcast, h_forecast, c_forecast).'
             )
+        normalized = dict(state)
         for group, (h_canon, h_alias), (
             c_canon,
             c_alias,
@@ -753,33 +927,19 @@ class BaseModel(nn.Module):
                     f'Missing required {group} hot-start state in {path}: '
                     f'expected both {h_canon!r} and {c_canon!r}.'
                 )
-            for slot_name, arr in ((h_canon, h_arr), (c_canon, c_arr)):
-                if not (
-                    np.issubdtype(arr.dtype, np.floating)
-                    or np.issubdtype(arr.dtype, np.integer)
-                ):
-                    raise ValueError(
-                        f'Hot-start state array {slot_name!r} in {path} must '
-                        f'have a real numeric dtype, got {arr.dtype}.'
-                    )
-                if not 1 <= arr.ndim <= _STATE_TENSOR_NDIM:
-                    raise ValueError(
-                        f'Hot-start state array {slot_name!r} in {path} must '
-                        f'have 1 to {_STATE_TENSOR_NDIM} dimensions, got '
-                        f'shape {arr.shape}.'
-                    )
-                if not np.isfinite(arr).all():
-                    raise ValueError(
-                        f'Hot-start state array {slot_name!r} in {path} '
-                        'contains non-finite values.'
-                    )
-            if h_arr.shape != c_arr.shape:
+            h_key = h_canon if h_canon in state else h_alias
+            c_key = c_canon if c_canon in state else c_alias
+            h_norm = _validate_and_normalize_state_array(h_arr, h_canon, path)
+            c_norm = _validate_and_normalize_state_array(c_arr, c_canon, path)
+            if h_norm.shape != c_norm.shape:
                 raise ValueError(
                     f'Mismatched shapes for {group} hot-start state in {path}: '
-                    f'{h_canon!r} has shape {h_arr.shape}, '
-                    f'{c_canon!r} has shape {c_arr.shape}.'
+                    f'{h_canon!r} has shape {h_norm.shape}, '
+                    f'{c_canon!r} has shape {c_norm.shape}.'
                 )
-        return state
+            normalized[h_key] = h_norm
+            normalized[c_key] = c_norm
+        return normalized
 
     def pre_model_hook(
         self, data: dict[str, torch.Tensor], is_train: bool

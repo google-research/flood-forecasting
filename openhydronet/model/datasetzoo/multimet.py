@@ -1343,6 +1343,17 @@ class Multimet(Dataset):
         )
         try:
             product_ds = self._open_zarr_cached(product_path)
+        except FileNotFoundError as err:
+            # Handle before ValueError: zarr>=3 GroupNotFoundError inherits
+            # from both ValueError and FileNotFoundError.
+            if is_gcs_uri(product_path) and local_roots:
+                raise FileNotFoundError(
+                    f"Product '{product}' was not found in local "
+                    f'dynamics_data_dir {[str(r) for r in local_roots]} '
+                    f'and opening the GCS fallback {product_path} failed: '
+                    f'{err}'
+                ) from err
+            raise
         except (PermissionError, TimeoutError, ValueError):
             raise
         except Exception as err:

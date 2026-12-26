@@ -473,6 +473,19 @@ def test_create_lr_scheduler_strategies_and_defaults() -> None:
             Config({'learning_rate_strategy': 'ReduceLROnPlateau'}),
             default_patience=-1,
         )
+    # YAML `learning_rate_epochs_drop: null` passes default_patience=None.
+    sched_null, _ = create_lr_scheduler(
+        opt,
+        Config(
+            {
+                'learning_rate_strategy': 'ReduceLROnPlateau',
+                'learning_rate_epochs_drop': None,
+            }
+        ),
+        default_patience=None,
+    )
+    assert isinstance(sched_null, torch.optim.lr_scheduler.ReduceLROnPlateau)
+    assert sched_null.patience == 5
 
 
 def test_resolve_device_and_config_period_dates_and_model_compat() -> None:

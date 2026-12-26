@@ -45,7 +45,7 @@ def create_lr_scheduler(  # noqa: PLR0913
     *,
     default_step_size: int = 10,
     default_gamma: float = 0.5,
-    default_patience: int = 5,
+    default_patience: int | None = 5,
     default_factor: float = 0.5,
     default_min_lr: float = 1e-6,
 ) -> tuple[torch.optim.lr_scheduler.LRScheduler, Callable[[float], None]]:
@@ -98,8 +98,11 @@ def create_lr_scheduler(  # noqa: PLR0913
                     'learning_rate_epochs_drop must be >= 0 for '
                     f'ReduceLROnPlateau, got {raw_drop!r}.'
                 )
+            resolved_default = (
+                5 if default_patience is None else default_patience
+            )
             patience = (
-                int(raw_drop) if raw_drop is not None else default_patience
+                int(raw_drop) if raw_drop is not None else resolved_default
             )
             if patience < 0:
                 raise ValueError(
