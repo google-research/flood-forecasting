@@ -18,196 +18,105 @@ from __future__ import annotations
 
 import argparse
 import logging
-from pathlib import Path
 import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
 
-from openhydronet.multimet.static_extractor._cleanup import cleanup_created_paths
-from openhydronet.multimet.static_extractor.extractor import StaticAttributesExtractor
+from openhydronet.multimet.static_extractor._cli_common import (
+    CliHelpFormatter,
+    add_extractor_args,
+    build_cleanup_targets,
+    extractor_kwargs_from_args,
+    setup_logging,
+    validate_extractor_args,
+)
+from openhydronet.multimet.static_extractor.extractor import (
+    StaticAttributesExtractor,
+)
+from openhydronet.multimet.utils.storage import cleanup_created_paths
 
-logger = logging.getLogger("static_extractor")
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+logger = logging.getLogger(__name__)
 
 
-def parse_args(args=None):
-  parser = argparse.ArgumentParser(
-      description="Extract Caravan HydroATLAS and ERA5 static attributes for watershed polygons.",
-      formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-  )
-  parser.add_argument(
-      "--input",
-      "-i",
-      required=True,
-      type=str,
-      help="Path to input vector watershed polygon file (GeoJSON, Shapefile, GPKG, Parquet).",
-  )
-  parser.add_argument(
-      "--output",
-      "-o",
-      required=True,
-      type=str,
-      help="Path to output CSV file for extracted attributes.",
-  )
-  parser.add_argument(
-      "--gdb-path",
-      "-g",
-      default=None,
-      type=str,
-      help="Path to local BasinATLAS_v10.gdb directory, shapefile, or GeoParquet file (required unless --no-download is used with --gcs-gdb-uri).",
-  )
-  parser.add_argument(
-      "--era5-source",
-      choices=["hybas", "gridded"],
-      required=True,
-      help="Source for ERA5 climate metrics: 'hybas' (precalculated Level 12 sub-basin statistics) or 'gridded' (recalculated from daily ERA5 Zarr data).",
-  )
-  parser.add_argument(
-      "--era5-cache-dir",
-      default=None,
-      type=str,
-      help="Local directory containing continental ERA5 climate index files (required when --era5-source=hybas unless --no-download is used with --gcs-era5-climate-uri).",
-  )
-  parser.add_argument(
-      "--gridded-era5-uri",
-      default=None,
-      type=str,
-      help="GCS URI or local path to gridded daily ERA5 Zarr store (required when --era5-source=gridded; optional when --era5-source=hybas to compute *_ERA5_LAND columns).",
-  )
-  parser.add_argument(
-      "--gcs-gdb-uri",
-      default=None,
-      type=str,
-      help="Optional GCS URI for HydroATLAS data (downloaded into --gdb-path by default, or streamed in memory when --no-download is set).",
-  )
-  parser.add_argument(
-      "--gcs-era5-climate-uri",
-      default=None,
-      type=str,
-      help="Optional GCS URI for continental ERA5 climate tables (downloaded into --era5-cache-dir by default, or streamed in memory when --no-download is set).",
-  )
-  parser.add_argument(
-      "--no-download",
-      action="store_true",
-      help="Stream HydroATLAS and ERA5 data directly from Google Cloud Storage in memory without downloading files to local disk.",
-  )
-  parser.add_argument(
-      "--id-column",
-      default="gauge_id",
-      type=str,
-      help="Column name in vector file containing the watershed or gauge ID.",
-  )
-  parser.add_argument(
-      "--min-overlap-threshold",
-      default=0.0,
-      type=float,
-      help="Minimum sub-basin intersection area threshold in km².",
-  )
-  parser.add_argument(
-      "--clean-cache",
-      action="store_true",
-      help=(
-          "Delete files and directories newly downloaded into --gdb-path and "
-          "--era5-cache-dir during this run (pre-existing local files are preserved)."
-      ),
-  )
-  parser.add_argument(
-      "--workers",
-      "-w",
-      default=1,
-      type=int,
-      help="Number of parallel worker processes to use.",
-  )
-  parser.add_argument(
-      "--verbose",
-      "-v",
-      action="store_true",
-      help="Show detailed debug/info log messages.",
-  )
-  parsed = parser.parse_args(args)
-  if parsed.no_download:
-    if not parsed.gdb_path and not parsed.gcs_gdb_uri:
-      parser.error(
-          "Either --gdb-path or --gcs-gdb-uri is required when --no-download is set."
-      )
-    if (
-        parsed.era5_source == "hybas"
-        and not parsed.era5_cache_dir
-        and not parsed.gcs_era5_climate_uri
+def parse_args(args: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse and validate CLI arguments for single-file static extraction."""
+    parser = argparse.ArgumentParser(
+        description=(
+            'Extract Caravan HydroATLAS and ERA5 static attributes for '
+            'watershed polygons.'
+        ),
+        formatter_class=CliHelpFormatter,
+    )
+    parser.add_argument(
+        '--input',
+        '-i',
+        required=True,
+        type=str,
+        help=(
+            'Path to input vector watershed polygon file (GeoJSON, Shapefile, '
+            'GPKG, Parquet).'
+        ),
+    )
+    parser.add_argument(
+        '--output',
+        '-o',
+        required=True,
+        type=str,
+        help='Path to output CSV file for extracted attributes.',
+    )
+    add_extractor_args(parser)
+    return validate_extractor_args(parser, parser.parse_args(args))
+
+
+def main(args: Sequence[str] | None = None) -> None:
+    """Run single-file Caravan static attributes extraction from the CLI."""
+    parsed = parse_args(args)
+    setup_logging(verbose=parsed.verbose)
+
+    input_path = Path(parsed.input)
+    if not input_path.exists():
+        logger.error("Input file '%s' does not exist.", input_path)
+        sys.exit(1)
+
+    cleanup_targets, _, protected_paths = build_cleanup_targets(
+        parsed, extra_protected=(parsed.output, input_path)
+    )
+
+    with cleanup_created_paths(
+        cleanup_targets, protected_paths=protected_paths
     ):
-      parser.error(
-          "Either --era5-cache-dir or --gcs-era5-climate-uri is required when --era5-source is 'hybas' with --no-download."
-      )
-  else:
-    if not parsed.gdb_path:
-      parser.error(
-          "--gdb-path is required unless --no-download is set with --gcs-gdb-uri."
-      )
-    if parsed.era5_source == "hybas" and not parsed.era5_cache_dir:
-      parser.error("--era5-cache-dir is required when --era5-source is 'hybas'.")
-  if parsed.era5_source == "gridded" and not parsed.gridded_era5_uri:
-    parser.error("--gridded-era5-uri is required when --era5-source is 'gridded'.")
-  return parsed
+        logger.debug(
+            'Initializing StaticAttributesExtractor (ERA5 source: %s, '
+            'prefer_gridded_over_hybas: %s)...',
+            parsed.era5_source,
+            parsed.prefer_gridded_over_hybas,
+        )
+        extractor = StaticAttributesExtractor(
+            **extractor_kwargs_from_args(parsed)
+        )
+        logger.debug(
+            "Extracting static attributes from '%s' (workers=%d)...",
+            input_path,
+            parsed.workers,
+        )
+        df = extractor.extract_attributes_from_file(
+            input_path=input_path,
+            output_csv_path=parsed.output,
+            id_column=parsed.id_column,
+            min_overlap_threshold=parsed.min_overlap_threshold,
+            era5_source=parsed.era5_source,
+            prefer_gridded_over_hybas=parsed.prefer_gridded_over_hybas,
+            workers=parsed.workers,
+            show_progress=True,
+        )
+        sys.stdout.write(
+            f'\nExtracted {df.shape[1]} attributes for {df.shape[0]} '
+            f'catchments -> {parsed.output}\n'
+        )
 
 
-def main(args=None):
-  parsed = parse_args(args)
-  level = logging.DEBUG if parsed.verbose else logging.WARNING
-  logging.basicConfig(
-      level=level,
-      format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-      force=True,
-  )
-  if not parsed.verbose:
-    for name in ["static_extractor", "urllib3", "google", "gcsfs", "fiona", "pyogrio"]:
-      logging.getLogger(name).setLevel(logging.WARNING)
-  logging.getLogger("asyncio").setLevel(logging.CRITICAL)
-
-  input_path = Path(parsed.input)
-  if not input_path.exists():
-    logger.error("Input file '%s' does not exist.", input_path)
-    sys.exit(1)
-
-  cleanup_targets = (
-      (parsed.gdb_path, parsed.era5_cache_dir)
-      if parsed.clean_cache and not parsed.no_download
-      else ()
-  )
-  protected_paths = (parsed.output, input_path, parsed.gridded_era5_uri)
-
-  with cleanup_created_paths(
-      cleanup_targets, protected_paths=protected_paths
-  ):
-    logger.debug(
-        "Initializing Caravan Static Attributes Extractor (ERA5 source: %s)...",
-        parsed.era5_source,
-    )
-    extractor = StaticAttributesExtractor(
-        gdb_path=parsed.gdb_path,
-        era5_source=parsed.era5_source,
-        era5_cache_dir=parsed.era5_cache_dir,
-        gridded_era5_uri=parsed.gridded_era5_uri,
-        gcs_gdb_uri=parsed.gcs_gdb_uri,
-        gcs_era5_climate_uri=parsed.gcs_era5_climate_uri,
-        no_download=parsed.no_download,
-    )
-
-    logger.debug(
-        "Extracting static attributes from '%s' (workers=%d)...",
-        input_path,
-        parsed.workers,
-    )
-    df = extractor.extract_attributes_from_file(
-        input_path=input_path,
-        output_csv_path=parsed.output,
-        id_column=parsed.id_column,
-        min_overlap_threshold=parsed.min_overlap_threshold,
-        workers=parsed.workers,
-        show_progress=True,
-    )
-
-    print(
-        f"\n✓ Extracted {df.shape[1]} attributes for {df.shape[0]} "
-        f"catchments -> {parsed.output}"
-    )
-
-
-if __name__ == "__main__":
-  main()
+if __name__ == '__main__':
+    main()

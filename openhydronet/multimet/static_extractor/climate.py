@@ -14,957 +14,1242 @@
 
 """Climate metrics and ERA5 indices computation following Caravan methodology.
 
-Implements FAO-56 Penman-Monteith potential evapotranspiration, Knoben et al. (2018)
-climate indices, Addor et al. (2017) extreme precipitation indices, and
-area-weighted Level 12 continental ERA5 precomputed climate indices loading.
+Implements pre-extracted basin ERA5-Land Zarr timeseries loading, area-weighted
+Level 12 continental ERA5 precomputed climate index loading, and gridded
+ERA5-Land Zarr extraction on top of the shared meteorological equations in
+:mod:`openhydronet.multimet.utils.climate`.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final, Self
 
+import dask
 import numpy as np
 import pandas as pd
 import shapely.geometry
 import zarr
 
-from openhydronet.multimet.static_extractor.config import CONTINENT_MAP
+from openhydronet.multimet.static_extractor.config import (
+    CARAVAN_CLIMATE_ALIASES,
+    CARAVAN_CLIMATE_COLUMNS,
+    CONTINENT_MAP,
+)
+from openhydronet.multimet.utils.climate import (
+    calculate_fao_pm_pet,
+    calculate_knoben_moisture_and_seasonality,
+    compute_caravan_climate_metrics,
+    depth_to_mm,
+    normalize_era5_pet_sign,
+    pressure_to_kpa,
+    temp_to_celsius,
+)
+from openhydronet.multimet.utils.gcs import (
+    configure_gcp_project,
+    download_file_from_gcs,
+    is_gcs_path,
+    read_bytes_from_gcs,
+    split_local_or_gcs,
+    validate_gcs_uri,
+)
+from openhydronet.multimet.utils.spatial import find_lat_lon_dims
+from openhydronet.multimet.utils.storage import (
+    decode_basin_id,
+    open_zarr_store,
+    parse_cf_time_coordinate,
+    remove_created_cache_files,
+)
+from openhydronet.multimet.utils.zonal import (
+    MIN_VALID_COVERAGE_FRACTION,
+    ZonalWeightCalculator,
+    weighted_mean_valid,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Iterable, Mapping, Sequence
+    from types import TracebackType
+
+    import xarray as xr
+    from shapely.geometry.base import BaseGeometry
+
+    type _PolygonLike = BaseGeometry | Mapping[str, Any]
+
+__all__ = [
+    'CARAVAN_CLIMATE_ALIASES',
+    'CARAVAN_CLIMATE_STORED_KEYS',
+    'NAN_CLIMATE_METRICS',
+    'ERA5ClimateLoader',
+    'ERA5GriddedExtractor',
+    'ERA5TimeseriesZarrLoader',
+    'calculate_fao_pm_pet',
+    'calculate_knoben_moisture_and_seasonality',
+    'compute_caravan_climate_metrics',
+    'compute_climate_metrics_from_dataframe',
+    'depth_to_mm',
+    'expand_caravan_climate_aliases',
+    'is_complete_climate_indices_file',
+    'normalize_era5_pet_sign',
+    'normalize_zarr_uris',
+    'pressure_to_kpa',
+    'temp_to_celsius',
+]
 
 logger = logging.getLogger(__name__)
-logging.getLogger("asyncio").setLevel(logging.CRITICAL)
+
+_VALID_CONTINENTS: Final[frozenset[str]] = frozenset(CONTINENT_MAP.values())
+_CANONICAL_TO_FAO_ALIAS: Final[Mapping[str, str]] = MappingProxyType(
+    {canonical: alias for alias, canonical in CARAVAN_CLIMATE_ALIASES.items()}
+)
+_FAO_AUX_ROLES: Final[tuple[str, ...]] = (
+    'd2m',
+    'sp',
+    'ssr',
+    'str',
+    'u10',
+    'v10',
+)
+_WEIGHT_EPS: Final[float] = 1e-12
+_COVERAGE_TOL: Final[float] = 1e-6
+
+# Keys physically stored in Level 12 continental ``*_climate_indices.txt``.
+CARAVAN_CLIMATE_STORED_KEYS: Final[tuple[str, ...]] = tuple(
+    k for k in CARAVAN_CLIMATE_COLUMNS if k not in CARAVAN_CLIMATE_ALIASES
+)
+
+NAN_CLIMATE_METRICS: Final[Mapping[str, float]] = MappingProxyType(
+    {k: float('nan') for k in CARAVAN_CLIMATE_COLUMNS}
+)
+
+_VAR_CANDIDATES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({
+    'precip': (
+        'era5land_total_precipitation', 'total_precipitation_sum',
+        'total_precipitation_24hr', 'total_precipitation', 'prcp', 'precip',
+        'tp',
+    ),
+    'temp': (
+        'era5land_temperature_2m', 'temperature_2m_mean', '2m_temperature',
+        'temperature_2m', 'temperature', 'temp', 't2m',
+    ),
+    'pet_era5': (
+        'era5land_potential_evaporation_DEPRECATED',
+        'potential_evaporation_sum_ERA5_LAND', 'potential_evaporation_sum',
+        'potential_evaporation', 'pet_era5', 'pev', 'pet',
+    ),
+    'pet_fao': (
+        'era5land_potential_evaporation_FAO_PENMAN_MONTEITH',
+        'potential_evaporation_sum_FAO_PENMAN_MONTEITH', 'pet_fao', 'fao_pet',
+    ),
+    'd2m': (
+        'era5land_dewpoint_temperature_2m', 'dewpoint_temperature_2m_mean',
+        'dewpoint_temperature_2m', '2m_dewpoint_temperature', 'd2m',
+    ),
+    'sp': (
+        'era5land_surface_pressure', 'surface_pressure_mean',
+        'surface_pressure', 'sp',
+    ),
+    'ssr': (
+        'era5land_surface_net_solar_radiation',
+        'surface_net_solar_radiation_mean', 'surface_net_solar_radiation',
+        'ssr',
+    ),
+    'str': (
+        'era5land_surface_net_thermal_radiation',
+        'surface_net_thermal_radiation_mean', 'surface_net_thermal_radiation',
+        'str',
+    ),
+    'u10': (
+        'era5land_u_component_of_wind_10m', 'u_component_of_wind_10m_mean',
+        'u_component_of_wind_10m', '10m_u_component_of_wind', 'u10',
+    ),
+    'v10': (
+        'era5land_v_component_of_wind_10m', 'v_component_of_wind_10m_mean',
+        'v_component_of_wind_10m', '10m_v_component_of_wind', 'v10',
+    ),
+})  # fmt: skip
 
 
-def calculate_fao_pm_pet(
-    surface_pressure_kpa: pd.Series,
-    temperature_2m_c: pd.Series,
-    dewpoint_temperature_2m_c: pd.Series,
-    u_component_of_wind_10m: pd.Series,
-    v_component_of_wind_10m: pd.Series,
-    surface_net_solar_radiation_mean: pd.Series,
-    surface_net_thermal_radiation_mean: pd.Series,
-) -> pd.Series:
-  """Calculates daily potential evapotranspiration (PET) following FAO-56 Penman-Monteith guidelines.
-
-  Args:
-    surface_pressure_kpa: Daily mean atmospheric surface pressure in kPa.
-    temperature_2m_c: Daily mean 2-meter air temperature in °C.
-    dewpoint_temperature_2m_c: Daily mean 2-meter dewpoint temperature in °C.
-    u_component_of_wind_10m: Daily mean 10-meter eastward wind component in m/s.
-    v_component_of_wind_10m: Daily mean 10-meter northward wind component in m/s.
-    surface_net_solar_radiation_mean: Mean hourly surface net solar radiation (J/m²/hr).
-    surface_net_thermal_radiation_mean: Mean hourly surface net thermal radiation (J/m²/hr).
-
-  Returns:
-    Daily potential evapotranspiration series in mm/day.
-  """
-  # 1. 2m Wind speed adjustment from 10m components (FAO-56 Eq. 47)
-  temp_windspeed10m_m_s = np.sqrt(
-      u_component_of_wind_10m**2 + v_component_of_wind_10m**2
-  )
-  windspeed2m_m_s = temp_windspeed10m_m_s * 4.87 / (np.log(67.8 * 10.0 - 5.42))
-
-  # 2. Net radiation (MJ/m2/day)
-  # When inputs are hourly rates in J/m2/hr: (ssr + str) * 24 / 1e6
-  net_radiation_mj_m2 = (
-      (surface_net_solar_radiation_mean + surface_net_thermal_radiation_mean)
-      * 24.0
-      / 1e6
-  )
-
-  # 3. Thermodynamic Constants
-  lmbda = 2.45  # Latent heat of vaporization [MJ kg-1]
-  cp = 1.013e-3  # Specific heat at constant pressure [MJ kg-1 °C-1]
-  eps = 0.622  # Ratio molecular weight of water vapour/dry air
-
-  soil_heat_flux = np.zeros_like(surface_pressure_kpa)
-  p_kpa = surface_pressure_kpa
-  psychometric_kpa_c = cp * p_kpa / (eps * lmbda)
-  svp_kpa = 0.6108 * np.exp(
-      (17.27 * temperature_2m_c) / (temperature_2m_c + 237.3)
-  )
-  delta_kpa_c = 4098.0 * svp_kpa / (temperature_2m_c + 237.3) ** 2
-  avp_kpa = 0.6108 * np.exp(
-      (17.27 * dewpoint_temperature_2m_c)
-      / (dewpoint_temperature_2m_c + 237.3)
-  )
-  svpdeficit_kpa = np.maximum(0.0, svp_kpa - avp_kpa)
-
-  # 4. FAO-56 Equation
-  numerator = (
-      0.408 * delta_kpa_c * (net_radiation_mj_m2 - soil_heat_flux)
-      + psychometric_kpa_c
-      * (900.0 / (temperature_2m_c + 273.15))
-      * windspeed2m_m_s
-      * svpdeficit_kpa
-  )
-  denominator = delta_kpa_c + psychometric_kpa_c * (
-      1.0 + 0.34 * windspeed2m_m_s
-  )
-
-  et0_mm_day = numerator / denominator
-  return pd.Series(
-      np.clip(et0_mm_day, 0.0, None), index=temperature_2m_c.index
-  )
+def normalize_zarr_uris(
+    zarr_uris: str | Path | Sequence[str | Path] | None,
+) -> tuple[str, ...] | None:
+    """Normalize a Zarr URI/path, comma-separated string, or sequence."""
+    if zarr_uris is None:
+        return None
+    if isinstance(zarr_uris, Path):
+        cleaned = str(zarr_uris).strip()
+        return (cleaned,) if cleaned else None
+    if isinstance(zarr_uris, str):
+        raw = zarr_uris.strip()
+        if not raw:
+            return None
+        if (
+            not raw.startswith(('gs://', 'gcs://', 's3://'))
+            and Path(raw).expanduser().exists()
+        ):
+            return (raw,)
+        parts = tuple(s.strip() for s in raw.split(',') if s.strip())
+        return parts or None
+    parts = tuple(str(u).strip() for u in zarr_uris if str(u).strip())
+    return parts or None
 
 
-def calculate_knoben_moisture_and_seasonality(
-    precipitation: pd.Series,
-    pet: pd.Series,
-) -> Tuple[float, float]:
-  """Computes Knoben et al. (2018) annual moisture index and seasonality index.
-
-  Reference:
-    Knoben, W. J., et al. (2018). Climate indices for catchment comparison:
-    A global evaluation of the moisture and seasonality indices.
-    Hydrological Processes, 32(23), 3502-3518.
-
-  Args:
-    precipitation: Daily precipitation series (mm/day).
-    pet: Daily potential evapotranspiration series (mm/day).
-
-  Returns:
-    Tuple of (annual_moisture_index, seasonality_index).
-  """
-  mean_monthly_precip = precipitation.groupby(precipitation.index.month).mean()
-  mean_monthly_pet = pet.groupby(pet.index.month).mean()
-
-  # Monthly moisture index: piecewise formulation in Knoben et al. (2018) Eq. 1-2
-  p_gt_et = (
-      1.0
-      - mean_monthly_pet.loc[mean_monthly_precip > mean_monthly_pet]
-      / mean_monthly_precip.loc[mean_monthly_precip > mean_monthly_pet]
-  )
-  srs = pd.Series(
-      np.zeros(len(mean_monthly_pet), dtype=np.float32), index=mean_monthly_pet.index, name="dummy"
-  )
-  p_eq_et = srs.loc[mean_monthly_precip == mean_monthly_pet]
-  p_lt_et = (
-      mean_monthly_precip.loc[mean_monthly_precip < mean_monthly_pet]
-      / mean_monthly_pet.loc[mean_monthly_precip < mean_monthly_pet]
-      - 1.0
-  )
-  non_empty = [s for s in (p_gt_et, p_eq_et, p_lt_et) if not s.empty]
-  monthly_moisture_index = (
-      pd.concat(non_empty) if non_empty else pd.Series(dtype=np.float64)
-  )
-
-  annual_moisture_index = float(monthly_moisture_index.mean())
-  seasonality = float(
-      monthly_moisture_index.max() - monthly_moisture_index.min()
-  )
-  return annual_moisture_index, seasonality
+def _validate_continent_code(continent_code: str) -> str:
+    """Ensure ``continent_code`` is one of the 9 HydroBASINS continent codes."""
+    if continent_code not in _VALID_CONTINENTS:
+        raise ValueError(
+            f'Invalid HydroBASINS continent code {continent_code!r}; '
+            f'expected one of {sorted(_VALID_CONTINENTS)}.'
+        )
+    return continent_code
 
 
-def _split_list(indices: np.ndarray) -> List[List[int]]:
-  """Splits an array of consecutive integer indices into consecutive groups."""
-  if len(indices) == 0:
-    return []
-  groups = []
-  current_group = [int(indices[0])]
-  for i in range(1, len(indices)):
-    if indices[i] == indices[i - 1] + 1:
-      current_group.append(int(indices[i]))
-    else:
-      groups.append(current_group)
-      current_group = [int(indices[i])]
-  if current_group:
-    groups.append(current_group)
-  return groups
+def _is_finite_scalar(val: object) -> bool:
+    """Return True if ``val`` is a finite non-boolean numeric value."""
+    if isinstance(val, (bool, np.complexfloating)) or not isinstance(
+        val, (int, float, np.number, str)
+    ):
+        return False
+    try:
+        return bool(np.isfinite(float(val)))
+    except (TypeError, ValueError):
+        return False
 
 
-def compute_caravan_climate_metrics(
-    precipitation: pd.Series,
-    temperature: pd.Series,
-    pet_era5: Optional[pd.Series] = None,
-    pet_fao: Optional[pd.Series] = None,
-) -> Dict[str, float]:
-  """Computes the Caravan climate indices.
+def _get_climate_value(values: Mapping[str, Any], key: str) -> float:
+    """Return finite value for ``key``, falling back across FAO-PM aliases."""
+    partner = CARAVAN_CLIMATE_ALIASES.get(key, _CANONICAL_TO_FAO_ALIAS.get(key))
+    candidates = (key, partner) if partner is not None else (key,)
+    for candidate in candidates:
+        val = values.get(candidate)
+        if _is_finite_scalar(val):
+            return float(val)
+    return float('nan')
 
-  According to Addor et al. (2017) and Knoben et al. (2018).
 
-  Args:
-    precipitation: Daily basin-mean precipitation series (mm/day).
-    temperature: Daily basin-mean 2m air temperature series (°C).
-    pet_era5: Optional daily basin-mean ERA5-Land native potential evaporation (mm/day).
-    pet_fao: Optional daily basin-mean FAO-56 Penman-Monteith PET (mm/day).
+def _resolve_climate_vars(
+    available: Collection[str],
+    *,
+    include_fao_pm: bool = True,
+) -> dict[str, str | None]:
+    """Map logical meteorological roles to matching column/variable names."""
+    resolved: dict[str, str | None] = {}
+    for role, candidates in _VAR_CANDIDATES.items():
+        if not include_fao_pm and (role == 'pet_fao' or role in _FAO_AUX_ROLES):
+            resolved[role] = None
+            continue
+        resolved[role] = next((c for c in candidates if c in available), None)
+    return resolved
 
-  Returns:
-    Dictionary mapping all Caravan climate index names to their computed values.
-  """
-  p = np.asarray(precipitation.values, dtype=float)
-  p_mean = float(np.nanmean(p)) if len(p) > 0 else np.nan
 
-  # 1. ERA5-Land Native PEV Metrics
-  if pet_era5 is not None:
-    e_era5 = np.asarray(pet_era5.values, dtype=float)
-    pet_mean_era5 = float(np.nanmean(e_era5)) if len(e_era5) > 0 else np.nan
-    aridity_era5 = (
-        float(pet_mean_era5 / p_mean)
-        if (p_mean and not np.isnan(p_mean) and p_mean > 0)
-        else np.nan
+def _slice_baseline_window(
+    full_dates: pd.DatetimeIndex,
+    baseline_years: tuple[int, int] | None,
+) -> tuple[int, int, np.ndarray, pd.DatetimeIndex] | None:
+    """Compute ``(t_start, t_end, rel_t_indices, date_index)`` for baseline."""
+    if baseline_years is None:
+        n_dates = len(full_dates)
+        return 0, n_dates, np.arange(n_dates, dtype=int), full_dates
+    start_y, end_y = baseline_years
+    t_indices = np.where(
+        (full_dates.year >= start_y) & (full_dates.year <= end_y)
+    )[0]
+    if len(t_indices) == 0:
+        return None
+    t_start = int(t_indices[0])
+    t_end = int(t_indices[-1]) + 1
+    return t_start, t_end, t_indices - t_start, full_dates[t_indices]
+
+
+def is_complete_climate_indices_file(txt_path: Path) -> bool:
+    """Return True if ``txt_path`` is a non-empty JSONL with all stored keys."""
+    if not txt_path.is_file() or txt_path.stat().st_size == 0:
+        return False
+    try:
+        with txt_path.open(encoding='utf-8') as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                first_record = json.loads(line)
+                if not isinstance(first_record, dict):
+                    return False
+                return all(
+                    k in first_record
+                    or (
+                        (alias := _CANONICAL_TO_FAO_ALIAS.get(k)) is not None
+                        and alias in first_record
+                    )
+                    for k in CARAVAN_CLIMATE_STORED_KEYS
+                )
+    except json.JSONDecodeError:
+        return False
+    return False
+
+
+def expand_caravan_climate_aliases(values: Mapping[str, Any]) -> dict[str, Any]:
+    """Return all 18 Caravan climate columns, filling aliases and NaNs."""
+    return {
+        key: _get_climate_value(values, key) for key in CARAVAN_CLIMATE_COLUMNS
+    }
+
+
+def _compute_fao_pm_from_df(
+    ts_df: pd.DataFrame,
+    t_series: pd.Series,
+    resolved: Mapping[str, str | None],
+    units_map: Mapping[str, str | None],
+) -> pd.Series | None:
+    """Resolve or compute daily FAO-56 Penman-Monteith PET from a DataFrame."""
+    pet_fao_col = resolved['pet_fao']
+    if pet_fao_col and not ts_df[pet_fao_col].isna().all():
+        fao_mm = depth_to_mm(
+            ts_df[pet_fao_col].to_numpy(dtype=float),
+            units_map.get(pet_fao_col),
+            pet_fao_col,
+        )
+        clipped = np.where(np.isfinite(fao_mm), np.maximum(fao_mm, 0.0), np.nan)
+        return pd.Series(clipped, index=ts_df.index)
+
+    aux = {role: resolved[role] for role in _FAO_AUX_ROLES}
+    if any(col is None or ts_df[col].isna().all() for col in aux.values()):
+        return None
+    cols = {role: str(col) for role, col in aux.items()}
+    ssr_u, str_u = units_map.get(cols['ssr']), units_map.get(cols['str'])
+    if (
+        ssr_u is not None
+        and str_u is not None
+        and str(ssr_u).strip().lower() != str(str_u).strip().lower()
+    ):
+        raise ValueError(
+            f'Mismatched radiation units between {cols["ssr"]!r} ({ssr_u!r}) '
+            f'and {cols["str"]!r} ({str_u!r}).'
+        )
+    pet = calculate_fao_pm_pet(
+        surface_pressure_kpa=pd.Series(
+            pressure_to_kpa(
+                ts_df[cols['sp']].to_numpy(dtype=float),
+                units_map.get(cols['sp']),
+                cols['sp'],
+            ),
+            index=ts_df.index,
+        ),
+        temperature_2m_c=t_series,
+        dewpoint_temperature_2m_c=pd.Series(
+            temp_to_celsius(
+                ts_df[cols['d2m']].to_numpy(dtype=float),
+                units_map.get(cols['d2m']),
+                cols['d2m'],
+            ),
+            index=ts_df.index,
+        ),
+        u_component_of_wind_10m=ts_df[cols['u10']],
+        v_component_of_wind_10m=ts_df[cols['v10']],
+        surface_net_solar_radiation_mean=ts_df[cols['ssr']],
+        surface_net_thermal_radiation_mean=ts_df[cols['str']],
+        radiation_units=ssr_u or str_u or 'W/m^2',
     )
-    mi_era5, seas_era5 = calculate_knoben_moisture_and_seasonality(
-        precipitation, pet_era5
-    )
-  else:
-    logger.warning(
-        "ERA5-Land potential evaporation series is missing; "
-        "setting *_ERA5_LAND climate attributes to NaN."
-    )
-    pet_mean_era5 = np.nan
-    aridity_era5 = np.nan
-    mi_era5 = np.nan
-    seas_era5 = np.nan
+    return pet if isinstance(pet, pd.Series) else pd.Series(pet, ts_df.index)
 
-  # 2. FAO-56 Penman-Monteith Metrics
-  if pet_fao is not None:
-    e_fao = np.asarray(pet_fao.values, dtype=float)
-    pet_mean_fao = float(np.nanmean(e_fao)) if len(e_fao) > 0 else np.nan
-    aridity_fao = (
-        float(pet_mean_fao / p_mean)
-        if (p_mean and not np.isnan(p_mean) and p_mean > 0)
-        else np.nan
-    )
-    mi_fao, seas_fao = calculate_knoben_moisture_and_seasonality(
-        precipitation, pet_fao
-    )
-  else:
-    logger.warning(
-        "FAO-56 Penman-Monteith PET series is missing; "
-        "setting unsuffixed and *_FAO_PM climate attributes to NaN."
-    )
-    pet_mean_fao = np.nan
-    aridity_fao = np.nan
-    mi_fao = np.nan
-    seas_fao = np.nan
 
-  # 3. Fraction of Snow (Knoben et al. 2018, Eq. 4)
-  if np.isnan(p_mean) or temperature.dropna().empty:
-    frac_snow = np.nan
-  else:
-    mean_monthly_precip = precipitation.groupby(precipitation.index.month).mean()
-    mean_monthly_temp = temperature.groupby(temperature.index.month).mean()
-    tot_monthly_p = mean_monthly_precip.sum()
-    if tot_monthly_p > 0:
-      frac_snow = float(
-          mean_monthly_precip.loc[mean_monthly_temp < 0.0].sum() / tot_monthly_p
-      )
-    else:
-      frac_snow = np.nan
+def compute_climate_metrics_from_dataframe(
+    timeseries_df: pd.DataFrame,
+    baseline_years: tuple[int, int] | None = (1981, 2020),
+    units_map: Mapping[str, str | None] | None = None,
+    *,
+    include_fao_pm: bool = True,
+) -> dict[str, float]:
+    """Compute the 18 Caravan climate indices from a daily basin DataFrame."""
+    if timeseries_df is None or timeseries_df.empty:
+        raise ValueError('timeseries_df must be a non-empty DataFrame.')
 
-  # 4. Extreme Precipitation Frequency & Duration (Addor et al. 2017)
-  if p_mean and not np.isnan(p_mean) and p_mean > 0:
-    high_p_thresh = 5.0 * p_mean
-    high_prec_freq = float(
-        len(precipitation.loc[precipitation >= high_p_thresh])
-        / len(precipitation)
+    resolved = _resolve_climate_vars(
+        timeseries_df.columns, include_fao_pm=include_fao_pm
+    )
+    p_col, t_col = resolved['precip'], resolved['temp']
+    if not p_col or not t_col:
+        raise ValueError(
+            'timeseries_df is missing required precipitation/temperature '
+            f'columns (found {list(timeseries_df.columns)}).'
+        )
+
+    ts_df = timeseries_df
+    if not isinstance(ts_df.index, pd.DatetimeIndex):
+        ts_df = ts_df.copy()
+        ts_df.index = pd.to_datetime(ts_df.index)
+
+    if baseline_years is not None:
+        sliced = ts_df.loc[
+            (ts_df.index.year >= baseline_years[0])
+            & (ts_df.index.year <= baseline_years[1])
+        ]
+        if sliced.empty:
+            return dict(NAN_CLIMATE_METRICS)
+        ts_df = sliced
+
+    if ts_df[p_col].isna().all():
+        return dict(NAN_CLIMATE_METRICS)
+
+    u_map = units_map or {}
+    p_series = pd.Series(
+        depth_to_mm(
+            ts_df[p_col].to_numpy(dtype=float), u_map.get(p_col), p_col
+        ),
+        index=ts_df.index,
+    )
+    t_series = pd.Series(
+        temp_to_celsius(
+            ts_df[t_col].to_numpy(dtype=float), u_map.get(t_col), t_col
+        ),
+        index=ts_df.index,
     )
 
-    high_idx = np.where(p >= high_p_thresh)[0]
-    if high_idx.size > 0:
-      groups = _split_list(high_idx)
-      high_prec_dur = (
-          float(np.mean([len(g) for g in groups])) if groups else 0.0
-      )
-    else:
-      high_prec_dur = 0.0
+    pet_era5_col = resolved['pet_era5']
+    pet_era5_series: pd.Series | None = None
+    if pet_era5_col and not ts_df[pet_era5_col].isna().all():
+        era5_mm = depth_to_mm(
+            ts_df[pet_era5_col].to_numpy(dtype=float),
+            u_map.get(pet_era5_col),
+            pet_era5_col,
+        )
+        pet_era5_series = pd.Series(
+            normalize_era5_pet_sign(era5_mm), index=ts_df.index
+        )
 
-    low_p_thresh = 1.0
-    low_prec_freq = float(
-        len(precipitation.loc[precipitation < low_p_thresh]) / len(precipitation)
+    pet_fao_series = (
+        _compute_fao_pm_from_df(ts_df, t_series, resolved, u_map)
+        if include_fao_pm
+        else None
+    )
+    return compute_caravan_climate_metrics(
+        precipitation=p_series,
+        temperature=t_series,
+        pet_era5=pet_era5_series,
+        pet_fao=pet_fao_series,
     )
 
-    low_idx = np.where(p < low_p_thresh)[0]
-    if low_idx.size > 0:
-      groups = _split_list(low_idx)
-      low_prec_dur = float(np.mean([len(g) for g in groups])) if groups else 0.0
-    else:
-      low_prec_dur = 0.0
-  else:
-    high_prec_freq = np.nan
-    high_prec_dur = np.nan
-    low_prec_freq = np.nan
-    low_prec_dur = np.nan
 
-  return {
-      "p_mean": round(p_mean, 4),
-      # FAO-56 Penman-Monteith (Standard Caravan)
-      "pet_mean": round(pet_mean_fao, 4),
-      "pet_mean_FAO_PM": round(pet_mean_fao, 4),
-      "aridity": round(aridity_fao, 4),
-      "aridity_FAO_PM": round(aridity_fao, 4),
-      "moisture_index": round(mi_fao, 4),
-      "moisture_index_FAO_PM": round(mi_fao, 4),
-      "seasonality": round(seas_fao, 4),
-      "seasonality_FAO_PM": round(seas_fao, 4),
-      # ERA5-Land Native PEV
-      "pet_mean_ERA5_LAND": round(pet_mean_era5, 4),
-      "aridity_ERA5_LAND": round(aridity_era5, 4),
-      "moisture_index_ERA5_LAND": round(mi_era5, 4),
-      "seasonality_ERA5_LAND": round(seas_era5, 4),
-      # Climate Extremes & Snow
-      "frac_snow": round(frac_snow, 4),
-      "high_prec_freq": round(high_prec_freq, 4),
-      "high_prec_dur": round(high_prec_dur, 4),
-      "low_prec_freq": round(low_prec_freq, 4),
-      "low_prec_dur": round(low_prec_dur, 4),
-  }
+class ERA5TimeseriesZarrLoader:
+    """Load pre-extracted basin-level ERA5-Land daily series from Zarr."""
+
+    def __init__(self, zarr_uris: str | Path | Sequence[str | Path]) -> None:
+        """Open configured ERA5 timeseries Zarr store(s) and index basins."""
+        normalized = normalize_zarr_uris(zarr_uris)
+        if not normalized:
+            raise ValueError(
+                'At least one ERA5 timeseries Zarr URI or path must be '
+                'provided.'
+            )
+
+        self.zarr_uris: list[str] = list(normalized)
+        self._stores: list[xr.Dataset] = []
+        self._store_basin_dims: list[str] = []
+        self._store_time_dims: list[str] = []
+        self._store_dates: list[pd.DatetimeIndex] = []
+        self._basin_lookup: dict[str, tuple[int, int]] = {}
+        self._metrics_cache: dict[
+            tuple[str, tuple[int, int] | None], dict[str, float]
+        ] = {}
+
+        try:
+            for store_idx, uri in enumerate(self.zarr_uris):
+                self._open_and_index_store(store_idx, uri)
+        except Exception:
+            self.close()
+            raise
+
+    def _open_and_index_store(self, store_idx: int, uri: str) -> None:
+        """Open one timeseries Zarr store and index its basin coordinate."""
+        ds = open_zarr_store(uri)
+        self._stores.append(ds)
+        basin_dim = next(
+            (
+                d
+                for d in ('basin', 'gauge_id', 'catchment_id')
+                if d in ds.coords or d in ds.dims
+            ),
+            None,
+        )
+        time_dim = next(
+            (d for d in ('date', 'time') if d in ds.coords or d in ds.dims),
+            None,
+        )
+        if basin_dim is None or time_dim is None:
+            raise ValueError(
+                f'ERA5 timeseries Zarr store at {uri!r} must contain a basin '
+                "coordinate ('basin' or 'gauge_id') and a time coordinate "
+                f"('date' or 'time'); found dims={list(ds.dims)}, "
+                f'coords={list(ds.coords)}.'
+            )
+        basin_vals = [decode_basin_id(b) for b in ds[basin_dim].to_numpy()]
+        dates = pd.DatetimeIndex(
+            pd.to_datetime(ds[time_dim].to_numpy()).floor('D')
+        )
+        self._store_basin_dims.append(basin_dim)
+        self._store_time_dims.append(time_dim)
+        self._store_dates.append(dates)
+        for row_idx, b_id in enumerate(basin_vals):
+            if b_id in self._basin_lookup:
+                prev_idx, _ = self._basin_lookup[b_id]
+                raise ValueError(
+                    f'Duplicate basin ID {b_id!r} found across ERA5 '
+                    f'timeseries Zarr stores ({self.zarr_uris[prev_idx]!r} '
+                    f'and {uri!r}).'
+                )
+            self._basin_lookup[b_id] = (store_idx, row_idx)
+
+    def close(self) -> None:
+        """Close all opened xarray Zarr dataset handles."""
+        for ds in self._stores:
+            with contextlib.suppress(Exception):
+                ds.close()
+        self._stores.clear()
+
+    def __enter__(self) -> Self:
+        """Enter context manager."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Exit context manager and close open dataset handles."""
+        self.close()
+
+    def has_basin(self, basin_id: str) -> bool:
+        """Return True if ``basin_id`` exists in any configured Zarr store."""
+        return str(basin_id) in self._basin_lookup
+
+    def get_metrics_for_basin(
+        self,
+        basin_id: str,
+        baseline_years: tuple[int, int] | None = (1981, 2020),
+    ) -> dict[str, float]:
+        """Compute the 18 Caravan climate metrics for a single basin."""
+        b_str = str(basin_id)
+        cache_key = (b_str, baseline_years)
+        if cache_key in self._metrics_cache:
+            return dict(self._metrics_cache[cache_key])
+        batch = self.get_metrics_for_basins_batch(
+            [b_str], baseline_years=baseline_years
+        )
+        return dict(batch[b_str])
+
+    @staticmethod
+    def _load_vars(
+        ds_time: xr.Dataset,
+        var_list: list[str],
+        row_indices: list[int],
+        dims: tuple[str, str],
+        rel_t: np.ndarray,
+    ) -> dict[str, np.ndarray]:
+        """Materialize a batch of basin x time arrays from ``ds_time``."""
+        basin_dim, time_dim = dims
+        with dask.config.set(scheduler='threads'):
+            computed = (
+                ds_time[var_list].isel({basin_dim: row_indices}).compute()
+            )
+        return {
+            c: np.asarray(
+                computed[c].transpose(basin_dim, time_dim).to_numpy(),
+                dtype=np.float64,
+            )[:, rel_t]
+            for c in var_list
+        }
+
+    def _process_store_batch(
+        self,
+        store_idx: int,
+        items: list[tuple[str, int]],
+        baseline_years: tuple[int, int] | None,
+        chunk_basins: int,
+        results: dict[str, dict[str, float]],
+    ) -> None:
+        """Compute climate metrics for basins belonging to one store."""
+        ds = self._stores[store_idx]
+        basin_dim = self._store_basin_dims[store_idx]
+        time_dim = self._store_time_dims[store_idx]
+        uri = self.zarr_uris[store_idx]
+
+        window = _slice_baseline_window(
+            self._store_dates[store_idx], baseline_years
+        )
+        if window is None:
+            logger.warning(
+                'ERA5 timeseries Zarr at %s has no dates in '
+                'baseline_years=%s; returning NaN.',
+                uri,
+                baseline_years,
+            )
+            for b_id, _ in items:
+                results[b_id] = dict(NAN_CLIMATE_METRICS)
+                self._metrics_cache[(b_id, baseline_years)] = dict(
+                    NAN_CLIMATE_METRICS
+                )
+            return
+
+        t_start, t_end, rel_t, date_index = window
+        ds_time = (
+            ds
+            if baseline_years is None
+            else ds.isel({time_dim: slice(t_start, t_end)})
+        )
+        var_names = list(ds_time.data_vars)
+        resolved = _resolve_climate_vars(var_names, include_fao_pm=True)
+        p_col, t_col = resolved['precip'], resolved['temp']
+        if not p_col or not t_col:
+            raise ValueError(
+                f'Required ERA5 climate variables (precip/temp) not found in '
+                f'{uri}. Available variables: {var_names}'
+            )
+
+        pet_fao_col = resolved['pet_fao']
+        cols_to_load = [
+            c
+            for c in (p_col, t_col, resolved['pet_era5'], pet_fao_col)
+            if c is not None
+        ]
+        aux_cols = [resolved[r] for r in _FAO_AUX_ROLES]
+        has_all_aux = all(c is not None for c in aux_cols)
+        if pet_fao_col is None and has_all_aux:
+            cols_to_load.extend(c for c in aux_cols if c is not None)
+
+        units_map = {
+            c: dict(ds_time[c].attrs).get('units') for c in cols_to_load
+        }
+        items_sorted = sorted(items, key=lambda x: x[1])
+        step = max(1, int(chunk_basins))
+        dims = (basin_dim, time_dim)
+        for offset in range(0, len(items_sorted), step):
+            batch_items = items_sorted[offset : offset + step]
+            row_indices = [r_idx for _, r_idx in batch_items]
+            loaded = self._load_vars(
+                ds_time, cols_to_load, row_indices, dims, rel_t
+            )
+
+            if (
+                pet_fao_col is not None
+                and has_all_aux
+                and np.any(np.all(np.isnan(loaded[pet_fao_col]), axis=1))
+            ):
+                aux_only = [
+                    c for c in aux_cols if c is not None and c not in loaded
+                ]
+                if aux_only:
+                    for c in aux_only:
+                        units_map[c] = dict(ds_time[c].attrs).get('units')
+                    loaded.update(
+                        self._load_vars(
+                            ds_time, aux_only, row_indices, dims, rel_t
+                        )
+                    )
+
+            for i, (b_id, _) in enumerate(batch_items):
+                df_basin = pd.DataFrame(
+                    {c: loaded[c][i] for c in loaded}, index=date_index
+                )
+                metrics = compute_climate_metrics_from_dataframe(
+                    df_basin,
+                    baseline_years=None,
+                    units_map=units_map,
+                    include_fao_pm=True,
+                )
+                results[b_id] = metrics
+                self._metrics_cache[(b_id, baseline_years)] = dict(metrics)
+
+    def get_metrics_for_basins_batch(
+        self,
+        basin_ids: Sequence[str],
+        baseline_years: tuple[int, int] | None = (1981, 2020),
+        chunk_basins: int = 512,
+    ) -> dict[str, dict[str, float]]:
+        """Compute the 18 Caravan climate metrics for a batch of basins."""
+        results: dict[str, dict[str, float]] = {}
+        by_store: dict[int, list[tuple[str, int]]] = {}
+
+        for raw_id in basin_ids:
+            b_id = str(raw_id)
+            cache_key = (b_id, baseline_years)
+            if cache_key in self._metrics_cache:
+                results[b_id] = dict(self._metrics_cache[cache_key])
+                continue
+            if b_id not in self._basin_lookup:
+                raise KeyError(
+                    f'Basin {b_id!r} not found in any configured ERA5 '
+                    f'timeseries Zarr store ({self.zarr_uris}).'
+                )
+            s_idx, r_idx = self._basin_lookup[b_id]
+            by_store.setdefault(s_idx, []).append((b_id, r_idx))
+
+        for s_idx, items in by_store.items():
+            self._process_store_batch(
+                s_idx, items, baseline_years, chunk_basins, results
+            )
+        return results
 
 
 class ERA5ClimateLoader:
-  """Loads and aggregates Level 12 precomputed ERA5 climate indices from a specified directory or GCS."""
+    """Load and aggregate Level 12 precomputed ERA5 climate index tables."""
 
-  def __init__(
-      self,
-      cache_dir: Optional[Union[str, Path]] = None,
-      gcs_source_uri: Optional[str] = None,
-      no_download: bool = False,
-  ):
-    self.no_download = bool(no_download)
-    if cache_dir is not None and str(cache_dir).startswith(("gs://", "gcs://")):
-      if not gcs_source_uri:
-        gcs_source_uri = str(cache_dir)
-      cache_dir = None
-
-    self.gcs_source_uri = gcs_source_uri.rstrip("/") if gcs_source_uri else None
-
-    if self.no_download or (cache_dir is None and self.gcs_source_uri is not None):
-      self.no_download = True
-      self.cache_dir = Path(cache_dir) if cache_dir else None
-      if self.gcs_source_uri is None and (self.cache_dir is None or not self.cache_dir.exists()):
-        raise ValueError(
-            "gcs_source_uri (or an existing cache_dir) must be explicitly provided when no_download=True."
+    def __init__(
+        self,
+        cache_dir: str | Path | None = None,
+        gcs_source_uri: str | None = None,
+        *,
+        no_download: bool = False,
+    ) -> None:
+        """Initialize local cache or in-memory GCS climate table loader."""
+        self.no_download = bool(no_download)
+        local_cache, resolved_gcs = split_local_or_gcs(
+            cache_dir, gcs_source_uri
         )
-    else:
-      if not cache_dir:
-        raise ValueError("cache_dir must be explicitly provided.")
-      self.cache_dir = Path(cache_dir)
-      self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.gcs_source_uri = resolved_gcs.rstrip('/') if resolved_gcs else None
+        self._created_cache_dir: bool = False
+        self.created_cache_files: set[Path] = set()
 
-    self.loaded_continents: Set[str] = set()
-    self.records: Dict[int, Dict[str, Any]] = {}
+        if self.no_download or (
+            local_cache is None and self.gcs_source_uri is not None
+        ):
+            self.no_download = True
+            self.cache_dir = local_cache
+            if self.gcs_source_uri is None and (
+                self.cache_dir is None or not self.cache_dir.exists()
+            ):
+                raise ValueError(
+                    'gcs_source_uri (or an existing cache_dir) must be '
+                    'explicitly provided when no_download=True.'
+                )
+        else:
+            if local_cache is None:
+                raise ValueError('cache_dir must be explicitly provided.')
+            self.cache_dir = local_cache
+            self._created_cache_dir = not self.cache_dir.exists()
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
 
-  def _download_from_gcs(self, continent_code: str, target_file: Path) -> None:
-    """Downloads a continental climate indices file from GCS to target_file."""
-    if not self.gcs_source_uri:
-      raise FileNotFoundError(
-          f"Climate indices file not found at {target_file} and no gcs_source_uri was provided."
-      )
-    from openhydronet.multimet.utils.gcs import download_file_from_gcs
+        self.loaded_continents: set[str] = set()
+        self.records: dict[int, dict[str, Any]] = {}
+        self._load_lock = threading.RLock()
 
-    gcs_src = f"{self.gcs_source_uri}/{continent_code}_climate_indices.txt"
-    download_file_from_gcs(source_uri=gcs_src, dest_path=target_file, timeout=120)
+    def clean_created_cache(self) -> None:
+        """Delete only files downloaded by this loader (never user files)."""
+        with self._load_lock:
+            remove_created_cache_files(
+                self.created_cache_files,
+                self.cache_dir,
+                created_cache_dir=self._created_cache_dir,
+            )
 
-  def _ensure_file_on_disk(self, continent_code: str) -> Path:
-    if self.cache_dir is None:
-      raise ValueError("cache_dir is not configured for local disk storage.")
-    txt_path = self.cache_dir / f"{continent_code}_climate_indices.txt"
-    if txt_path.exists() and txt_path.stat().st_size > 0:
-      return txt_path
-
-    if not self.gcs_source_uri:
-      raise FileNotFoundError(
-          f"Continental climate indices file not found at {txt_path}. "
-          "Provide a directory containing the climate index files or specify --gcs-era5-climate-uri."
-      )
-
-    logger.info(
-        "Downloading ERA5 climate indices for '%s' from %s...",
-        continent_code,
-        self.gcs_source_uri,
-    )
-    self._download_from_gcs(continent_code, txt_path)
-    return txt_path
-
-  def _parse_climate_lines(self, lines, continent_code: str) -> None:
-    count = 0
-    for line in lines:
-      line = line.strip()
-      if not line:
-        continue
-      item = json.loads(line)
-      gid = item.get("gauge_id", "")
-      if gid.startswith("hybas_"):
-        hid = int(gid.split("_")[1])
-        self.records[hid] = item
-        count += 1
-    self.loaded_continents.add(continent_code)
-    logger.debug(
-        "Loaded %d Level 12 climate records for continent '%s'", count, continent_code
-    )
-
-  def _stream_continent_from_gcs(self, continent_code: str) -> None:
-    """Streams a continental climate indices file directly from GCS into memory."""
-    if not self.gcs_source_uri:
-      raise FileNotFoundError(
-          f"Cannot stream climate indices for '{continent_code}': no gcs_source_uri was provided."
-      )
-    from openhydronet.multimet.utils.gcs import read_bytes_from_gcs
-
-    gcs_src = f"{self.gcs_source_uri}/{continent_code}_climate_indices.txt"
-    logger.info(
-        "Streaming ERA5 climate indices for '%s' in memory from %s...",
-        continent_code,
-        gcs_src,
-    )
-    raw_text = read_bytes_from_gcs(gcs_src).decode("utf-8")
-    self._parse_climate_lines(raw_text.splitlines(), continent_code)
-
-  def ensure_continent(self, continent_code: str) -> None:
-    """Ensures continental climate index records are loaded in memory."""
-    if continent_code in self.loaded_continents:
-      return
-
-    if self.no_download:
-      if self.cache_dir is not None:
-        local_txt = self.cache_dir / f"{continent_code}_climate_indices.txt"
-        if local_txt.exists() and local_txt.stat().st_size > 0:
-          with open(local_txt, "r", encoding="utf-8") as f:
-            self._parse_climate_lines(f, continent_code)
-          return
-      self._stream_continent_from_gcs(continent_code)
-      return
-
-    txt_path = self._ensure_file_on_disk(continent_code)
-    with open(txt_path, "r", encoding="utf-8") as f:
-      self._parse_climate_lines(f, continent_code)
-
-  def get_indices_for_subbasins(
-      self, hybas_ids: List[int], weights: List[float]
-  ) -> Dict[str, float]:
-    """Calculates area-weighted average ERA5 climate indices for a set of Level 12 sub-basins."""
-    needed_continents = set()
-    for hid in hybas_ids:
-      first_digit = int(str(int(hid))[0])
-      if first_digit not in CONTINENT_MAP:
-        raise ValueError(
-            f"Unrecognized continent prefix {first_digit} in HYBAS_ID {hid}."
+    def _is_usable_local_table(self, txt_path: Path) -> bool:
+        """Return True if ``txt_path`` exists, is non-empty, and complete."""
+        return (
+            txt_path.exists()
+            and txt_path.stat().st_size > 0
+            and (
+                not self.gcs_source_uri
+                or is_complete_climate_indices_file(txt_path)
+            )
         )
-      needed_continents.add(CONTINENT_MAP[first_digit])
 
-    for c in sorted(needed_continents):
-      self.ensure_continent(c)
+    def _continent_gcs_uri(self, continent_code: str) -> str:
+        """Build the GCS URI for ``continent_code`` or raise if unconfigured."""
+        _validate_continent_code(continent_code)
+        if not self.gcs_source_uri:
+            raise FileNotFoundError(
+                f"Climate indices for '{continent_code}' unavailable: no "
+                'gcs_source_uri was provided.'
+            )
+        return f'{self.gcs_source_uri}/{continent_code}_climate_indices.txt'
 
-    keys = [
-        "p_mean",
-        "pet_mean",
-        "aridity",
-        "frac_snow",
-        "moisture_index",
-        "seasonality",
-        "high_prec_freq",
-        "high_prec_dur",
-        "low_prec_freq",
-        "low_prec_dur",
-        "pet_mean_ERA5_LAND",
-        "aridity_ERA5_LAND",
-        "moisture_index_ERA5_LAND",
-        "seasonality_ERA5_LAND",
-    ]
+    def _ensure_file_on_disk(self, continent_code: str) -> Path:
+        _validate_continent_code(continent_code)
+        if self.cache_dir is None:
+            raise ValueError(
+                'cache_dir is not configured for local disk storage.'
+            )
+        txt_path = self.cache_dir / f'{continent_code}_climate_indices.txt'
+        existed_before = txt_path.exists()
+        if self._is_usable_local_table(txt_path):
+            return txt_path
+        if existed_before and txt_path.stat().st_size > 0:
+            logger.info(
+                'Refreshing incomplete local ERA5 climate indices at %s '
+                'from %s...',
+                txt_path,
+                self.gcs_source_uri,
+            )
+        if not self.gcs_source_uri:
+            raise FileNotFoundError(
+                f'Continental climate indices file not found at {txt_path}. '
+                'Provide a directory containing the climate index files or '
+                'specify --gcs-era5-climate-uri.'
+            )
+        gcs_src = self._continent_gcs_uri(continent_code)
+        logger.info(
+            "Downloading ERA5 climate indices for '%s' from %s...",
+            continent_code,
+            self.gcs_source_uri,
+        )
+        download_file_from_gcs(
+            source_uri=gcs_src, dest_path=txt_path, timeout=120
+        )
+        if not existed_before:
+            self.created_cache_files.add(txt_path)
+        return txt_path
 
-    valid_weights = []
-    valid_records = []
-    for hid, w in zip(hybas_ids, weights, strict=True):
-      if hid in self.records:
-        valid_records.append(self.records[hid])
-        valid_weights.append(float(w))
+    def _parse_climate_lines(
+        self, lines: Iterable[str], continent_code: str
+    ) -> None:
+        count = 0
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            gid = str(item.get('gauge_id', ''))
+            if gid.startswith('hybas_'):
+                self.records[int(gid.split('_')[1])] = item
+                count += 1
+            elif item.get('HYBAS_ID') is not None:
+                self.records[int(item['HYBAS_ID'])] = item
+                count += 1
+        self.loaded_continents.add(continent_code)
+        logger.debug(
+            "Loaded %d Level 12 climate records for continent '%s'",
+            count,
+            continent_code,
+        )
 
-    if not valid_records or sum(valid_weights) == 0:
-      return {
-          "p_mean": np.nan,
-          "pet_mean": np.nan,
-          "pet_mean_FAO_PM": np.nan,
-          "pet_mean_ERA5_LAND": np.nan,
-          "aridity": np.nan,
-          "aridity_FAO_PM": np.nan,
-          "aridity_ERA5_LAND": np.nan,
-          "frac_snow": np.nan,
-          "moisture_index": np.nan,
-          "moisture_index_FAO_PM": np.nan,
-          "moisture_index_ERA5_LAND": np.nan,
-          "seasonality": np.nan,
-          "seasonality_FAO_PM": np.nan,
-          "seasonality_ERA5_LAND": np.nan,
-          "high_prec_freq": np.nan,
-          "high_prec_dur": np.nan,
-          "low_prec_freq": np.nan,
-          "low_prec_dur": np.nan,
-      }
+    def ensure_continent(self, continent_code: str) -> None:
+        """Ensure continental climate records are loaded in memory."""
+        _validate_continent_code(continent_code)
+        if continent_code in self.loaded_continents:
+            return
 
-    tot_w = sum(valid_weights)
-    norm_w = np.array(valid_weights) / tot_w
+        with self._load_lock:
+            if continent_code in self.loaded_continents:
+                return
+            local_path: Path | None = None
+            if self.no_download:
+                if self.cache_dir is not None:
+                    cand = (
+                        self.cache_dir / f'{continent_code}_climate_indices.txt'
+                    )
+                    if self._is_usable_local_table(cand):
+                        local_path = cand
+            else:
+                local_path = self._ensure_file_on_disk(continent_code)
 
-    raw_res = {}
-    for k in keys:
-      vals = np.array([r.get(k, np.nan) for r in valid_records], dtype=float)
-      raw_res[k] = float(np.sum(vals * norm_w))
+            if local_path is not None:
+                with local_path.open(encoding='utf-8') as f:
+                    self._parse_climate_lines(f, continent_code)
+                return
 
-    return {
-        "p_mean": raw_res["p_mean"],
-        "pet_mean": raw_res["pet_mean"],
-        "pet_mean_FAO_PM": raw_res["pet_mean"],
-        "pet_mean_ERA5_LAND": raw_res["pet_mean_ERA5_LAND"],
-        "aridity": raw_res["aridity"],
-        "aridity_FAO_PM": raw_res["aridity"],
-        "aridity_ERA5_LAND": raw_res["aridity_ERA5_LAND"],
-        "frac_snow": raw_res["frac_snow"],
-        "moisture_index": raw_res["moisture_index"],
-        "moisture_index_FAO_PM": raw_res["moisture_index"],
-        "moisture_index_ERA5_LAND": raw_res["moisture_index_ERA5_LAND"],
-        "seasonality": raw_res["seasonality"],
-        "seasonality_FAO_PM": raw_res["seasonality"],
-        "seasonality_ERA5_LAND": raw_res["seasonality_ERA5_LAND"],
-        "high_prec_freq": raw_res["high_prec_freq"],
-        "high_prec_dur": raw_res["high_prec_dur"],
-        "low_prec_freq": raw_res["low_prec_freq"],
-        "low_prec_dur": raw_res["low_prec_dur"],
-    }
+            gcs_src = self._continent_gcs_uri(continent_code)
+            logger.info(
+                "Streaming ERA5 climate indices for '%s' in memory from %s...",
+                continent_code,
+                gcs_src,
+            )
+            self._parse_climate_lines(
+                read_bytes_from_gcs(gcs_src).decode('utf-8').splitlines(),
+                continent_code,
+            )
+
+    @staticmethod
+    def _continents_for(hybas_ids: Sequence[int]) -> set[str]:
+        """Map HYBAS_IDs to continent codes via their leading digit."""
+        needed: set[str] = set()
+        for hid in hybas_ids:
+            first_digit = int(str(int(hid))[0])
+            if first_digit not in CONTINENT_MAP:
+                raise ValueError(
+                    f'Unrecognized continent prefix {first_digit} in '
+                    f'HYBAS_ID {hid}.'
+                )
+            needed.add(CONTINENT_MAP[first_digit])
+        return needed
+
+    def get_indices_table(self, hybas_ids: Sequence[int]) -> pd.DataFrame:
+        """Return Level 12 Caravan climate indices for sub-basins as a table."""
+        ids = [int(h) for h in hybas_ids]
+        for continent in sorted(self._continents_for(ids)):
+            self.ensure_continent(continent)
+
+        rows = [
+            expand_caravan_climate_aliases(self.records.get(hid, {}))
+            for hid in ids
+        ]
+        table = pd.DataFrame(
+            rows, columns=list(CARAVAN_CLIMATE_COLUMNS), dtype=float
+        )
+        table.index = pd.Index(ids, name='HYBAS_ID', dtype='int64')
+        return table
+
+    def get_indices_for_subbasins(
+        self, hybas_ids: Sequence[int], weights: Sequence[float]
+    ) -> dict[str, float]:
+        """Compute area-weighted ERA5 climate indices for Level 12 units."""
+        for continent in sorted(self._continents_for(hybas_ids)):
+            self.ensure_continent(continent)
+
+        total_w = sum(float(w) for w in weights)
+        matched = [
+            (self.records[hid], float(w))
+            for hid, w in zip(hybas_ids, weights, strict=True)
+            if hid in self.records
+        ]
+        if not matched or total_w <= 0:
+            return expand_caravan_climate_aliases({})
+
+        recs = [rec for rec, _ in matched]
+        w_arr = np.asarray([w for _, w in matched], dtype=float)
+        return expand_caravan_climate_aliases(
+            {
+                k: weighted_mean_valid(
+                    np.array([_get_climate_value(r, k) for r in recs]),
+                    w_arr,
+                    total_weight=total_w,
+                )
+                for k in CARAVAN_CLIMATE_STORED_KEYS
+            }
+        )
+
+
+def _weighted_nanmean(cells: np.ndarray, w_matrix: np.ndarray) -> np.ndarray:
+    """Compute area-weighted spatial mean honoring coverage threshold."""
+    out = np.full((cells.shape[0],), np.nan, dtype=np.float64)
+    if float(np.sum(w_matrix)) <= _WEIGHT_EPS:
+        return out
+    finite = np.isfinite(cells)
+    w_sum = np.sum(np.where(finite, w_matrix, 0.0), axis=1)
+    num = np.sum(np.where(finite, cells * w_matrix, 0.0), axis=1)
+    valid = (w_sum > _WEIGHT_EPS) & (
+        w_sum >= (MIN_VALID_COVERAGE_FRACTION - _COVERAGE_TOL)
+    )
+    return np.divide(num, w_sum, out=out, where=valid)
 
 
 class ERA5GriddedExtractor:
-  """Recalculates Caravan climate metrics directly from a gridded ERA5 Zarr dataset."""
+    """Recalculate Caravan climate metrics from a gridded ERA5 Zarr store."""
 
-  def __init__(
-      self,
-      zarr_uri: Union[str, Path],
-  ):
-    """Initializes the ERA5GriddedExtractor.
+    def __init__(self, zarr_uri: str | Path) -> None:
+        """Configure gridded ERA5 Zarr location."""
+        if not zarr_uri:
+            raise ValueError('zarr_uri must be explicitly provided.')
+        self.zarr_uri = str(zarr_uri)
+        self._ds: zarr.Group | None = None
+        self._lats: np.ndarray | None = None
+        self._lons: np.ndarray | None = None
+        self._dlat: float = 0.1
+        self._dlon: float = 0.1
 
-    Args:
-      zarr_uri: GCS URI or local path to the gridded daily surface ERA5 Zarr store.
-    """
-    if not zarr_uri:
-      raise ValueError("zarr_uri must be explicitly provided.")
-    self.zarr_uri = str(zarr_uri)
-    self._ds = None
-    self._lats: Optional[np.ndarray] = None
-    self._lons: Optional[np.ndarray] = None
-    self._dlat: float = 0.1
-    self._dlon: float = 0.1
+    def _open_dataset(self) -> zarr.Group:
+        if self._ds is not None:
+            return self._ds
 
-  def _open_dataset(self):
-    if self._ds is not None:
-      return self._ds
+        if is_gcs_path(self.zarr_uri):
+            self.zarr_uri = validate_gcs_uri(self.zarr_uri)
+            configure_gcp_project()
+        logger.info('Opening gridded ERA5 Zarr store at: %s', self.zarr_uri)
+        ds = zarr.open_group(self.zarr_uri, mode='r')
+        try:
+            try:
+                lat_key, lon_key = find_lat_lon_dims(ds)
+            except ValueError as err:
+                raise KeyError(
+                    f'Latitude/Longitude coordinates not found in '
+                    f'{self.zarr_uri}'
+                ) from err
+            lats = np.asarray(ds[lat_key][:], dtype=np.float64)
+            lons = np.asarray(ds[lon_key][:], dtype=np.float64)
+        except BaseException:
+            close_fn = getattr(ds, 'close', None) or getattr(
+                getattr(ds, 'store', None), 'close', None
+            )
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+            raise
 
-    logger.info("Opening gridded ERA5 Zarr store at: %s", self.zarr_uri)
-    self._ds = zarr.open(self.zarr_uri, mode="r")
-    lat_keys = [k for k in ["latitude", "lat"] if k in self._ds]
-    lon_keys = [k for k in ["longitude", "lon"] if k in self._ds]
-    if not lat_keys or not lon_keys:
-      raise KeyError(f"Latitude/Longitude coordinates not found in {self.zarr_uri}")
+        self._lats = lats
+        self._lons = lons
+        self._dlat = abs(float(lats[1] - lats[0])) if len(lats) > 1 else 0.1
+        self._dlon = abs(float(lons[1] - lons[0])) if len(lons) > 1 else 0.1
+        self._ds = ds
+        return ds
 
-    self._lats = np.asarray(self._ds[lat_keys[0]][:], dtype=np.float64)
-    self._lons = np.asarray(self._ds[lon_keys[0]][:], dtype=np.float64)
-    self._dlat = abs(float(self._lats[1] - self._lats[0])) if len(self._lats) > 1 else 0.1
-    self._dlon = abs(float(self._lons[1] - self._lons[0])) if len(self._lons) > 1 else 0.1
-    return self._ds
-
-  def compute_zonal_weights(
-      self, polygon: Any
-  ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Computes area-intersection weights between a polygon and grid cells."""
-    self._open_dataset()
-    if not hasattr(polygon, "bounds"):
-      polygon = shapely.geometry.shape(polygon)
-
-    minx, miny, maxx, maxy = polygon.bounds
-
-    lat_mask = (self._lats >= miny - self._dlat) & (self._lats <= maxy + self._dlat)
-    lon_mask = (self._lons >= minx - self._dlon) & (self._lons <= maxx + self._dlon)
-
-    lat_indices = np.where(lat_mask)[0]
-    lon_indices = np.where(lon_mask)[0]
-
-    if len(lat_indices) == 0 or len(lon_indices) == 0:
-      return (
-          np.array([], dtype=int),
-          np.array([], dtype=int),
-          np.array([], dtype=np.float32),
-      )
-
-    lat_list = []
-    lon_list = []
-    w_list = []
-
-    half_lat = self._dlat / 2.0
-    half_lon = self._dlon / 2.0
-
-    for li in lat_indices:
-      lat_val = self._lats[li]
-      cell_miny = lat_val - half_lat
-      cell_maxy = lat_val + half_lat
-      lat_cos = max(0.01, np.cos(np.radians(lat_val)))
-
-      for lj in lon_indices:
-        lon_val = self._lons[lj]
-        cell_minx = lon_val - half_lon
-        cell_maxx = lon_val + half_lon
-
-        cell_box = shapely.geometry.box(cell_minx, cell_miny, cell_maxx, cell_maxy)
-        if polygon.intersects(cell_box):
-          inter = polygon.intersection(cell_box)
-          inter_area = inter.area * lat_cos
-          if inter_area > 0.0:
-            lat_list.append(li)
-            lon_list.append(lj)
-            w_list.append(inter_area)
-
-    if not w_list:
-      return (
-          np.array([], dtype=int),
-          np.array([], dtype=int),
-          np.array([], dtype=np.float32),
-      )
-
-    weights = np.array(w_list, dtype=np.float32)
-    tot_w = np.sum(weights)
-    if tot_w > 0:
-      weights = weights / tot_w
-    return np.array(lat_list, dtype=int), np.array(lon_list, dtype=int), weights
-
-  @staticmethod
-  def _depth_to_mm(series: np.ndarray, units: Optional[str], var_name: str) -> np.ndarray:
-    """Converts a precipitation or PET series to mm/day using declared array units."""
-    if units is None:
-      return series
-    u = units.strip().lower()
-    if u in {"m", "meter", "meters", "metre", "metres", "m of water equivalent", "m/day", "m d-1", "m d**-1"}:
-      return series * 1000.0
-    if u in {"mm", "mm/day", "mm d-1", "mm d**-1", "millimeter", "millimeters", "millimetre", "millimetres", "kg m-2", "kg m**-2", "kg/m2/day"}:
-      return series
-    raise ValueError(
-        f"Unsupported units {units!r} for climate variable {var_name!r}; expected mm or m."
-    )
-
-  @staticmethod
-  def _temp_to_celsius(series: np.ndarray, units: Optional[str], var_name: str) -> np.ndarray:
-    """Converts a temperature series to degrees Celsius using declared array units."""
-    if units is None:
-      return series
-    u = units.strip().lower()
-    if u in {"k", "kelvin", "kelvins", "degk", "degrees_kelvin"}:
-      return series - 273.15
-    if u in {"c", "degc", "°c", "celsius", "degrees_celsius", "degree_celsius"}:
-      return series
-    raise ValueError(
-        f"Unsupported temperature units {units!r} for variable {var_name!r}; expected K or degC."
-    )
-
-  @staticmethod
-  def _parse_time_coordinate(time_arr: np.ndarray, time_attrs: Dict[str, Any], zarr_uri: str) -> pd.DatetimeIndex:
-    """Parses CF-compliant time coordinates without guessing units or epochs."""
-    if np.issubdtype(time_arr.dtype, np.datetime64) or time_arr.dtype.kind in {"U", "S", "O"}:
-      return pd.DatetimeIndex(pd.to_datetime(time_arr))
-
-    units = time_attrs.get("units")
-    if not units or "since" not in str(units):
-      raise ValueError(
-          f"Time coordinate in {zarr_uri} lacks a valid CF '<unit> since <epoch>' attribute (got {units!r})."
-      )
-    unit_part, base_str = str(units).split("since", 1)
-    unit_token = unit_part.strip().lower().rstrip("s")
-    unit_map = {
-        "day": "D",
-        "d": "D",
-        "hour": "h",
-        "hr": "h",
-        "h": "h",
-        "minute": "m",
-        "min": "m",
-        "second": "s",
-        "sec": "s",
-        "s": "s",
-    }
-    if unit_token not in unit_map:
-      raise ValueError(
-          f"Unsupported time offset unit {unit_part.strip()!r} in {zarr_uri} (units={units!r})."
-      )
-    return pd.DatetimeIndex(
-        pd.to_datetime(base_str.strip()) + pd.to_timedelta(time_arr, unit=unit_map[unit_token])
-    )
-
-  def extract_climate_metrics_for_polygon(
-      self,
-      polygon: Any,
-      baseline_years: Optional[Tuple[int, int]] = (1981, 2020),
-  ) -> Dict[str, float]:
-    """Extracts daily gridded series and calculates the Caravan climate metrics for a single polygon."""
-    batch_res = self.extract_climate_metrics_for_polygons_batch(
-        [(polygon, "_single_catchment")],
-        baseline_years=baseline_years,
-    )
-    return batch_res["_single_catchment"]
-
-  def extract_climate_metrics_for_polygons_batch(
-      self,
-      polygons: List[Tuple[Any, str]],
-      baseline_years: Optional[Tuple[int, int]] = (1981, 2020),
-      chunk_days: int = 365,
-  ) -> Dict[str, Dict[str, float]]:
-    """Extracts Caravan climate metrics for a batch of polygons in a single pass over Zarr time chunks.
-
-    Computes spatial grid-cell weights (lat_idx, lon_idx, weights) for all polygons
-    upfront and streams each daily Zarr slice once across all polygons in the batch.
-
-    Args:
-      polygons: List of (polygon, catchment_id) tuples.
-      baseline_years: Optional (start_year, end_year) climate baseline.
-      chunk_days: Number of daily time steps to read per Zarr slice.
-
-    Returns:
-      Dictionary mapping each catchment_id to its 18 Caravan climate metrics.
-    """
-    nan_result = {
-        "p_mean": np.nan,
-        "pet_mean": np.nan,
-        "pet_mean_FAO_PM": np.nan,
-        "pet_mean_ERA5_LAND": np.nan,
-        "aridity": np.nan,
-        "aridity_FAO_PM": np.nan,
-        "aridity_ERA5_LAND": np.nan,
-        "frac_snow": np.nan,
-        "moisture_index": np.nan,
-        "moisture_index_FAO_PM": np.nan,
-        "moisture_index_ERA5_LAND": np.nan,
-        "seasonality": np.nan,
-        "seasonality_FAO_PM": np.nan,
-        "seasonality_ERA5_LAND": np.nan,
-        "high_prec_freq": np.nan,
-        "high_prec_dur": np.nan,
-        "low_prec_freq": np.nan,
-        "low_prec_dur": np.nan,
-    }
-
-    if not polygons:
-      return {}
-
-    ds = self._open_dataset()
-
-    p_name = next(
-        (
-            v
-            for v in [
-                "era5land_total_precipitation",
-                "total_precipitation_24hr",
-                "total_precipitation",
-                "tp",
-            ]
-            if v in ds
-        ),
-        None,
-    )
-    t_name = next(
-        (
-            v
-            for v in [
-                "era5land_temperature_2m",
-                "2m_temperature",
-                "temperature_2m",
-                "temp",
-                "t2m",
-            ]
-            if v in ds
-        ),
-        None,
-    )
-    pet_fao_name = next(
-        (
-            v
-            for v in [
-                "era5land_potential_evaporation_FAO_PENMAN_MONTEITH",
-                "potential_evaporation_sum_FAO_PENMAN_MONTEITH",
-            ]
-            if v in ds
-        ),
-        None,
-    )
-    pet_era5_name = next(
-        (
-            v
-            for v in [
-                "era5land_potential_evaporation_DEPRECATED",
-                "potential_evaporation_sum_ERA5_LAND",
-                "potential_evaporation",
-                "pev",
-                "pet",
-            ]
-            if v in ds
-        ),
-        None,
-    )
-
-    if not p_name or not t_name:
-      raise ValueError(
-          f"Required climate variables (precip/temp) not found in {self.zarr_uri}. "
-          f"Available keys: {list(ds.keys())[:10]}"
-      )
-
-    # Parse time coordinate and restrict to baseline_years before reading any spatial chunks
-    time_keys = [k for k in ["time", "date"] if k in ds]
-    if not time_keys:
-      raise KeyError(f"Time coordinate ('time' or 'date') not found in {self.zarr_uri}")
-    time_arr = np.asarray(ds[time_keys[0]][:])
-    time_attrs = dict(ds[time_keys[0]].attrs)
-    full_date_index = self._parse_time_coordinate(time_arr, time_attrs, self.zarr_uri)
-
-    if baseline_years is not None:
-      start_y, end_y = baseline_years
-      t_indices = np.where(
-          (full_date_index.year >= start_y) & (full_date_index.year <= end_y)
-      )[0]
-      if len(t_indices) == 0:
-        logger.warning(
-            "Gridded ERA5 archive at %s contains no records in baseline_years=%s; returning NaN.",
-            self.zarr_uri,
-            baseline_years,
+    def compute_zonal_weights(
+        self,
+        polygon: _PolygonLike,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute full-basin-normalized area-intersection grid weights."""
+        self._open_dataset()
+        geom = (
+            polygon
+            if hasattr(polygon, 'bounds')
+            else shapely.geometry.shape(polygon)
         )
-        return {cid: dict(nan_result) for _, cid in polygons}
-    else:
-      t_indices = np.arange(len(full_date_index), dtype=int)
-
-    date_index = full_date_index[t_indices]
-    t_start = int(t_indices[0])
-    t_end = int(t_indices[-1]) + 1
-    rel_t_indices = t_indices - t_start
-
-    # 1. Compute spatial grid-cell weights for all polygons upfront
-    results: Dict[str, Dict[str, float]] = {}
-    valid_specs = []
-    for poly, cid in polygons:
-      lat_idx, lon_idx, weights = self.compute_zonal_weights(poly)
-      if len(weights) == 0:
-        logger.warning(
-            "Catchment polygon '%s' does not intersect gridded ERA5 coordinate domain at %s; returning NaN.",
-            cid,
-            self.zarr_uri,
+        if self._lats is None or self._lons is None:
+            raise RuntimeError('Gridded ERA5 coordinates were not initialized.')
+        calc = ZonalWeightCalculator(
+            self._lats,
+            self._lons,
+            cell_res_lat=self._dlat,
+            cell_res_lon=self._dlon,
         )
-        results[cid] = dict(nan_result)
-      else:
-        valid_specs.append((cid, lat_idx, lon_idx, weights.reshape(1, -1)))
-
-    if not valid_specs:
-      return results
-
-    min_lat_i = min(int(np.min(lat_idx)) for _, lat_idx, _, _ in valid_specs)
-    max_lat_i = max(int(np.max(lat_idx)) for _, lat_idx, _, _ in valid_specs) + 1
-    min_lon_i = min(int(np.min(lon_idx)) for _, _, lon_idx, _ in valid_specs)
-    max_lon_i = max(int(np.max(lon_idx)) for _, _, lon_idx, _ in valid_specs) + 1
-
-    num_valid = len(valid_specs)
-    total_span = t_end - t_start
-    p_daily_raw = np.full((num_valid, total_span), np.nan, dtype=np.float64)
-    t_daily_raw = np.full((num_valid, total_span), np.nan, dtype=np.float64)
-    pet_fao_daily_raw = (
-        np.full((num_valid, total_span), np.nan, dtype=np.float64)
-        if pet_fao_name
-        else None
-    )
-    pet_era5_daily_raw = (
-        np.full((num_valid, total_span), np.nan, dtype=np.float64)
-        if pet_era5_name
-        else None
-    )
-
-    def _weighted_nanmean(cells: np.ndarray, w_matrix: np.ndarray) -> np.ndarray:
-      valid_w = np.where(np.isnan(cells), 0.0, w_matrix)
-      w_sum = np.sum(valid_w, axis=1)
-      num = np.nansum(cells * w_matrix, axis=1)
-      return np.where(w_sum > 0, num / w_sum, np.nan)
-
-    # 2. Stream through time chunks once across all polygons in the batch
-    step = max(1, int(chunk_days))
-    for offset in range(0, total_span, step):
-      b_start = t_start + offset
-      b_end = min(t_end, b_start + step)
-      rel_slice = slice(offset, offset + (b_end - b_start))
-
-      p_block = ds[p_name][b_start:b_end, min_lat_i:max_lat_i, min_lon_i:max_lon_i]
-      t_block = ds[t_name][b_start:b_end, min_lat_i:max_lat_i, min_lon_i:max_lon_i]
-      pet_fao_block = (
-          ds[pet_fao_name][b_start:b_end, min_lat_i:max_lat_i, min_lon_i:max_lon_i]
-          if pet_fao_name
-          else None
-      )
-      pet_era5_block = (
-          ds[pet_era5_name][b_start:b_end, min_lat_i:max_lat_i, min_lon_i:max_lon_i]
-          if pet_era5_name
-          else None
-      )
-
-      for i, (_, lat_idx, lon_idx, w_matrix) in enumerate(valid_specs):
-        r_lat = lat_idx - min_lat_i
-        r_lon = lon_idx - min_lon_i
-        p_daily_raw[i, rel_slice] = _weighted_nanmean(p_block[:, r_lat, r_lon], w_matrix)
-        t_daily_raw[i, rel_slice] = _weighted_nanmean(t_block[:, r_lat, r_lon], w_matrix)
-        if pet_fao_block is not None and pet_fao_daily_raw is not None:
-          pet_fao_daily_raw[i, rel_slice] = _weighted_nanmean(
-              pet_fao_block[:, r_lat, r_lon], w_matrix
-          )
-        if pet_era5_block is not None and pet_era5_daily_raw is not None:
-          pet_era5_daily_raw[i, rel_slice] = _weighted_nanmean(
-              pet_era5_block[:, r_lat, r_lon], w_matrix
-          )
-
-    p_units = dict(ds[p_name].attrs).get("units")
-    t_units = dict(ds[t_name].attrs).get("units")
-    pet_fao_units = dict(ds[pet_fao_name].attrs).get("units") if pet_fao_name else None
-    pet_era5_units = dict(ds[pet_era5_name].attrs).get("units") if pet_era5_name else None
-
-    if pet_fao_name is None:
-      logger.warning(
-          "No FAO-56 Penman-Monteith PET variable found in %s; "
-          "unsuffixed and *_FAO_PM PET attributes will be NaN.",
-          self.zarr_uri,
-      )
-    if pet_era5_name is None:
-      logger.warning(
-          "No native ERA5-Land potential evaporation variable found in %s; "
-          "*_ERA5_LAND PET attributes will be NaN.",
-          self.zarr_uri,
-      )
-
-    # 3. Compute Caravan climate indices for each polygon
-    for i, (cid, _, _, _) in enumerate(valid_specs):
-      p_vals = p_daily_raw[i, rel_t_indices]
-      t_vals = t_daily_raw[i, rel_t_indices]
-      if np.all(np.isnan(p_vals)) or np.all(np.isnan(t_vals)):
-        logger.warning(
-            "Gridded ERA5 archive at %s returned all NaNs for catchment '%s'.",
-            self.zarr_uri,
-            cid,
+        lat_idx, lon_idx, weights = calc.compute_weights('_poly', geom)
+        return (
+            lat_idx.astype(int),
+            lon_idx.astype(int),
+            weights.astype(np.float64),
         )
-        results[cid] = dict(nan_result)
-        continue
 
-      p_series = self._depth_to_mm(p_vals, p_units, p_name)
-      t_series = self._temp_to_celsius(t_vals, t_units, t_name)
+    def extract_climate_metrics_for_polygon(
+        self,
+        polygon: _PolygonLike,
+        baseline_years: tuple[int, int] | None = (1981, 2020),
+        *,
+        include_fao_pm: bool = True,
+    ) -> dict[str, float]:
+        """Extract daily gridded series and compute Caravan climate metrics."""
+        batch_res = self.extract_climate_metrics_for_polygons_batch(
+            [(polygon, '_single_catchment')],
+            baseline_years=baseline_years,
+            include_fao_pm=include_fao_pm,
+        )
+        return batch_res['_single_catchment']
 
-      pet_fao_s = None
-      if pet_fao_daily_raw is not None and pet_fao_name is not None:
-        fao_vals = pet_fao_daily_raw[i, rel_t_indices]
-        if not np.all(np.isnan(fao_vals)):
-          pet_fao_s = pd.Series(
-              np.abs(self._depth_to_mm(fao_vals, pet_fao_units, pet_fao_name)),
-              index=date_index,
-          )
+    def _reduce_gridded_chunks(  # noqa: PLR0913 - internal chunked reducer
+        self,
+        ds: zarr.Group,
+        resolved: Mapping[str, str | None],
+        rel_specs: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]],
+        bounds: tuple[int, int, int, int, int, int],
+        chunk_days: int,
+        *,
+        can_compute_fao_pet: bool,
+    ) -> dict[str, np.ndarray]:
+        """Stream one 3D variable chunk at a time to bound peak memory."""
+        t_start, t_end, min_lat, max_lat, min_lon, max_lon = bounds
+        total_span = t_end - t_start
+        num_valid = len(rel_specs)
 
-      pet_era5_s = None
-      if pet_era5_daily_raw is not None and pet_era5_name is not None:
-        era5_vals = pet_era5_daily_raw[i, rel_t_indices]
-        if not np.all(np.isnan(era5_vals)):
-          pet_era5_s = pd.Series(
-              np.abs(self._depth_to_mm(era5_vals, pet_era5_units, pet_era5_name)),
-              index=date_index,
-          )
+        active_roles = [
+            role
+            for role in ('precip', 'temp', 'pet_fao', 'pet_era5')
+            if resolved[role] is not None
+        ]
+        if can_compute_fao_pet:
+            active_roles.extend(_FAO_AUX_ROLES)
 
-      results[cid] = compute_caravan_climate_metrics(
-          pd.Series(p_series, index=date_index),
-          pd.Series(t_series, index=date_index),
-          pet_era5=pet_era5_s,
-          pet_fao=pet_fao_s,
-      )
+        daily_raw: dict[str, np.ndarray] = {
+            role: np.full((num_valid, total_span), np.nan, dtype=np.float64)
+            for role in active_roles
+        }
 
-    return results
+        def _reduce_one(
+            role: str, b_start: int, b_end: int, rel_slice: slice
+        ) -> None:
+            var_name = resolved[role]
+            if var_name is None:
+                return
+            block = np.asarray(
+                ds[var_name][b_start:b_end, min_lat:max_lat, min_lon:max_lon]
+            )
+            target = daily_raw[role]
+            for i, (_, r_lat, r_lon, w_matrix) in enumerate(rel_specs):
+                target[i, rel_slice] = _weighted_nanmean(
+                    block[:, r_lat, r_lon], w_matrix
+                )
+
+        step = max(1, int(chunk_days))
+        primary_rest = [
+            r for r in ('precip', 'temp', 'pet_era5') if resolved[r] is not None
+        ]
+        for offset in range(0, total_span, step):
+            b_start = t_start + offset
+            b_end = min(t_end, b_start + step)
+            rel_slice = slice(offset, offset + (b_end - b_start))
+
+            # Reduce precomputed FAO-PM PET first so any basin with all-NaN
+            # reduced coverage (including <80% partial coverage) triggers aux.
+            if 'pet_fao' in daily_raw:
+                _reduce_one('pet_fao', b_start, b_end, rel_slice)
+
+            need_fao_aux = can_compute_fao_pet and (
+                'pet_fao' not in daily_raw
+                or bool(
+                    np.any(
+                        np.all(
+                            np.isnan(daily_raw['pet_fao'][:, rel_slice]), axis=1
+                        )
+                    )
+                )
+            )
+            for role in primary_rest:
+                _reduce_one(role, b_start, b_end, rel_slice)
+            if need_fao_aux:
+                for role in _FAO_AUX_ROLES:
+                    _reduce_one(role, b_start, b_end, rel_slice)
+
+        return daily_raw
+
+    def _warn_missing_pet_bands(
+        self,
+        resolved: Mapping[str, str | None],
+        *,
+        include_fao_pm: bool,
+        can_compute_fao_pet: bool,
+    ) -> None:
+        """Log warnings when FAO-PM or native ERA5-Land PET bands are absent."""
+        if (
+            include_fao_pm
+            and resolved['pet_fao'] is None
+            and not can_compute_fao_pet
+        ):
+            logger.warning(
+                'No FAO-56 Penman-Monteith PET variable or full meteorological '
+                'bands found in %s; unsuffixed and *_FAO_PM PET attributes '
+                'will be NaN.',
+                self.zarr_uri,
+            )
+        if resolved['pet_era5'] is None:
+            logger.warning(
+                'No native ERA5-Land potential evaporation variable found in '
+                '%s; *_ERA5_LAND PET attributes will be NaN.',
+                self.zarr_uri,
+            )
+
+    def _collect_polygon_specs(
+        self, polygons: list[tuple[_PolygonLike, str]]
+    ) -> tuple[
+        dict[str, dict[str, float]],
+        list[tuple[str, np.ndarray, np.ndarray, np.ndarray]],
+    ]:
+        """Compute zonal weights for each polygon, setting empty ones to NaN."""
+        results: dict[str, dict[str, float]] = {}
+        valid_specs: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
+        for poly, cid in polygons:
+            lat_idx, lon_idx, weights = self.compute_zonal_weights(poly)
+            if len(weights) == 0:
+                logger.warning(
+                    "Catchment polygon '%s' does not intersect gridded ERA5 "
+                    'coordinate domain at %s; returning NaN.',
+                    cid,
+                    self.zarr_uri,
+                )
+                results[cid] = dict(NAN_CLIMATE_METRICS)
+            else:
+                valid_specs.append(
+                    (cid, lat_idx, lon_idx, weights.reshape(1, -1))
+                )
+        return results, valid_specs
+
+    def extract_climate_metrics_for_polygons_batch(
+        self,
+        polygons: list[tuple[_PolygonLike, str]],
+        baseline_years: tuple[int, int] | None = (1981, 2020),
+        chunk_days: int = 365,
+        *,
+        include_fao_pm: bool = True,
+    ) -> dict[str, dict[str, float]]:
+        """Extract Caravan climate metrics for a batch of polygons."""
+        if not polygons:
+            return {}
+
+        ds = self._open_dataset()
+        resolved = _resolve_climate_vars(
+            set(ds.keys()), include_fao_pm=include_fao_pm
+        )
+        if not resolved['precip'] or not resolved['temp']:
+            raise ValueError(
+                'Required climate variables (precip/temp) not found in '
+                f'{self.zarr_uri}. Available keys: {list(ds.keys())[:10]}'
+            )
+        can_compute_fao_pet = include_fao_pm and all(
+            resolved[r] is not None for r in _FAO_AUX_ROLES
+        )
+
+        time_key = next((k for k in ('time', 'date') if k in ds), None)
+        if time_key is None:
+            raise KeyError(
+                "Time coordinate ('time' or 'date') not found in "
+                f'{self.zarr_uri}'
+            )
+        full_dates = parse_cf_time_coordinate(
+            np.asarray(ds[time_key][:]),
+            dict(ds[time_key].attrs),
+            store_label=self.zarr_uri,
+        )
+        window = _slice_baseline_window(full_dates, baseline_years)
+        if window is None:
+            logger.warning(
+                'Gridded ERA5 archive at %s contains no records in '
+                'baseline_years=%s; returning NaN.',
+                self.zarr_uri,
+                baseline_years,
+            )
+            return {cid: dict(NAN_CLIMATE_METRICS) for _, cid in polygons}
+        t_start, t_end, rel_t_indices, date_index = window
+
+        results, valid_specs = self._collect_polygon_specs(polygons)
+        if not valid_specs:
+            return results
+
+        min_lat = min(int(np.min(lat)) for _, lat, _, _ in valid_specs)
+        max_lat = max(int(np.max(lat)) for _, lat, _, _ in valid_specs) + 1
+        min_lon = min(int(np.min(lon)) for _, _, lon, _ in valid_specs)
+        max_lon = max(int(np.max(lon)) for _, _, lon, _ in valid_specs) + 1
+        rel_specs = [
+            (cid, lat - min_lat, lon - min_lon, w)
+            for cid, lat, lon, w in valid_specs
+        ]
+
+        daily_raw = self._reduce_gridded_chunks(
+            ds,
+            resolved,
+            rel_specs,
+            (t_start, t_end, min_lat, max_lat, min_lon, max_lon),
+            chunk_days,
+            can_compute_fao_pet=can_compute_fao_pet,
+        )
+        units_map = {
+            v: dict(ds[v].attrs).get('units')
+            for v in resolved.values()
+            if v is not None
+        }
+        self._warn_missing_pet_bands(
+            resolved,
+            include_fao_pm=include_fao_pm,
+            can_compute_fao_pet=can_compute_fao_pet,
+        )
+
+        for i, (cid, _, _, _) in enumerate(valid_specs):
+            if np.all(np.isnan(daily_raw['precip'][i, rel_t_indices])):
+                logger.warning(
+                    'Gridded ERA5 archive at %s returned all NaNs for '
+                    "catchment '%s'.",
+                    self.zarr_uri,
+                    cid,
+                )
+                results[cid] = dict(NAN_CLIMATE_METRICS)
+                continue
+
+            cols_dict = {
+                resolved[role]: arr[i, rel_t_indices]
+                for role, arr in daily_raw.items()
+                if resolved[role] is not None
+            }
+            results[cid] = compute_climate_metrics_from_dataframe(
+                pd.DataFrame(cols_dict, index=date_index),
+                baseline_years=None,
+                units_map=units_map,
+                include_fao_pm=include_fao_pm,
+            )
+        return results

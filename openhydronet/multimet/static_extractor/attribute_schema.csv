@@ -1,0 +1,83 @@
+key,name,category,native_unit,physical_unit,scale,description,source
+basin_area,Basin Area,Topography,km²,km²,1.0,Total catchment drainage area (geodesic WGS84) in square kilometers,derived
+area,Catchment Area,Topography,km²,km²,1.0,Geodesic WGS84 area of the catchment polygon (identical to basin_area),derived
+area_fraction_used_for_aggregation,Aggregation Area Fraction,Topography,fraction,fraction,1.0,Fraction of the catchment area covered by sub-basins retained for aggregation,derived
+ele_mt_sav,Mean Elevation,Topography,m,m,1.0,Spatial mean catchment elevation,hydroatlas
+ele_mt_smn,Min Elevation,Topography,m,m,1.0,Minimum catchment elevation,hydroatlas
+ele_mt_smx,Max Elevation,Topography,m,m,1.0,Maximum catchment elevation,hydroatlas
+slp_dg_sav,Mean Slope,Topography,deg * 10,deg,0.1,Spatial mean terrain slope in degrees,hydroatlas
+sgr_dk_sav,Stream Gradient,Topography,dm/km,dm/km,1.0,Stream gradient of river reaches,hydroatlas
+tmp_dc_syr,Mean Annual Temperature,Climate,°C * 10,°C,0.1,Spatial mean annual air temperature (HydroATLAS),hydroatlas
+tmp_dc_smn,Min Monthly Temperature,Climate,°C * 10,°C,0.1,Spatial mean temperature of coldest month (HydroATLAS),hydroatlas
+tmp_dc_smx,Max Monthly Temperature,Climate,°C * 10,°C,0.1,Spatial mean temperature of warmest month (HydroATLAS),hydroatlas
+pre_mm_syr,Mean Annual Precipitation,Climate,mm/yr,mm/yr,1.0,Spatial mean annual precipitation total (HydroATLAS),hydroatlas
+pet_mm_syr,Potential Evapotranspiration,Climate,mm/yr,mm/yr,1.0,Spatial mean annual potential evapotranspiration (HydroATLAS),hydroatlas
+aet_mm_syr,Actual Evapotranspiration,Climate,mm/yr,mm/yr,1.0,Spatial mean annual actual evapotranspiration (AET),hydroatlas
+ari_ix_sav,Global Aridity Index,Climate,index * 100,index,0.01,Ratio of mean annual precipitation to PET (HydroATLAS),hydroatlas
+cmi_ix_syr,Climate Moisture Index,Climate,index * 100,index,0.01,Indicator of water availability vs evaporative demand (annual),hydroatlas
+snw_pc_syr,Snow Cover Extent,Climate,%,%,1.0,Average annual snow cover extent percentage,hydroatlas
+snw_pc_smx,Max Monthly Snow Cover Extent,Climate,%,%,1.0,Maximum monthly snow cover extent percentage,hydroatlas
+run_mm_syr,Annual Runoff,Climate,mm/yr,mm/yr,1.0,Spatial mean annual natural surface runoff,hydroatlas
+clz_cl_smj,Climate Zone Class,Climate,class (1-18),class (1-18),1.0,Majority Global Environmental Stratification (GEnS) climate zone,hydroatlas
+cls_cl_smj,Climate Strata Class,Climate,class (1-125),class (1-125),1.0,Majority Global Environmental Stratification (GEnS) climate stratum,hydroatlas
+p_mean,Mean Daily Precip (ERA5),Climate,mm/day,mm/day,1.0,Long-term daily mean precipitation from ERA5-Land (1981-2020),era5_climate
+pet_mean,Potential Evapotranspiration (FAO PM),Climate,mm/day,mm/day,1.0,FAO-56 Penman-Monteith potential evapotranspiration (1981-2020),era5_climate
+pet_mean_ERA5_LAND,Potential Evaporation (ERA5-Land Native),Climate,mm/day,mm/day,1.0,Long-term daily mean potential evaporation from ERA5-Land (1981-2020),era5_climate
+aridity,Aridity Index (FAO PM),Climate,ratio,ratio,1.0,Ratio of FAO Penman-Monteith PET to precipitation (1981-2020),era5_climate
+aridity_ERA5_LAND,Aridity Index (ERA5-Land Native),Climate,ratio,ratio,1.0,Ratio of ERA5-Land native potential evaporation to precipitation (1981-2020),era5_climate
+frac_snow,Snow Fraction (ERA5),Climate,fraction,%,100.0,Fraction of precipitation falling when mean temperature < 0°C (1981-2020),era5_climate
+moisture_index,Moisture Index (FAO PM),Climate,index,index,1.0,Annual moisture index following Knoben et al. 2018 with FAO PM PET (1981-2020),era5_climate
+moisture_index_ERA5_LAND,Moisture Index (ERA5-Land Native),Climate,index,index,1.0,Annual moisture index following Knoben et al. 2018 with ERA5-Land native PEV (1981-2020),era5_climate
+seasonality,Seasonality Index (FAO PM),Climate,index,index,1.0,Precipitation and FAO PM PET seasonality following Knoben et al. 2018 (1981-2020),era5_climate
+seasonality_ERA5_LAND,Seasonality Index (ERA5-Land Native),Climate,index,index,1.0,Precipitation and ERA5-Land native PEV seasonality following Knoben et al. 2018 (1981-2020),era5_climate
+high_prec_freq,High Precip Frequency,Climate,fraction of days,days/yr,365.25,Frequency of extreme precipitation days (>= 5x mean daily precip) (1981-2020),era5_climate
+high_prec_dur,High Precip Duration,Climate,days,days,1.0,Mean duration of consecutive extreme precipitation days (1981-2020),era5_climate
+low_prec_freq,Low Precip Frequency,Climate,fraction of days,days/yr,365.25,Frequency of dry days (< 1 mm/day) (1981-2020),era5_climate
+low_prec_dur,Low Precip Duration,Climate,days,days,1.0,Mean duration of consecutive dry spells (< 1 mm/day) (1981-2020),era5_climate
+cly_pc_sav,Clay Content,Soils,%,%,1.0,Mass (weight) percentage of clay in topsoil,hydroatlas
+slt_pc_sav,Silt Content,Soils,%,%,1.0,Mass (weight) percentage of silt in topsoil,hydroatlas
+snd_pc_sav,Sand Content,Soils,%,%,1.0,Mass (weight) percentage of sand in topsoil,hydroatlas
+soc_th_sav,Soil Organic Carbon,Soils,t/ha,t/ha,1.0,Mass density of organic carbon in soil column,hydroatlas
+swc_pc_syr,Soil Water Content,Soils,%,%,1.0,Annual average volumetric soil water content,hydroatlas
+gwt_cm_sav,Water Table Depth,Soils,cm,cm,1.0,Mean depth from land surface to groundwater table,hydroatlas
+kar_pc_sse,Karst Area Fraction,Soils,%,%,1.0,Percentage of catchment underlain by karst formations,hydroatlas
+ero_kh_sav,Soil Erosion,Soils,kg/ha/yr,kg/ha/yr,1.0,Spatial mean water-driven soil erosion (GloSEM v1.2),hydroatlas
+lit_cl_smj,Dominant Lithology Class,Soils,class (1-16),class (1-16),1.0,Majority Global Lithological Map (GLiM) rock type class,hydroatlas
+for_pc_sse,Forest Fraction,Land Cover,%,%,1.0,Total forest canopy cover percentage,hydroatlas
+crp_pc_sse,Cropland Fraction,Land Cover,%,%,1.0,Agricultural cropland percentage,hydroatlas
+pst_pc_sse,Pasture Fraction,Land Cover,%,%,1.0,Managed grazing / pasture land percentage,hydroatlas
+ire_pc_sse,Irrigated Land,Land Cover,%,%,1.0,Equipped for irrigation agricultural land,hydroatlas
+urb_pc_sse,Urban Extent,Land Cover,%,%,1.0,Artificial impervious urban land percentage,hydroatlas
+gla_pc_sse,Glacier Fraction,Land Cover,%,%,1.0,Perennial glacier and ice sheet coverage,hydroatlas
+prm_pc_sse,Permafrost Extent,Land Cover,%,%,1.0,Catchment area under continuous or discontinuous permafrost,hydroatlas
+pac_pc_sse,Protected Natural Areas,Land Cover,%,%,1.0,Catchment area inside designated nature reserves,hydroatlas
+glc_cl_smj,Dominant Land Cover Class,Land Cover,class (1-22),class (1-22),1.0,Majority Global Land Cover 2000 (GLC2000) class,hydroatlas
+pnv_cl_smj,Potential Natural Vegetation Class,Land Cover,class (1-15),class (1-15),1.0,Majority Potential Natural Vegetation (PNV) class,hydroatlas
+tbi_cl_smj,Terrestrial Biome Class,Land Cover,class (1-14),class (1-14),1.0,Majority terrestrial biome class (WWF TEOW),hydroatlas
+tec_cl_smj,Terrestrial Ecoregion Class,Land Cover,class (1-846),class (1-846),1.0,Majority terrestrial ecoregion class (WWF TEOW),hydroatlas
+dis_m3_pyr,Natural Annual Discharge,Hydrology,m³/s,m³/s,1.0,Natural annual average river discharge at basin pour point,hydroatlas
+dis_m3_pmn,Min Monthly Discharge,Hydrology,m³/s,m³/s,1.0,Minimum monthly natural river discharge at basin pour point,hydroatlas
+dis_m3_pmx,Max Monthly Discharge,Hydrology,m³/s,m³/s,1.0,Maximum monthly natural river discharge at basin pour point,hydroatlas
+lka_pc_sse,Lake Area Fraction,Hydrology,% * 10,%,0.1,Catchment surface area covered by natural lakes,hydroatlas
+lkv_mc_usu,Upstream Lake Volume,Hydrology,M m³,M m³,1.0,Total upstream lake storage volume at pour point,hydroatlas
+rev_mc_usu,Upstream Reservoir Volume,Hydrology,M m³,M m³,1.0,Total upstream reservoir storage capacity at pour point,hydroatlas
+ria_ha_usu,Upstream River Area,Hydrology,ha,ha,1.0,Total upstream river surface area at pour point,hydroatlas
+riv_tc_usu,Upstream River Volume,Hydrology,thousand m³,thousand m³,1.0,Total upstream river channel volume at pour point,hydroatlas
+dor_pc_pva,Degree of Regulation,Hydrology,% * 10,%,0.1,Upstream degree of river regulation by reservoirs,hydroatlas
+inu_pc_smn,Min Inundation Extent,Hydrology,%,%,1.0,Minimum monthly surface water inundation extent,hydroatlas
+inu_pc_smx,Max Inundation Extent,Hydrology,%,%,1.0,Maximum monthly surface water inundation extent,hydroatlas
+inu_pc_slt,Long-Term Inundation,Hydrology,%,%,1.0,Long-term maximum surface water inundation extent,hydroatlas
+wet_cl_smj,Dominant Wetland Class,Hydrology,class (1-13),class (1-13),1.0,Majority Global Lakes and Wetlands Database (GLWD) class,hydroatlas
+wet_pc_sg1,Wetland Group 1 Extent,Hydrology,%,%,1.0,"GLWD wetland group 1 (lakes, reservoirs, rivers) spatial extent",hydroatlas
+wet_pc_sg2,Wetland Group 2 Extent,Hydrology,%,%,1.0,"GLWD wetland group 2 (marshes, floodplains, swamps) spatial extent",hydroatlas
+fmh_cl_smj,Freshwater Major Habitat Type Class,Hydrology,class (1-13),class (1-13),1.0,Majority freshwater major habitat type class (FEOW),hydroatlas
+fec_cl_smj,Freshwater Ecoregion Class,Hydrology,class (1-426),class (1-426),1.0,Majority freshwater ecoregion class (FEOW),hydroatlas
+ppd_pk_sav,Population Density,Anthropogenic,people/km²,people/km²,1.0,Spatial mean human population density,hydroatlas
+pop_ct_usu,Upstream Population Count,Anthropogenic,thousands,people,1000.0,"Total upstream human population at pour point (HydroATLAS pop_ct, stored in thousands)",hydroatlas
+nli_ix_sav,Nighttime Lights Index,Anthropogenic,index * 100,index,0.01,Satellite-derived nighttime luminosity,hydroatlas
+rdd_mk_sav,Road Network Density,Anthropogenic,m/km²,m/km²,1.0,Total road length per unit catchment area,hydroatlas
+hft_ix_s09,Human Footprint Index (2009),Anthropogenic,index * 10,index (0-50),0.1,Cumulative terrestrial human footprint score (2009),hydroatlas
+hft_ix_s93,Human Footprint Index (1993),Anthropogenic,index * 10,index (0-50),0.1,Cumulative terrestrial human footprint score (1993),hydroatlas
+gdp_ud_sav,Gross Domestic Product (GDP),Anthropogenic,USD/capita,USD/capita,1.0,Economic output per capita in the basin,hydroatlas
+gdp_ud_ssu,Sub-basin GDP Sum,Anthropogenic,USD,USD,1.0,Total economic output within the basin,hydroatlas
+hdi_ix_sav,Human Development Index (HDI),Anthropogenic,index * 1000,index (0-1),0.001,Socioeconomic human development index,hydroatlas

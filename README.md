@@ -106,13 +106,13 @@ The MultiMet meteorological forcing data extension is accessed directly from **G
 
 In addition to Zarr stores, `statics_data_dir`, `targets_data_dir`, and `dynamics_data_dir` (or `data_dir`) can point directly to local directories containing `.nc` / `.nc4` files—either **multi-basin files** (with a `basin` dimension, optionally split across multiple files by date or basin) or **per-basin files** (`<basin_id>.nc`, for targets and dynamics). Dynamics directories also accept `<PRODUCT>/*.nc` subdirectories mirroring Zarr. Numeric and boolean data variables are lazily cast to `float32` on read. See the [NetCDF input format section in the configuration docs](docs/source/usage/config.rst) for the exact schema and coordinate requirements.
 
-### **4\. Catchment Delineation (Creating Polygons for New Gauges)**
+### **4. Catchment Delineation (Creating Polygons for New Gauges)**
 
 If you have latitude and longitude coordinates for streamflow gauges and need their upstream watershed boundary polygons and drainage areas ($\text{km}^2$), use the `delineate-catchment` command-line tool included in this repository. It traces upstream drainage areas across 90-meter flow-direction map tiles and writes polygons in Caravan-compatible GeoParquet, GeoJSON, or Shapefile format for downstream MultiMet and static attribute extraction.
 
-* **Package Guide & CLI Reference:** [`openhydronet/multimet/catchment_delineation/README.md`](openhydronet/multimet/catchment_delineation/README.md)
-* **Official Documentation:** [`docs/source/usage/catchment_delineation.rst`](docs/source/usage/catchment_delineation.rst)
-* **MultiMet Forcing Data:** See **MultiMet Data** above (`gs://caravan-multimet/v1.1`).
+* **Package Guide & Quickstart:** [`openhydronet/multimet/catchment_delineation/README.md`](openhydronet/multimet/catchment_delineation/README.md)
+* **Official Documentation & CLI Reference:** [`docs/source/usage/catchment_delineation.rst`](docs/source/usage/catchment_delineation.rst)
+* **MultiMet Forcing Data:** See **MultiMet Dynamics Data** above (`gs://caravan-multimet/v1.1`).
 
 ## **Usage**
 
@@ -211,7 +211,7 @@ The `~/flood-forecasting/example-configs` directory contains reference YAML file
 
 To run OpenHydroNet models on a watershed, the model needs a table of static watershed characteristics (such as area, elevation, slope, soil type, land cover, and long-term average climate). For basins in the published [Caravan](https://www.nature.com/articles/s41597-023-01975-w) dataset, these tables are already included.
 
-If you want to run models on **your own watersheds**, this repository includes a static data workflow (`openhydronet/multimet/static_extractor`) that takes a map file of your watershed boundaries (`.geojson`, `.shp`, or `.gpkg`) and builds a Caravan-compatible CSV table of static attributes using the community [HydroATLAS](https://www.hydrosheds.org/hydroatlas) and [ERA5-Land](https://cds.climate.copernicus.eu/) datasets.
+If you want to run models on **your own watersheds**, this repository includes a static data workflow (`openhydronet/multimet/static_extractor`) that takes a map file of your watershed boundaries (`.geojson`, `.shp`, `.gpkg`, `.parquet`, or `.geoparquet`) and builds a Caravan-compatible CSV table of static attributes using the community [HydroATLAS](https://www.hydrosheds.org/hydroatlas) and [ERA5-Land](https://cds.climate.copernicus.eu/) datasets.
 
 ```bash
 extract-caravan-static \
@@ -222,7 +222,7 @@ extract-caravan-static \
     --era5-cache-dir /path/to/era5_climate
 ```
 
-👉 **Full Usage Guide & Command-Line Flags:** See [`openhydronet/multimet/README.md`](openhydronet/multimet/README.md).
+👉 **Full Usage Guide & Command-Line Flags:** See [`openhydronet/multimet/static_extractor/README.md`](openhydronet/multimet/static_extractor/README.md) (and [`docs/source/usage/static_extractor.rst`](docs/source/usage/static_extractor.rst)). For an overview of all MultiMet spatial utilities, see [`openhydronet/multimet/README.md`](openhydronet/multimet/README.md).
 
 ## **Issue Reporting**
 

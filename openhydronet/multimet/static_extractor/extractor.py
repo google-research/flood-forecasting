@@ -12,1235 +12,1429 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Static Catchment Attribute Extraction Engine for Caravan & HydroATLAS.
+"""Static catchment attribute extraction engine for Caravan & HydroATLAS.
 
-Interfaces with global BasinATLAS (HydroATLAS v1.0 Level 12) local geodatabase
-or shapefile to compute exact area-weighted physiographic, hydro-environmental,
-soil, land-cover, climatology, and anthropogenic attributes for user-supplied
-watershed polygons following the Caravan aggregation methodology:
-- Area-weighted majority voting for discrete categorical classes
-- Downstream topological outlet tracing via NEXT_DOWN for pour-point metrics
-- Area-weighted averaging for continuous physiographic & hydro-climatic properties
-- 40-year ERA5 climate indices (1981-2020)
+Interfaces with global BasinATLAS (HydroATLAS v1.0 Level 12) geodatabases,
+shapefiles, or GeoParquet archives to compute area-weighted physiographic,
+hydro-environmental, soil, land-cover, climatology, and anthropogenic
+attributes for user-supplied watershed polygons following the Caravan
+aggregation methodology.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
-import io
+import concurrent.futures
+import dataclasses
+import json
 import logging
+import math
+import multiprocessing as mp
+from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
-import warnings
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
-import pyogrio
-import pyproj
+import shapely
 import shapely.geometry
+import zarr
 from tqdm.auto import tqdm
-import xarray as xr
 
+from openhydronet.multimet.static_extractor._hydroatlas_store import (
+    MAX_LEVEL,
+    HydroATLASStore,
+)
 from openhydronet.multimet.static_extractor.climate import (
     ERA5ClimateLoader,
     ERA5GriddedExtractor,
-    compute_caravan_climate_metrics,
+    ERA5TimeseriesZarrLoader,
+    compute_climate_metrics_from_dataframe,
+    normalize_zarr_uris,
 )
 from openhydronet.multimet.static_extractor.config import (
     ADDITIONAL_PROPERTIES,
-    ATTRIBUTE_DEFINITIONS,
-    CONTINENT_BBOXES,
     IGNORE_PROPERTIES,
     MAJORITY_PROPERTIES,
     POUR_POINT_PROPERTIES,
     UPSTREAM_PROPERTIES,
+    validate_era5_source_spec,
 )
-from openhydronet.multimet.utils.gcs import download_hydroatlas_from_gcs, is_gcs_path
+from openhydronet.multimet.static_extractor.schema import CatchmentAttributes
+from openhydronet.multimet.utils.gcs import (
+    download_hydroatlas_from_gcs,
+    is_gcs_path,
+    split_local_or_gcs,
+)
+from openhydronet.multimet.utils.geometry import (
+    extract_polygonal,
+    geodesic_area_km2,
+)
+from openhydronet.multimet.utils.storage import (
+    decode_basin_id,
+    remove_created_cache_files,
+)
+from openhydronet.utils.file_paths import atomic_write_path
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from types import TracebackType
+    from typing import Self
+
+    from shapely.geometry.base import BaseGeometry
 
 shape = shapely.geometry.shape
-Point = shapely.geometry.Point
 Polygon = shapely.geometry.Polygon
 MultiPolygon = shapely.geometry.MultiPolygon
-box = shapely.geometry.box
-_WGS84_GEOD = pyproj.Geod(ellps="WGS84")
-
-warnings.filterwarnings("ignore", category=FutureWarning, module="google.auth.*")
-warnings.filterwarnings("ignore", category=UserWarning, module="google.auth.*")
 
 logger = logging.getLogger(__name__)
 
-_WORKER_EXTRACTOR: Optional[StaticAttributesExtractor] = None
-_WORKER_EXTRACTOR_KEY: Optional[Tuple[Any, ...]] = None
+_EPSG_WGS84: Final[int] = 4326
+_BBOX_LEN: Final[int] = 4
+_MAX_LON: Final[float] = 180.0
+_MAX_LAT: Final[float] = 90.0
+_NODATA_SENTINEL: Final[float] = -900.0
+_OVERLAP_HALF: Final[float] = 0.5
+_WETLAND_NO_CLASS: Final[int] = 13
+_ZARR_V2: Final[int] = 2
+_ZARR_V3: Final[int] = 3
+
+_EXCLUDED_GDB_FIELDS: Final[frozenset[str]] = frozenset(
+    IGNORE_PROPERTIES
+) | frozenset(UPSTREAM_PROPERTIES)
+_SKIP_AGG_PROPS: Final[frozenset[str]] = frozenset(
+    {
+        'weights',
+        'UP_AREA',
+        'area_fragments',
+        'HYBAS_ID',
+        'NEXT_DOWN',
+        'SUB_AREA',
+        'geometry',
+        'geom',
+        'Shape',
+    }
+)
+
+_WORKER_EXTRACTOR: StaticAttributesExtractor | None = None
+_WORKER_SPEC: ExtractorSpec | None = None
 
 
-def _normalize_hybas_id_series(s: pd.Series) -> pd.Series:
-  """Normalizes HYBAS_ID values (e.g. 'hybas_7120000010' or int) to int64."""
-  if s.dtype == object or pd.api.types.is_string_dtype(s):
-    return s.astype(str).str.replace("hybas_", "", regex=False).astype("int64")
-  return s.astype("int64")
+class UnsupportedHydroATLASLevelError(ValueError):
+    """Raised when a caller requests an unavailable HydroATLAS level."""
 
 
-def _bboxes_intersect(
-    b1: Tuple[float, float, float, float],
-    b2: Tuple[float, float, float, float],
-) -> bool:
-  """Returns True if two (minx, miny, maxx, maxy) bounding boxes intersect."""
-  return not (b1[2] < b2[0] or b1[0] > b2[2] or b1[3] < b2[1] or b1[1] > b2[3])
+@dataclasses.dataclass(frozen=True)
+class ExtractorSpec:
+    """Frozen extractor configuration shared across worker and batch helpers."""
+
+    gdb_path: str | None = None
+    era5_cache_dir: str | None = None
+    gridded_era5_uri: str | None = None
+    gcs_gdb_uri: str | None = None
+    gcs_era5_climate_uri: str | None = None
+    no_download: bool = False
+    era5_timeseries_zarr: tuple[str, ...] | None = None
+    prefer_gridded_over_hybas: bool = False
 
 
-def _get_worker_extractor(
-    gdb_path: Optional[str],
-    era5_cache_dir: Optional[str],
-    gridded_era5_uri: Optional[str],
-    gcs_gdb_uri: Optional[str] = None,
-    gcs_era5_climate_uri: Optional[str] = None,
-    no_download: bool = False,
-) -> StaticAttributesExtractor:
-  global _WORKER_EXTRACTOR, _WORKER_EXTRACTOR_KEY
-  key = (
-      gdb_path,
-      era5_cache_dir,
-      gridded_era5_uri,
-      gcs_gdb_uri,
-      gcs_era5_climate_uri,
-      no_download,
-  )
-  if _WORKER_EXTRACTOR is None or _WORKER_EXTRACTOR_KEY != key:
-    _WORKER_EXTRACTOR = StaticAttributesExtractor(
-        gdb_path=gdb_path,
-        era5_cache_dir=era5_cache_dir,
-        gridded_era5_uri=gridded_era5_uri,
-        gcs_gdb_uri=gcs_gdb_uri,
-        gcs_era5_climate_uri=gcs_era5_climate_uri,
-        no_download=no_download,
+class _WorkerExtractTask(NamedTuple):
+    geom: BaseGeometry | dict[str, Any]
+    gid: str
+    min_overlap_threshold: float
+    era5_source: str
+    spec: ExtractorSpec
+    skip_climate: bool
+
+
+def get_worker_extractor(spec: ExtractorSpec) -> StaticAttributesExtractor:
+    """Return a cached per-process ``StaticAttributesExtractor`` instance."""
+    global _WORKER_EXTRACTOR, _WORKER_SPEC  # noqa: PLW0603
+    if _WORKER_EXTRACTOR is None or spec != _WORKER_SPEC:
+        _WORKER_EXTRACTOR = StaticAttributesExtractor(
+            gdb_path=spec.gdb_path,
+            era5_cache_dir=spec.era5_cache_dir,
+            gridded_era5_uri=spec.gridded_era5_uri,
+            era5_timeseries_zarr=spec.era5_timeseries_zarr,
+            prefer_gridded_over_hybas=spec.prefer_gridded_over_hybas,
+            gcs_gdb_uri=spec.gcs_gdb_uri,
+            gcs_era5_climate_uri=spec.gcs_era5_climate_uri,
+            no_download=spec.no_download,
+        )
+        _WORKER_SPEC = spec
+    return _WORKER_EXTRACTOR
+
+
+def _worker_extract_polygon(task: _WorkerExtractTask) -> CatchmentAttributes:
+    """Execute single-polygon extraction inside a worker process."""
+    # Never open gridded/timeseries Zarr stores in worker processes when the
+    # task skips climate or only needs hybas, avoiding cache thrashing on
+    # mixed-source batches.
+    omit_zarr = task.skip_climate or task.era5_source == 'hybas'
+    worker_spec = (
+        dataclasses.replace(
+            task.spec,
+            gridded_era5_uri=None,
+            era5_timeseries_zarr=None,
+            prefer_gridded_over_hybas=False,
+        )
+        if omit_zarr
+        else task.spec
     )
-    _WORKER_EXTRACTOR_KEY = key
-  return _WORKER_EXTRACTOR
+    ext = get_worker_extractor(worker_spec)
+    return ext._extract_attributes_for_polygon(  # noqa: SLF001 - worker helper
+        task.geom,
+        catchment_id=task.gid,
+        min_overlap_threshold=task.min_overlap_threshold,
+        era5_source=task.era5_source,
+        prefer_gridded_over_hybas=worker_spec.prefer_gridded_over_hybas,
+        skip_climate=task.skip_climate,
+    )
 
 
-def _worker_extract_polygon(args: tuple) -> Dict[str, Any]:
-  if len(args) == 8:
-    (
-        geom,
-        gid,
-        min_overlap_threshold,
-        era5_source,
-        gdb_path,
-        era5_cache_dir,
-        gridded_era5_uri,
-        skip_climate,
-    ) = args
-    gcs_gdb_uri = None
-    gcs_era5_climate_uri = None
-    no_download = False
-  else:
-    (
-        geom,
-        gid,
-        min_overlap_threshold,
-        era5_source,
-        gdb_path,
-        era5_cache_dir,
-        gridded_era5_uri,
-        skip_climate,
-        gcs_gdb_uri,
-        gcs_era5_climate_uri,
-        no_download,
-    ) = args
-  ext = _get_worker_extractor(
-      gdb_path,
-      era5_cache_dir,
-      gridded_era5_uri,
-      gcs_gdb_uri=gcs_gdb_uri,
-      gcs_era5_climate_uri=gcs_era5_climate_uri,
-      no_download=no_download,
-  )
-  return ext.extract_attributes_for_polygon(
-      geom,
-      catchment_id=gid,
-      min_overlap_threshold=min_overlap_threshold,
-      era5_source=era5_source,
-      _batch_mode=True,
-      _skip_climate=skip_climate,
-  )
+def _find_terminal_outlet(
+    hybas_ids: Sequence[Any],
+    next_downs: Sequence[Any],
+    percentage_overlap: np.ndarray,
+) -> tuple[int, Any]:
+    """Trace NEXT_DOWN links to find ``(terminal_pos, terminal_next_down)``."""
+    id_to_pos = {hid: idx for idx, hid in enumerate(hybas_ids)}
+    current_pos = int(np.argmax(percentage_overlap))
+    visited: set[Any] = {hybas_ids[current_pos]}
+    next_down_id = next_downs[current_pos]
+
+    while True:
+        if next_down_id == 0 or next_down_id in visited:
+            break
+        next_pos = id_to_pos.get(next_down_id)
+        if next_pos is None or percentage_overlap[next_pos] < _OVERLAP_HALF:
+            break
+        visited.add(next_down_id)
+        current_pos = next_pos
+        next_down_id = next_downs[next_pos]
+    return current_pos, next_down_id
 
 
 def compute_pour_point_properties(
-    basin_data: Dict[str, List[Any]],
+    basin_data: Mapping[str, Sequence[Any]],
     min_overlap_threshold: float = 0.0,
-    pour_point_properties: Optional[List[str]] = None,
-) -> Dict[str, float]:
-  """Computes Caravan pour-point metrics by following NEXT_DOWN to find the outlet sub-basins."""
-  props_to_compute = pour_point_properties or POUR_POINT_PROPERTIES
-  if not props_to_compute:
-    return {}
+    pour_point_properties: Sequence[str] | None = None,
+) -> dict[str, float]:
+    """Compute Caravan pour-point metrics by tracing NEXT_DOWN to outlets.
 
-  weights = np.array(basin_data.get("weights", []))
-  sub_areas = np.array(basin_data.get("SUB_AREA", []))
-  if len(weights) == 0 or len(sub_areas) == 0:
-    return {p: np.nan for p in props_to_compute}
+    Guards against topological cycles in ``NEXT_DOWN`` and filters HydroATLAS
+    nodata sentinels (``-999``, ``-9999``, ``<= -900``, and non-finite values),
+    returning ``NaN`` when all outlet sub-basins contain nodata for a property.
+    """
+    props_to_compute = pour_point_properties or POUR_POINT_PROPERTIES
+    if not props_to_compute:
+        return {}
 
-  percentage_overlap = np.where(sub_areas > 0, weights / sub_areas, 0.0)
-  if len(percentage_overlap) == 0:
-    return {p: np.nan for p in props_to_compute}
+    weights = np.asarray(basin_data.get('weights', ()), dtype=float)
+    sub_areas = np.asarray(basin_data.get('SUB_AREA', ()), dtype=float)
+    if len(weights) == 0 or len(sub_areas) == 0:
+        return {p: float('nan') for p in props_to_compute}
 
-  current_basin_pos = int(np.argmax(percentage_overlap))
-  next_down_id = basin_data["NEXT_DOWN"][current_basin_pos]
+    percentage_overlap = np.where(sub_areas > 0, weights / sub_areas, 0.0)
+    next_downs = basin_data['NEXT_DOWN']
+    terminal_pos, next_down_id = _find_terminal_outlet(
+        basin_data['HYBAS_ID'], next_downs, percentage_overlap
+    )
+    direct_upstream = [
+        i
+        for i, next_down in enumerate(next_downs)
+        if next_down == next_down_id
+        and (
+            basin_data['weights'][i] > min_overlap_threshold
+            or percentage_overlap[i] >= _OVERLAP_HALF
+        )
+    ] or [terminal_pos]
 
-  # Traverse downstream until leaving the polygon or hitting ocean (0)
-  while True:
-    if next_down_id == 0:
-      break
-    if next_down_id not in basin_data["HYBAS_ID"]:
-      break
-    next_down_pos = basin_data["HYBAS_ID"].index(next_down_id)
-    if percentage_overlap[next_down_pos] < 0.5:
-      break
-    next_down_id = basin_data["NEXT_DOWN"][next_down_pos]
+    aggregated: dict[str, float] = {}
+    for prop in props_to_compute:
+        if prop not in basin_data:
+            aggregated[prop] = float('nan')
+            continue
+        valid_vals = [
+            float(v)
+            for i in direct_upstream
+            if (v := basin_data[prop][i]) is not None
+            and not pd.isna(v)
+            and np.isfinite(float(v))
+            and float(v) > _NODATA_SENTINEL
+        ]
+        aggregated[prop] = (
+            float(sum(valid_vals)) if valid_vals else float('nan')
+        )
+    return aggregated
 
-  # Find all sub-basins draining into the terminal downstream outlet
-  direct_upstream_polygons = []
-  for i, next_down in enumerate(basin_data["NEXT_DOWN"]):
-    if (next_down == next_down_id) and (
-        (basin_data["weights"][i] > min_overlap_threshold)
-        or (percentage_overlap[i] > 0.5)
-    ):
-      direct_upstream_polygons.append(i)
 
-  if not direct_upstream_polygons:
-    direct_upstream_polygons = [current_basin_pos]
+def _to_wgs84[T: (gpd.GeoDataFrame, gpd.GeoSeries)](geoframe: T) -> T:
+    """Reproject a GeoDataFrame or GeoSeries to EPSG:4326 if needed."""
+    if geoframe.crs is not None and geoframe.crs.to_epsg() != _EPSG_WGS84:
+        return geoframe.to_crs(epsg=_EPSG_WGS84)
+    return geoframe
 
-  aggregated = {}
-  for prop in props_to_compute:
-    if prop in basin_data:
-      aggregated[prop] = float(
-          sum(basin_data[prop][i] for i in direct_upstream_polygons)
-      )
+
+def _feature_id(props: Mapping[str, Any]) -> str | None:
+    """Return ``gauge_id`` or ``catchment_id`` from a property mapping."""
+    raw = props.get('gauge_id') or props.get('catchment_id')
+    return str(raw) if raw else None
+
+
+def _unpack_geojson_geom(obj: dict[str, Any]) -> BaseGeometry:
+    """Convert a GeoJSON Feature or Geometry dict to a Shapely geometry."""
+    return shape(obj['geometry'] if obj.get('type') == 'Feature' else obj)
+
+
+def _extract_geoframe_geom_and_id(
+    geoframe: gpd.GeoDataFrame | gpd.GeoSeries,
+    catchment_id: str | None,
+) -> tuple[BaseGeometry, str | None]:
+    """Reproject a single-row GeoDataFrame/GeoSeries to WGS84 and unpack it."""
+    if len(geoframe) != 1:
+        raise ValueError(
+            'Expected a single-row GeoDataFrame or GeoSeries, got '
+            f'{len(geoframe)} rows.'
+        )
+    geoframe = _to_wgs84(geoframe)
+    if isinstance(geoframe, gpd.GeoDataFrame):
+        geom = geoframe.geometry.iloc[0]
+        if catchment_id is None:
+            id_col = next(
+                (c for c in ('gauge_id', 'catchment_id') if c in geoframe),
+                None,
+            )
+            if id_col is not None:
+                catchment_id = str(geoframe[id_col].iloc[0])
     else:
-      aggregated[prop] = np.nan
-  return aggregated
+        geom = geoframe.iloc[0]
+    return geom, catchment_id
+
+
+def _parse_polygon_input(
+    polygon_geojson: (
+        dict[str, Any] | BaseGeometry | gpd.GeoSeries | gpd.GeoDataFrame
+    ),
+    catchment_id: str | None,
+) -> tuple[BaseGeometry, str]:
+    """Parse geometry and catchment ID, reprojecting GeoDataFrame/Series."""
+    if isinstance(polygon_geojson, (gpd.GeoDataFrame, gpd.GeoSeries)):
+        geom, catchment_id = _extract_geoframe_geom_and_id(
+            polygon_geojson, catchment_id
+        )
+    elif isinstance(polygon_geojson, dict):
+        geom = _unpack_geojson_geom(polygon_geojson)
+        if polygon_geojson.get('type') == 'Feature':
+            catchment_id = catchment_id or _feature_id(
+                polygon_geojson.get('properties') or {}
+            )
+    else:
+        geom = polygon_geojson
+
+    if not catchment_id:
+        raise ValueError(
+            'catchment_id must be provided explicitly or present as '
+            "'gauge_id' / 'catchment_id' in the input feature."
+        )
+    cid = str(catchment_id)
+    if geom is None or geom.is_empty:
+        raise ValueError(
+            f'Target polygon geometry for catchment {cid!r} is empty.'
+        )
+    if not geom.is_valid:
+        logger.debug(
+            'Repairing invalid input polygon geometry for catchment %r.', cid
+        )
+        geom = extract_polygonal(shapely.make_valid(geom))
+    if geom is None or geom.is_empty or not geom.is_valid:
+        raise ValueError(
+            f'Target polygon geometry for catchment {cid!r} is empty or '
+            'topologically invalid.'
+        )
+    if geom.area <= 0:
+        raise ValueError('Target polygon area must be greater than 0.')
+    return geom, cid
+
+
+def _refresh_v3_inline_metadata(
+    master_path: Path, created_vars: Sequence[str]
+) -> None:
+    """Sync inline Zarr v3 ``consolidated_metadata`` if already present."""
+    zarr_json = master_path / 'zarr.json'
+    if not created_vars or not zarr_json.is_file():
+        return
+    meta = json.loads(zarr_json.read_text(encoding='utf-8'))
+    cm = meta.get('consolidated_metadata')
+    if not isinstance(cm, dict) or not isinstance(cm.get('metadata'), dict):
+        return
+    for var_name in created_vars:
+        var_json = master_path / var_name / 'zarr.json'
+        if var_json.is_file():
+            cm['metadata'][var_name] = json.loads(
+                var_json.read_text(encoding='utf-8')
+            )
+    with atomic_write_path(zarr_json) as tmp_path:
+        tmp_path.write_text(json.dumps(meta, indent=2), encoding='utf-8')
 
 
 class StaticAttributesExtractor:
-  """Extracts and computes Caravan & HydroATLAS static catchment attributes."""
+    """Extract and compute Caravan & HydroATLAS static catchment attributes."""
 
-  def __init__(
-      self,
-      gdb_path: Optional[Union[str, Path]] = None,
-      era5_source: Optional[str] = None,
-      era5_cache_dir: Optional[Union[str, Path]] = None,
-      gridded_era5_uri: Optional[Union[str, Path]] = None,
-      gcs_gdb_uri: Optional[str] = None,
-      gcs_era5_climate_uri: Optional[str] = None,
-      no_download: bool = False,
-  ):
-    """Initializes the StaticAttributesExtractor.
+    def __init__(  # noqa: PLR0913 - public configuration parameters
+        self,
+        gdb_path: str | Path | None = None,
+        era5_source: str | None = 'auto',
+        era5_cache_dir: str | Path | None = None,
+        gridded_era5_uri: str | Path | None = None,
+        era5_timeseries_zarr: str | Path | Sequence[str | Path] | None = None,
+        *,
+        prefer_gridded_over_hybas: bool = False,
+        gcs_gdb_uri: str | None = None,
+        gcs_era5_climate_uri: str | None = None,
+        no_download: bool = False,
+    ) -> None:
+        """Initialize HydroATLAS and ERA5 climate backends."""
+        self.era5_source = validate_era5_source_spec(era5_source)
+        self.prefer_gridded_over_hybas = bool(prefer_gridded_over_hybas)
+        self.no_download = bool(no_download)
+        self.gcs_gdb_uri = gcs_gdb_uri
 
-    Args:
-      gdb_path: Path to local BasinATLAS_v10.gdb directory, shapefile, or
-        GeoParquet file (or GCS URI when streaming in memory).
-      era5_source: Optional sourcing mode for ERA5 climate attributes ("hybas"
-        or "gridded"). Must be provided either at initialization or when calling
-        extraction methods (unless timeseries_df is passed).
-      era5_cache_dir: Directory containing continental ERA5 climate index files
-        (required when era5_source="hybas" unless no_download=True with
-        gcs_era5_climate_uri).
-      gridded_era5_uri: GCS URI or local path to gridded daily ERA5 Zarr store
-        (required when era5_source="gridded"; optional when era5_source="hybas"
-        to compute *_ERA5_LAND attributes).
-      gcs_gdb_uri: Optional GCS URI for HydroATLAS data. Downloaded to gdb_path
-        when no_download=False, or streamed directly in memory when
-        no_download=True.
-      gcs_era5_climate_uri: Optional GCS URI for continental ERA5 climate tables.
-        Downloaded to era5_cache_dir when no_download=False, or streamed
-        directly in memory when no_download=True.
-      no_download: If True, streams HydroATLAS and ERA5 data directly in memory
-        from Google Cloud Storage without writing files to local disk.
-    """
-    if era5_source is not None and era5_source.lower() not in {"hybas", "gridded"}:
-      raise ValueError(
-          f"Invalid era5_source {era5_source!r}; must be 'hybas' or 'gridded'."
-      )
-    self.era5_source = era5_source.lower() if era5_source else None
-    self.no_download = bool(no_download)
-    self.gcs_gdb_uri = gcs_gdb_uri
+        self._store: HydroATLASStore | None = None
+        self.all_gdb_fields: list[str] = []
+        self._downloaded_gdb_path: Path | None = None
 
-    self._hydroatlas_mode: str = "pyogrio"
-    self._in_memory_gdf: Optional[gpd.GeoDataFrame] = None
-    self._subpolygon_files: Dict[str, str] = {}
-    self._cloud_attr_pq_path: Optional[str] = None
-    self._cloud_attr_parquet_bytes: Optional[bytes] = None
-    self._cloud_continent_gdfs: Dict[str, gpd.GeoDataFrame] = {}
-    self.is_shapefile: bool = False
-    self.layer_name: Optional[str] = None
+        active_source = self._resolve_hydroatlas_path(gdb_path, gcs_gdb_uri)
+        self._init_hydroatlas_source(active_source)
 
-    if self.no_download:
-      if gcs_gdb_uri:
-        active_source = str(gcs_gdb_uri)
-      elif gdb_path:
-        active_source = str(gdb_path)
-      else:
-        raise ValueError(
-            "Either gdb_path or gcs_gdb_uri must be explicitly provided."
+        self.use_properties = [
+            p for p in self.all_gdb_fields if p not in _EXCLUDED_GDB_FIELDS
+        ]
+        self.caravan_feature_names = [
+            p for p in self.use_properties if p not in ADDITIONAL_PROPERTIES
+        ]
+
+        self.era5_cache_dir, self.gcs_era5_climate_uri = split_local_or_gcs(
+            era5_cache_dir, gcs_era5_climate_uri
         )
-      self.gdb_path = (
-          Path(gdb_path) if (gdb_path and not is_gcs_path(gdb_path)) else None
-      )
-    else:
-      if not gdb_path:
-        raise ValueError("gdb_path must be explicitly provided.")
-      if is_gcs_path(gdb_path):
-        active_source = str(gdb_path)
-        self.gdb_path = None
-        self.no_download = True
-      else:
-        self.gdb_path = Path(gdb_path)
-        if (
-            not self.gdb_path.exists()
-            or (self.gdb_path.is_dir() and not any(self.gdb_path.iterdir()))
+        self.era5_loader = (
+            ERA5ClimateLoader(
+                cache_dir=self.era5_cache_dir,
+                gcs_source_uri=self.gcs_era5_climate_uri,
+                no_download=self.no_download,
+            )
+            if (
+                self.era5_cache_dir is not None
+                or self.gcs_era5_climate_uri is not None
+            )
+            else None
+        )
+
+        self.gridded_era5_uri = (
+            str(gridded_era5_uri) if gridded_era5_uri else None
+        )
+        self.gridded_extractor = (
+            ERA5GriddedExtractor(zarr_uri=self.gridded_era5_uri)
+            if self.gridded_era5_uri is not None
+            else None
+        )
+
+        self.era5_timeseries_zarr = normalize_zarr_uris(era5_timeseries_zarr)
+        self.timeseries_loader: ERA5TimeseriesZarrLoader | None = None
+        if self.prefer_gridded_over_hybas and self.gridded_extractor is None:
+            raise ValueError(
+                'gridded_era5_uri must be provided when '
+                'prefer_gridded_over_hybas=True.'
+            )
+        if self.era5_timeseries_zarr is not None:
+            self.timeseries_loader = ERA5TimeseriesZarrLoader(
+                self.era5_timeseries_zarr
+            )
+        try:
+            if self.era5_source and self.era5_source != 'auto':
+                self._validate_configured_sources(
+                    tuple(self.era5_source.split(',')), self.era5_source
+                )
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Close any opened climate-backend dataset handles."""
+        loader = self.timeseries_loader
+        self.timeseries_loader = None
+        if loader is not None:
+            loader.close()
+
+    def __enter__(self) -> Self:
+        """Enter context manager and return ``self``."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Close opened climate-backend handles on context exit."""
+        self.close()
+
+    def _init_hydroatlas_source(self, active_source: str) -> None:
+        """Initialize the HydroATLAS store from a local path or GCS URI."""
+        self._store = HydroATLASStore(active_source)
+        self.all_gdb_fields = list(self._store.all_gdb_fields)
+
+    def _resolve_hydroatlas_path(
+        self, gdb_path: str | Path | None, gcs_gdb_uri: str | None
+    ) -> str:
+        """Resolve local or GCS HydroATLAS source path and fetch if needed."""
+        local_gdb, resolved_gcs = split_local_or_gcs(gdb_path, gcs_gdb_uri)
+        if gdb_path is not None and is_gcs_path(gdb_path):
+            self.no_download = True
+        if resolved_gcs and self.gcs_gdb_uri is None:
+            self.gcs_gdb_uri = resolved_gcs
+        self.gdb_path = local_gdb
+
+        if self.no_download:
+            active = resolved_gcs or (str(local_gdb) if local_gdb else None)
+            if not active:
+                raise ValueError(
+                    'Either gdb_path or gcs_gdb_uri must be explicitly '
+                    'provided.'
+                )
+            return active
+
+        if self.gdb_path is None:
+            raise ValueError('gdb_path must be explicitly provided.')
+        if not self.gdb_path.exists() or (
+            self.gdb_path.is_dir() and not any(self.gdb_path.iterdir())
         ):
-          if gcs_gdb_uri:
+            if not gcs_gdb_uri:
+                raise FileNotFoundError(
+                    f'BasinATLAS dataset not found at {self.gdb_path}.'
+                )
             logger.info(
-                "BasinATLAS GDB not found at %s. Downloading from %s...",
+                'BasinATLAS GDB not found at %s. Downloading from %s...',
                 self.gdb_path,
                 gcs_gdb_uri,
             )
             self.gdb_path = download_hydroatlas_from_gcs(
                 target_dir=self.gdb_path, source_uri=gcs_gdb_uri
             )
-          else:
-            raise FileNotFoundError(
-                f"BasinATLAS dataset not found at {self.gdb_path}."
+            self._downloaded_gdb_path = Path(self.gdb_path)
+        return str(self.gdb_path)
+
+    def clean_created_cache(self) -> None:
+        """Delete only HydroATLAS and ERA5 cache artifacts downloaded here."""
+        if self._downloaded_gdb_path is not None:
+            remove_created_cache_files(
+                set(), extra_dirs=(self._downloaded_gdb_path,)
             )
-        active_source = str(self.gdb_path)
+            self._downloaded_gdb_path = None
+        if self.era5_loader is not None:
+            self.era5_loader.clean_created_cache()
 
-    self._init_hydroatlas_source(active_source)
+    @property
+    def available_levels(self) -> tuple[int, ...]:
+        """Return the HydroATLAS levels available in this extractor."""
+        if self._store is None:
+            return (MAX_LEVEL,)
+        return self._store.available_levels
 
-    self.use_properties = [
-        p
-        for p in self.all_gdb_fields
-        if p not in IGNORE_PROPERTIES + UPSTREAM_PROPERTIES
-    ]
-    self.caravan_feature_names = [
-        p for p in self.use_properties if p not in ADDITIONAL_PROPERTIES
-    ]
-
-    self.era5_cache_dir = (
-        Path(era5_cache_dir)
-        if (era5_cache_dir and not is_gcs_path(era5_cache_dir))
-        else None
-    )
-    self.gcs_era5_climate_uri = (
-        str(era5_cache_dir)
-        if (era5_cache_dir and is_gcs_path(era5_cache_dir) and not gcs_era5_climate_uri)
-        else gcs_era5_climate_uri
-    )
-
-    has_era5_hybas_config = (
-        self.era5_cache_dir is not None
-        or (self.no_download and self.gcs_era5_climate_uri is not None)
-    )
-    self.era5_loader = (
-        ERA5ClimateLoader(
-            cache_dir=self.era5_cache_dir,
-            gcs_source_uri=self.gcs_era5_climate_uri,
-            no_download=self.no_download,
-        )
-        if has_era5_hybas_config
-        else None
-    )
-
-    self.gridded_era5_uri = str(gridded_era5_uri) if gridded_era5_uri else None
-    self.gridded_extractor = (
-        ERA5GriddedExtractor(zarr_uri=self.gridded_era5_uri)
-        if self.gridded_era5_uri is not None
-        else None
-    )
-
-    if self.era5_source == "hybas" and self.era5_loader is None:
-      raise ValueError(
-          "era5_cache_dir (or gcs_era5_climate_uri with no_download=True) must be provided when era5_source='hybas'."
-      )
-    if self.era5_source == "gridded" and self.gridded_extractor is None:
-      raise ValueError("gridded_era5_uri must be provided when era5_source='gridded'.")
-
-  def _init_hydroatlas_source(self, active_source: str) -> None:
-    """Initializes HydroATLAS metadata from a local path or GCS URI."""
-    if is_gcs_path(active_source):
-      import gcsfs
-      import pyarrow.parquet as pq
-
-      fs = gcsfs.GCSFileSystem()
-      clean_src = active_source.replace("gs://", "").replace("gcs://", "").rstrip("/")
-      if clean_src.endswith((".parquet", ".geoparquet")):
-        if not fs.exists(clean_src):
-          raise FileNotFoundError(
-              f"Cloud HydroATLAS parquet file not found at {active_source}."
-          )
-        raw_bytes = fs.cat_file(clean_src)
-        gdf = gpd.read_parquet(io.BytesIO(raw_bytes))
-        gdf["HYBAS_ID"] = _normalize_hybas_id_series(gdf["HYBAS_ID"])
-        _ = gdf.sindex
-        self._in_memory_gdf = gdf
-        self._hydroatlas_mode = "in_memory_gdf"
-        self.all_gdb_fields = [c for c in gdf.columns if c != "geometry"]
-        return
-
-      clean_base = (
-          clean_src.rsplit("/", 1)[0]
-          if clean_src.endswith(".gdb")
-          else clean_src
-      )
-      attr_pq = f"{clean_base}/hydro_atlas_lev12.parquet"
-      subpoly_dir = f"{clean_base}/subpolygons"
-      if not fs.exists(attr_pq) or not fs.exists(subpoly_dir):
-        raise FileNotFoundError(
-            f"Cloud HydroATLAS parquet files not found under gs://{clean_base} "
-            "(expected hydro_atlas_lev12.parquet and subpolygons/)."
-        )
-      for fpath in sorted(fs.ls(subpoly_dir)):
-        fname = fpath.rsplit("/", 1)[-1]
-        if fname.startswith("hybas_") and fname.endswith("_lev12_v1c.geoparquet"):
-          cont = fname.split("_")[1]
-          self._subpolygon_files[cont] = fpath
-      if not self._subpolygon_files:
-        raise FileNotFoundError(
-            f"No hybas_*_lev12_v1c.geoparquet files found in gs://{subpoly_dir}."
-        )
-      with fs.open(attr_pq, "rb") as fp:
-        schema = pq.read_schema(fp)
-      self.all_gdb_fields = list(schema.names)
-      self._cloud_attr_pq_path = attr_pq
-      self._hydroatlas_mode = "gcs_partitioned"
-      return
-
-    local_src = Path(active_source)
-    if not local_src.exists():
-      raise FileNotFoundError(f"BasinATLAS dataset not found at {local_src}.")
-
-    if str(local_src).endswith((".parquet", ".geoparquet")):
-      gdf = gpd.read_parquet(local_src)
-      gdf["HYBAS_ID"] = _normalize_hybas_id_series(gdf["HYBAS_ID"])
-      _ = gdf.sindex
-      self._in_memory_gdf = gdf
-      self._hydroatlas_mode = "in_memory_gdf"
-      self.all_gdb_fields = [c for c in gdf.columns if c != "geometry"]
-      return
-
-    if (
-        local_src.is_dir()
-        and (local_src / "hydro_atlas_lev12.parquet").exists()
-        and (local_src / "subpolygons").is_dir()
-    ):
-      import pyarrow.parquet as pq
-
-      attr_pq_local = local_src / "hydro_atlas_lev12.parquet"
-      for fpath in sorted(
-          (local_src / "subpolygons").glob("hybas_*_lev12_v1c.geoparquet")
-      ):
-        cont = fpath.name.split("_")[1]
-        self._subpolygon_files[cont] = str(fpath)
-      if not self._subpolygon_files:
-        raise FileNotFoundError(
-            f"No hybas_*_lev12_v1c.geoparquet files found in {local_src / 'subpolygons'}."
-        )
-      schema = pq.read_schema(attr_pq_local)
-      self.all_gdb_fields = list(schema.names)
-      self._cloud_attr_pq_path = str(attr_pq_local)
-      self._hydroatlas_mode = "local_partitioned"
-      return
-
-    self._hydroatlas_mode = "pyogrio"
-    self.is_shapefile = str(local_src).endswith(".shp")
-    self.layer_name = None if self.is_shapefile else "BasinATLAS_v10_lev12"
-    if self.is_shapefile:
-      info = pyogrio.read_info(local_src)
-    else:
-      info = pyogrio.read_info(local_src, layer=self.layer_name)
-    self.all_gdb_fields = list(info["fields"])
-
-  def _get_partitioned_continent_gdf(self, cont: str) -> gpd.GeoDataFrame:
-    """Loads and merges a continental GeoParquet file with HydroATLAS attributes in memory."""
-    if cont in self._cloud_continent_gdfs:
-      return self._cloud_continent_gdfs[cont]
-
-    import pyarrow.parquet as pq
-
-    cols_to_read = ["HYBAS_ID"] + [
-        c for c in self.use_properties if c != "HYBAS_ID"
-    ]
-    subpoly_path = self._subpolygon_files[cont]
-
-    if self._hydroatlas_mode == "gcs_partitioned":
-      import gcsfs
-
-      fs = gcsfs.GCSFileSystem()
-      if self._cloud_attr_parquet_bytes is None:
-        logger.info(
-            "Streaming HydroATLAS attributes in memory from gs://%s...",
-            self._cloud_attr_pq_path,
-        )
-        self._cloud_attr_parquet_bytes = fs.cat_file(self._cloud_attr_pq_path)
-      attr_df = pq.read_table(
-          io.BytesIO(self._cloud_attr_parquet_bytes), columns=cols_to_read
-      ).to_pandas()
-      logger.info(
-          "Streaming HydroATLAS '%s' sub-basin geometries in memory from gs://%s...",
-          cont,
-          subpoly_path,
-      )
-      raw_sub = fs.cat_file(subpoly_path)
-      gdf_sub = gpd.read_parquet(io.BytesIO(raw_sub))
-    else:
-      attr_df = pq.read_table(
-          self._cloud_attr_pq_path, columns=cols_to_read
-      ).to_pandas()
-      gdf_sub = gpd.read_parquet(subpoly_path)
-
-    attr_df["HYBAS_ID"] = _normalize_hybas_id_series(attr_df["HYBAS_ID"])
-    gdf_sub["HYBAS_ID"] = _normalize_hybas_id_series(gdf_sub["HYBAS_ID"])
-    merged = gdf_sub[["HYBAS_ID", "geometry"]].merge(
-        attr_df, on="HYBAS_ID", how="inner"
-    )
-    gdf_merged = gpd.GeoDataFrame(merged, geometry="geometry", crs=gdf_sub.crs)
-    _ = gdf_merged.sindex
-    self._cloud_continent_gdfs[cont] = gdf_merged
-    return gdf_merged
-
-  def _era5_land_variants_from_gridded(
-      self,
-      geom,
-      baseline_years: Tuple[int, int],
-  ) -> Dict[str, float]:
-    """Computes the four *_ERA5_LAND climate attributes from the gridded Zarr store."""
-    if self.gridded_extractor is None:
-      raise ValueError("gridded_era5_uri is not configured on this extractor.")
-    keys = (
-        "pet_mean_ERA5_LAND",
-        "aridity_ERA5_LAND",
-        "moisture_index_ERA5_LAND",
-        "seasonality_ERA5_LAND",
-    )
-    gridded = self.gridded_extractor.extract_climate_metrics_for_polygon(
-        geom, baseline_years=baseline_years
-    )
-    return {k: gridded.get(k, np.nan) for k in keys}
-
-  def _read_subbasins_in_bbox(
-      self, bbox: Tuple[float, float, float, float]
-  ) -> gpd.GeoDataFrame:
-    """Reads Level 12 sub-basins within bounding box from local or in-memory cloud source."""
-    if self._hydroatlas_mode == "in_memory_gdf":
-      return self._in_memory_gdf.cx[bbox[0] : bbox[2], bbox[1] : bbox[3]].copy()
-
-    if self._hydroatlas_mode in ("gcs_partitioned", "local_partitioned"):
-      matched_gdfs = []
-      for cont in sorted(self._subpolygon_files.keys()):
-        if cont in CONTINENT_BBOXES and not _bboxes_intersect(
-            bbox, CONTINENT_BBOXES[cont]
+    @staticmethod
+    def _validate_subbasin_bbox(
+        bbox: tuple[float, float, float, float],
+    ) -> None:
+        """Validate a geographic bounding box ``(minx, miny, maxx, maxy)``."""
+        if len(bbox) != _BBOX_LEN:
+            raise ValueError('bbox must be a tuple of 4 floats')
+        if any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) for v in bbox
         ):
-          continue
-        gdf_cont = self._get_partitioned_continent_gdf(cont)
-        sub = gdf_cont.cx[bbox[0] : bbox[2], bbox[1] : bbox[3]].copy()
-        if len(sub) > 0:
-          matched_gdfs.append(sub)
-      if not matched_gdfs:
-        return gpd.GeoDataFrame()
-      if len(matched_gdfs) == 1:
-        return matched_gdfs[0]
-      return gpd.GeoDataFrame(
-          pd.concat(matched_gdfs, ignore_index=True), crs=matched_gdfs[0].crs
-      )
-
-    if self.gdb_path is None or not self.gdb_path.exists():
-      raise FileNotFoundError(
-          f"BasinATLAS dataset not found at {self.gdb_path}."
-      )
-
-    read_kwargs = {"bbox": bbox}
-    if not self.is_shapefile:
-      read_kwargs["layer"] = self.layer_name
-
-    return pyogrio.read_dataframe(self.gdb_path, **read_kwargs)
-
-  def _resolve_era5_source(self, era5_source: Optional[str]) -> str:
-    source = (era5_source or self.era5_source or "").strip().lower()
-    if source not in {"hybas", "gridded"}:
-      raise ValueError(
-          "era5_source must be explicitly specified as either 'hybas' or 'gridded'."
-      )
-    if source == "hybas" and self.era5_loader is None:
-      raise ValueError(
-          "era5_cache_dir (or gcs_era5_climate_uri with no_download=True) must be provided when era5_source='hybas'."
-      )
-    if source == "gridded" and self.gridded_extractor is None:
-      raise ValueError("gridded_era5_uri must be provided when era5_source='gridded'.")
-    return source
-
-  def _apply_climate_indices_to_result(
-      self, res: Dict[str, Any], era5_indices: Dict[str, float]
-  ) -> None:
-    """Merges climate indices into a result dictionary."""
-    caravan_attributes = res["caravan_attributes"]
-    processed_attributes = res["processed_attributes"]
-    categories_dict = res["categories"]
-    summary = res["summary"]
-
-    for k, v in era5_indices.items():
-      caravan_attributes[k] = v
-
-    categories_dict["Climate"] = [
-        item for item in categories_dict.get("Climate", []) if item["key"] not in era5_indices
-    ]
-    for attr_key in era5_indices:
-      if attr_key in ATTRIBUTE_DEFINITIONS:
-        defn = ATTRIBUTE_DEFINITIONS[attr_key]
-        raw_val = caravan_attributes[attr_key]
-        scaled_val = np.nan if pd.isna(raw_val) else round(float(raw_val) * defn["scale"], 3)
-        processed_attributes[attr_key] = scaled_val
-        categories_dict[defn["category"]].append({
-            "key": attr_key,
-            "name": defn["name"],
-            "value": scaled_val,
-            "unit": defn["unit"],
-            "description": defn["desc"],
-            "category": defn["category"],
-        })
-
-    summary["era5_p_mean_mm_day"] = processed_attributes.get("p_mean", np.nan)
-    summary["era5_pet_mean_mm_day"] = processed_attributes.get("pet_mean_ERA5_LAND", np.nan)
-    summary["era5_fao_pet_mean_mm_day"] = processed_attributes.get("pet_mean_FAO_PM", np.nan)
-    summary["era5_aridity"] = processed_attributes.get("aridity_ERA5_LAND", np.nan)
-    summary["era5_fao_aridity"] = processed_attributes.get("aridity_FAO_PM", np.nan)
-    summary["era5_frac_snow_pc"] = processed_attributes.get("frac_snow", np.nan)
-
-  def extract_attributes_for_polygon(
-      self,
-      polygon_geojson: Union[Dict, Polygon, MultiPolygon, gpd.GeoSeries, gpd.GeoDataFrame],
-      catchment_id: Optional[str] = None,
-      min_overlap_threshold: float = 0.0,
-      baseline_years: Tuple[int, int] = (1981, 2020),
-      timeseries_df: Optional[pd.DataFrame] = None,
-      era5_source: Optional[str] = None,
-      _batch_mode: bool = False,
-      _skip_climate: bool = False,
-  ) -> Dict[str, Any]:
-    """Calculates Caravan HydroATLAS static attributes for a watershed polygon.
-
-    Args:
-      polygon_geojson: GeoJSON Feature, Geometry dict, Shapely Polygon/MultiPolygon,
-        or single-row GeoDataFrame.
-      catchment_id: Catchment identifier string (required unless present as
-        'gauge_id' or 'catchment_id' in the input Feature or GeoDataFrame).
-      min_overlap_threshold: Minimum area threshold in km2 for filtering small overlap slivers.
-      baseline_years: Tuple of start and end years for climate baseline (default 1981-2020).
-      timeseries_df: Optional daily timeseries DataFrame containing columns
-        (total_precipitation or prcp, temperature or 2m_temperature,
-        potential_evaporation or pet) to compute climate indices directly.
-      era5_source: Required ERA5 sourcing mode ('hybas' or 'gridded') when timeseries_df is not provided.
-
-    Returns:
-      Dictionary containing extracted attributes, summary, categories, and area metadata.
-    """
-    actual_era5_source = None
-    if (timeseries_df is None or timeseries_df.empty) and not _skip_climate:
-      actual_era5_source = self._resolve_era5_source(era5_source)
-
-    # 1. Parse Input Geometry and Catchment ID
-    if isinstance(polygon_geojson, (gpd.GeoDataFrame, gpd.GeoSeries)):
-      if len(polygon_geojson) != 1:
-        raise ValueError(
-            f"Expected a single-row GeoDataFrame or GeoSeries, got {len(polygon_geojson)} rows."
-        )
-      geom = (
-          polygon_geojson.geometry.iloc[0]
-          if hasattr(polygon_geojson, "geometry")
-          else polygon_geojson.iloc[0]
-      )
-      if catchment_id is None and hasattr(polygon_geojson, "columns"):
-        for id_col in ("gauge_id", "catchment_id"):
-          if id_col in polygon_geojson.columns:
-            catchment_id = str(polygon_geojson[id_col].iloc[0])
-            break
-    elif isinstance(polygon_geojson, dict):
-      if polygon_geojson.get("type") == "Feature":
-        geom_dict = polygon_geojson["geometry"]
-        props = polygon_geojson.get("properties") or {}
-        if catchment_id is None:
-          catchment_id = props.get("gauge_id") or props.get("catchment_id")
-      else:
-        geom_dict = polygon_geojson
-      geom = shape(geom_dict)
-    else:
-      geom = polygon_geojson
-
-    if not catchment_id:
-      raise ValueError(
-          "catchment_id must be provided explicitly or present as 'gauge_id' / 'catchment_id' in the input feature."
-      )
-    catchment_id = str(catchment_id)
-
-    if geom is None or geom.is_empty or not geom.is_valid:
-      raise ValueError(
-          f"Target polygon geometry for catchment {catchment_id!r} is empty or topologically invalid."
-      )
-
-    if geom.area <= 0:
-      raise ValueError("Target polygon area must be greater than 0.")
-
-    minx, miny, maxx, maxy = geom.bounds
-
-    # 2. Read BasinATLAS Level 12 Sub-basins within Bounding Box
-    bbox = (minx - 0.02, miny - 0.02, maxx + 0.02, maxy + 0.02)
-    gdf_subbasins = self._read_subbasins_in_bbox(bbox)
-
-    # 3. Calculate exact geometric intersections and WGS84 geodesic area weights in km²
-    if len(gdf_subbasins) > 0:
-      intersections = gdf_subbasins.geometry.intersection(geom)
-      valid_mask = ~intersections.is_empty
-      gdf_matched = gdf_subbasins[valid_mask].copy()
-      gdf_matched["intersect_geom"] = intersections[valid_mask]
-      gdf_matched["intersect_area_km2"] = [
-          float(abs(_WGS84_GEOD.geometry_area_perimeter(g)[0]) / 1e6)
-          for g in gdf_matched["intersect_geom"]
-      ]
-    else:
-      gdf_matched = gpd.GeoDataFrame()
-
-    # 4. Collect Sub-basin Data with Caravan Overlap Rules
-    basin_data = defaultdict(list)
-    if len(gdf_matched) == 0:
-      logger.warning(
-          "No BasinATLAS Level 12 units intersect catchment '%s' (bounds=%s); "
-          "setting HydroATLAS attributes to NaN.",
-          catchment_id,
-          bbox,
-      )
-    else:
-      for _, row in gdf_matched.iterrows():
-        int_area = float(row["intersect_area_km2"])
-        if "SUB_AREA" not in row or pd.isna(row["SUB_AREA"]) or float(row["SUB_AREA"]) <= 0:
-          raise ValueError(
-              "HydroATLAS sub-basin is missing a valid positive 'SUB_AREA' attribute."
-          )
-        sub_area = float(row["SUB_AREA"])
-
-        # Caravan filtering threshold: either > min_overlap_threshold or >50% of sub-basin
-        if (int_area > min_overlap_threshold) or (int_area / sub_area > 0.5):
-          for prop in self.use_properties:
-            if prop in row:
-              basin_data[prop].append(row[prop])
-          basin_data["weights"].append(int_area)
-
-        basin_data["area_fragments"].append(int_area)
-
-      if not basin_data["weights"]:
-        logger.warning(
-            "All intersecting sub-basins for catchment '%s' fell below "
-            "min_overlap_threshold=%.3f km²; setting HydroATLAS attributes to NaN.",
-            catchment_id,
-            min_overlap_threshold,
-        )
-
-    weights = np.array(basin_data["weights"], dtype=float)
-    mask = weights > min_overlap_threshold
-    masked_weights = weights[mask]
-
-    # 5. Aggregate Caravan Properties
-    caravan_attributes: Dict[str, Any] = {}
-    skip_props = {
-        "weights",
-        "UP_AREA",
-        "area_fragments",
-        "HYBAS_ID",
-        "NEXT_DOWN",
-        "SUB_AREA",
-        "geometry",
-        "geom",
-        "Shape",
-    }
-
-    for key in self.use_properties:
-      if key in skip_props or key in POUR_POINT_PROPERTIES:
-        continue
-      if key not in basin_data or len(masked_weights) == 0:
-        caravan_attributes[key] = np.nan
-        continue
-
-      val = np.array(basin_data[key], dtype=float)
-      masked_val = val[mask]
-
-      # Caravan rule for wetland classes: no wetland (-999 / -9999 / <0) is mapped to class 13
-      if key == "wet_cl_smj":
-        masked_val = np.where(
-            (masked_val == -999) | (masked_val == -9999) | (masked_val < 0),
-            13,
-            masked_val,
-        )
-
-      valid_idx = (masked_val > -900) & (~np.isnan(masked_val))
-
-      if not np.any(valid_idx):
-        caravan_attributes[key] = np.nan
-      else:
-        if key in MAJORITY_PROPERTIES:
-          # Area-Weighted Majority Vote
-          valid_vals = masked_val[valid_idx].astype(int)
-          valid_w = masked_weights[valid_idx]
-          val_counts = np.bincount(valid_vals, weights=valid_w)
-          caravan_attributes[key] = int(val_counts.argmax())
-        else:
-          # Area-Weighted Average
-          caravan_attributes[key] = float(
-              np.average(
-                  masked_val[valid_idx], weights=masked_weights[valid_idx]
-              )
-          )
-
-    # 5b. Downstream Outlet Pour-Point Properties
-    pour_point_attrs = compute_pour_point_properties(
-        basin_data,
-        min_overlap_threshold=min_overlap_threshold,
-        pour_point_properties=POUR_POINT_PROPERTIES,
-    )
-    for k, v in pour_point_attrs.items():
-      caravan_attributes[k] = v
-
-    # 6. Extract / Compute ERA5-Land Climate Attributes (1981-2020)
-    era5_indices = {}
-    if not _skip_climate:
-      if timeseries_df is not None and not timeseries_df.empty:
-        p_col = next((c for c in ["total_precipitation", "prcp", "precip", "tp"] if c in timeseries_df.columns), None)
-        t_col = next((c for c in ["temperature", "2m_temperature", "temp", "t2m"] if c in timeseries_df.columns), None)
-        pet_era5_col = next((c for c in ["potential_evaporation", "pet_era5", "pev"] if c in timeseries_df.columns), None)
-        pet_fao_col = next((c for c in ["pet_fao", "pet_mean_FAO_PM", "fao_pet"] if c in timeseries_df.columns), None)
-
-        if not p_col or not t_col:
-          raise ValueError(
-              f"timeseries_df is missing required precipitation/temperature columns (found {list(timeseries_df.columns)})."
-          )
-        p_series = timeseries_df[p_col]
-        t_series = timeseries_df[t_col]
-        pet_era5_series = timeseries_df[pet_era5_col] if pet_era5_col else None
-        pet_fao_series = timeseries_df[pet_fao_col] if pet_fao_col else None
-        era5_indices = compute_caravan_climate_metrics(
-            precipitation=p_series,
-            temperature=t_series,
-            pet_era5=pet_era5_series,
-            pet_fao=pet_fao_series,
-        )
-      elif actual_era5_source == "gridded":
-        era5_indices = self.gridded_extractor.extract_climate_metrics_for_polygon(
-            geom, baseline_years=baseline_years
-        )
-      else:
-        hybas_ids = (
-            [int(hid) for hid in gdf_matched["HYBAS_ID"].values]
-            if len(gdf_matched) > 0
-            else []
-        )
-        intersect_weights = (
-            [float(w) for w in gdf_matched["intersect_area_km2"].values]
-            if len(gdf_matched) > 0
-            else []
-        )
-        era5_indices = self.era5_loader.get_indices_for_subbasins(
-            hybas_ids, intersect_weights
-        )
-        if self.gridded_extractor is not None:
-          era5_indices.update(
-              self._era5_land_variants_from_gridded(geom, baseline_years)
-          )
-
-      for k, v in era5_indices.items():
-        caravan_attributes[k] = v
-
-    # 7. Drainage Area & Aggregation Fraction
-    total_frag_area = (
-        float(sum(basin_data["area_fragments"]))
-        if basin_data["area_fragments"]
-        else float(abs(_WGS84_GEOD.geometry_area_perimeter(geom)[0]) / 1e6)
-    )
-    caravan_attributes["area"] = total_frag_area
-    caravan_attributes["basin_area"] = total_frag_area
-    caravan_attributes["area_fraction_used_for_aggregation"] = (
-        float(sum(masked_weights) / total_frag_area)
-        if total_frag_area > 0 and len(masked_weights) > 0
-        else 0.0
-    )
-
-    # 8. Curated UI Schema Formatting
-    processed_attributes: Dict[str, Any] = {}
-    categories_dict: Dict[str, List[Dict[str, Any]]] = {
-        "Topography": [],
-        "Climate": [],
-        "Soils": [],
-        "Land Cover": [],
-        "Hydrology": [],
-        "Anthropogenic": [],
-    }
-
-    for attr_key, defn in ATTRIBUTE_DEFINITIONS.items():
-      if attr_key in caravan_attributes:
-        raw_val = caravan_attributes[attr_key]
-        if pd.isna(raw_val):
-          scaled_val = np.nan
-        else:
-          scaled_val = round(float(raw_val) * defn["scale"], 3)
-          if defn["unit"] in ["m", "mm/yr", "people", "M m³"]:
-            scaled_val = (
-                round(scaled_val, 1)
-                if defn["unit"] != "people"
-                else int(round(scaled_val))
+            raise TypeError('bbox values must be numbers')
+        if not all(math.isfinite(v) for v in bbox):
+            raise ValueError('bbox values must be finite')
+        minx, miny, maxx, maxy = bbox
+        if minx >= maxx or miny >= maxy:
+            raise ValueError(
+                'bbox must be (minx, miny, maxx, maxy) and have non-zero area'
             )
-          elif defn["unit"].startswith("class"):
-            scaled_val = int(scaled_val)
-
-        item = {
-            "key": attr_key,
-            "name": defn["name"],
-            "value": scaled_val,
-            "unit": defn["unit"],
-            "description": defn["desc"],
-            "category": defn["category"],
-        }
-        processed_attributes[attr_key] = scaled_val
-        categories_dict[defn["category"]].append(item)
-
-    # 9. Summary Metrics
-    summary = {
-        "catchment_id": catchment_id,
-        "elevation_mean_m": processed_attributes.get("ele_mt_sav", np.nan),
-        "slope_mean_deg": processed_attributes.get("slp_dg_sav", np.nan),
-        "annual_precip_mm": processed_attributes.get("pre_mm_syr", np.nan),
-        "annual_temp_c": processed_attributes.get("tmp_dc_syr", np.nan),
-        "aridity_index": processed_attributes.get("ari_ix_sav", np.nan),
-        "era5_p_mean_mm_day": processed_attributes.get("p_mean", np.nan),
-        "era5_pet_mean_mm_day": processed_attributes.get(
-            "pet_mean_ERA5_LAND", np.nan
-        ),
-        "era5_fao_pet_mean_mm_day": processed_attributes.get(
-            "pet_mean_FAO_PM", np.nan
-        ),
-        "era5_aridity": processed_attributes.get("aridity_ERA5_LAND", np.nan),
-        "era5_fao_aridity": processed_attributes.get("aridity_FAO_PM", np.nan),
-        "era5_frac_snow_pc": processed_attributes.get("frac_snow", np.nan),
-        "forest_fraction_pc": processed_attributes.get("for_pc_sse", np.nan),
-        "cropland_fraction_pc": processed_attributes.get("crp_pc_sse", np.nan),
-        "urban_fraction_pc": processed_attributes.get("urb_pc_sse", np.nan),
-        "dominant_land_cover_class": caravan_attributes.get("glc_cl_smj", np.nan),
-        "soil_clay_pc": processed_attributes.get("cly_pc_sav", np.nan),
-        "soil_sand_pc": processed_attributes.get("snd_pc_sav", np.nan),
-        "soil_silt_pc": processed_attributes.get("slt_pc_sav", np.nan),
-        "groundwater_table_depth_cm": processed_attributes.get(
-            "gwt_cm_sav", np.nan
-        ),
-        "soil_water_content_pc": processed_attributes.get("swc_pc_syr", np.nan),
-        "inundation_max_pc": processed_attributes.get("inu_pc_smx", np.nan),
-        "total_area_km2": round(total_frag_area, 2),
-        "intersected_subbasins": len(gdf_matched),
-        "subbasin_ids": (
-            [int(hid) for hid in gdf_matched["HYBAS_ID"].values]
-            if len(gdf_matched) > 0
-            else []
-        ),
-    }
-
-    return {
-        "catchment_id": catchment_id,
-        "caravan_attributes": caravan_attributes,
-        "raw_attributes": caravan_attributes,
-        "summary": summary,
-        "categories": categories_dict,
-        "processed_attributes": processed_attributes,
-        "intersected_subbasins_count": len(gdf_matched),
-        "total_area_km2": round(total_frag_area, 2),
-    }
-
-  def _populate_gridded_climate_batch(
-      self,
-      results: List[Dict[str, Any]],
-      poly_tasks: List[Tuple[Any, str]],
-      baseline_years: Tuple[int, int] = (1981, 2020),
-  ) -> None:
-    """Computes gridded ERA5 climate metrics in a single pass over Zarr chunks for all polygons."""
-    if self.gridded_extractor is None:
-      raise ValueError("gridded_era5_uri must be provided when era5_source='gridded'.")
-    climate_map = self.gridded_extractor.extract_climate_metrics_for_polygons_batch(
-        poly_tasks, baseline_years=baseline_years
-    )
-    for r in results:
-      if r:
-        cid = r["catchment_id"]
-        self._apply_climate_indices_to_result(r, climate_map[cid])
-
-  def extract_attributes_batch(
-      self,
-      features: List[Dict[str, Any]],
-      min_overlap_threshold: float = 0.0,
-      era5_source: Optional[str] = None,
-  ) -> List[Dict[str, Any]]:
-    """Extracts Caravan attributes for a list of GeoJSON Feature dicts."""
-    actual_era5_source = self._resolve_era5_source(era5_source)
-    skip_climate = actual_era5_source == "gridded"
-
-    results = []
-    poly_tasks = []
-    for feat in features:
-      if not isinstance(feat, dict):
-        raise ValueError(
-            "Each item in features must be a GeoJSON Feature dictionary containing 'properties' with 'gauge_id' or 'catchment_id'."
-        )
-      props = feat.get("properties") or {}
-      c_id = props.get("gauge_id") or props.get("catchment_id")
-      if not c_id:
-        raise ValueError(
-            "Each feature in extract_attributes_batch must specify 'gauge_id' or 'catchment_id' in its 'properties'."
-        )
-      c_id = str(c_id)
-      geom = shape(feat["geometry"] if feat.get("type") == "Feature" else feat)
-      poly_tasks.append((geom, c_id))
-      res = self.extract_attributes_for_polygon(
-          feat,
-          catchment_id=c_id,
-          min_overlap_threshold=min_overlap_threshold,
-          era5_source=actual_era5_source,
-          _skip_climate=skip_climate,
-      )
-      results.append(res)
-
-    if skip_climate:
-      self._populate_gridded_climate_batch(results, poly_tasks)
-
-    return results
-
-  def extract_attributes_from_file(
-      self,
-      input_path: Union[str, Path],
-      output_csv_path: Optional[Union[str, Path]] = None,
-      id_column: Optional[str] = None,
-      min_overlap_threshold: float = 0.0,
-      era5_source: Optional[str] = None,
-      workers: int = 1,
-      show_progress: bool = True,
-      dataset_name: Optional[str] = None,
-  ) -> pd.DataFrame:
-    """Extracts Caravan attributes for all features in a vector file (Shapefile, GeoJSON, GeoPackage, Parquet).
-
-    Args:
-      input_path: Path to vector polygon file.
-      output_csv_path: Optional path to save extracted attributes CSV.
-      id_column: Name of column to use for basin / gauge ID (defaults to 'gauge_id').
-      min_overlap_threshold: Minimum area threshold in km2.
-      era5_source: Required ERA5 sourcing mode ('hybas' or 'gridded') if not set on extractor.
-      workers: Number of parallel processes to use (default 1).
-      show_progress: Whether to show an interactive tqdm progress bar.
-      dataset_name: Optional dataset label to display in the progress bar.
-
-    Returns:
-      Pandas DataFrame with extracted attributes, indexed by gauge_id.
-    """
-    actual_era5_source = self._resolve_era5_source(era5_source)
-    skip_climate = actual_era5_source == "gridded"
-
-    in_path = Path(input_path)
-    if not in_path.exists():
-      raise FileNotFoundError(f"Input vector file does not exist: {in_path}")
-
-    if str(in_path).endswith((".parquet", ".geoparquet")):
-      gdf = gpd.read_parquet(in_path)
-    else:
-      gdf = gpd.read_file(in_path)
-
-    if gdf.crs is None:
-      raise ValueError(
-          f"Input file {in_path} has no coordinate reference system (CRS) defined."
-      )
-    if not gdf.crs.is_geographic:
-      gdf = gdf.to_crs(epsg=4326)
-
-    target_id_col = id_column if id_column is not None else "gauge_id"
-    if target_id_col not in gdf.columns:
-      raise ValueError(
-          f"ID column {target_id_col!r} not found in {in_path} (available columns: {list(gdf.columns)}). "
-          "Pass id_column explicitly."
-      )
-
-    if gdf[target_id_col].isna().any():
-      raise ValueError(
-          f"ID column {target_id_col!r} in {in_path} contains null values."
-      )
-    id_series = gdf[target_id_col].astype(str)
-    if id_series.duplicated().any():
-      dup_ids = id_series[id_series.duplicated()].unique().tolist()
-      raise ValueError(
-          f"ID column {target_id_col!r} in {in_path} contains duplicate IDs: {dup_ids[:5]}"
-      )
-
-    tasks = []
-    for _, row in gdf.iterrows():
-      gid = str(row[target_id_col])
-      tasks.append((row.geometry, gid))
-
-    ds_label = dataset_name or in_path.stem.replace("_basin_shapes", "").replace("_basins", "")
-
-    if workers > 1 and len(tasks) > 1:
-      import concurrent.futures
-      import multiprocessing as mp
-
-      worker_args = [
-          (
-              geom,
-              gid,
-              min_overlap_threshold,
-              actual_era5_source,
-              str(self.gdb_path) if self.gdb_path else None,
-              str(self.era5_cache_dir) if self.era5_cache_dir else None,
-              self.gridded_era5_uri,
-              skip_climate,
-              self.gcs_gdb_uri,
-              self.gcs_era5_climate_uri,
-              self.no_download,
-          )
-          for geom, gid in tasks
-      ]
-      logger.debug(
-          "Processing %d catchments in parallel with %d workers...",
-          len(tasks),
-          workers,
-      )
-      ctx = mp.get_context("spawn")
-      results = [None] * len(tasks)
-      with concurrent.futures.ProcessPoolExecutor(
-          max_workers=workers, mp_context=ctx
-      ) as executor:
-        future_to_idx = {
-            executor.submit(_worker_extract_polygon, arg): i
-            for i, arg in enumerate(worker_args)
-        }
-        for future in tqdm(
-            concurrent.futures.as_completed(future_to_idx),
-            total=len(tasks),
-            desc=f"  ↳ {ds_label}",
-            unit="basin",
-            leave=False,
-            dynamic_ncols=True,
-            disable=not show_progress,
+        if (
+            minx < -_MAX_LON
+            or maxx > _MAX_LON
+            or miny < -_MAX_LAT
+            or maxy > _MAX_LAT
         ):
-          idx = future_to_idx[future]
-          results[idx] = future.result()
-    else:
-      results = []
-      for geom, gid in tqdm(
-          tasks,
-          desc=f"  ↳ {ds_label}",
-          unit="basin",
-          leave=False,
-          dynamic_ncols=True,
-          disable=not show_progress,
-      ):
-        res = self.extract_attributes_for_polygon(
-            geom,
-            catchment_id=gid,
+            raise ValueError('bbox values out of range')
+
+    @staticmethod
+    def _subset_subbasin_columns(
+        gdf: gpd.GeoDataFrame, columns: list[str] | None
+    ) -> gpd.GeoDataFrame:
+        """Normalize and subset a sub-basin GeoDataFrame to requested cols."""
+        if not columns:
+            return gdf
+        ordered_cols = list(dict.fromkeys(columns))
+        if 'HYBAS_ID' not in ordered_cols:
+            ordered_cols.insert(0, 'HYBAS_ID')
+        if 'geometry' not in ordered_cols:
+            ordered_cols.append('geometry')
+        if gdf.empty:
+            return gpd.GeoDataFrame(
+                columns=ordered_cols, crs=f'EPSG:{_EPSG_WGS84}'
+            )
+        missing_in_gdf = [c for c in ordered_cols if c not in gdf.columns]
+        if missing_in_gdf:
+            raise KeyError(
+                f'Requested column {missing_in_gdf[0]!r} missing from '
+                'sub-basin layer'
+            )
+        return gdf[ordered_cols]
+
+    def _require_store(self) -> HydroATLASStore:
+        if self._store is None:
+            raise RuntimeError('HydroATLAS store was not initialized.')
+        return self._store
+
+    def read_subbasins(
+        self,
+        bbox: tuple[float, float, float, float],
+        level: int = MAX_LEVEL,
+        columns: list[str] | None = None,
+    ) -> gpd.GeoDataFrame:
+        """Read sub-basins within a geographic bounding box."""
+        if (
+            isinstance(level, bool)
+            or not isinstance(level, int)
+            or level not in self.available_levels
+        ):
+            raise UnsupportedHydroATLASLevelError(
+                f'level {level} is not available'
+            )
+        self._validate_subbasin_bbox(bbox)
+
+        if columns:
+            missing = [
+                c
+                for c in columns
+                if c not in self.all_gdb_fields
+                and c not in ('geometry', 'HYBAS_ID')
+            ]
+            if missing:
+                raise ValueError(
+                    f'Unknown HydroATLAS level {level} column: {missing[0]}'
+                )
+
+        store = self._require_store()
+        extra_cols = (
+            list(dict.fromkeys(c for c in columns if c != 'geometry'))
+            if columns
+            else list(self.all_gdb_fields)
+        )
+        gdf = store.read_in_bbox(
+            bbox,
+            self.use_properties,
+            level=level,
+            columns=columns if not store.is_shapefile else None,
+            extra_columns=extra_cols,
+        )
+        return self._subset_subbasin_columns(gdf, columns)
+
+    def read_subbasin_climate_indices(
+        self, hybas_ids: Sequence[int]
+    ) -> pd.DataFrame:
+        """Read precomputed ERA5 climate indices for a sequence of HYBAS_IDs."""
+        if self.era5_loader is None:
+            raise ValueError(
+                'StaticAttributesExtractor has no precomputed HydroATLAS '
+                'climate table configured (provide era5_cache_dir or '
+                'gcs_era5_climate_uri).'
+            )
+        return self.era5_loader.get_indices_table(hybas_ids)
+
+    def _era5_source_backends(self) -> dict[str, tuple[object | None, str]]:
+        return {
+            'timeseries': (self.timeseries_loader, 'era5_timeseries_zarr'),
+            'hybas': (
+                self.era5_loader,
+                (
+                    'era5_cache_dir (or gcs_era5_climate_uri with '
+                    'no_download=True)'
+                ),
+            ),
+            'gridded': (self.gridded_extractor, 'gridded_era5_uri'),
+        }
+
+    def _validate_configured_sources(
+        self, sources: Sequence[str], spec: str
+    ) -> None:
+        """Verify every explicitly requested ERA5 source is configured."""
+        backends = self._era5_source_backends()
+        for src in sources:
+            backend, label = backends[src]
+            if backend is None:
+                raise ValueError(
+                    f'{label} must be provided when era5_source={spec!r}.'
+                )
+
+    def _resolve_prefer_gridded(
+        self, *, prefer_gridded_over_hybas: bool | None
+    ) -> bool:
+        return (
+            self.prefer_gridded_over_hybas
+            if prefer_gridded_over_hybas is None
+            else bool(prefer_gridded_over_hybas)
+        )
+
+    def _resolve_era5_priority(
+        self,
+        era5_source: str | None = None,
+        *,
+        prefer_gridded_over_hybas: bool | None = None,
+    ) -> tuple[str, ...]:
+        """Resolve the ordered tuple of ERA5 climate sources to consult."""
+        spec = (
+            validate_era5_source_spec(era5_source) or self.era5_source or 'auto'
+        )
+        prefer_gridded = self._resolve_prefer_gridded(
+            prefer_gridded_over_hybas=prefer_gridded_over_hybas
+        )
+        if prefer_gridded and self.gridded_extractor is None:
+            raise ValueError(
+                'gridded_era5_uri must be provided when '
+                'prefer_gridded_over_hybas=True.'
+            )
+        if spec == 'auto':
+            order = (
+                ('timeseries', 'gridded', 'hybas')
+                if prefer_gridded
+                else ('timeseries', 'hybas', 'gridded')
+            )
+            backends = self._era5_source_backends()
+            active = tuple(s for s in order if backends[s][0] is not None)
+            if not active:
+                raise ValueError(
+                    'At least one ERA5 climate source must be configured '
+                    '(era5_timeseries_zarr, era5_cache_dir/'
+                    'gcs_era5_climate_uri, or gridded_era5_uri).'
+                )
+            return active
+
+        sources = tuple(t.strip() for t in spec.split(',') if t.strip())
+        self._validate_configured_sources(sources, spec)
+        return sources
+
+    def _select_basin_era5_source(
+        self, basin_id: str, priority: tuple[str, ...]
+    ) -> str:
+        """Select the first available ERA5 source serving ``basin_id``."""
+        backends = self._era5_source_backends()
+        for src in priority:
+            if src == 'timeseries':
+                if (
+                    self.timeseries_loader is not None
+                    and self.timeseries_loader.has_basin(basin_id)
+                ):
+                    return 'timeseries'
+            elif backends[src][0] is not None:
+                return src
+        raise KeyError(
+            f'Catchment {basin_id!r} was not found in era5_timeseries_zarr '
+            "and no fallback ERA5 source ('hybas' or 'gridded') is available "
+            f'in priority={priority}.'
+        )
+
+    def _aggregate_hydroatlas_properties(
+        self,
+        basin_data: Mapping[str, list[Any]],
+        weights: np.ndarray,
+        min_overlap_threshold: float,
+    ) -> dict[str, Any]:
+        """Aggregate continuous, categorical, and pour-point attributes."""
+        attrs: dict[str, Any] = {}
+        for key in self.use_properties:
+            if key in _SKIP_AGG_PROPS or key in POUR_POINT_PROPERTIES:
+                continue
+            if key not in basin_data or len(weights) == 0:
+                attrs[key] = float('nan')
+                continue
+
+            val = np.asarray(basin_data[key], dtype=float)
+            if key == 'wet_cl_smj':
+                val = np.where(val < 0, _WETLAND_NO_CLASS, val)
+
+            if key in MAJORITY_PROPERTIES:
+                valid = np.isfinite(val) & (val >= 0)
+            else:
+                valid = np.isfinite(val) & (val > _NODATA_SENTINEL)
+
+            if not np.any(valid):
+                attrs[key] = float('nan')
+            elif key in MAJORITY_PROPERTIES:
+                uniq, inv = np.unique(
+                    val[valid].astype(int), return_inverse=True
+                )
+                attrs[key] = int(
+                    uniq[np.bincount(inv, weights=weights[valid]).argmax()]
+                )
+            else:
+                attrs[key] = float(
+                    np.average(val[valid], weights=weights[valid])
+                )
+
+        attrs.update(
+            compute_pour_point_properties(
+                basin_data,
+                min_overlap_threshold=min_overlap_threshold,
+                pour_point_properties=POUR_POINT_PROPERTIES,
+            )
+        )
+        return attrs
+
+    def _collect_subbasin_data(
+        self,
+        gdf_matched: gpd.GeoDataFrame,
+        catchment_id: str,
+        bbox: tuple[float, float, float, float],
+        min_overlap_threshold: float,
+    ) -> dict[str, list[Any]]:
+        """Apply Caravan overlap rules to intersecting sub-basins."""
+        basin_data: dict[str, list[Any]] = defaultdict(list)
+        if len(gdf_matched) == 0:
+            logger.warning(
+                "No BasinATLAS Level 12 units intersect catchment '%s' "
+                '(bounds=%s); setting HydroATLAS attributes to NaN.',
+                catchment_id,
+                bbox,
+            )
+            return basin_data
+
+        for _, row in gdf_matched.iterrows():
+            int_area = float(row['intersect_area_km2'])
+            if (
+                'SUB_AREA' not in row
+                or pd.isna(row['SUB_AREA'])
+                or float(row['SUB_AREA']) <= 0
+            ):
+                raise ValueError(
+                    'HydroATLAS sub-basin is missing a valid positive '
+                    "'SUB_AREA' attribute."
+                )
+            sub_area = float(row['SUB_AREA'])
+            if (int_area > min_overlap_threshold) or (
+                (int_area / sub_area) > _OVERLAP_HALF
+            ):
+                for prop in self.use_properties:
+                    if prop in row:
+                        basin_data[prop].append(row[prop])
+                basin_data['weights'].append(int_area)
+            basin_data['area_fragments'].append(int_area)
+
+        if not basin_data['weights']:
+            logger.warning(
+                "All intersecting sub-basins for catchment '%s' fell below "
+                'min_overlap_threshold=%.3f km²; setting HydroATLAS attributes '
+                'to NaN.',
+                catchment_id,
+                min_overlap_threshold,
+            )
+        return basin_data
+
+    def _compute_polygon_climate(  # noqa: PLR0913 - internal dispatcher
+        self,
+        *,
+        cid: str,
+        geom: BaseGeometry,
+        chosen_era5_source: str | None,
+        timeseries_df: pd.DataFrame | None,
+        baseline_years: tuple[int, int],
+        subbasin_ids: tuple[int, ...],
+        subbasin_weights: tuple[float, ...],
+    ) -> dict[str, float]:
+        """Compute ERA5 climate attributes for a single catchment polygon."""
+        if timeseries_df is not None and not timeseries_df.empty:
+            return compute_climate_metrics_from_dataframe(
+                timeseries_df,
+                baseline_years=baseline_years,
+                include_fao_pm=True,
+            )
+        if chosen_era5_source == 'timeseries':
+            if self.timeseries_loader is None:
+                raise RuntimeError('ERA5 timeseries loader is not configured.')
+            return self.timeseries_loader.get_metrics_for_basin(
+                cid, baseline_years=baseline_years
+            )
+        if chosen_era5_source == 'gridded':
+            if self.gridded_extractor is None:
+                raise RuntimeError('ERA5 gridded extractor is not configured.')
+            return self.gridded_extractor.extract_climate_metrics_for_polygon(
+                geom, baseline_years=baseline_years
+            )
+        if self.era5_loader is None:
+            raise RuntimeError('ERA5 hybas climate loader is not configured.')
+        return self.era5_loader.get_indices_for_subbasins(
+            subbasin_ids, subbasin_weights
+        )
+
+    def extract_attributes_for_polygon(  # noqa: PLR0913 - public API kwargs
+        self,
+        polygon_geojson: (
+            dict[str, Any] | BaseGeometry | gpd.GeoSeries | gpd.GeoDataFrame
+        ),
+        catchment_id: str | None = None,
+        min_overlap_threshold: float = 0.0,
+        baseline_years: tuple[int, int] = (1981, 2020),
+        *,
+        timeseries_df: pd.DataFrame | None = None,
+        era5_source: str | None = None,
+        prefer_gridded_over_hybas: bool | None = None,
+    ) -> CatchmentAttributes:
+        """Calculate Caravan HydroATLAS static attributes for one polygon."""
+        return self._extract_attributes_for_polygon(
+            polygon_geojson,
+            catchment_id=catchment_id,
             min_overlap_threshold=min_overlap_threshold,
-            era5_source=actual_era5_source,
-            _batch_mode=True,
-            _skip_climate=skip_climate,
+            baseline_years=baseline_years,
+            timeseries_df=timeseries_df,
+            era5_source=era5_source,
+            prefer_gridded_over_hybas=prefer_gridded_over_hybas,
+            skip_climate=False,
         )
-        results.append(res)
 
-    if skip_climate:
-      self._populate_gridded_climate_batch(results, tasks)
+    def _extract_attributes_for_polygon(  # noqa: PLR0913 - internal helper
+        self,
+        polygon_geojson: (
+            dict[str, Any] | BaseGeometry | gpd.GeoSeries | gpd.GeoDataFrame
+        ),
+        catchment_id: str | None = None,
+        min_overlap_threshold: float = 0.0,
+        baseline_years: tuple[int, int] = (1981, 2020),
+        *,
+        timeseries_df: pd.DataFrame | None = None,
+        era5_source: str | None = None,
+        prefer_gridded_over_hybas: bool | None = None,
+        skip_climate: bool = False,
+    ) -> CatchmentAttributes:
+        """Calculate Caravan HydroATLAS static attributes for one polygon."""
+        priority_sources: tuple[str, ...] = ()
+        actual_era5_source = ''
+        if timeseries_df is not None and not timeseries_df.empty:
+            actual_era5_source = 'timeseries'
+        elif not skip_climate:
+            priority_sources = self._resolve_era5_priority(
+                era5_source, prefer_gridded_over_hybas=prefer_gridded_over_hybas
+            )
+        elif era5_source:
+            actual_era5_source = str(era5_source)
 
-    df = self.export_caravan_csv(
-        results, output_csv_path=output_csv_path if output_csv_path else None
-    )
-    return df
+        geom, cid = _parse_polygon_input(polygon_geojson, catchment_id)
 
-  def export_caravan_csv(
-      self,
-      results: Union[List[Dict[str, Any]], pd.DataFrame],
-      output_csv_path: Optional[Union[str, Path]] = None,
-  ) -> pd.DataFrame:
-    """Formats and exports Caravan attributes to standard CSV."""
-    if isinstance(results, pd.DataFrame):
-      df = results
-    else:
-      rows = []
-      gauge_ids = []
-      for r in results:
-        gid = r["catchment_id"]
-        gauge_ids.append(gid)
-        rows.append(r["caravan_attributes"])
-      df = pd.DataFrame(rows, index=gauge_ids)
-      df.index.name = "gauge_id"
+        chosen_era5_source: str | None = None
+        if (timeseries_df is None or timeseries_df.empty) and not skip_climate:
+            chosen_era5_source = self._select_basin_era5_source(
+                cid, priority_sources
+            )
+            actual_era5_source = chosen_era5_source
 
-    # Sort columns alphabetically, ensuring basin_area is first
-    sorted_cols = sorted(df.columns)
-    if "basin_area" in sorted_cols:
-      sorted_cols.remove("basin_area")
-      sorted_cols = ["basin_area"] + sorted_cols
-    df = df[sorted_cols].sort_index(axis=0)
+        minx, miny, maxx, maxy = geom.bounds
+        bbox = (minx - 0.02, miny - 0.02, maxx + 0.02, maxy + 0.02)
+        gdf_subbasins = self._require_store().read_in_bbox(
+            bbox, self.use_properties
+        )
 
-    if output_csv_path:
-      p = Path(output_csv_path)
-      p.parent.mkdir(parents=True, exist_ok=True)
-      df.to_csv(p)
-      logger.debug("Saved Caravan static attributes to %s (shape: %s)", p, df.shape)
-
-    return df
-
-  def append_attributes_to_zarr(
-      self,
-      master_zarr_path: Union[str, Path],
-      basin_id: str,
-      attributes_dict: Optional[Dict[str, Any]] = None,
-      *,
-      attributes: Optional[Dict[str, Any]] = None,
-  ) -> None:
-    """Appends static Caravan & HydroATLAS attributes to a master Zarr store along the 'basin' dimension."""
-    master_path = Path(master_zarr_path)
-    if not master_path.exists():
-      raise FileNotFoundError(f"Zarr store does not exist at {master_path}.")
-
-    payload = attributes if attributes is not None else attributes_dict
-    if not payload:
-      raise ValueError("No attributes dictionary provided to append_attributes_to_zarr.")
-
-    caravan_attrs = (
-        payload["caravan_attributes"]
-        if "caravan_attributes" in payload
-        else payload
-    )
-    if not caravan_attrs:
-      raise ValueError("Provided attributes dictionary is empty.")
-
-    ds = xr.open_zarr(str(master_path)).load()
-    if "basin" not in ds.dims:
-      raise KeyError(
-          f"Dimension 'basin' not found in Zarr store {master_path} (dims: {list(ds.dims)})."
-      )
-
-    basin_list = [str(b) for b in ds["basin"].values]
-    if str(basin_id) not in basin_list:
-      raise KeyError(
-          f"Basin ID {basin_id!r} not found in 'basin' coordinate of {master_path}."
-      )
-
-    basin_idx = basin_list.index(str(basin_id))
-
-    for key, val in caravan_attrs.items():
-      if isinstance(val, (int, float, np.integer, np.floating)):
-        var_name = f"caravan_{key}"
-        if var_name not in ds:
-          arr = np.full((len(basin_list),), np.nan, dtype=np.float32)
-          arr[basin_idx] = float(val)
-          ds[var_name] = (["basin"], arr)
+        if len(gdf_subbasins) > 0:
+            intersections = gdf_subbasins.geometry.intersection(geom)
+            valid_mask = ~intersections.is_empty
+            gdf_matched = gdf_subbasins[valid_mask].copy()
+            gdf_matched['intersect_geom'] = intersections[valid_mask]
+            gdf_matched['intersect_area_km2'] = [
+                geodesic_area_km2(g) for g in gdf_matched['intersect_geom']
+            ]
+            gdf_matched = gdf_matched[gdf_matched['intersect_area_km2'] > 0.0]
         else:
-          ds[var_name].values[basin_idx] = float(val)
+            gdf_matched = gpd.GeoDataFrame()
 
-    ds.to_zarr(str(master_path), mode="w", consolidated=True)
-    logger.info(
-        "Appended Caravan static attributes for %s to %s", basin_id, master_path
-    )
+        subbasin_ids = (
+            tuple(int(h) for h in gdf_matched['HYBAS_ID'].to_numpy())
+            if len(gdf_matched) > 0
+            else ()
+        )
+        subbasin_weights = (
+            tuple(
+                float(w) for w in gdf_matched['intersect_area_km2'].to_numpy()
+            )
+            if len(gdf_matched) > 0
+            else ()
+        )
+
+        basin_data = self._collect_subbasin_data(
+            gdf_matched, cid, bbox, min_overlap_threshold
+        )
+        weights = np.asarray(basin_data['weights'], dtype=float)
+        caravan_attributes = self._aggregate_hydroatlas_properties(
+            basin_data, weights, min_overlap_threshold
+        )
+
+        if not skip_climate:
+            caravan_attributes.update(
+                self._compute_polygon_climate(
+                    cid=cid,
+                    geom=geom,
+                    chosen_era5_source=chosen_era5_source,
+                    timeseries_df=timeseries_df,
+                    baseline_years=baseline_years,
+                    subbasin_ids=subbasin_ids,
+                    subbasin_weights=subbasin_weights,
+                )
+            )
+
+        total_frag_area = (
+            float(sum(basin_data['area_fragments']))
+            if basin_data['area_fragments']
+            else geodesic_area_km2(geom)
+        )
+        agg_frac = (
+            float(np.sum(weights) / total_frag_area)
+            if total_frag_area > 0 and len(weights) > 0
+            else 0.0
+        )
+        caravan_attributes['area'] = total_frag_area
+        caravan_attributes['basin_area'] = total_frag_area
+        caravan_attributes['area_fraction_used_for_aggregation'] = agg_frac
+
+        return CatchmentAttributes(
+            catchment_id=cid,
+            attributes=caravan_attributes,
+            area_km2=round(float(total_frag_area), 2),
+            area_fraction_used_for_aggregation=agg_frac,
+            subbasin_ids=subbasin_ids,
+            subbasin_weights_km2=subbasin_weights,
+            min_overlap_threshold_km2=min_overlap_threshold,
+            baseline_years=baseline_years,
+            era5_source=actual_era5_source,
+        )
+
+    def _populate_climate_batches(
+        self,
+        results: list[CatchmentAttributes],
+        ts_basin_ids: list[str],
+        gridded_tasks: list[tuple[Any, str]],
+        baseline_years: tuple[int, int] = (1981, 2020),
+    ) -> None:
+        """Populate bulk timeseries and gridded ERA5 climate attributes."""
+        climate_map: dict[str, dict[str, float]] = {}
+        if ts_basin_ids:
+            if self.timeseries_loader is None:
+                raise ValueError(
+                    'era5_timeseries_zarr must be provided when using '
+                    "'timeseries' ERA5 source."
+                )
+            climate_map.update(
+                self.timeseries_loader.get_metrics_for_basins_batch(
+                    ts_basin_ids, baseline_years=baseline_years
+                )
+            )
+        if gridded_tasks:
+            if self.gridded_extractor is None:
+                raise ValueError(
+                    'gridded_era5_uri must be provided when using '
+                    "'gridded' ERA5 source."
+                )
+            climate_map.update(
+                self.gridded_extractor.extract_climate_metrics_for_polygons_batch(
+                    gridded_tasks, baseline_years=baseline_years
+                )
+            )
+        if climate_map:
+            for i, rec in enumerate(results):
+                if rec.catchment_id in climate_map:
+                    results[i] = rec.with_attributes(
+                        climate_map[rec.catchment_id]
+                    )
+
+    def _build_worker_spec(self, *, prefer_gridded: bool) -> ExtractorSpec:
+        return ExtractorSpec(
+            gdb_path=str(self.gdb_path) if self.gdb_path else None,
+            era5_cache_dir=(
+                str(self.era5_cache_dir) if self.era5_cache_dir else None
+            ),
+            gridded_era5_uri=self.gridded_era5_uri,
+            gcs_gdb_uri=self.gcs_gdb_uri,
+            gcs_era5_climate_uri=self.gcs_era5_climate_uri,
+            no_download=self.no_download,
+            era5_timeseries_zarr=self.era5_timeseries_zarr,
+            prefer_gridded_over_hybas=prefer_gridded,
+        )
+
+    def _extract_routed_tasks(  # noqa: PLR0913 - shared batch/file runner
+        self,
+        items: Sequence[tuple[Any, str]],
+        priority: tuple[str, ...],
+        *,
+        min_overlap_threshold: float,
+        prefer_gridded: bool,
+        workers: int = 1,
+        show_progress: bool = False,
+        progress_label: str = '',
+    ) -> list[CatchmentAttributes]:
+        """Route basins to ERA5 sources, run extraction, and fill batches."""
+        tasks: list[tuple[Any, str, str, bool]] = []
+        gridded_tasks: list[tuple[Any, str]] = []
+        ts_basin_ids: list[str] = []
+
+        for geom_or_feat, gid in items:
+            chosen_src = self._select_basin_era5_source(gid, priority)
+            skip_climate = chosen_src in ('timeseries', 'gridded')
+            if chosen_src == 'gridded':
+                geom = (
+                    _unpack_geojson_geom(geom_or_feat)
+                    if isinstance(geom_or_feat, dict)
+                    else geom_or_feat
+                )
+                gridded_tasks.append((geom, gid))
+            elif chosen_src == 'timeseries':
+                ts_basin_ids.append(gid)
+            tasks.append((geom_or_feat, gid, chosen_src, skip_climate))
+
+        pbar_kw = {
+            'desc': f'  ↳ {progress_label}',
+            'unit': 'basin',
+            'leave': False,
+            'dynamic_ncols': True,
+            'disable': not show_progress,
+        }
+        if workers > 1 and len(tasks) > 1:
+            spec = self._build_worker_spec(prefer_gridded=prefer_gridded)
+            worker_args = [
+                _WorkerExtractTask(
+                    geom=geom,
+                    gid=gid,
+                    min_overlap_threshold=min_overlap_threshold,
+                    era5_source=chosen_src,
+                    spec=spec,
+                    skip_climate=skip_climate,
+                )
+                for geom, gid, chosen_src, skip_climate in tasks
+            ]
+            logger.debug(
+                'Processing %d catchments in parallel with %d workers...',
+                len(tasks),
+                workers,
+            )
+            results_by_idx: dict[int, CatchmentAttributes] = {}
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=workers, mp_context=mp.get_context('spawn')
+            ) as executor:
+                future_to_idx = {
+                    executor.submit(_worker_extract_polygon, arg): i
+                    for i, arg in enumerate(worker_args)
+                }
+                for future in tqdm(
+                    concurrent.futures.as_completed(future_to_idx),
+                    total=len(tasks),
+                    **pbar_kw,
+                ):
+                    results_by_idx[future_to_idx[future]] = future.result()
+            results = [results_by_idx[i] for i in range(len(tasks))]
+        else:
+            results = [
+                self._extract_attributes_for_polygon(
+                    geom,
+                    catchment_id=gid,
+                    min_overlap_threshold=min_overlap_threshold,
+                    era5_source=chosen_src,
+                    prefer_gridded_over_hybas=prefer_gridded,
+                    skip_climate=skip_climate,
+                )
+                for geom, gid, chosen_src, skip_climate in tqdm(
+                    tasks, **pbar_kw
+                )
+            ]
+
+        self._populate_climate_batches(results, ts_basin_ids, gridded_tasks)
+        return results
+
+    def extract_attributes_batch(
+        self,
+        features: Sequence[dict[str, Any]],
+        min_overlap_threshold: float = 0.0,
+        era5_source: str | None = None,
+        *,
+        prefer_gridded_over_hybas: bool | None = None,
+    ) -> list[CatchmentAttributes]:
+        """Extract Caravan attributes for a sequence of GeoJSON Features."""
+        priority = self._resolve_era5_priority(
+            era5_source, prefer_gridded_over_hybas=prefer_gridded_over_hybas
+        )
+        prefer_gridded = self._resolve_prefer_gridded(
+            prefer_gridded_over_hybas=prefer_gridded_over_hybas
+        )
+        items: list[tuple[dict[str, Any], str]] = []
+        for feat in features:
+            if not isinstance(feat, dict):
+                raise TypeError(
+                    'Each item in features must be a GeoJSON Feature '
+                    "dictionary containing 'properties' with 'gauge_id' or "
+                    "'catchment_id'."
+                )
+            c_id = _feature_id(feat.get('properties') or {})
+            if not c_id:
+                raise ValueError(
+                    'Each feature in extract_attributes_batch must specify '
+                    "'gauge_id' or 'catchment_id' in its 'properties'."
+                )
+            items.append((feat, c_id))
+
+        return self._extract_routed_tasks(
+            items,
+            priority,
+            min_overlap_threshold=min_overlap_threshold,
+            prefer_gridded=prefer_gridded,
+        )
+
+    def extract_attributes_from_file(  # noqa: PLR0913 - public file API
+        self,
+        input_path: str | Path,
+        output_csv_path: str | Path | None = None,
+        id_column: str | None = None,
+        min_overlap_threshold: float = 0.0,
+        era5_source: str | None = None,
+        *,
+        prefer_gridded_over_hybas: bool | None = None,
+        workers: int = 1,
+        show_progress: bool = True,
+        dataset_name: str | None = None,
+    ) -> pd.DataFrame:
+        """Extract Caravan attributes for all features in a vector file."""
+        priority = self._resolve_era5_priority(
+            era5_source, prefer_gridded_over_hybas=prefer_gridded_over_hybas
+        )
+        prefer_gridded = self._resolve_prefer_gridded(
+            prefer_gridded_over_hybas=prefer_gridded_over_hybas
+        )
+
+        in_path = Path(input_path)
+        if not in_path.exists():
+            raise FileNotFoundError(
+                f'Input vector file does not exist: {in_path}'
+            )
+        gdf = (
+            gpd.read_parquet(in_path)
+            if str(in_path).endswith(('.parquet', '.geoparquet'))
+            else gpd.read_file(in_path)
+        )
+        if gdf.crs is None:
+            raise ValueError(
+                f'Input file {in_path} has no coordinate reference system '
+                '(CRS) defined.'
+            )
+        gdf = _to_wgs84(gdf)
+
+        target_id_col = id_column if id_column is not None else 'gauge_id'
+        if target_id_col not in gdf.columns:
+            raise ValueError(
+                f'ID column {target_id_col!r} not found in {in_path} '
+                f'(available columns: {list(gdf.columns)}). Pass id_column '
+                'explicitly.'
+            )
+        if gdf[target_id_col].isna().any():
+            raise ValueError(
+                f'ID column {target_id_col!r} in {in_path} contains null '
+                'values.'
+            )
+        id_series = gdf[target_id_col].astype(str)
+        if id_series.duplicated().any():
+            dup_ids = id_series[id_series.duplicated()].unique().tolist()
+            raise ValueError(
+                f'ID column {target_id_col!r} in {in_path} contains duplicate '
+                f'IDs: {dup_ids[:5]}'
+            )
+
+        items = [
+            (row.geometry, str(row[target_id_col])) for _, row in gdf.iterrows()
+        ]
+        ds_label = dataset_name or in_path.stem.replace(
+            '_basin_shapes', ''
+        ).replace('_basins', '')
+        results = self._extract_routed_tasks(
+            items,
+            priority,
+            min_overlap_threshold=min_overlap_threshold,
+            prefer_gridded=prefer_gridded,
+            workers=workers,
+            show_progress=show_progress,
+            progress_label=ds_label,
+        )
+        return self.export_caravan_csv(
+            results, output_csv_path=output_csv_path or None
+        )
+
+    def export_caravan_csv(
+        self,
+        results: Sequence[CatchmentAttributes | Mapping[str, Any]]
+        | pd.DataFrame,
+        output_csv_path: str | Path | None = None,
+    ) -> pd.DataFrame:
+        """Format and atomically export Caravan attributes to CSV."""
+        if isinstance(results, pd.DataFrame):
+            df = results
+        else:
+            pairs = [
+                (r.catchment_id, dict(r.attributes))
+                if isinstance(r, CatchmentAttributes)
+                else (r['catchment_id'], dict(r['attributes']))
+                for r in results
+            ]
+            df = pd.DataFrame(
+                [row for _, row in pairs],
+                index=pd.Index([gid for gid, _ in pairs], name='gauge_id'),
+            )
+
+        sorted_cols = sorted(df.columns, key=lambda c: (c != 'basin_area', c))
+        df = df[sorted_cols].sort_index(axis=0)
+
+        if output_csv_path:
+            out_path = Path(output_csv_path)
+            with atomic_write_path(out_path) as tmp_path:
+                df.to_csv(tmp_path)
+            logger.debug(
+                'Saved Caravan static attributes to %s (shape: %s)',
+                out_path,
+                df.shape,
+            )
+        return df
+
+    @staticmethod
+    def _unpack_zarr_payload(
+        attributes_dict: Mapping[str, Any] | CatchmentAttributes | None,
+        attributes: Mapping[str, Any] | CatchmentAttributes | None,
+    ) -> Mapping[str, Any]:
+        """Extract the attribute mapping from a flat dict or container."""
+        payload = attributes if attributes is not None else attributes_dict
+        if not payload:
+            raise ValueError(
+                'No attributes dictionary provided to '
+                'append_attributes_to_zarr.'
+            )
+        caravan_attrs = (
+            payload.attributes
+            if isinstance(payload, CatchmentAttributes)
+            else payload.get('attributes', payload)
+        )
+        if not caravan_attrs:
+            raise ValueError('Provided attributes dictionary is empty.')
+        return caravan_attrs
+
+    @staticmethod
+    def _upsert_zarr_attr_array(
+        root: zarr.Group,
+        var_name: str,
+        shape_and_idx: tuple[int, int],
+        value: float,
+        *,
+        zarr_format: int,
+    ) -> bool:
+        """Create or update one 1D static attribute array in-place."""
+        n_basins, basin_idx = shape_and_idx
+        created = var_name not in root
+        if created:
+            kwargs: dict[str, Any] = {
+                'shape': (n_basins,),
+                'dtype': np.float64,
+                'fill_value': np.nan,
+            }
+            if zarr_format == _ZARR_V3:
+                kwargs['dimension_names'] = ('basin',)
+            arr = root.create_array(var_name, **kwargs)
+            if zarr_format != _ZARR_V3:
+                arr.attrs['_ARRAY_DIMENSIONS'] = ['basin']
+        else:
+            arr = root[var_name]
+        arr[basin_idx] = value
+        return created
+
+    @staticmethod
+    def _prepare_numeric_zarr_items(
+        root: zarr.Group,
+        caravan_attrs: Mapping[str, Any],
+        n_basins: int,
+    ) -> list[tuple[str, float]]:
+        """Filter numeric attributes and pre-validate existing Zarr shapes."""
+        numeric_items = [
+            (f'caravan_{key}', float(val))
+            for key, val in caravan_attrs.items()
+            if isinstance(val, (int, float, np.number))
+            and not isinstance(val, (bool, np.complexfloating))
+        ]
+        for var_name, _ in numeric_items:
+            if var_name in root and tuple(root[var_name].shape) != (n_basins,):
+                raise ValueError(
+                    f'Existing variable {var_name!r} has shape '
+                    f'{root[var_name].shape}, expected ({n_basins},).'
+                )
+        return numeric_items
+
+    def append_attributes_to_zarr(
+        self,
+        master_zarr_path: str | Path,
+        basin_id: str,
+        attributes_dict: Mapping[str, Any] | CatchmentAttributes | None = None,
+        *,
+        attributes: Mapping[str, Any] | CatchmentAttributes | None = None,
+    ) -> None:
+        """Update 1D static ``caravan_*`` arrays in-place in a Zarr store."""
+        master_path = Path(master_zarr_path)
+        if not master_path.exists():
+            raise FileNotFoundError(
+                f'Zarr store does not exist at {master_path}.'
+            )
+        caravan_attrs = self._unpack_zarr_payload(attributes_dict, attributes)
+
+        root = zarr.open_group(str(master_path), mode='r+')
+        if 'basin' not in root:
+            raise KeyError(
+                f"Dimension 'basin' not found in Zarr store {master_path}."
+            )
+        basin_list = [decode_basin_id(b) for b in np.asarray(root['basin'][:])]
+        target_id = str(basin_id)
+        if target_id not in basin_list:
+            raise KeyError(
+                f"Basin ID {basin_id!r} not found in 'basin' coordinate of "
+                f'{master_path}.'
+            )
+        basin_idx = basin_list.index(target_id)
+        n_basins = len(basin_list)
+        numeric_items = self._prepare_numeric_zarr_items(
+            root, caravan_attrs, n_basins
+        )
+
+        zarr_format = int(
+            getattr(
+                root.metadata,
+                'zarr_format',
+                _ZARR_V3 if (master_path / 'zarr.json').exists() else _ZARR_V2,
+            )
+        )
+        created_vars: list[str] = []
+        try:
+            for var_name, fval in numeric_items:
+                if self._upsert_zarr_attr_array(
+                    root,
+                    var_name,
+                    (n_basins, basin_idx),
+                    fval,
+                    zarr_format=zarr_format,
+                ):
+                    created_vars.append(var_name)
+        finally:
+            if created_vars:
+                if zarr_format == _ZARR_V2:
+                    zarr.consolidate_metadata(str(master_path))
+                elif zarr_format == _ZARR_V3:
+                    _refresh_v3_inline_metadata(master_path, created_vars)
+
+        logger.info(
+            'Appended Caravan static attributes for %s to %s',
+            basin_id,
+            master_path,
+        )
