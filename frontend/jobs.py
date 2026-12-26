@@ -1,0 +1,451 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Background job management and async task queue for OpenHydroNet Web."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import copy
+import logging
+import threading
+import uuid
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, Self
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+    from types import TracebackType
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_MAX_WORKERS = 4
+_DEFAULT_MAX_PENDING_JOBS = 64
+_DEFAULT_MAX_HISTORY = 500
+_MAX_LIST_JOBS_LIMIT = 500
+_ACTIVE_STATUSES = frozenset({'queued', 'running'})
+_TERMINAL_STATUSES = frozenset({'completed', 'failed', 'cancelled'})
+_CANCELLED_ERROR_MSG = 'Background job cancelled by user.'
+
+_JOB_THREAD_LOCAL = threading.local()
+
+
+class JobCancelledError(RuntimeError):
+    """Exception raised when an active background job is cancelled."""
+
+
+def check_current_job_cancelled() -> None:
+    """Raise ``JobCancelledError`` if the active worker job was cancelled.
+
+    Raises:
+        JobCancelledError: When the current worker thread's job has a set
+            cancellation event.
+    """
+    cancel_ev: threading.Event | None = getattr(
+        _JOB_THREAD_LOCAL, 'cancel_event', None
+    )
+    if cancel_ev is not None and cancel_ev.is_set():
+        raise JobCancelledError(_CANCELLED_ERROR_MSG)
+
+
+class JobManager:
+    """Manage background processing jobs and cooperative cancellation.
+
+    Attributes:
+        max_workers: Maximum number of concurrent worker threads.
+        max_pending_jobs: Maximum number of simultaneously queued or running
+            jobs allowed before rejecting new submissions.
+        max_history: Maximum number of terminal job records retained in memory.
+    """
+
+    def __init__(
+        self,
+        max_workers: int = _DEFAULT_MAX_WORKERS,
+        max_pending_jobs: int = _DEFAULT_MAX_PENDING_JOBS,
+        max_history: int = _DEFAULT_MAX_HISTORY,
+    ) -> None:
+        """Initialize the thread pool and bounded job registry.
+
+        Args:
+            max_workers: Worker thread count (integer >= 1, not ``bool``).
+            max_pending_jobs: Active job cap (integer >= 1, not ``bool``).
+            max_history: Retained finished job cap (integer >= 1, not ``bool``).
+
+        Raises:
+            ValueError: If any capacity argument is a ``bool``, non-integer,
+                or less than ``1``.
+        """
+        for name, value in (
+            ('max_workers', max_workers),
+            ('max_pending_jobs', max_pending_jobs),
+            ('max_history', max_history),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 1
+            ):
+                raise ValueError(
+                    f'{name} must be an integer >= 1, got {value!r}.'
+                )
+        self.max_workers = max_workers
+        self.max_pending_jobs = max_pending_jobs
+        self.max_history = max_history
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_workers
+        )
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._futures: dict[str, concurrent.futures.Future[Any]] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def __enter__(self) -> Self:
+        """Enter the context manager returning this ``JobManager``."""
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc_val: BaseException | None,
+        _exc_tb: TracebackType | None,
+    ) -> None:
+        """Shut down the worker pool cleanly on context exit."""
+        self.shutdown(wait=True)
+
+    def shutdown(
+        self,
+        wait: bool = True,  # noqa: FBT001, FBT002
+        *,
+        cancel_futures: bool = False,
+    ) -> None:
+        """Shut down the executor and reject subsequent submissions.
+
+        Args:
+            wait: Whether to block until running worker threads finish.
+            cancel_futures: Whether to cancel queued/running jobs and pending
+                futures before shutting down the pool (keyword-only).
+        """
+        with self._lock:
+            self._closed = True
+            if cancel_futures:
+                self._cancel_all_locked()
+        self._executor.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    def submit_job(
+        self,
+        job_type: str,
+        task_fn: Callable[..., dict[str, Any]],
+        *args: Any,  # noqa: ANN401
+        metadata: Mapping[str, Any] | None = None,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> str:
+        """Submit ``task_fn`` to run asynchronously on a worker thread.
+
+        Tasks can support cooperative cancellation by periodically calling
+        :func:`check_current_job_cancelled`.
+
+        Args:
+            job_type: Logical job category (e.g. ``'historical_extraction'``).
+            task_fn: Callable returning a deep-copyable result mapping.
+            *args: Positional arguments forwarded to ``task_fn``.
+            metadata: Optional caller metadata deep-copied into the job record.
+            **kwargs: Keyword arguments forwarded to ``task_fn``.
+
+        Returns:
+            Unique identifier for the submitted job.
+
+        Raises:
+            RuntimeError: If the manager has been shut down or the active job
+                count has reached ``max_pending_jobs``.
+        """
+        job_id = f'job_{uuid.uuid4().hex[:10]}'
+        job_record: dict[str, Any] = {
+            'job_id': job_id,
+            'job_type': job_type,
+            'status': 'queued',
+            'submitted_at': datetime.now(UTC).isoformat(),
+            'started_at': None,
+            'completed_at': None,
+            'metadata': (
+                copy.deepcopy(dict(metadata)) if metadata is not None else {}
+            ),
+            'result': None,
+            'error': None,
+        }
+        cancel_ev = threading.Event()
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(
+                    'Cannot submit job: JobManager has been shut down.'
+                )
+            active = sum(
+                1
+                for r in self._jobs.values()
+                if r['status'] in _ACTIVE_STATUSES
+            )
+            if active >= self.max_pending_jobs:
+                raise RuntimeError(
+                    'Maximum pending jobs limit '
+                    f'({self.max_pending_jobs}) reached.'
+                )
+            self._jobs[job_id] = job_record
+            self._cancel_events[job_id] = cancel_ev
+            try:
+                fut = self._executor.submit(
+                    self._execute_job,
+                    job_id,
+                    task_fn,
+                    args,
+                    kwargs,
+                )
+            except Exception:
+                self._jobs.pop(job_id, None)
+                self._cancel_events.pop(job_id, None)
+                raise
+            self._futures[job_id] = fut
+
+        logger.info('Submitted background job %s (type=%s)', job_id, job_type)
+        return job_id
+
+    def _cleanup_finished_locked(self, job_id: str) -> None:
+        """Drop transient handles for a finished job and prune old history."""
+        self._futures.pop(job_id, None)
+        self._cancel_events.pop(job_id, None)
+        finished = [
+            (jid, rec)
+            for jid, rec in self._jobs.items()
+            if rec['status'] in _TERMINAL_STATUSES
+        ]
+        excess = len(finished) - self.max_history
+        if excess <= 0:
+            return
+        finished.sort(
+            key=lambda item: (
+                item[1].get('completed_at') or item[1]['submitted_at'],
+                item[1]['submitted_at'],
+            )
+        )
+        for old_id, _ in finished[:excess]:
+            self._jobs.pop(old_id, None)
+
+    def _finish_job_locked(
+        self,
+        job_id: str,
+        *,
+        status: str,
+        error: str | None = None,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        """Apply a terminal state under ``self._lock`` and prune handles."""
+        job = self._jobs.get(job_id)
+        if job is not None:
+            is_cancelled = job.get('status') == 'cancelled'
+            if status == 'cancelled' or not is_cancelled:
+                job['status'] = status
+                if status == 'completed':
+                    job['result'] = result
+                else:
+                    job['error'] = error
+            if status != 'completed' or not is_cancelled:
+                job['completed_at'] = (
+                    job.get('completed_at') or datetime.now(UTC).isoformat()
+                )
+        self._cleanup_finished_locked(job_id)
+
+    def _mark_job_started(
+        self, job_id: str
+    ) -> tuple[bool, threading.Event | None]:
+        """Mark job as running if not already cancelled."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                self._cleanup_finished_locked(job_id)
+                return False, None
+            cancel_ev = self._cancel_events.get(job_id)
+            if job.get('status') == 'cancelled' or (
+                cancel_ev is not None and cancel_ev.is_set()
+            ):
+                self._finish_job_locked(
+                    job_id,
+                    status='cancelled',
+                    error=job.get('error') or _CANCELLED_ERROR_MSG,
+                )
+                return False, cancel_ev
+            job['status'] = 'running'
+            job['started_at'] = datetime.now(UTC).isoformat()
+            return True, cancel_ev
+
+    def _execute_job(
+        self,
+        job_id: str,
+        task_fn: Callable[..., dict[str, Any]],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> None:
+        """Execute the task in isolation and record its terminal state."""
+        can_run, cancel_ev = self._mark_job_started(job_id)
+        if not can_run:
+            return
+        _JOB_THREAD_LOCAL.cancel_event = cancel_ev
+        try:
+            result_copy = copy.deepcopy(task_fn(*args, **kwargs))
+        except JobCancelledError as exc:
+            with self._lock:
+                self._finish_job_locked(
+                    job_id, status='cancelled', error=str(exc)
+                )
+            return
+        except Exception as exc:
+            logger.exception('Background job %s failed', job_id)
+            with self._lock:
+                self._finish_job_locked(job_id, status='failed', error=str(exc))
+            return
+        finally:
+            _JOB_THREAD_LOCAL.cancel_event = None
+
+        with self._lock:
+            self._finish_job_locked(
+                job_id, status='completed', result=result_copy
+            )
+
+    def _cancel_job_locked(
+        self, job_id: str, now_iso: str
+    ) -> dict[str, Any] | None:
+        """Cancel a single job while holding ``self._lock``."""
+        job = self._jobs.get(job_id)
+        if job is None:
+            return None
+        cancel_ev = self._cancel_events.get(job_id)
+        if cancel_ev is not None:
+            cancel_ev.set()
+        fut = self._futures.get(job_id)
+        fut_cancelled = (
+            fut.cancel() if fut is not None and not fut.done() else False
+        )
+        if job.get('status') in _ACTIVE_STATUSES:
+            job['status'] = 'cancelled'
+            job['completed_at'] = now_iso
+            job['error'] = _CANCELLED_ERROR_MSG
+        snapshot = copy.deepcopy(job)
+        if fut_cancelled:
+            self._cleanup_finished_locked(job_id)
+        return snapshot
+
+    def _cancel_all_locked(self) -> list[str]:
+        """Cancel all queued or running jobs while holding ``self._lock``."""
+        now_iso = datetime.now(UTC).isoformat()
+        active_ids = [
+            jid
+            for jid, rec in self._jobs.items()
+            if rec.get('status') in _ACTIVE_STATUSES
+        ]
+        for jid in active_ids:
+            self._cancel_job_locked(jid, now_iso)
+        return active_ids
+
+    def cancel_job(self, job_id: str) -> dict[str, Any] | None:
+        """Cancel a queued or running job and return a deep-copied snapshot.
+
+        Args:
+            job_id: Identifier of the job to cancel.
+
+        Returns:
+            Deep-copied snapshot of the job record, or ``None`` if unknown.
+        """
+        with self._lock:
+            return self._cancel_job_locked(
+                job_id, datetime.now(UTC).isoformat()
+            )
+
+    def cancel_all_active_jobs(self) -> list[str]:
+        """Cancel all currently queued or running background jobs.
+
+        Returns:
+            List of job identifiers that were transitioned to ``'cancelled'``.
+        """
+        with self._lock:
+            return self._cancel_all_locked()
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        """Retrieve a deep-copied snapshot of a job record, or ``None``.
+
+        Args:
+            job_id: Identifier of the job to fetch.
+
+        Returns:
+            Deep-copied job dictionary if found, otherwise ``None``.
+        """
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return copy.deepcopy(job) if job is not None else None
+
+    def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Return recent jobs ordered newest-first with clamped ``limit``.
+
+        Args:
+            limit: Maximum number of records to return (clamped to ``500``;
+                values ``<= 0`` return an empty list).
+
+        Returns:
+            Deep-copied list of job records sorted by descending submission
+            timestamp.
+        """
+        if limit <= 0:
+            return []
+        capped_limit = min(limit, _MAX_LIST_JOBS_LIMIT)
+        with self._lock:
+            ordered = sorted(
+                self._jobs.values(),
+                key=lambda rec: rec['submitted_at'],
+                reverse=True,
+            )[:capped_limit]
+            return [copy.deepcopy(rec) for rec in ordered]
+
+
+_GLOBAL_JOB_MANAGER: JobManager | None = None
+_JOB_MANAGER_INIT_LOCK = threading.Lock()
+
+
+def get_job_manager() -> JobManager:
+    """Return the thread-safe process singleton ``JobManager`` instance.
+
+    Returns:
+        The shared process-level :class:`JobManager`.
+    """
+    global _GLOBAL_JOB_MANAGER  # noqa: PLW0603
+    if _GLOBAL_JOB_MANAGER is None:
+        with _JOB_MANAGER_INIT_LOCK:
+            if _GLOBAL_JOB_MANAGER is None:
+                _GLOBAL_JOB_MANAGER = JobManager()
+    return _GLOBAL_JOB_MANAGER
+
+
+def reset_job_manager(
+    *,
+    wait: bool = True,
+    cancel_futures: bool = False,
+) -> None:
+    """Shut down and clear the process singleton ``JobManager``, if initialized.
+
+    Args:
+        wait: Whether to block until running worker threads finish.
+        cancel_futures: Whether to cancel queued jobs before shutdown.
+    """
+    global _GLOBAL_JOB_MANAGER  # noqa: PLW0603
+    with _JOB_MANAGER_INIT_LOCK:
+        manager = _GLOBAL_JOB_MANAGER
+        _GLOBAL_JOB_MANAGER = None
+    if manager is not None:
+        manager.shutdown(wait=wait, cancel_futures=cancel_futures)

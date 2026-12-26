@@ -93,6 +93,11 @@ dynamical = [
     "icechunk",
     "pystac",
 ]
+# Repo-only local web frontend extra; `frontend/` is excluded from built
+# wheels/sdists and installed only from a source checkout (editable/dev).
+frontend = [
+    "Pillow>=10.0",
+]
 
 [project.urls]
 Homepage = "https://openhydronet.readthedocs.io"
@@ -163,6 +168,7 @@ docstring-code-format = true
 minversion = "7.0"
 testpaths = [
     "benchmarks/tests",
+    "frontend/tests",
     "openhydronet/maas/tests",
     "openhydronet/model/tests",
     "openhydronet/multimet/tests",

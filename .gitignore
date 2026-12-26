@@ -15,3 +15,6 @@ dist/*
 docs/build/*
 docs/source/api/
 docs/source/tutorial/OpenHydroNet_Tutorial.ipynb
+
+# Runtime frontend data, profiles, and local caches (never commit)
+frontend/data/
