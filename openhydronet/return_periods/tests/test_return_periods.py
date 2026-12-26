@@ -1619,3 +1619,29 @@ class TestReturnPeriodCalculatorAndPlotting:
         )
         with pytest.raises(NotImplementedError):
             rpc_custom.plot_fitted_distribution(show=False)
+
+
+@pytest.mark.unit
+def test_extract_separated_peaks_sorts_unsorted_series_chronologically() -> (
+    None
+):
+    """Peak extraction returns chronological order even for unsorted input."""
+    dates = pd.DatetimeIndex(['2020-03-10', '2020-01-05', '2020-02-15'])
+    series = pd.Series([30.0, 10.0, 20.0], index=dates)
+    peaks = extract_n_highest_peaks(
+        series,
+        num_peaks=3,
+        min_peak_separation=pd.Timedelta(days=5),
+    )
+    assert list(peaks.index) == sorted(dates)
+    assert list(peaks.to_numpy()) == [10.0, 20.0, 30.0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('skew', [1e-4, -1e-4, 1e-13, -1e-13])
+def test_pearson3_cdf_preserves_nan_for_tiny_skew(skew: float) -> None:
+    """pearson3_cdf preserves NaN inputs in tiny-skew approximations."""
+    out = pearson3_cdf(np.array([np.nan, 2.0, np.nan]), (2.0, 1.0, skew))
+    assert np.isnan(out[0])
+    assert np.isnan(out[2])
+    assert np.isfinite(out[1])

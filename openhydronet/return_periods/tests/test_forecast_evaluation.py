@@ -693,3 +693,71 @@ def test_direct_lead_day_defaults_late_window_causally() -> None:
     )
     assert (n_obs3, n_sim3) == (1, 1)
     assert (prec3, rec3, f1_3) == (1.0, 1.0, 1.0)
+
+
+@pytest.mark.unit
+def test_pre_onset_filter_huge_lead_and_negative_issue_index() -> None:
+    """Huge lead_day never overflows; issue_idx < 0 uses obs[0] flood state."""
+    # lead_day=2**63 does not overflow and keeps event when obs[0] < thresh.
+    obs_dry = _series_with_peaks(20, {10: 10.0})
+    sim = _series_with_peaks(20, {10: 10.0})
+    prec, rec, f1_val, n_obs, n_sim = compute_precision_recall_f1_single_rp(
+        obs_dry, sim, 5.0, 5.0, window_days=2, lead_day=2**63
+    )
+    assert (n_obs, n_sim) == (1, 1)
+    assert (prec, rec, f1_val) == (1.0, 1.0, 1.0)
+
+    # issue_idx < 0 with obs[0] >= obs_thresh excludes sim crossing as active.
+    obs_flood0 = _series_with_peaks(20, {0: 10.0, 1: 10.0, 10: 10.0})
+    sim_early = _series_with_peaks(20, {1: 10.0})
+    prec_a, rec_a, f1_a, n_obs_a, n_sim_a = (
+        compute_precision_recall_f1_single_rp(
+            obs_flood0, sim_early, 5.0, 5.0, window_days=0, lead_day=3
+        )
+    )
+    assert (n_obs_a, n_sim_a) == (2, 0)
+    assert np.isnan(prec_a)
+    assert rec_a == 0.0
+    assert f1_a == 0.0
+
+    # issue_idx < 0 with obs[0] non-finite excludes sim crossing as unknown.
+    obs_nan0 = _series_with_peaks(20, {0: np.nan, 10: 10.0})
+    prec_n, rec_n, f1_n, n_obs_n, n_sim_n = (
+        compute_precision_recall_f1_single_rp(
+            obs_nan0, sim_early, 5.0, 5.0, window_days=0, lead_day=3
+        )
+    )
+    assert (n_obs_n, n_sim_n) == (1, 0)
+    assert np.isnan(prec_n)
+    assert rec_n == 0.0
+    assert np.isnan(f1_n)
+
+
+@pytest.mark.unit
+def test_boundary_ambiguous_keeps_confirmed_hit_in_window() -> None:
+    """Ambiguous left boundary stays evaluable when another onset hits."""
+    # obs[9]=NaN, obs[10]=10 (ambiguous lo=10), obs[11]=0, obs[12]=10 (onset).
+    # late_window_days=0 keeps [lo, hi) = [10, 13) all-finite with lo=10.
+    obs = _series_with_peaks(20, {9: np.nan, 10: 10.0, 12: 10.0})
+    sim = _series_with_peaks(20, {10: 10.0})
+    prec, rec, f1_val, n_obs, n_sim = compute_precision_recall_f1_single_rp(
+        obs, sim, 5.0, 5.0, window_days=2, late_window_days=0, lead_day=2
+    )
+    assert (n_obs, n_sim) == (1, 1)
+    assert (prec, rec, f1_val) == (1.0, 1.0, 1.0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('bad_val', [-1.0, np.inf, -np.inf])
+def test_evaluate_rejects_invalid_obs_with_precomputed_thresholds(
+    bad_val: float,
+) -> None:
+    """obs_2d negative/inf flows raise even with obs_thresholds_gema passed."""
+    obs_2d = np.ones((len(_DATES_12Y), 1), dtype=np.float64)
+    sim_2d = np.ones((len(_DATES_12Y), 1), dtype=np.float64)
+    obs_2d[5, 0] = bad_val
+    thresholds = dict.fromkeys(RETURN_PERIODS, 5.0)
+    with pytest.raises(InvalidFlowValueError):
+        evaluate_forecast_return_periods(
+            obs_2d, sim_2d, _DATES_12Y, obs_thresholds_gema=thresholds
+        )

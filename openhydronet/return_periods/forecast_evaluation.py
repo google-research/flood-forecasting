@@ -168,7 +168,7 @@ def _check_events_in_window(  # noqa: PLR0913 - flat explicit internal kwargs
         fin_counts == (hi - lo) if discard_non_finite else fin_counts > 0
     )
     if boundary_ambiguous is not None:
-        evaluable &= ~boundary_ambiguous[lo]
+        evaluable &= (~boundary_ambiguous[lo]) | ((p_exc[hi] - p_exc[lo]) > 0)
 
     return (p_exc[hi[evaluable]] - p_exc[lo[evaluable]]) > 0
 
@@ -184,20 +184,34 @@ def _filter_pre_onset_sim_events(
     Returns ``(kept_events, n_active_flood_excluded)``. A crossing at ``t_sim``
     is excluded from precision (neither hit nor false alarm) when
     ``obs_arr[t_sim - lead_day] >= obs_thresh`` (already flooding at issue
-    time) or is non-finite (flood state unknown at issue time).
+    time) or is non-finite (flood state unknown at issue time). When the issue
+    day precedes the start of the record (``t_sim - lead_day < 0``), the
+    crossing is excluded if ``obs_arr[0]`` is already ``>= obs_thresh`` or
+    non-finite, and kept when ``obs_arr[0]`` is finite and below
+    ``obs_thresh``.
     """
-    if raw_sim_events.size == 0:
+    num_steps = len(obs_arr)
+    if raw_sim_events.size == 0 or num_steps == 0:
         return raw_sim_events, 0
-    issue_idx = raw_sim_events - lead_day
-    in_bounds = (issue_idx >= 0) & (issue_idx < len(obs_arr))
+    # Clamp lead_day to num_steps so extreme Python ints (e.g. 2**63) cannot
+    # overflow signed int64 subtraction.
+    clamped_lead = min(int(lead_day), num_steps)
+    in_bounds = raw_sim_events >= clamped_lead
     keep = np.ones(raw_sim_events.size, dtype=bool)
     n_active = 0
     if np.any(in_bounds):
-        issue_vals = obs_arr[issue_idx[in_bounds]]
+        issue_vals = obs_arr[raw_sim_events[in_bounds] - clamped_lead]
         finite_issue = np.isfinite(issue_vals)
         active_issue = finite_issue & (issue_vals >= obs_thresh)
-        n_active = int(np.sum(active_issue))
+        n_active += int(np.sum(active_issue))
         keep[in_bounds] = finite_issue & (~active_issue)
+    if np.any(~in_bounds):
+        first_val = obs_arr[0]
+        if not np.isfinite(first_val):
+            keep[~in_bounds] = False
+        elif first_val >= obs_thresh:
+            keep[~in_bounds] = False
+            n_active += int(np.sum(~in_bounds))
     return raw_sim_events[keep], n_active
 
 
@@ -569,11 +583,14 @@ def evaluate_forecast_return_periods(  # noqa: PLR0913 - flat explicit public kw
     """Evaluate distribution-matched flood event detection across lead times.
 
     Both ``obs_2d`` and ``sim_2d`` must be 2D arrays of shape
-    ``(N_dates, N_leads)`` aligned on **valid (target) dates** ``dates`` (not
-    forecast issue dates; ``len(dates) == N_dates``), matching OpenHydroNet
-    ``(date, time_step)`` evaluation tensors where each lead column may have
-    its own missing-value mask. 0-based column ``k`` corresponds to 1-based
-    forecast lead day ``L = k + 1`` (reported under ``*_lead{L}``). Simulated
+    ``(N_dates, N_leads)`` aligned on **valid (target) dates** ``dates``
+    (``len(dates) == N_dates``) — not ``BaseTester``'s issue-date coordinate
+    ``D``. When adapting OpenHydroNet ``tester.py`` ``(date, time_step)``
+    outputs, slice ``time_step >= 1`` (matching shape) and align each 1-based
+    ``time_step`` ``L`` (0-based column ``k = L - 1``) to valid date
+    ``D + L - 1``; each lead column may have its own missing-value mask.
+    0-based column ``k`` corresponds to 1-based forecast lead day
+    ``L = k + 1`` (reported under ``*_lead{L}``). Simulated
     alarms are evaluated against return-period thresholds fitted independently
     to each simulated lead column (distribution-matched evaluation).
 
@@ -674,6 +691,10 @@ def evaluate_forecast_return_periods(  # noqa: PLR0913 - flat explicit public kw
         )
     else:
         _validate_threshold_mapping(obs_thresholds_gema, 'obs_thresholds_gema')
+        if np.any(np.isinf(obs_arr) | (obs_arr < 0.0)):
+            raise exceptions.InvalidFlowValueError(
+                'obs_2d cannot contain negative or infinite flow values.'
+            )
 
     out: dict[str, float | int] = {
         f'ObsThresh_RP{rp:g}': obs_thresholds_gema[rp] for rp in RETURN_PERIODS

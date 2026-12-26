@@ -297,7 +297,7 @@ def _extract_separated_peaks(
         if max_peaks is not None and len(peak_indices) >= max_peaks:
             break
 
-    peak_indices.sort()
+    peak_indices.sort(key=lambda i: (int(raw_ticks[i]), i))
     peak_idx = np.asarray(peak_indices, dtype=np.intp)
     return pd.Series(
         vals[peak_idx],
