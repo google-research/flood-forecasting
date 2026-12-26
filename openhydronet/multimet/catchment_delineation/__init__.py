@@ -236,16 +236,18 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> Any:  # noqa: ANN401
-    """Lazily resolve package exports on first attribute access."""
-    module_name = _SYMBOL_TO_MODULE.get(name)
-    if module_name is None:
-        msg = f'module {__name__!r} has no attribute {name!r}'
-        raise AttributeError(msg)
-    module = importlib.import_module(f'{__name__}.{module_name}')
-    value = getattr(module, name)
-    globals()[name] = value
-    return value
+if not TYPE_CHECKING:
+
+    def __getattr__(name: str) -> Any:  # noqa: ANN401
+        """Lazily resolve package exports on first attribute access."""
+        module_name = _SYMBOL_TO_MODULE.get(name)
+        if module_name is None:
+            msg = f'module {__name__!r} has no attribute {name!r}'
+            raise AttributeError(msg)
+        module = importlib.import_module(f'{__name__}.{module_name}')
+        value = getattr(module, name)
+        globals()[name] = value
+        return value
 
 
 def __dir__() -> list[str]:

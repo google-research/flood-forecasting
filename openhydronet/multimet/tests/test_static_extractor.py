@@ -2308,3 +2308,42 @@ def test_clean_created_cache_refuses_symlinked_downloaded_gdb(
     extractor._downloaded_gdb_path = real_gdb  # noqa: SLF001
     extractor.clean_created_cache()
     assert not real_gdb.exists()
+
+
+def test_regenerate_era5_pet_sign_and_knoben_clamping() -> None:
+    """Verify negative PET sign normalization and Knoben JSONL clamping."""
+    dates = pd.date_range('2000-01-01', '2000-12-31', freq='D')
+    n_t = len(dates)
+    p = np.full((n_t, 1), 3.0, dtype=np.float64)
+    t = np.full((n_t, 1), 10.0, dtype=np.float64)
+    fao = np.full((n_t, 1), 2.0, dtype=np.float64)
+    native = np.full((n_t, 1), 2.5, dtype=np.float64)
+
+    res_pos, _ = regen.compute_climate_metrics_2d(
+        dates, p, t, native, fao, baseline_years=(2000, 2000)
+    )
+    res_neg, _ = regen.compute_climate_metrics_2d(
+        dates, p, t, -native, fao, baseline_years=(2000, 2000)
+    )
+    assert np.allclose(
+        res_neg['pet_mean_ERA5_LAND'], res_pos['pet_mean_ERA5_LAND']
+    )
+
+    rec_oob = {
+        'HYBAS_ID': 103,
+        'moisture_index': 1.25,
+        'moisture_index_FAO_PM': -1.75,
+        'moisture_index_ERA5_LAND': 1.0004,
+        'seasonality': 2.5,
+        'seasonality_FAO_PM': -0.25,
+        'seasonality_ERA5_LAND': -0.0001,
+    }
+    parsed = json.loads(
+        regen.round_jsonl_climate_records([json.dumps(rec_oob)])[0]
+    )
+    assert parsed['moisture_index'] == 1.0
+    assert parsed['moisture_index_FAO_PM'] == -1.0
+    assert parsed['moisture_index_ERA5_LAND'] == 1.0
+    assert parsed['seasonality'] == 2.0
+    assert parsed['seasonality_FAO_PM'] == 0.0
+    assert parsed['seasonality_ERA5_LAND'] == 0.0

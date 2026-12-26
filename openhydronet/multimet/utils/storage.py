@@ -24,6 +24,8 @@ import shutil
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 import fsspec
 import numpy as np
@@ -39,7 +41,7 @@ from openhydronet.multimet.utils.gcs import (
     strip_gcs_prefix,
 )
 from openhydronet.utils.file_paths import is_dangerous_root, is_link_or_junction
-from openhydronet.utils.safety import safe_rmtree
+from openhydronet.utils.safety import safe_rmtree, validate_public_https_url
 
 if TYPE_CHECKING:
     import datetime
@@ -52,7 +54,9 @@ logger = logging.getLogger(__name__)
 # Matches an explicit URI scheme prefix such as "gs://", "s3://", or "file://".
 # A Windows drive letter ("C:\\data" or "C:/data") has no "//" after the colon.
 _URI_SCHEME_RE = re.compile(r'^(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*)://')
-_FILE_SCHEME_PREFIX = 'file://'
+_BRACKETED_SEGMENT_RE = re.compile(r'\[[^\[\]]*\]')
+_ALLOWED_ZARR_SCHEMES = frozenset({'gs', 'gcs', 's3', 'file', 'https'})
+_ZARR_V2 = 2
 
 
 def normalize_utc_date(
@@ -97,22 +101,70 @@ def decode_basin_id(raw: object) -> str:
     return str(raw)
 
 
+def _has_disallowed_double_colon(target: str) -> bool:
+    """Return True if ``::`` appears outside bracketed IPv6 in authority."""
+    before_authority, sep, after_scheme = target.partition('://')
+    if '::' in before_authority:
+        return True
+    if not sep:
+        return False
+    authority = after_scheme.split('/', 1)[0].split('?', 1)[0].split('#', 1)[0]
+    rest = after_scheme[len(authority) :]
+    return '::' in _BRACKETED_SEGMENT_RE.sub('', authority) or '::' in rest
+
+
+def _resolve_file_zarr_target(cleaned: str) -> str:
+    """Decode and validate a local ``file://`` Zarr target URI."""
+    parsed = urlsplit(cleaned)
+    if parsed.netloc.lower() not in ('', 'localhost'):
+        raise ValueError(
+            'file:// Zarr target must target the local host, got '
+            f'{parsed.netloc!r}.'
+        )
+    if parsed.query or parsed.fragment:
+        raise ValueError(
+            f'file:// Zarr target must not include query or fragment: '
+            f'{cleaned!r}'
+        )
+    local_path = url2pathname(parsed.path)
+    if not local_path:
+        raise ValueError(
+            f'file:// Zarr target must include a path: {cleaned!r}'
+        )
+    return local_path
+
+
 def resolve_zarr_target(target: str) -> tuple[str, bool]:
     """Classify a Zarr target as ``(resolved_location, is_remote)``."""
     cleaned = target.strip() if target else ''
     if not cleaned:
         raise ValueError('Zarr target must be a non-empty string.')
+    if _has_disallowed_double_colon(cleaned):
+        raise ValueError(
+            'Zarr target must not use fsspec protocol chaining ("::"): '
+            f'{cleaned!r}'
+        )
 
     if is_gcs_path(cleaned):
         return normalize_gcs_path(cleaned), True
 
     scheme_match = _URI_SCHEME_RE.match(cleaned)
-    if scheme_match:
-        if scheme_match.group('scheme').lower() == 'file':
-            return cleaned[len(_FILE_SCHEME_PREFIX) :], False
-        return cleaned, True
+    if not scheme_match:
+        return cleaned, False
 
-    return cleaned, False
+    scheme = scheme_match.group('scheme').lower()
+    if scheme not in _ALLOWED_ZARR_SCHEMES:
+        raise ValueError(
+            f'Unsupported Zarr target scheme {scheme!r}; expected one of '
+            f'{sorted(_ALLOWED_ZARR_SCHEMES)}: {cleaned!r}'
+        )
+    if scheme in {'gs', 'gcs'}:
+        return f'{scheme}://{cleaned[scheme_match.end() :]}', True
+    if scheme == 'https':
+        return validate_public_https_url(cleaned, label='Zarr target URL'), True
+    if scheme == 'file':
+        return _resolve_file_zarr_target(cleaned), False
+    return cleaned, True
 
 
 def is_remote_target(target: str) -> bool:
@@ -219,8 +271,7 @@ def inspect_zarr_store(
                 raise ValueError(
                     f'Refusing to overwrite dangerous root: {local_path}'
                 )
-            if local_path.exists():
-                shutil.rmtree(local_path)
+            safe_rmtree(local_path, label='Zarr store')
         store_exists = False
         has_consolidated = False
 
@@ -449,6 +500,21 @@ def _validate_batch_matches_existing_store(
             )
 
 
+def _default_zarr_format() -> int:
+    """Return the active default Zarr format version (2 or 3)."""
+    cfg = getattr(zarr, 'config', None)
+    if cfg is None:
+        return _ZARR_V2
+    return int(cfg.get('default_zarr_format', _ZARR_V2))
+
+
+def _group_zarr_format(root: zarr.Group) -> int:
+    """Return the Zarr format version (2 or 3) of an opened group."""
+    return int(
+        getattr(getattr(root, 'metadata', None), 'zarr_format', _ZARR_V2)
+    )
+
+
 def write_dataset_batch_to_zarr(  # noqa: PLR0913 - flat explicit public kwargs
     ds_batch: xr.Dataset,
     target_zarr_url: str,
@@ -462,6 +528,9 @@ def write_dataset_batch_to_zarr(  # noqa: PLR0913 - flat explicit public kwargs
     full_url, _, mapper = get_zarr_mapper(target_zarr_url, project)
     if is_initial_write:
         logger.info('Writing initial Zarr schema to %s...', full_url)
+        use_consolidated = (
+            bool(consolidated) and _default_zarr_format() == _ZARR_V2
+        )
         encoding = {
             var: {
                 'chunks': tuple(
@@ -472,23 +541,26 @@ def write_dataset_batch_to_zarr(  # noqa: PLR0913 - flat explicit public kwargs
             for var in ds_batch.data_vars
         }
         ds_batch.to_zarr(
-            mapper, mode='w', consolidated=consolidated, encoding=encoding
+            mapper, mode='w', consolidated=use_consolidated, encoding=encoding
         )
     else:
         logger.info(
             'Appending %d dates along time dimension...', len(ds_batch['time'])
         )
         root = zarr.open_group(mapper, mode='r')
+        use_consolidated = (
+            bool(consolidated) and _group_zarr_format(root) == _ZARR_V2
+        )
         _validate_batch_matches_existing_store(ds_batch, root)
         kept_attrs = {
             k: v for k, v in root.attrs.items() if k not in ds_batch.attrs
         }
         ds_batch.to_zarr(
-            mapper, mode='a', append_dim='time', consolidated=consolidated
+            mapper, mode='a', append_dim='time', consolidated=use_consolidated
         )
         if kept_attrs:
             zarr.open_group(mapper, mode='r+').attrs.update(kept_attrs)
-            if consolidated:
+            if use_consolidated:
                 zarr.consolidate_metadata(mapper)
 
 

@@ -78,6 +78,8 @@ from openhydronet.utils.file_paths import atomic_write_path
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from types import TracebackType
+    from typing import Self
 
     from shapely.geometry.base import BaseGeometry
 
@@ -438,21 +440,44 @@ class StaticAttributesExtractor:
         )
 
         self.era5_timeseries_zarr = normalize_zarr_uris(era5_timeseries_zarr)
-        self.timeseries_loader = (
-            ERA5TimeseriesZarrLoader(self.era5_timeseries_zarr)
-            if self.era5_timeseries_zarr is not None
-            else None
-        )
-
+        self.timeseries_loader: ERA5TimeseriesZarrLoader | None = None
         if self.prefer_gridded_over_hybas and self.gridded_extractor is None:
             raise ValueError(
                 'gridded_era5_uri must be provided when '
                 'prefer_gridded_over_hybas=True.'
             )
-        if self.era5_source and self.era5_source != 'auto':
-            self._validate_configured_sources(
-                tuple(self.era5_source.split(',')), self.era5_source
+        if self.era5_timeseries_zarr is not None:
+            self.timeseries_loader = ERA5TimeseriesZarrLoader(
+                self.era5_timeseries_zarr
             )
+        try:
+            if self.era5_source and self.era5_source != 'auto':
+                self._validate_configured_sources(
+                    tuple(self.era5_source.split(',')), self.era5_source
+                )
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Close any opened climate-backend dataset handles."""
+        loader = self.timeseries_loader
+        self.timeseries_loader = None
+        if loader is not None:
+            loader.close()
+
+    def __enter__(self) -> Self:
+        """Enter context manager and return ``self``."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Close opened climate-backend handles on context exit."""
+        self.close()
 
     def _init_hydroatlas_source(self, active_source: str) -> None:
         """Initialize the HydroATLAS store from a local path or GCS URI."""

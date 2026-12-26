@@ -191,14 +191,16 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> Any:  # noqa: ANN401 - PEP 562 lazy export hook
-    """Resolve exported package attributes lazily on first access."""
-    if (module_name := _LAZY_EXPORTS.get(name)) is not None:
-        module = importlib.import_module(module_name)
-        value = getattr(module, name)
-        globals()[name] = value
-        return value
-    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+if not TYPE_CHECKING:
+
+    def __getattr__(name: str) -> Any:  # noqa: ANN401 - PEP 562 lazy hook
+        """Resolve exported package attributes lazily on first access."""
+        if (module_name := _LAZY_EXPORTS.get(name)) is not None:
+            module = importlib.import_module(module_name)
+            value = getattr(module, name)
+            globals()[name] = value
+            return value
+        raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 def __dir__() -> list[str]:

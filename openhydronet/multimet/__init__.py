@@ -43,15 +43,17 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> Any:  # noqa: ANN401 - PEP 562 lazy export hook
-    """Lazily resolve static_extractor exports on first attribute access."""
-    if name in _STATIC_EXTRACTOR_EXPORTS:
-        from openhydronet.multimet import static_extractor  # noqa: PLC0415
+if not TYPE_CHECKING:
 
-        value = getattr(static_extractor, name)
-        globals()[name] = value
-        return value
-    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+    def __getattr__(name: str) -> Any:  # noqa: ANN401 - PEP 562 lazy hook
+        """Lazily resolve static_extractor exports on first attribute access."""
+        if name in _STATIC_EXTRACTOR_EXPORTS:
+            from openhydronet.multimet import static_extractor  # noqa: PLC0415
+
+            value = getattr(static_extractor, name)
+            globals()[name] = value
+            return value
+        raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 def __dir__() -> list[str]:
