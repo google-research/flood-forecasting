@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import json
 import logging
 import math
 import os
@@ -45,18 +44,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from frontend._safety import (
-    is_link_or_junction,
-    open_nofollow_regular_fd,
-)
 from frontend.config import (
     OPENHYDRONET_WEATHER_CACHE_DIR,
     OPENHYDRONET_WEATHER_DATA_DIR_ENV,
 )
-from frontend.weather_fetcher.config import (
-    DYNAMICAL_MODELS,
-    SYNC_STATUS_FILE,
-)
+from frontend.weather_fetcher.cli import add_common_sync_args, parse_models_arg
+from frontend.weather_fetcher.config import SYNC_STATUS_FILE
 from frontend.weather_fetcher.sync import (
     current_run_dir as _current_run_dir_core,
 )
@@ -66,12 +59,18 @@ from frontend.weather_fetcher.sync import (
 from frontend.weather_fetcher.sync import (
     require_data_dir,
     sync_all_models,
+    sync_lock,
+    validate_models,
 )
 from frontend.weather_fetcher.sync import (
     utc_now_str as _utc_now_str,
 )
 from frontend.weather_fetcher.sync import (
     write_json_atomic as _write_json_atomic,
+)
+from openhydronet.utils.safety import (
+    is_link_or_junction,
+    open_nofollow_regular_fd,
 )
 
 if TYPE_CHECKING:
@@ -119,43 +118,9 @@ def _resolve_root(root: str | Path | None) -> Path:
     return require_data_dir(root or weather_data_root())
 
 
-def _validate_models(models: Sequence[str] | None) -> list[str] | None:
-    """Validate an optional sequence of model keys against DYNAMICAL_MODELS."""
-    if models is None:
-        return None
-    if isinstance(models, (str, bytes)):
-        raise TypeError(
-            'models must be a sequence of model keys, not a string or bytes.'
-        )
-    selected = list(models)
-    if not selected:
-        raise ValueError(
-            'models must contain at least one model key from: '
-            + ', '.join(DYNAMICAL_MODELS)
-        )
-    for model_key in selected:
-        if not isinstance(model_key, str) or model_key not in DYNAMICAL_MODELS:
-            raise ValueError(
-                f'Unsupported weather model {model_key!r}. Supported:'
-                f' {list(DYNAMICAL_MODELS)}'
-            )
-    return selected
-
-
 def _read_sync_status_or_empty(root: Path) -> dict[str, Any]:
     """Read ``sync_status.json``, falling back to ``{}`` if corrupt."""
-    status_path = root / SYNC_STATUS_FILE
-    if is_link_or_junction(status_path):
-        raise ValueError(f'Refusing to read symlink status file: {status_path}')
-    try:
-        status = _read_sync_status_core(root)
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-        logger.warning(
-            'Ignoring corrupt %s (%s); recovering cleanly.',
-            status_path,
-            exc,
-        )
-        return {}
+    status = read_sync_status(root)
     return dict(status) if isinstance(status, Mapping) else {}
 
 
@@ -218,7 +183,7 @@ def sync_latest(  # noqa: PLR0913
         ValueError: If ``root`` is unsafe or ``models`` is invalid.
     """
     resolved_root = _resolve_root(root)
-    validated_models = _validate_models(models)
+    validated_models = validate_models(models)
     return sync_all_models(
         data_dir=resolved_root,
         models=validated_models,
@@ -338,18 +303,25 @@ def _record_subprocess_error(
     status_path: Path,
     message: str,
 ) -> dict[str, Any]:
-    """Persist and return an error status payload for a subprocess failure."""
-    status = _read_sync_status_or_empty(resolved_root)
-    status.update(
-        {
-            'last_check_utc': _utc_now_str(),
-            'check_interval_minutes': CHECK_INTERVAL_MINUTES,
-            'last_result': 'error',
-            'message': message,
-        }
-    )
-    _write_json_atomic(status_path, status)
-    return status
+    """Persist and return an error status payload under ``.sync.lock``."""
+    update = {
+        'last_check_utc': _utc_now_str(),
+        'check_interval_minutes': CHECK_INTERVAL_MINUTES,
+        'last_result': 'error',
+        'message': message,
+    }
+    with sync_lock(resolved_root) as acquired:
+        status = _read_sync_status_or_empty(resolved_root)
+        status.update(update)
+        if not acquired:
+            logger.warning(
+                'Skipping sync_status.json error write while sync lock is'
+                ' held in %s.',
+                resolved_root,
+            )
+            return status
+        _write_json_atomic(status_path, status)
+        return status
 
 
 def _record_missing_python(resolved_root: Path) -> dict[str, Any]:
@@ -371,7 +343,7 @@ def run_sync_subprocess(
 ) -> dict[str, Any]:
     """Run one sync in a separate process and return the resulting status."""
     resolved_root_path = _resolve_root(root)
-    validated_models = _validate_models(models)
+    validated_models = validate_models(models)
     resolved_root = str(resolved_root_path)
     resolved_root_path.mkdir(parents=True, exist_ok=True)
     status_path = resolved_root_path / SYNC_STATUS_FILE
@@ -604,39 +576,18 @@ def _build_parser() -> argparse.ArgumentParser:
             ' ~/.cache/openhydronet/weather).'
         ),
     )
-    parser.add_argument(
-        '--cpc-cache-dir',
-        type=str,
-        default=None,
-        help='NOAA PSL CPC NetCDF cache (default: <data-root>/cpc_cache).',
-    )
-    parser.add_argument(
-        '--models',
-        type=str,
-        default=None,
-        help='Comma-separated subset of: ' + ', '.join(DYNAMICAL_MODELS),
-    )
-    parser.add_argument(
-        '--force',
-        action='store_true',
-        help='Download even if the newest run is already published.',
+    add_common_sync_args(
+        parser,
+        cpc_help='NOAA PSL CPC NetCDF cache (default: <data-root>/cpc_cache).',
     )
     return parser
-
-
-def _parse_models_arg(raw_models: str | None) -> list[str] | None:
-    """Parse an optional comma-separated ``--models`` CLI argument."""
-    if raw_models is None:
-        return None
-    models = [m.strip() for m in raw_models.split(',') if m.strip()]
-    return _validate_models(models)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one sync; exit 0 on success, 1 on failure, 2 on bad args."""
     args = _build_parser().parse_args(argv)
     try:
-        models = _parse_models_arg(args.models)
+        models = parse_models_arg(args.models)
         result = sync_latest(
             root=args.data_root,
             models=models,

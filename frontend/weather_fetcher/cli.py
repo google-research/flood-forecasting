@@ -29,6 +29,7 @@ from frontend.weather_fetcher.sync import (
     read_sync_status,
     require_data_dir,
     sync_all_models,
+    validate_models,
 )
 
 if TYPE_CHECKING:
@@ -45,19 +46,43 @@ def _write_stdout(msg: str) -> None:
     sys.stdout.flush()
 
 
-def _parse_models_arg(raw_models: str | None) -> list[str] | None:
-    """Parse an optional comma-separated ``--models`` argument."""
+def parse_models_arg(raw_models: str | None) -> list[str] | None:
+    """Parse and validate an optional comma-separated ``--models`` argument."""
     if raw_models is None:
         return None
-    models = list(
-        dict.fromkeys(m.strip() for m in raw_models.split(',') if m.strip())
+    models = [m.strip() for m in raw_models.split(',') if m.strip()]
+    return validate_models(models, label='--models')
+
+
+_parse_models_arg = parse_models_arg
+
+
+def add_common_sync_args(
+    parser: argparse.ArgumentParser,
+    *,
+    cpc_help: str = (
+        'NOAA PSL CPC NetCDF cache (default: <data-dir>/cpc_cache).'
+    ),
+) -> None:
+    """Register shared ``--cpc-cache-dir``, ``--models``, and ``--force``."""
+    parser.add_argument(
+        '--cpc-cache-dir',
+        dest='cpc_cache_dir',
+        type=str,
+        default=None,
+        help=cpc_help,
     )
-    if not models:
-        raise ValueError(
-            '--models must contain at least one model key from: '
-            + ', '.join(DYNAMICAL_MODELS.keys())
-        )
-    return models
+    parser.add_argument(
+        '--models',
+        type=str,
+        default=None,
+        help='Comma-separated subset of: ' + ', '.join(DYNAMICAL_MODELS),
+    )
+    parser.add_argument(
+        '--force',
+        action='store_true',
+        help='Download even if the newest run is already published.',
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -82,33 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
             ' under <data-dir>/runs and exposed through <data-dir>/current).'
         ),
     )
-    parser.add_argument(
-        '--cpc-cache-dir',
-        dest='cpc_cache_dir',
-        type=str,
-        default=None,
-        help=(
-            'Directory caching NOAA PSL CPC annual NetCDF files (defaults to'
-            ' <data-dir>/cpc_cache).'
-        ),
-    )
-    parser.add_argument(
-        '--models',
-        type=str,
-        default=None,
-        help=(
-            'Comma-separated subset of models to synchronize: '
-            + ', '.join(DYNAMICAL_MODELS.keys())
-        ),
-    )
-    parser.add_argument(
-        '--force',
-        action='store_true',
-        help=(
-            'Force re-download even when the latest init_time is already'
-            ' synced.'
-        ),
-    )
+    add_common_sync_args(parser)
     parser.add_argument(
         '--status',
         action='store_true',
@@ -132,7 +131,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.status:
             _write_stdout(json.dumps(read_sync_status(data_dir), indent=2))
             return 0
-        models = _parse_models_arg(args.models)
+        models = parse_models_arg(args.models)
         result = sync_all_models(
             data_dir=data_dir,
             models=models,

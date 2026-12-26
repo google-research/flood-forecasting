@@ -18,28 +18,31 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-import geopandas as gpd
 import numpy as np
 import pandas as pd
 import xarray as xr
 
 from frontend._zarr_common import (
     SECONDS_PER_DAY,
-    atomic_write_zarr_v2,
+    basin_metadata_vars_and_coords,
     convert_variable_units,
     decode_coord,
     dir_size_mb,
     extract_grid_axes,
     extract_outlet_coords,
+    locked_merge_write_zarr,
     normalize_basin_coords,
+    parse_and_dedupe_batch,
     parse_polygon_input,
+    relative_to_parent,
     sanitize_preview_list,
+    slice_and_build_zonal_matrix,
     to_naive_utc_index,
     to_naive_utc_timestamp,
     validate_and_open_zarr,
     validate_output_dir,
     validate_positive_area_km2,
-    zarr_path_lock,
+    variable_kind_for_name,
 )
 from frontend.config import (
     GITHUB_REPO_URL,
@@ -48,11 +51,7 @@ from frontend.config import (
 )
 from frontend.jobs import check_current_job_cancelled
 from frontend.weather_sources import WeatherSource, get_weather_source
-from openhydronet.multimet.utils.spatial import slice_coordinates_by_bounds
-from openhydronet.multimet.utils.zonal import (
-    MIN_VALID_COVERAGE_FRACTION,
-    ZonalWeightMatrix,
-)
+from openhydronet.multimet.utils.zonal import MIN_VALID_COVERAGE_FRACTION
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -148,30 +147,9 @@ def _validate_daily_freq(freq: str) -> str:
     return '1D'
 
 
-def _variable_kind_for_name(var_name: str) -> str:
-    """Classify a weather variable name into a physical unit category."""
-    lower = var_name.lower()
-    if 'precip' in lower or lower == 'tp':
-        return 'precipitation'
-    if 'evap' in lower or lower == 'pev':
-        return 'evaporation'
-    if 'temp' in lower or lower in {'t2m', 'd2m', '2t'}:
-        return 'temperature'
-    if 'pressure' in lower or lower == 'sp':
-        return 'pressure'
-    if (
-        'radiation' in lower
-        or 'solar' in lower
-        or 'thermal' in lower
-        or lower in {'ssr', 'str'}
-    ):
-        return 'radiation'
-    return 'dimensionless'
-
-
 def _canonical_units_for_variable(var_name: str) -> str:
     """Return canonical units string for a weather variable name."""
-    return _KIND_TO_CANONICAL_UNITS[_variable_kind_for_name(var_name)]
+    return _KIND_TO_CANONICAL_UNITS[variable_kind_for_name(var_name)]
 
 
 def _convert_to_canonical_units(
@@ -183,7 +161,7 @@ def _convert_to_canonical_units(
     """Convert extracted historical array into canonical physical units."""
     return convert_variable_units(
         values,
-        _variable_kind_for_name(var_name),
+        variable_kind_for_name(var_name),
         raw_units,
         period_sec=SECONDS_PER_DAY,
     ).astype(np.float32)
@@ -394,36 +372,19 @@ def _build_basin_dataset(  # noqa: PLR0913
             },
         )
 
-    area_arr = np.array([area_km2], dtype=np.float32)
-    area_attrs = {
-        'units': 'km2',
-        'long_name': 'Catchment Contributing Drainage Area',
-    }
-    data_vars['basin_area'] = (['basin'], area_arr, dict(area_attrs))
-    data_vars['area_km2'] = (['basin'], area_arr.copy(), dict(area_attrs))
-    data_vars['latitude'] = (
-        ['basin'],
-        np.array([round(centroid_lat, 4)], dtype=np.float32),
-        {
-            'units': 'degrees_north',
-            'long_name': 'Catchment Outlet / Centroid Latitude',
-        },
+    meta_vars, coords = basin_metadata_vars_and_coords(
+        basin_id,
+        area_km2,
+        centroid_lat,
+        centroid_lon,
+        time_index,
+        include_basin_area=True,
+        round_coords=4,
+        area_long_name='Catchment Contributing Drainage Area',
+        lat_long_name='Catchment Outlet / Centroid Latitude',
+        lon_long_name='Catchment Outlet / Centroid Longitude',
     )
-    data_vars['longitude'] = (
-        ['basin'],
-        np.array([round(centroid_lon, 4)], dtype=np.float32),
-        {
-            'units': 'degrees_east',
-            'long_name': 'Catchment Outlet / Centroid Longitude',
-        },
-    )
-
-    coords: dict[str, Any] = {
-        'basin': [basin_id],
-        'basin_id': ('basin', [basin_id]),
-        'date': time_index,
-        'issue_time': ('date', time_index),
-    }
+    data_vars.update(meta_vars)
     if lead_coords is not None:
         coords['lead_time'] = (
             'lead_time',
@@ -574,29 +535,10 @@ class HistoricalZarrExtractor:
         requested_vars: Sequence[str],
     ) -> tuple[dict[str, np.ndarray], tuple[np.ndarray, dict[str, Any]] | None]:
         """Perform exact spherical zonal reduction on an open sliced Dataset."""
-        lat_dim, lon_dim, full_lats, full_lons, dlat, dlon = axes
-        sub_lats, sub_lons, lat_slice, lon_slice = slice_coordinates_by_bounds(
-            full_lats,
-            full_lons,
-            geom.bounds,
-            buffer_degrees=max(dlat, dlon) * 2.0,
+        lat_dim, lon_dim = axes[0], axes[1]
+        ds_sub, zonal_matrix = slice_and_build_zonal_matrix(
+            ds_time, axes, geom.bounds, [basin_id], [geom]
         )
-        ds_sub = ds_time.isel({lat_dim: lat_slice, lon_dim: lon_slice})
-
-        zonal_matrix: ZonalWeightMatrix | None = None
-        if len(sub_lats) > 0 and len(sub_lons) > 0:
-            basins_gdf = gpd.GeoDataFrame(
-                {'geometry': [geom]},
-                index=pd.Index([basin_id], name='basin_id'),
-                crs='EPSG:4326',
-            )
-            zonal_matrix = ZonalWeightMatrix.from_geodataframe(
-                basins_gdf=basins_gdf,
-                lats=sub_lats,
-                lons=sub_lons,
-                cell_res_lat=dlat,
-                cell_res_lon=dlon,
-            )
 
         alias_map = _SOURCE_VARIABLE_ALIASES.get(weather_source, {})
         extracted: dict[str, np.ndarray] = {}
@@ -676,37 +618,58 @@ class HistoricalZarrExtractor:
                 date=norm_dates, issue_time=('date', norm_dates)
             )
 
-        with zarr_path_lock(self.master_zarr_path):
-            if self.master_zarr_path.exists():
-                with validate_and_open_zarr(
-                    self.master_zarr_path
-                ) as existing_raw:
-                    existing_ds = existing_raw.load()
-                combined = _merge_historical_datasets(
-                    existing_ds, incoming_batch
-                )
-            else:
-                combined = normalize_basin_coords(incoming_batch)
+        def _chunks(combined: xr.Dataset) -> dict[str, int]:
+            spec = {'basin': 1}
+            for dim in ('date', 'lead_time'):
+                if dim in combined.dims:
+                    spec[dim] = combined.sizes[dim]
+            return spec
 
-            chunk_spec: dict[str, int] = {'basin': 1}
-            if 'date' in combined.dims:
-                chunk_spec['date'] = combined.sizes['date']
-            if 'lead_time' in combined.dims:
-                chunk_spec['lead_time'] = combined.sizes['lead_time']
+        return locked_merge_write_zarr(
+            self.master_zarr_path,
+            incoming_batch,
+            merge_fn=_merge_historical_datasets,
+            chunk_spec_fn=_chunks,
+        )
 
-            atomic_write_zarr_v2(
-                combined, self.master_zarr_path, chunk_spec=chunk_spec
-            )
-            return combined
-
-    def _relative_master_path(self) -> str:
-        """Return master Zarr path relative to ``output_dir.parent``."""
-        try:
-            return str(
-                self.master_zarr_path.relative_to(self.output_dir.parent)
-            )
-        except ValueError:
-            return str(self.master_zarr_path)
+    def _build_archive_response(  # noqa: PLR0913
+        self,
+        *,
+        combined_ds: xr.Dataset,
+        source_obj: WeatherSource,
+        weather_source: str,
+        time_index: pd.DatetimeIndex,
+        variables: list[str],
+        preview: dict[str, Any],
+        extra: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Build the standardized archive response dictionary."""
+        master_size_mb = dir_size_mb(self.master_zarr_path, decimals=2)
+        all_basins = [decode_coord(b) for b in combined_ds.basin.to_numpy()]
+        rel_path = relative_to_parent(self.master_zarr_path, self.output_dir)
+        master_str = str(self.master_zarr_path)
+        dims = list(combined_ds.dims)
+        return {
+            'status': 'success',
+            **extra,
+            'weather_source': weather_source,
+            'weather_source_name': source_obj.name,
+            'start_date': time_index[0].strftime('%Y-%m-%d'),
+            'end_date': time_index[-1].strftime('%Y-%m-%d'),
+            'master_zarr_path': master_str,
+            'master_zarr_rel_path': rel_path,
+            'zarr_path': master_str,
+            'zarr_rel_path': rel_path,
+            'master_size_mb': master_size_mb,
+            'size_mb': master_size_mb,
+            'total_basins_in_master': len(all_basins),
+            'all_basins': all_basins,
+            'n_timesteps': len(time_index),
+            'dimensions': dims,
+            'dims': dims,
+            'variables': variables,
+            'preview': preview,
+        }
 
     def _extract_and_merge_basins(  # noqa: PLR0913
         self,
@@ -827,38 +790,25 @@ class HistoricalZarrExtractor:
                 archive_uri=archive_uri,
             )
         )
-        master_size_mb = dir_size_mb(self.master_zarr_path, decimals=2)
-        all_basins = [decode_coord(b) for b in combined_ds.basin.to_numpy()]
         lead_steps = _format_lead_steps(
             combined_ds['lead_time']
             if 'lead_time' in combined_ds.coords
             else None
         )
-        rel_path = self._relative_master_path()
-        return {
-            'status': 'success',
-            'basin_id': resolved_basin_id,
-            'catchment_id': resolved_basin_id,
-            'weather_source': weather_source,
-            'weather_source_name': source_obj.name,
-            'start_date': time_index[0].strftime('%Y-%m-%d'),
-            'end_date': time_index[-1].strftime('%Y-%m-%d'),
-            'master_zarr_path': str(self.master_zarr_path),
-            'master_zarr_rel_path': rel_path,
-            'single_zarr_path': str(self.master_zarr_path),
-            'zarr_path': str(self.master_zarr_path),
-            'zarr_rel_path': rel_path,
-            'master_size_mb': master_size_mb,
-            'size_mb': master_size_mb,
-            'total_basins_in_master': len(all_basins),
-            'all_basins': all_basins,
-            'n_timesteps': len(time_index),
-            'dimensions': list(combined_ds.dims),
-            'dims': list(combined_ds.dims),
-            'lead_time_steps': lead_steps,
-            'variables': canonical_vars,
-            'preview': preview,
-        }
+        return self._build_archive_response(
+            combined_ds=combined_ds,
+            source_obj=source_obj,
+            weather_source=weather_source,
+            time_index=time_index,
+            variables=canonical_vars,
+            preview=preview,
+            extra={
+                'basin_id': resolved_basin_id,
+                'catchment_id': resolved_basin_id,
+                'single_zarr_path': str(self.master_zarr_path),
+                'lead_time_steps': lead_steps,
+            },
+        )
 
     def extract_and_archive_batch(  # noqa: PLR0913, PLR0917
         self,
@@ -872,19 +822,12 @@ class HistoricalZarrExtractor:
     ) -> dict[str, Any]:
         """Extract historical weather for a batch of basins and merge once."""
         canonical_freq = _validate_daily_freq(freq)
-        if not features:
-            raise ValueError(
+        parsed_basins = parse_and_dedupe_batch(
+            features,
+            empty_message=(
                 'No catchment features provided for historical batch.'
-            )
-
-        parsed_by_id: dict[
-            str, tuple[BaseGeometry, dict[str, Any], str, float]
-        ] = {}
-        for feat in features:
-            geom, props, cid = parse_polygon_input(feat)
-            area_km2 = validate_positive_area_km2(props, geom, basin_id=cid)
-            parsed_by_id[cid] = (geom, props, cid, area_km2)
-
+            ),
+        )
         (
             combined_ds,
             source_obj,
@@ -893,7 +836,7 @@ class HistoricalZarrExtractor:
             last_vars,
             preview,
         ) = self._extract_and_merge_basins(
-            list(parsed_by_id.values()),
+            parsed_basins,
             start_date=start_date,
             end_date=end_date,
             weather_source=weather_source,
@@ -901,29 +844,16 @@ class HistoricalZarrExtractor:
             variables=variables,
             archive_uri=archive_uri,
         )
-        master_size_mb = dir_size_mb(self.master_zarr_path, decimals=2)
-        all_basins = [decode_coord(b) for b in combined_ds.basin.to_numpy()]
-        rel_path = self._relative_master_path()
-        return {
-            'status': 'success',
-            'batch': True,
-            'basins_extracted_count': len(extracted_ids),
-            'extracted_basins': extracted_ids,
-            'weather_source': weather_source,
-            'weather_source_name': source_obj.name,
-            'start_date': time_index[0].strftime('%Y-%m-%d'),
-            'end_date': time_index[-1].strftime('%Y-%m-%d'),
-            'master_zarr_path': str(self.master_zarr_path),
-            'master_zarr_rel_path': rel_path,
-            'zarr_path': str(self.master_zarr_path),
-            'zarr_rel_path': rel_path,
-            'master_size_mb': master_size_mb,
-            'size_mb': master_size_mb,
-            'total_basins_in_master': len(all_basins),
-            'all_basins': all_basins,
-            'n_timesteps': len(time_index),
-            'dimensions': list(combined_ds.dims),
-            'dims': list(combined_ds.dims),
-            'variables': last_vars,
-            'preview': preview,
-        }
+        return self._build_archive_response(
+            combined_ds=combined_ds,
+            source_obj=source_obj,
+            weather_source=weather_source,
+            time_index=time_index,
+            variables=last_vars,
+            preview=preview,
+            extra={
+                'batch': True,
+                'basins_extracted_count': len(extracted_ids),
+                'extracted_basins': extracted_ids,
+            },
+        )

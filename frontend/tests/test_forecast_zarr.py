@@ -1555,6 +1555,64 @@ class ForecastZarrTest(unittest.TestCase):
         # Now that the reader exited, both datasets must be closed cleanly.
         assert sorted(closed_ids) == ['graphcast', 'hres']
 
+    def test_dynamical_cache_releases_lock_during_open_and_closes_dup(
+        self,
+    ) -> None:
+        """Concurrent cold opens do not hold lock and close losing duplicate."""
+        import threading  # noqa: PLC0415
+
+        import frontend.forecast_zarr as fz  # noqa: PLC0415
+
+        reset_dynamical_cache()
+        entered = threading.Event()
+        release = threading.Event()
+        opened_pairs: list[tuple[str, xr.Dataset, xr.Dataset]] = []
+        closed_tags: list[str] = []
+        pair_lock = threading.Lock()
+
+        def fake_open() -> tuple[xr.Dataset, xr.Dataset]:
+            h_ds, g_ds = _build_dynamical_like_datasets(
+                include_net_radiation=True
+            )
+            with pair_lock:
+                tag = f'p{len(opened_pairs)}'
+                opened_pairs.append((tag, h_ds, g_ds))
+            h_ds.set_close(lambda t=tag: closed_tags.append(f'{t}_h'))
+            g_ds.set_close(lambda t=tag: closed_tags.append(f'{t}_g'))
+            if tag == 'p0':
+                entered.set()
+                assert release.wait(timeout=5.0)
+            return h_ds, g_ds
+
+        results: dict[str, tuple[xr.Dataset, xr.Dataset]] = {}
+
+        def worker(name: str) -> None:
+            with _checkout_dynamical_datasets() as pair:
+                results[name] = pair
+                if name == 't1':
+                    release.set()
+
+        with mock.patch.object(fz, '_open_fresh_dynamical_datasets', fake_open):
+            t0 = threading.Thread(target=worker, args=('t0',))
+            t0.start()
+            assert entered.wait(timeout=5.0)
+            # Lock must be unlocked while t0 is opening over network I/O.
+            acquired = fz._DYNAMICAL_CACHE_LOCK.acquire(blocking=False)  # noqa: SLF001
+            if acquired:
+                fz._DYNAMICAL_CACHE_LOCK.release()  # noqa: SLF001
+            assert acquired is True
+            t1 = threading.Thread(target=worker, args=('t1',))
+            t1.start()
+            t0.join(timeout=5.0)
+            t1.join(timeout=5.0)
+
+        assert len(opened_pairs) == 2
+        assert results['t0'] == results['t1']
+        assert results['t1'] == (opened_pairs[1][1], opened_pairs[1][2])
+        assert sorted(closed_tags) == ['p0_g', 'p0_h']
+        reset_dynamical_cache()
+        assert sorted(closed_tags) == ['p0_g', 'p0_h', 'p1_g', 'p1_h']
+
 
 if __name__ == '__main__':
     unittest.main()

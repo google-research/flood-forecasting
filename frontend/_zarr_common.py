@@ -18,17 +18,12 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import math
-import os
 import re
-import shutil
-import threading
 import unicodedata
 import urllib.parse
 import uuid
-import weakref
-from collections.abc import Iterable, Iterator, Mapping
-from pathlib import Path
-from typing import Any
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 import fsspec
 import numpy as np
@@ -38,18 +33,35 @@ import shapely.geometry
 import xarray as xr
 from shapely.geometry.base import BaseGeometry
 
-from frontend._safety import (
-    assert_no_symlink_components,
-    is_link_or_junction,
-    validate_public_https_url,
-    validate_safe_directory,
+from frontend._common import (
+    atomic_swap_zarr_dir,
+    decode_coord,
+    has_control_chars,
+    probe_local_zarr,
+    walk_dir_bytes,
+    zarr_path_lock,
 )
 from frontend.profile_manager import invalidate_zarr_inspect_cache
-from openhydronet.multimet.utils.spatial import find_lat_lon_dims
+from openhydronet.multimet.utils.spatial import (
+    find_lat_lon_dims,
+    slice_coordinates_by_bounds,
+)
 from openhydronet.utils.file_paths import (
     is_dangerous_root,
     validate_safe_path_segment,
 )
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    is_link_or_junction,
+    safe_rmtree,
+    validate_public_https_url,
+    validate_safe_directory,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from openhydronet.multimet.utils.zonal import ZonalWeightMatrix
 
 ALLOWED_REMOTE_SCHEMES: frozenset[str] = frozenset({'https', 'gs', 'gcs', 's3'})
 MAX_POLYGON_VERTICES: int = 50_000
@@ -63,108 +75,61 @@ HPA_PER_KPA: float = 10.0
 MM_PER_M: float = 1000.0
 J_PER_MJ: float = 1_000_000.0
 
-KELVIN_UNITS: frozenset[str] = frozenset(
-    {'k', 'kelvin', 'degk', 'deg_k', 'degree_kelvin', 'degrees_kelvin'}
+
+def _units(spec: str) -> frozenset[str]:
+    """Split a ``|``-delimited unit alias string into a ``frozenset``."""
+    return frozenset(spec.split('|'))
+
+
+_RAD_BASE_UNITS = ('m**-2', 'm-2', '/m^2', '/m2', 'm^-2')
+_RAD_DAY_UNITS = (
+    'm**-2 d**-1',
+    'm-2 d-1',
+    'm^-2 d^-1',
+    'm**-2 day**-1',
+    'm-2 day-1',
+    '/m^2/day',
+    '/m2/day',
+    '/m^2/d',
+    '/m2/d',
 )
-KPA_UNITS: frozenset[str] = frozenset({'kpa', 'kilopascal', 'kilopascals'})
-PA_UNITS: frozenset[str] = frozenset(
-    {'pa', 'pascal', 'pascals', 'n m**-2', 'n m-2', 'n/m^2', 'n/m2'}
+
+
+def _prefixed_units(prefix: str, suffixes: tuple[str, ...]) -> frozenset[str]:
+    """Build aliases prefixed by ``prefix`` (omitting space before ``/``)."""
+    return frozenset(
+        f'{prefix}{s}' if s.startswith('/') else f'{prefix} {s}'
+        for s in suffixes
+    )
+
+
+KELVIN_UNITS = _units('k|kelvin|degk|deg_k|degree_kelvin|degrees_kelvin')
+KPA_UNITS = _units('kpa|kilopascal|kilopascals')
+PA_UNITS = _units('pa|pascal|pascals|n m**-2|n m-2|n/m^2|n/m2')
+HPA_UNITS = _units('hpa|mbar|mb|hectopascal|hectopascals|millibar|millibars')
+RATE_MM_S_UNITS = _units(
+    'kg m**-2 s**-1|kg m-2 s-1|kg m^-2 s^-1|kg/m2/s|kg/m^2/s|kg s-1 m-2'
+    '|mm/s|mm s-1|mm s**-1|mm s^-1'
 )
-HPA_UNITS: frozenset[str] = frozenset(
-    {
-        'hpa',
-        'mbar',
-        'mb',
-        'hectopascal',
-        'hectopascals',
-        'millibar',
-        'millibars',
-    }
+RATE_M_S_UNITS = _units('m/s|m s-1|m s**-1|m s^-1')
+DEPTH_M_UNITS = _units('m|meter|meters|metre|metres')
+DEPTH_MM_UNITS = _units(
+    'mm|millimeter|millimeters|millimetre|millimetres'
+    '|kg m-2|kg m**-2|kg/m2|kg/m^2'
 )
-RATE_MM_S_UNITS: frozenset[str] = frozenset(
-    {
-        'kg m**-2 s**-1',
-        'kg m-2 s-1',
-        'kg m^-2 s^-1',
-        'kg/m2/s',
-        'kg/m^2/s',
-        'kg s-1 m-2',
-        'mm/s',
-        'mm s-1',
-        'mm s**-1',
-        'mm s^-1',
-    }
-)
-RATE_M_S_UNITS: frozenset[str] = frozenset(
-    {'m/s', 'm s-1', 'm s**-1', 'm s^-1'}
-)
-DEPTH_M_UNITS: frozenset[str] = frozenset(
-    {'m', 'meter', 'meters', 'metre', 'metres'}
-)
-DEPTH_MM_UNITS: frozenset[str] = frozenset(
-    {
-        'mm',
-        'millimeter',
-        'millimeters',
-        'millimetre',
-        'millimetres',
-        'kg m-2',
-        'kg m**-2',
-        'kg/m2',
-        'kg/m^2',
-    }
-)
-DAILY_M_UNITS: frozenset[str] = frozenset(
-    {'m/day', 'm/d', 'm d-1', 'm day-1', 'm d**-1', 'm day**-1'}
-)
-JOULE_M2_UNITS: frozenset[str] = frozenset(
-    {'j m**-2', 'j m-2', 'j/m^2', 'j/m2', 'j m^-2'}
-)
-JOULE_M2_DAY_UNITS: frozenset[str] = frozenset(
-    {
-        'j m**-2 d**-1',
-        'j m-2 d-1',
-        'j m^-2 d^-1',
-        'j m**-2 day**-1',
-        'j m-2 day-1',
-        'j/m^2/day',
-        'j/m2/day',
-        'j/m^2/d',
-        'j/m2/d',
-    }
-)
-MJ_M2_UNITS: frozenset[str] = frozenset(
-    {'mj m**-2', 'mj m-2', 'mj/m^2', 'mj/m2', 'mj m^-2'}
-)
-MJ_M2_DAY_UNITS: frozenset[str] = frozenset(
-    {
-        'mj m**-2 d**-1',
-        'mj m-2 d-1',
-        'mj m^-2 d^-1',
-        'mj m**-2 day**-1',
-        'mj m-2 day-1',
-        'mj/m^2/day',
-        'mj/m2/day',
-        'mj/m^2/d',
-        'mj/m2/d',
-    }
-)
+DAILY_M_UNITS = _units('m/day|m/d|m d-1|m day-1|m d**-1|m day**-1')
+JOULE_M2_UNITS = _prefixed_units('j', _RAD_BASE_UNITS)
+JOULE_M2_DAY_UNITS = _prefixed_units('j', _RAD_DAY_UNITS)
+MJ_M2_UNITS = _prefixed_units('mj', _RAD_BASE_UNITS)
+MJ_M2_DAY_UNITS = _prefixed_units('mj', _RAD_DAY_UNITS)
 
 _REMOTE_CONNECT_TIMEOUT_S: float = 15.0
 _REMOTE_READ_TIMEOUT_S: float = 60.0
 _REMOTE_TOTAL_TIMEOUT_S: float = 120.0
-_ASCII_MIN: int = 32
-_ASCII_DEL: int = 127
 _MAX_LON_DEG: float = 180.0
 _MAX_LAT_DEG: float = 90.0
-_AREA_PROPERTY_KEYS: tuple[str, ...] = (
-    'area_km2',
-    'area',
-    'basin_area',
-    'SUB_AREA',
-    'sub_area',
-)
-_BASIN_ID_PROPERTY_KEYS: tuple[str, ...] = (
+_AREA_PROPERTY_KEYS = ('area_km2', 'area', 'basin_area', 'SUB_AREA', 'sub_area')
+_BASIN_ID_PROPERTY_KEYS = (
     'basin_id',
     'catchment_id',
     'gauge_id',
@@ -172,21 +137,15 @@ _BASIN_ID_PROPERTY_KEYS: tuple[str, ...] = (
     'hybas_id',
     'id',
 )
-
-_PATH_LOCKS_GUARD = threading.Lock()
-_PATH_LOCKS: weakref.WeakValueDictionary[Path, threading.RLock] = (
-    weakref.WeakValueDictionary()
-)
+_POLY_TYPES = (shapely.geometry.Polygon, shapely.geometry.MultiPolygon)
+atomic_swap_directory = atomic_swap_zarr_dir
+dir_size_bytes = walk_dir_bytes
 
 
 def _has_control_or_whitespace(value: str) -> bool:
     """Return True if ``value`` contains ASCII/Unicode controls or spaces."""
-    return any(
-        ord(ch) < _ASCII_MIN
-        or ord(ch) == _ASCII_DEL
-        or ch.isspace()
-        or unicodedata.category(ch)[0] == 'C'
-        for ch in value
+    return has_control_chars(value) or any(
+        ch.isspace() or unicodedata.category(ch)[0] == 'C' for ch in value
     )
 
 
@@ -243,35 +202,69 @@ def validate_positive_area_km2(
     return area_val
 
 
-def _check_raw_geojson_polygon(raw_geom: Mapping[str, Any]) -> None:
-    """Validate raw GeoJSON polygon type, ring structure, and vertex cap."""
-    geom_type = raw_geom.get('type')
-    if geom_type not in {'Polygon', 'MultiPolygon'}:
-        raise TypeError(
-            f'Geometry must be Polygon or MultiPolygon, got {geom_type}.'
-        )
-    coords = raw_geom.get('coordinates')
-    if not isinstance(coords, (list, tuple)):
-        raise TypeError('GeoJSON polygon coordinates must be a sequence.')
-    polygons = [coords] if geom_type == 'Polygon' else coords
-    total_vertices = 0
-    total_rings = 0
+def _is_nonstring_sequence(value: object) -> bool:
+    """Return True if ``value`` is a ``Sequence`` but not ``str``/``bytes``."""
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
+def _count_polygon_rings(
+    polygons: Sequence[Any],
+    *,
+    max_vertices: int,
+    max_rings: int,
+    bad_type_exc: type[Exception],
+) -> None:
+    """Validate ring sequence types and enforce ring and vertex count caps."""
+    total_vertices = total_rings = 0
     for poly in polygons:
-        if not isinstance(poly, (list, tuple)):
-            raise TypeError('Invalid GeoJSON polygon ring list.')
+        if not _is_nonstring_sequence(poly) or not poly:
+            raise bad_type_exc('Invalid GeoJSON polygon ring list.')
         for ring in poly:
-            if not isinstance(ring, (list, tuple)):
-                raise TypeError('Invalid GeoJSON linear ring.')
+            if not _is_nonstring_sequence(ring) or not ring:
+                raise bad_type_exc('Invalid GeoJSON linear ring.')
             total_rings += 1
             total_vertices += len(ring)
-            if (
-                total_vertices > MAX_POLYGON_VERTICES
-                or total_rings > MAX_POLYGON_VERTICES
-            ):
+            if total_rings > max_rings:
+                raise ValueError(
+                    f'Polygon geometry has more than {max_rings} rings.'
+                )
+            if total_vertices > max_vertices:
                 raise ValueError(
                     f'Polygon vertex count ({total_vertices}) exceeds maximum'
-                    f' allowed ({MAX_POLYGON_VERTICES}).'
+                    f' allowed ({max_vertices}) vertices.'
                 )
+
+
+def _check_raw_geojson_polygon(
+    raw_geom: Mapping[str, Any],
+    *,
+    max_vertices: int = MAX_POLYGON_VERTICES,
+    max_rings: int = MAX_POLYGON_VERTICES,
+    bad_type_exc: type[Exception] = TypeError,
+) -> None:
+    """Validate raw GeoJSON polygon type, ring structure, and size caps."""
+    geom_type = raw_geom.get('type')
+    if geom_type not in {'Polygon', 'MultiPolygon'}:
+        raise bad_type_exc(
+            f'Geometry must be Polygon or MultiPolygon, got {geom_type!r}.'
+        )
+    coords = raw_geom.get('coordinates')
+    if not _is_nonstring_sequence(coords):
+        raise bad_type_exc('GeoJSON polygon coordinates must be a sequence.')
+    if not coords:
+        raise ValueError('GeoJSON polygon geometry has no coordinates.')
+    polygons: Sequence[Any] = [coords] if geom_type == 'Polygon' else coords
+    if len(polygons) > max_rings:
+        raise ValueError(
+            f'Polygon geometry has {len(polygons)} polygons, exceeding maximum'
+            f' {max_rings}.'
+        )
+    _count_polygon_rings(
+        polygons,
+        max_vertices=max_vertices,
+        max_rings=max_rings,
+        bad_type_exc=bad_type_exc,
+    )
 
 
 def _extract_feature_parts(
@@ -361,58 +354,101 @@ def _validate_epsg4326_bounds(geom: BaseGeometry) -> None:
             )
 
 
-def _validate_polygon_geometry(geom: BaseGeometry) -> BaseGeometry:
+def _repair_polygon_geometry(
+    geom: BaseGeometry, n_vertices: int, *, max_vertices: int, reason: str
+) -> BaseGeometry:
+    """Attempt ``make_valid`` repair within vertex caps and bounds."""
+    if n_vertices > MAX_REPAIR_POLYGON_VERTICES:
+        raise ValueError(
+            f'Invalid polygon geometry with {n_vertices} vertices exceeds'
+            f' repair limit ({MAX_REPAIR_POLYGON_VERTICES}): {reason}.'
+        )
+    repaired = shapely.make_valid(geom)
+    if isinstance(repaired, shapely.geometry.GeometryCollection):
+        polys = [
+            g
+            for g in repaired.geoms
+            if isinstance(g, _POLY_TYPES) and not g.is_empty
+        ]
+        repaired = shapely.unary_union(polys) if polys else repaired
+    if (
+        not isinstance(repaired, _POLY_TYPES)
+        or repaired.is_empty
+        or repaired.area <= 0.0
+    ):
+        raise ValueError(f'Invalid polygon geometry: {reason}.')
+    repaired_vertices = int(shapely.get_num_coordinates(repaired))
+    if repaired_vertices > max_vertices:
+        raise ValueError(
+            f'Repaired polygon vertex count ({repaired_vertices}) exceeds'
+            f' maximum allowed ({max_vertices}).'
+        )
+    _validate_epsg4326_bounds(repaired)
+    return repaired
+
+
+def _validate_polygon_geometry(
+    geom: BaseGeometry,
+    *,
+    max_vertices: int = MAX_POLYGON_VERTICES,
+    allow_repair: bool = True,
+    bad_type_exc: type[Exception] = TypeError,
+) -> BaseGeometry:
     """Validate that ``geom`` is a bounded, valid, finite polygonal geometry."""
-    poly_types = (shapely.geometry.Polygon, shapely.geometry.MultiPolygon)
-    if not isinstance(geom, poly_types):
-        raise TypeError(
+    if not isinstance(geom, _POLY_TYPES):
+        raise bad_type_exc(
             f'Geometry must be Polygon or MultiPolygon, got {geom.geom_type}.'
         )
     if geom.is_empty:
         raise ValueError('Polygon geometry must not be empty.')
 
     n_vertices = int(shapely.get_num_coordinates(geom))
-    if n_vertices > MAX_POLYGON_VERTICES:
+    if n_vertices > max_vertices:
         raise ValueError(
             f'Polygon vertex count ({n_vertices}) exceeds maximum allowed'
-            f' ({MAX_POLYGON_VERTICES}).'
+            f' ({max_vertices}) vertices.'
         )
 
     _validate_epsg4326_bounds(geom)
 
     if not geom.is_valid:
         reason = shapely.is_valid_reason(geom)
-        if n_vertices > MAX_REPAIR_POLYGON_VERTICES:
-            raise ValueError(
-                f'Invalid polygon geometry with {n_vertices} vertices exceeds'
-                f' repair limit ({MAX_REPAIR_POLYGON_VERTICES}): {reason}.'
-            )
-        repaired = shapely.make_valid(geom)
-        if isinstance(repaired, shapely.geometry.GeometryCollection):
-            polys = [
-                g
-                for g in repaired.geoms
-                if isinstance(g, poly_types) and not g.is_empty
-            ]
-            repaired = shapely.unary_union(polys) if polys else repaired
-        if (
-            not isinstance(repaired, poly_types)
-            or repaired.is_empty
-            or repaired.area <= 0.0
-        ):
-            raise ValueError(f'Invalid polygon geometry: {reason}.')
-        repaired_vertices = int(shapely.get_num_coordinates(repaired))
-        if repaired_vertices > MAX_POLYGON_VERTICES:
-            raise ValueError(
-                f'Repaired polygon vertex count ({repaired_vertices}) exceeds'
-                f' maximum allowed ({MAX_POLYGON_VERTICES}).'
-            )
-        _validate_epsg4326_bounds(repaired)
-        geom = repaired
+        if not allow_repair:
+            raise ValueError(f'Geometry is not a valid polygon: {reason}.')
+        geom = _repair_polygon_geometry(
+            geom, n_vertices, max_vertices=max_vertices, reason=reason
+        )
 
     if geom.area <= 0.0:
         raise ValueError('Polygon geometry must have positive area.')
     return geom
+
+
+def validate_geojson_polygon(
+    geometry: Mapping[str, Any],
+    *,
+    max_vertices: int = MAX_POLYGON_VERTICES,
+    max_rings: int = MAX_POLYGON_VERTICES,
+    allow_repair: bool = True,
+    bad_type_exc: type[Exception] = TypeError,
+) -> BaseGeometry:
+    """Validate a GeoJSON Polygon/MultiPolygon mapping into a Shapely shape."""
+    if not isinstance(geometry, Mapping):
+        raise bad_type_exc(
+            'Geometry must be Polygon or MultiPolygon, got None.'
+        )
+    _check_raw_geojson_polygon(
+        geometry,
+        max_vertices=max_vertices,
+        max_rings=max_rings,
+        bad_type_exc=bad_type_exc,
+    )
+    return _validate_polygon_geometry(
+        shapely.geometry.shape(dict(geometry)),
+        max_vertices=max_vertices,
+        allow_repair=allow_repair,
+        bad_type_exc=bad_type_exc,
+    )
 
 
 def parse_polygon_input(
@@ -460,13 +496,6 @@ def parse_polygon_input(
         props,
         validate_safe_path_segment(resolved_id, label='basin_id'),
     )
-
-
-def decode_coord(val: Any) -> str:  # noqa: ANN401
-    """Decode a Zarr coordinate scalar (bytes, ``np.bytes_``, or str) to str."""
-    if isinstance(val, (bytes, bytearray, np.bytes_)):
-        return bytes(val).decode('utf-8', errors='replace')
-    return str(val)
 
 
 def normalize_basin_coords(ds: xr.Dataset) -> xr.Dataset:
@@ -557,94 +586,91 @@ def _remote_storage_options(scheme: str) -> dict[str, Any]:
     return {}
 
 
+_ZARR_MARKERS: tuple[tuple[str, bool], ...] = (
+    ('zarr.json', False),
+    ('.zmetadata', True),
+    ('.zgroup', False),
+)
+
+
 @contextlib.contextmanager
 def validate_and_open_zarr(source: str | Path) -> Iterator[xr.Dataset]:
     """Validate and open a local/remote Zarr store, always closing on exit."""
     uri = str(source)
+    storage_options: dict[str, Any] | None = None
     if '://' in uri:
         validate_remote_zarr_url(uri)
         scheme = urllib.parse.urlsplit(uri).scheme.lower()
-        storage_options = _remote_storage_options(scheme)
-        fs, fs_path = fsspec.core.url_to_fs(uri, **storage_options)
+        opts = _remote_storage_options(scheme)
+        fs, fs_path = fsspec.core.url_to_fs(uri, **opts)
         clean_path = fs_path.rstrip('/')
-        if fs.exists(f'{clean_path}/zarr.json'):
-            is_consolidated = False
-        elif fs.exists(f'{clean_path}/.zmetadata'):
-            is_consolidated = True
-        elif fs.exists(f'{clean_path}/.zgroup'):
-            is_consolidated = False
-        else:
+        matched = next(
+            (
+                cons
+                for marker, cons in _ZARR_MARKERS
+                if fs.exists(f'{clean_path}/{marker}')
+            ),
+            None,
+        )
+        if matched is None:
             raise FileNotFoundError(
                 f'Remote Zarr archive not found at {uri!r}.'
             )
-        ds = xr.open_zarr(
-            uri,
-            consolidated=is_consolidated,
-            decode_timedelta=False,
-            storage_options=storage_options or None,
-        )
+        target, is_consolidated, storage_options = uri, matched, opts or None
     else:
         local_path = assert_no_symlink_components(source, label='Zarr store')
         if not local_path.exists():
             raise FileNotFoundError(f'Local Zarr archive not found at {uri!r}.')
-        if (local_path / 'zarr.json').is_file():
-            is_consolidated = False
-        elif (local_path / '.zmetadata').is_file():
-            is_consolidated = True
-        elif (local_path / '.zgroup').is_file():
-            is_consolidated = False
-        else:
+        exists, _, is_consolidated = probe_local_zarr(local_path)
+        if not exists:
             raise FileNotFoundError(f'Path {uri!r} is not a valid Zarr store.')
-        ds = xr.open_zarr(
-            str(local_path),
-            consolidated=is_consolidated,
-            decode_timedelta=False,
-        )
+        target = str(local_path)
 
+    ds = xr.open_zarr(
+        target,
+        consolidated=is_consolidated,
+        decode_timedelta=False,
+        storage_options=storage_options,
+    )
     try:
         yield ds
     finally:
         ds.close()
 
 
-def _get_path_lock(target_path: Path) -> threading.RLock:
-    """Return a process-wide re-entrant lock keyed by resolved ``path``."""
-    resolved = target_path.resolve()
-    with _PATH_LOCKS_GUARD:
-        lock = _PATH_LOCKS.get(resolved)
-        if lock is None:
-            lock = threading.RLock()
-            _PATH_LOCKS[resolved] = lock
-        return lock
-
-
-@contextlib.contextmanager
-def zarr_path_lock(target_path: Path) -> Iterator[None]:
-    """Acquire the process-wide per-path ``RLock`` for ``target_path``."""
-    with _get_path_lock(target_path):
-        yield
-
-
 def _safe_rmtree_sibling(path: Path, *, parent: Path) -> None:
     """Delete a temporary sibling file or directory inside ``parent``."""
     if not path.exists() and not is_link_or_junction(path):
         return
-    if is_link_or_junction(path):
-        raise ValueError(f'Refusing to remove symlink staging dir: {path}')
-    resolved_parent = parent.resolve()
-    resolved_path = path.resolve()
-    if (
-        resolved_path == resolved_parent
-        or resolved_path.parent != resolved_parent
-        or is_dangerous_root(resolved_path)
-    ):
-        raise ValueError(
-            f'Refusing to delete {path} outside expected parent {parent}.'
-        )
-    if resolved_path.is_dir():
-        shutil.rmtree(resolved_path)
-    else:
-        resolved_path.unlink()
+    safe_rmtree(
+        path,
+        root=parent,
+        direct_child_only=True,
+        allow_file=True,
+        label='staging dir',
+    )
+
+
+def _coerce_string_coords_to_object(ds: xr.Dataset) -> xr.Dataset:
+    """Return ``ds`` with string-like coordinates coerced to object dtype."""
+    updates: dict[str, tuple[Any, ...]] = {}
+    for name, var in ds.coords.items():
+        dtype = var.dtype
+        if (
+            dtype.kind in ('U', 'S', 'T')
+            or str(dtype) in ('str', 'string')
+            or isinstance(dtype, pd.StringDtype)
+        ):
+            arr = var.to_numpy()
+            decoded = np.asarray(
+                [decode_coord(v) for v in arr.ravel()], dtype=object
+            ).reshape(arr.shape)
+            updates[str(name)] = (
+                (var.dims, decoded, dict(var.attrs))
+                if var.attrs
+                else (var.dims, decoded)
+            )
+    return ds.assign_coords(updates) if updates else ds
 
 
 def _build_chunk_encoding(
@@ -681,6 +707,7 @@ def atomic_write_zarr_v2(
     target_path: Path,
     *,
     chunk_spec: Mapping[str, int],
+    coerce_string_coords: bool = False,
 ) -> None:
     """Atomically write ``ds`` as consolidated Zarr v2 with 3-way rollback."""
     parent_dir = validate_output_dir(target_path.parent)
@@ -696,13 +723,12 @@ def atomic_write_zarr_v2(
             raise ValueError(
                 f'Zarr target exists and is not a directory: {resolved_target}'
             )
-        ds_chunked, encoding = _build_chunk_encoding(ds, chunk_spec)
-        token = uuid.uuid4().hex[:12]
-        tmp_dir = resolved_target.with_name(
-            f'.{resolved_target.name}.{token}.tmp'
+        ds_prepared = (
+            _coerce_string_coords_to_object(ds) if coerce_string_coords else ds
         )
-        bak_dir = resolved_target.with_name(
-            f'.{resolved_target.name}.{token}.bak'
+        ds_chunked, encoding = _build_chunk_encoding(ds_prepared, chunk_spec)
+        tmp_dir = resolved_target.with_name(
+            f'.{resolved_target.name}.{uuid.uuid4().hex[:12]}.tmp'
         )
         try:
             ds_chunked.to_zarr(
@@ -712,22 +738,14 @@ def atomic_write_zarr_v2(
                 consolidated=True,
                 encoding=encoding or None,
             )
-            had_existing = resolved_target.exists()
-            if had_existing:
-                resolved_target.replace(bak_dir)
-            try:
-                tmp_dir.replace(resolved_target)
-            except BaseException:
-                if (
-                    had_existing
-                    and not resolved_target.exists()
-                    and bak_dir.exists()
-                ):
-                    bak_dir.replace(resolved_target)
-                raise
-            invalidate_zarr_inspect_cache(resolved_target)
-            if had_existing and bak_dir.exists():
-                _safe_rmtree_sibling(bak_dir, parent=parent_dir)
+            atomic_swap_zarr_dir(
+                tmp_dir,
+                resolved_target,
+                lock_path=resolved_target,
+                on_swapped=lambda: invalidate_zarr_inspect_cache(
+                    resolved_target
+                ),
+            )
         finally:
             if tmp_dir.exists() or is_link_or_junction(tmp_dir):
                 _safe_rmtree_sibling(tmp_dir, parent=parent_dir)
@@ -768,22 +786,6 @@ def to_naive_utc_index(values: Any) -> pd.DatetimeIndex:  # noqa: ANN401
     if idx.tz is not None:
         idx = idx.tz_convert('UTC').tz_localize(None)
     return idx
-
-
-def dir_size_bytes(path: Path) -> int:
-    """Return total byte size of non-symlink files under ``path``."""
-    if is_link_or_junction(path) or not path.exists():
-        return 0
-    total = 0
-    for root, dirs, files in os.walk(path, followlinks=False):
-        root_path = Path(root)
-        dirs[:] = [d for d in dirs if not is_link_or_junction(root_path / d)]
-        for fname in files:
-            fpath = root_path / fname
-            with contextlib.suppress(OSError):
-                if not is_link_or_junction(fpath) and fpath.is_file():
-                    total += fpath.stat().st_size
-    return total
 
 
 def dir_size_mb(path: Path, *, decimals: int = 2) -> float:
@@ -929,26 +931,154 @@ def convert_variable_units(
     return out
 
 
-def validate_http_server_url(server_url: object) -> str | None:
-    """Return a validated ``http``/``https`` URL without controls or creds."""
-    if not isinstance(server_url, str):
-        return None
-    candidate = server_url.strip()
-    if not candidate or _has_control_or_whitespace(candidate):
-        return None
-    try:
-        parsed = urllib.parse.urlsplit(candidate)
-        _ = parsed.port
-    except ValueError:
-        return None
+def variable_kind_for_name(var_name: str) -> str:
+    """Classify a weather variable name into a physical unit category."""
+    lower = var_name.lower()
+    if 'precip' in lower or lower == 'tp':
+        return 'precipitation'
+    if 'evap' in lower or lower == 'pev':
+        return 'evaporation'
+    if 'temp' in lower or lower in {'t2m', 'd2m', '2t'}:
+        return 'temperature'
+    if 'pressure' in lower or lower == 'sp':
+        return 'pressure'
     if (
-        parsed.scheme.lower() not in {'http', 'https'}
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
+        'radiation' in lower
+        or 'solar' in lower
+        or 'thermal' in lower
+        or lower in {'ssr', 'str'}
     ):
-        return None
-    return candidate
+        return 'radiation'
+    return 'dimensionless'
+
+
+def parse_and_dedupe_batch(
+    features: Sequence[Mapping[str, Any] | BaseGeometry],
+    *,
+    empty_message: str = 'No catchment features provided.',
+    set_catchment_id: bool = False,
+) -> list[tuple[BaseGeometry, dict[str, Any], str, float]]:
+    """Parse, validate, and deduplicate catchment features by basin ID."""
+    if not features:
+        raise ValueError(empty_message)
+    by_id: dict[str, tuple[BaseGeometry, dict[str, Any], str, float]] = {}
+    for feat in features:
+        geom, props, cid = parse_polygon_input(feat)
+        area_km2 = validate_positive_area_km2(props, geom, basin_id=cid)
+        if set_catchment_id:
+            props['catchment_id'] = cid
+        by_id[cid] = (geom, props, cid, area_km2)
+    return list(by_id.values())
+
+
+def relative_to_parent(path: Path, output_dir: Path) -> str:
+    """Return ``path`` relative to ``output_dir.parent``, or as absolute str."""
+    try:
+        return str(path.relative_to(output_dir.parent))
+    except ValueError:
+        return str(path)
+
+
+def slice_and_build_zonal_matrix(  # noqa: PLR0913
+    ds: xr.Dataset,
+    axes: tuple[str, str, np.ndarray, np.ndarray, float, float],
+    bounds: tuple[float, float, float, float],
+    basin_ids: Sequence[str],
+    geoms: Sequence[BaseGeometry],
+    *,
+    buffer_degrees: float | None = None,
+) -> tuple[xr.Dataset, ZonalWeightMatrix | None]:
+    """Slice ``ds`` around ``bounds`` and build a ``ZonalWeightMatrix``."""
+    lat_dim, lon_dim, full_lats, full_lons, dlat, dlon = axes
+    buf = max(dlat, dlon) * 2.0 if buffer_degrees is None else buffer_degrees
+    sub_lats, sub_lons, lat_slice, lon_slice = slice_coordinates_by_bounds(
+        full_lats, full_lons, bounds, buffer_degrees=buf
+    )
+    ds_sub = ds.isel({lat_dim: lat_slice, lon_dim: lon_slice})
+    if len(sub_lats) == 0 or len(sub_lons) == 0:
+        return ds_sub, None
+    import geopandas as gpd  # noqa: PLC0415
+
+    from openhydronet.multimet.utils.zonal import (  # noqa: PLC0415
+        ZonalWeightMatrix,
+    )
+
+    basins_gdf = gpd.GeoDataFrame(
+        {'geometry': list(geoms)},
+        index=pd.Index(list(basin_ids), name='basin_id'),
+        crs='EPSG:4326',
+    )
+    return ds_sub, ZonalWeightMatrix.from_geodataframe(
+        basins_gdf=basins_gdf,
+        lats=sub_lats,
+        lons=sub_lons,
+        cell_res_lat=dlat,
+        cell_res_lon=dlon,
+    )
+
+
+def basin_metadata_vars_and_coords(  # noqa: PLR0913
+    basin_id: str,
+    area_km2: float,
+    lat: float,
+    lon: float,
+    dates: pd.DatetimeIndex,
+    *,
+    include_basin_area: bool = False,
+    round_coords: int | None = None,
+    area_long_name: str = 'Contributing Drainage Area',
+    lat_long_name: str = 'Catchment Outlet Latitude',
+    lon_long_name: str = 'Catchment Outlet Longitude',
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build standard single-basin metadata ``data_vars`` and ``coords``."""
+    area_arr = np.array([area_km2], dtype=np.float32)
+    area_attrs = {'units': 'km2', 'long_name': area_long_name}
+    data_vars: dict[str, Any] = {}
+    if include_basin_area:
+        data_vars['basin_area'] = (['basin'], area_arr, dict(area_attrs))
+    data_vars['area_km2'] = (['basin'], area_arr.copy(), dict(area_attrs))
+    lat_val = round(lat, round_coords) if round_coords is not None else lat
+    lon_val = round(lon, round_coords) if round_coords is not None else lon
+    data_vars['latitude'] = (
+        ['basin'],
+        np.array([lat_val], dtype=np.float32),
+        {'units': 'degrees_north', 'long_name': lat_long_name},
+    )
+    data_vars['longitude'] = (
+        ['basin'],
+        np.array([lon_val], dtype=np.float32),
+        {'units': 'degrees_east', 'long_name': lon_long_name},
+    )
+    coords: dict[str, Any] = {
+        'basin': [basin_id],
+        'basin_id': ('basin', [basin_id]),
+        'date': dates,
+        'issue_time': ('date', dates),
+    }
+    return data_vars, coords
+
+
+def locked_merge_write_zarr(
+    master_path: Path,
+    incoming_batch: xr.Dataset,
+    *,
+    merge_fn: Callable[[xr.Dataset, xr.Dataset], xr.Dataset],
+    chunk_spec_fn: Callable[[xr.Dataset], Mapping[str, int]],
+    postprocess_fn: Callable[[xr.Dataset], xr.Dataset] | None = None,
+) -> xr.Dataset:
+    """Merge ``incoming_batch`` into ``master_path`` under lock and write."""
+    with zarr_path_lock(master_path):
+        if master_path.exists():
+            with validate_and_open_zarr(master_path) as existing_raw:
+                combined = merge_fn(existing_raw.load(), incoming_batch)
+        else:
+            combined = normalize_basin_coords(incoming_batch)
+        if postprocess_fn is not None:
+            combined = postprocess_fn(combined)
+        atomic_write_zarr_v2(
+            combined, master_path, chunk_spec=chunk_spec_fn(combined)
+        )
+        return combined
 
 
 __all__ = [
@@ -975,7 +1105,9 @@ __all__ = [
     'RATE_M_S_UNITS',
     'SECONDS_PER_DAY',
     'ZARR_FORMAT_V2',
+    'atomic_swap_directory',
     'atomic_write_zarr_v2',
+    'basin_metadata_vars_and_coords',
     'clamp_nonnegative_finite',
     'convert_variable_units',
     'decode_coord',
@@ -983,17 +1115,22 @@ __all__ = [
     'dir_size_mb',
     'extract_grid_axes',
     'extract_outlet_coords',
+    'locked_merge_write_zarr',
     'normalize_basin_coords',
     'normalize_unit_str',
+    'parse_and_dedupe_batch',
     'parse_polygon_input',
+    'relative_to_parent',
     'resolve_lat_lon_dims',
     'sanitize_preview_list',
+    'slice_and_build_zonal_matrix',
     'to_naive_utc_index',
     'to_naive_utc_timestamp',
     'validate_and_open_zarr',
-    'validate_http_server_url',
+    'validate_geojson_polygon',
     'validate_output_dir',
     'validate_positive_area_km2',
     'validate_remote_zarr_url',
+    'variable_kind_for_name',
     'zarr_path_lock',
 ]

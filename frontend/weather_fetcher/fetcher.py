@@ -34,18 +34,20 @@ import os
 import threading
 import types
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 import shapely.geometry
-import shapely.validation
 import xarray as xr
 
-from frontend._safety import is_link_or_junction, open_nofollow_regular_fd
+from frontend._zarr_common import validate_geojson_polygon
 from frontend.weather_fetcher.config import (
     DYNAMICAL_MODELS,
     GRID_DEG,
+    GRID_LATS,
+    GRID_LONS,
     MAX_LEAD_HOURS,
     MODEL_NATIVE_LEAD_HOURS,
     N_LAT,
@@ -72,23 +74,18 @@ from openhydronet.multimet.utils.zonal import (
     ZonalWeightCalculator,
     weighted_mean_valid_with_coverage,
 )
+from openhydronet.utils.safety import (
+    is_link_or_junction,
+    open_nofollow_regular_fd,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable
-    from pathlib import Path
+    from collections.abc import Callable, Collection, Iterable
     from typing import Self
 
 StreamHandle = tuple[mmap.mmap, int, int, int, bool]
 
 logger = logging.getLogger(__name__)
-
-# Read-only grid cell centres of the stored 0.25 deg global planes.
-GRID_LATS: np.ndarray = np.linspace(90.0, -90.0, N_LAT, dtype=np.float64)
-GRID_LATS.setflags(write=False)
-GRID_LONS: np.ndarray = np.linspace(
-    -180.0, 180.0, N_LON, endpoint=False, dtype=np.float64
-)
-GRID_LONS.setflags(write=False)
 
 WIND_BASE_STEP_DEG: float = 1.0
 WIND_MAX_SUBSAMPLE: int = 4
@@ -301,6 +298,9 @@ def _parse_init_time(init_time: object) -> datetime.datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=datetime.UTC)
     return parsed.astimezone(datetime.UTC)
+
+
+parse_init_time = _parse_init_time
 
 
 def _open_stream_fd(fpath: Path, real_dir: Path) -> tuple[int, os.stat_result]:
@@ -1043,6 +1043,9 @@ def _wind_grid_step_deg(resolution_deg: float | None, subsample: int) -> float:
     return WIND_BASE_STEP_DEG * int(subsample)
 
 
+wind_grid_step_deg = _wind_grid_step_deg
+
+
 def _validate_wind_bbox(
     bbox: tuple[float, float, float, float],
 ) -> tuple[float, float, float, float]:
@@ -1110,10 +1113,7 @@ def _wind_sample_axes(
 
 def _to_json_list(values: np.ndarray) -> list[float | None]:
     """Convert a 2D array to a flat JSON-ready list of rounded floats/None."""
-    return [
-        round(float(x), 2) if math.isfinite(x) else None
-        for x in values.astype(np.float64).ravel().tolist()
-    ]
+    return _rounded_series(values.ravel(), values.size, 2)
 
 
 def fetch_wind_grid(  # noqa: PLR0913, PLR0917
@@ -1187,6 +1187,22 @@ def round_or_none(value: float | None, digits: int) -> float | None:
     return round(float(value), digits)
 
 
+def _weighted_cell_rate(
+    rates_col: np.ndarray, info: Mapping[str, Any], lead_h: float
+) -> float | None:
+    """Return duration-weighted rain rate at ``lead_h`` from a cell column."""
+    steps = rate_file_steps(info, lead_h)
+    if not steps:
+        return None
+    values = rates_col[steps].astype(np.float64, copy=False)
+    value = (
+        float(values[0])
+        if len(steps) == 1
+        else float(np.dot(_rate_step_weights(info, steps), values))
+    )
+    return value if math.isfinite(value) else None
+
+
 def extract_point_value(  # noqa: PLR0913, PLR0917
     arrays: Mapping[str, np.ndarray],
     stream_info: Mapping[str, Mapping[str, Any]],
@@ -1210,22 +1226,13 @@ def extract_point_value(  # noqa: PLR0913, PLR0917
         np.array([lat], dtype=np.float64), np.array([lon], dtype=np.float64)
     )
     if suffix == 'precip':
-        rate_steps = rate_file_steps(info, lead_val)
-        if not rate_steps:
-            return None
-        values = arr[rate_steps, rows[0], cols[0]].astype(np.float64)
-        value = (
-            float(values[0])
-            if len(rate_steps) == 1
-            else float(np.dot(_rate_step_weights(info, rate_steps), values))
-        )
-    else:
-        file_step = file_step_for_lead(info, lead_val, is_rate=False)
-        if file_step is None:
-            return None
-        value = float(arr[file_step, rows[0], cols[0]]) + float(
-            info.get('offset', 0.0)
-        )
+        return _weighted_cell_rate(arr[:, rows[0], cols[0]], info, lead_val)
+    file_step = file_step_for_lead(info, lead_val, is_rate=False)
+    if file_step is None:
+        return None
+    value = float(arr[file_step, rows[0], cols[0]]) + float(
+        info.get('offset', 0.0)
+    )
     return value if math.isfinite(value) else None
 
 
@@ -1345,16 +1352,7 @@ def _point_curves_for_model(  # noqa: PLR0913
     if p_info and p_arr is not None:
         p_col = p_arr[:, cell[0], cell[1]].astype(np.float64)
         precip_curve = [
-            round_or_none(
-                float(p_col[steps[0]])
-                if len(steps) == 1
-                else float(
-                    np.dot(_rate_step_weights(p_info, steps), p_col[steps])
-                ),
-                2,
-            )
-            if (steps := rate_file_steps(p_info, lh))
-            else None
+            round_or_none(_weighted_cell_rate(p_col, p_info, lh), 2)
             for lh in lead_hours
         ]
         accum_curve = [
@@ -1464,44 +1462,6 @@ def fetch_point_timeseries(  # noqa: PLR0913, PLR0917
     }
 
 
-def _check_geojson_complexity(geom_type: str, coords: Sequence[Any]) -> None:
-    """Enforce ring and vertex count caps on raw GeoJSON coordinates."""
-    polygons = [coords] if geom_type == 'Polygon' else coords
-    if len(polygons) > _MAX_GEOJSON_RINGS:
-        raise ValueError(
-            f'Catchment geometry has {len(polygons)} polygons, exceeding'
-            f' maximum {_MAX_GEOJSON_RINGS}.'
-        )
-    ring_count = vertex_count = 0
-    for poly_rings in polygons:
-        if (
-            not isinstance(poly_rings, Sequence)
-            or isinstance(poly_rings, (str, bytes))
-            or not poly_rings
-        ):
-            raise ValueError('Catchment polygon rings must be non-empty lists.')
-        ring_count += len(poly_rings)
-        if ring_count > _MAX_GEOJSON_RINGS:
-            raise ValueError(
-                f'Catchment geometry has more than {_MAX_GEOJSON_RINGS} rings.'
-            )
-        for ring in poly_rings:
-            if (
-                not isinstance(ring, Sequence)
-                or isinstance(ring, (str, bytes))
-                or not ring
-            ):
-                raise ValueError(
-                    'Catchment polygon rings must contain coordinate lists.'
-                )
-            vertex_count += len(ring)
-            if vertex_count > _MAX_GEOJSON_VERTICES:
-                raise ValueError(
-                    'Catchment geometry exceeds maximum'
-                    f' {_MAX_GEOJSON_VERTICES} vertices.'
-                )
-
-
 def geojson_polygon_to_shapely(
     geometry: Mapping[str, Any],
 ) -> shapely.geometry.base.BaseGeometry:
@@ -1510,58 +1470,13 @@ def geojson_polygon_to_shapely(
     RFC 7946 antimeridian-split ``MultiPolygon`` geometries are accepted: the
     180-degree longitude span limit is checked per constituent ``Polygon``.
     """
-    if not isinstance(geometry, Mapping) or geometry.get('type') not in (
-        'Polygon',
-        'MultiPolygon',
-    ):
-        gtype = geometry.get('type') if isinstance(geometry, Mapping) else None
-        raise ValueError(
-            'Catchment geometry must be a GeoJSON Polygon or MultiPolygon, got'
-            f' {gtype!r}.'
-        )
-    coords = geometry.get('coordinates')
-    if (
-        not isinstance(coords, Sequence)
-        or isinstance(coords, (str, bytes))
-        or not coords
-    ):
-        raise ValueError('Catchment geometry has no coordinates.')
-    _check_geojson_complexity(str(geometry['type']), coords)
-
-    polygon = shapely.geometry.shape(dict(geometry))
-    if polygon.is_empty:
-        raise ValueError('Catchment geometry is empty.')
-    if not polygon.is_valid:
-        raise ValueError(
-            'Catchment geometry is not a valid polygon:'
-            f' {shapely.validation.explain_validity(polygon)}.'
-        )
-    minx, miny, maxx, maxy = polygon.bounds
-    if (
-        not all(math.isfinite(b) for b in (minx, miny, maxx, maxy))
-        or minx < _LON_MIN_DEG
-        or maxx > _POLYGON_MAX_LON_DEG
-        or miny < _LAT_MIN_DEG
-        or maxy > _LAT_MAX_DEG
-    ):
-        raise ValueError(
-            'Catchment geometry must use EPSG:4326 degrees within'
-            f' [-180, 180] x [-90, 90]; bounds are {polygon.bounds}.'
-        )
-    parts = (
-        polygon.geoms
-        if isinstance(polygon, shapely.geometry.MultiPolygon)
-        else (polygon,)
+    return validate_geojson_polygon(
+        geometry,
+        max_vertices=_MAX_GEOJSON_VERTICES,
+        max_rings=_MAX_GEOJSON_RINGS,
+        allow_repair=False,
+        bad_type_exc=ValueError,
     )
-    for part in parts:
-        p_minx, _, p_maxx, _ = part.bounds
-        if p_maxx - p_minx > _POLYGON_MAX_LON_SPAN_DEG:
-            raise ValueError(
-                'Catchment geometry spans more than 180 degrees of longitude;'
-                ' polygons crossing the antimeridian must be split at +/-180'
-                ' first.'
-            )
-    return polygon
 
 
 @functools.lru_cache(maxsize=1)
@@ -1783,7 +1698,7 @@ def fetch_catchment_summary(  # noqa: PLR0913, PLR0917
 
 
 @dataclasses.dataclass(frozen=True)
-class _StreamState:
+class StreamState:
     """Immutable snapshot of one loaded run (swapped atomically on reload)."""
 
     handles: Mapping[str, StreamHandle]
@@ -1793,13 +1708,113 @@ class _StreamState:
     directory: Path | None
 
 
-_EMPTY_STATE = _StreamState(
+EMPTY_STREAM_STATE = StreamState(
     handles=types.MappingProxyType({}),
     stream_info=types.MappingProxyType({}),
     arrays=types.MappingProxyType({}),
     signature=None,
     directory=None,
 )
+_StreamState = StreamState
+_EMPTY_STATE = EMPTY_STREAM_STATE
+
+
+def dir_signature(target_dir: Path | None) -> tuple[str, int] | None:
+    """Return ``(resolved_path, meta_mtime_ns)`` for ``target_dir``, or None."""
+    if target_dir is None:
+        return None
+    try:
+        if not target_dir.exists():
+            return None
+        resolved = target_dir.resolve()
+    except OSError:
+        return None
+    meta = resolved / RUN_METADATA_FILE
+    try:
+        mtime_ns = meta.stat().st_mtime_ns if meta.is_file() else 0
+    except OSError:
+        mtime_ns = 0
+    return (str(resolved), mtime_ns)
+
+
+def load_stream_state(target_dir: Path | None) -> StreamState:
+    """Load streams from ``target_dir``, capturing signature prior to scan."""
+    if target_dir is None:
+        return EMPTY_STREAM_STATE
+    sig = dir_signature(target_dir)
+    handles, infos, arrays = scan_streams(target_dir)
+    return StreamState(
+        handles=types.MappingProxyType(handles),
+        stream_info=types.MappingProxyType(
+            {k: types.MappingProxyType(v) for k, v in infos.items()}
+        ),
+        arrays=types.MappingProxyType(arrays),
+        signature=sig,
+        directory=Path(sig[0]) if sig is not None else None,
+    )
+
+
+def retire_stream_state(
+    state: StreamState,
+    *,
+    on_retire: Callable[[list[str]], object] | None = None,
+) -> int:
+    """Evict caches built from ``state`` and close idle memory maps."""
+    files = [
+        info['file'] for info in state.stream_info.values() if info.get('file')
+    ]
+    handles = state.handles
+    del state
+    _evict_accum_grid_cache(files)
+    if on_retire is not None:
+        on_retire(files)
+    return close_unreferenced_mmaps(handles)
+
+
+def format_sync_status(  # noqa: PLR0913
+    data_dir: Path,
+    *,
+    loaded_dir: Path | None,
+    auto_update: bool = False,
+    check_interval_minutes: int | None = None,
+    default_message: str = 'No synchronization has run yet.',
+    include_extras: bool = True,
+) -> dict[str, Any]:
+    """Read and normalize ``sync_status.json`` with corrupt/IO recovery."""
+    try:
+        raw_status = read_sync_status(data_dir)
+    except (ValueError, OSError) as exc:
+        logger.warning(
+            'Ignoring unreadable sync status in %s: %s', data_dir, exc
+        )
+        raw_status = {}
+    status = dict(raw_status) if isinstance(raw_status, Mapping) else {}
+    found = bool(status)
+    result: dict[str, Any] = {
+        'last_check_utc': status.get('last_check_utc') if found else None,
+        'last_success_utc': status.get('last_success_utc') if found else None,
+        'last_result': status.get('last_result') if found else 'never',
+        'message': status.get('message') if found else default_message,
+        'check_interval_minutes': (
+            status.get('check_interval_minutes') or check_interval_minutes
+            if found
+            else check_interval_minutes
+        ),
+        'models': dict(status.get('models') or {}) if found else {},
+        'errors': dict(status.get('errors') or {}) if found else {},
+        'updated_models': (
+            list(status.get('updated_models') or []) if found else []
+        ),
+    }
+    if include_extras:
+        result['source'] = None
+        result['sources'] = {}
+        if found:
+            result.update(status)
+    result['sync_status_found'] = found
+    result['auto_update'] = auto_update
+    result['data_dir'] = str(loaded_dir) if loaded_dir else None
+    return result
 
 
 def _default_xarray_variables(real_vars: Sequence[str]) -> list[str]:
@@ -1978,50 +1993,22 @@ class WeatherDataFetcher:
         active = current_run_dir(self.data_dir)
         return active if active is not None else self.data_dir
 
-    def _compute_signature(self, target_dir: Path) -> tuple[str, int] | None:
-        if not target_dir.exists():
-            return None
-        resolved = target_dir.resolve()
-        meta_file = resolved / RUN_METADATA_FILE
-        mtime = meta_file.stat().st_mtime_ns if meta_file.exists() else 0
-        return (str(resolved), mtime)
-
-    def _swap_state(self, new_state: _StreamState) -> _StreamState:
+    def _swap_state(self, new_state: StreamState) -> StreamState:
         with self._lock:
             old = self._state
             self._state = new_state
             return old
 
-    def _retire_state(self, state: _StreamState) -> int:
-        files = [info['file'] for info in state.stream_info.values()]
-        handles = state.handles
-        del state
-        _evict_accum_grid_cache(files)
-        return close_unreferenced_mmaps(handles)
-
     def close(self) -> None:
         """Release the loaded run and mark this fetcher closed."""
         with self._lock:
             self._closed = True
-            self._retire_state(self._swap_state(_EMPTY_STATE))
+            retire_stream_state(self._swap_state(EMPTY_STREAM_STATE))
 
     def _load_streams(self) -> None:
         with self._lock:
-            target_dir = self._resolve_active_dir()
-            handles, infos, arrays = scan_streams(target_dir)
-            new_state = _StreamState(
-                handles=types.MappingProxyType(handles),
-                stream_info=types.MappingProxyType(
-                    {k: types.MappingProxyType(v) for k, v in infos.items()}
-                ),
-                arrays=types.MappingProxyType(arrays),
-                signature=self._compute_signature(target_dir),
-                directory=(
-                    target_dir.resolve() if target_dir.exists() else None
-                ),
-            )
-            del handles, infos, arrays
-            self._retire_state(self._swap_state(new_state))
+            new_state = load_stream_state(self._resolve_active_dir())
+            retire_stream_state(self._swap_state(new_state))
 
     def reload_if_changed(self) -> bool:
         """Reload streams if a newer run was swapped into ``data_dir``."""
@@ -2030,8 +2017,10 @@ class WeatherDataFetcher:
                 raise RuntimeError(
                     'WeatherDataFetcher is closed and cannot be reloaded.'
                 )
-            target_dir = self._resolve_active_dir()
-            if self._compute_signature(target_dir) == self._state.signature:
+            if (
+                dir_signature(self._resolve_active_dir())
+                == self._state.signature
+            ):
                 return False
             self._load_streams()
             return True
@@ -2054,34 +2043,9 @@ class WeatherDataFetcher:
 
     def get_sync_status(self) -> dict[str, Any]:
         """Return sync status from ``<data_dir>/sync_status.json``."""
-        try:
-            raw_status = read_sync_status(self.data_dir)
-        except (ValueError, OSError) as exc:
-            logger.warning(
-                'Ignoring unreadable sync status in %s: %s', self.data_dir, exc
-            )
-            raw_status = {}
-        status = dict(raw_status) if isinstance(raw_status, Mapping) else {}
-        found = bool(status)
-        loaded_dir = self._state.directory
-        result: dict[str, Any] = {
-            'last_check_utc': None,
-            'last_success_utc': None,
-            'last_result': 'never',
-            'message': 'No synchronization has run yet.',
-            'check_interval_minutes': None,
-            'models': {},
-            'errors': {},
-            'updated_models': [],
-            'source': None,
-            'sources': {},
-        }
-        if found:
-            result.update(status)
-        result['sync_status_found'] = found
-        result['auto_update'] = False
-        result['data_dir'] = str(loaded_dir) if loaded_dir else None
-        return result
+        return format_sync_status(
+            self.data_dir, loaded_dir=self._state.directory
+        )
 
     def fetch_forecast_grid(  # noqa: PLR0913, PLR0917
         self,

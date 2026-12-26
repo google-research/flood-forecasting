@@ -35,7 +35,6 @@ from frontend._zarr_common import (
     _remote_storage_options,
     atomic_write_zarr_v2,
     parse_polygon_input,
-    validate_http_server_url,
     validate_output_dir,
     validate_positive_area_km2,
     validate_remote_zarr_url,
@@ -1024,7 +1023,7 @@ class HistoricalZarrExtractorTest(unittest.TestCase):
             },
         }
         with mock.patch(
-            'frontend.historical_zarr.atomic_write_zarr_v2',
+            'frontend._zarr_common.atomic_write_zarr_v2',
             wraps=atomic_write_zarr_v2,
         ) as mock_write:
             res = self.extractor.extract_and_archive_batch(
@@ -1106,16 +1105,6 @@ class HistoricalZarrExtractorTest(unittest.TestCase):
         ):
             _remote_storage_options('https')
 
-        assert validate_http_server_url('http://:8080') is None
-        assert validate_http_server_url('http://@') is None
-        assert (
-            validate_http_server_url('http://user:pass@localhost:8080') is None
-        )
-        assert (
-            validate_http_server_url('http://localhost:8080')
-            == 'http://localhost:8080'
-        )
-
     def test_lexical_symlink_ancestor_bypass_and_protected_dirs(self) -> None:
         """Verify <dir>/sym/../target and protected OS dirs are rejected."""
         base = Path(self.temp_dir.name)
@@ -1174,7 +1163,7 @@ class HistoricalZarrExtractorTest(unittest.TestCase):
                 'frontend._zarr_common.invalidate_zarr_inspect_cache'
             ) as mock_inv,
             mock.patch(
-                'frontend._zarr_common._safe_rmtree_sibling',
+                'frontend._common.safe_rmtree',
                 side_effect=OSError('simulated bak cleanup failure'),
             ),
             pytest.raises(OSError, match='simulated bak cleanup failure'),
@@ -1183,6 +1172,24 @@ class HistoricalZarrExtractorTest(unittest.TestCase):
                 dummy_ds, store_path, chunk_spec={'basin': 1, 'date': 2}
             )
         mock_inv.assert_called_once_with(store_path.resolve())
+
+        # Optional coerce_string_coords writes object/vlen-utf8 string coords.
+        bytes_ds = xr.Dataset(
+            data_vars={'v': (['basin'], np.array([1.0], dtype=np.float32))},
+            coords={'basin': ('basin', np.array([b'b1'], dtype='|S4'))},
+        )
+        obj_store = self.output_dir / 'obj_coords.zarr'
+        atomic_write_zarr_v2(
+            bytes_ds,
+            obj_store,
+            chunk_spec={'basin': 1},
+            coerce_string_coords=True,
+        )
+        zarray = json.loads(
+            (obj_store / 'basin' / '.zarray').read_text(encoding='utf-8')
+        )
+        assert zarray['dtype'] == '|O'
+        assert zarray['chunks'] == [1]
 
     def test_pre_parse_vertex_cap_and_epsg4326_bounds(self) -> None:
         """Verify pre-parse vertex cap, EPSG:4326 bounds, and RFC 7946 split."""

@@ -36,6 +36,14 @@ NUM_STEPS: int = 81  # 10 days at 3-hour steps (0, 3, ..., 240 h)
 STEP_HOURS: int = 3
 MAX_LEAD_HOURS: int = (NUM_STEPS - 1) * STEP_HOURS
 
+# Read-only grid cell centres of the stored 0.25 deg global planes.
+GRID_LATS: np.ndarray = np.linspace(90.0, -90.0, N_LAT, dtype=np.float64)
+GRID_LATS.setflags(write=False)
+GRID_LONS: np.ndarray = np.linspace(
+    -180.0, 180.0, N_LON, endpoint=False, dtype=np.float64
+)
+GRID_LONS.setflags(write=False)
+
 # Metadata and synchronization constants
 STAC_CATALOG_URL: str = 'https://stac.dynamical.org/catalog.json'
 RUN_METADATA_FILE: str = 'latest_dynamical_meta.json'

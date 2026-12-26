@@ -1670,6 +1670,20 @@ def test_catchment_summary_rejects_bad_features_and_dos_polygons(
             {'type': 'MultiPolygon', 'coordinates': [square] * 1_001}
         )
 
+    # Interior NaN vertex must be rejected even when outer bounds are finite.
+    nan_ring = [
+        [0.0, 0.0],
+        [2.0, 0.0],
+        [2.0, 2.0],
+        [float('nan'), 1.0],
+        [0.0, 2.0],
+        [0.0, 0.0],
+    ]
+    with pytest.raises(ValueError, match='non-finite'):
+        geojson_polygon_to_shapely(
+            {'type': 'Polygon', 'coordinates': [nan_ring]}
+        )
+
     with pytest.raises(FileNotFoundError):
         main_fetcher.fetch_catchment_summary(
             _feature({'type': 'Polygon', 'coordinates': square}),
@@ -2328,6 +2342,45 @@ def test_get_sync_status_passthrough_auto_update_false_and_corrupt_file(
         assert corrupt['auto_update'] is False
         assert corrupt['last_result'] == 'never'
         assert corrupt['message'] == 'No synchronization has run yet.'
+
+
+@pytest.mark.unit
+def test_load_stream_state_captures_signature_before_scan_and_guards_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Signature is captured before scan_streams and stat OSError returns 0."""
+    from frontend.weather_fetcher import fetcher as fetcher_mod  # noqa: PLC0415
+
+    run_dir = tmp_path / 'run1'
+    run_dir.mkdir()
+    meta = run_dir / 'latest_dynamical_meta.json'
+    meta.write_text('{}', encoding='utf-8')
+    os.utime(meta, ns=(1_000_000, 1_000_000))
+
+    real_scan = fetcher_mod.scan_streams
+    bumped = False
+
+    def racing_scan(target: str | Path) -> Any:  # noqa: ANN401
+        nonlocal bumped
+        res = real_scan(target)
+        if not bumped:
+            bumped = True
+            os.utime(meta, ns=(2_000_000, 2_000_000))
+        return res
+
+    monkeypatch.setattr(fetcher_mod, 'scan_streams', racing_scan)
+    with WeatherDataFetcher(run_dir) as fetcher:
+        assert fetcher.reload_if_changed() is True
+
+    real_stat = Path.stat
+
+    def failing_stat(self: Path, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        if self.name == 'latest_dynamical_meta.json':
+            raise OSError('transient stat error')
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'stat', failing_stat)
+    assert fetcher_mod.dir_signature(run_dir) == (str(run_dir.resolve()), 0)
 
 
 @pytest.mark.unit

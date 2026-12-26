@@ -37,17 +37,17 @@ import os
 import stat
 import threading
 import types
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from frontend._safety import (
-    assert_no_symlink_components,
-    open_nofollow_regular_fd,
-)
 from frontend.config import format_gcs_uri_config_hint
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    read_nofollow_regular_bytes,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from pathlib import Path
 
 _DAYS_PER_YEAR: float = 365.25
 _DATE_PREFIX_LEN: int = 10
@@ -159,31 +159,6 @@ def parse_zarr_metadata_time_extent(
     }
 
 
-def _read_regular_zmetadata(
-    store_path: Path,
-) -> tuple[str, os.stat_result] | None:
-    """Read a bounded regular ``.zmetadata`` file without following symlinks."""
-    resolved_store = assert_no_symlink_components(
-        store_path, label='zarr store'
-    )
-    meta_file = resolved_store / '.zmetadata'
-    assert_no_symlink_components(meta_file, label='.zmetadata')
-    fd = open_nofollow_regular_fd(meta_file)
-    try:
-        st = os.fstat(fd)
-        if st.st_size > _MAX_ZMETADATA_BYTES:
-            return None
-        with os.fdopen(fd, 'rb') as handle:
-            fd = -1
-            raw = handle.read(_MAX_ZMETADATA_BYTES + 1)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(raw) > _MAX_ZMETADATA_BYTES:
-        return None
-    return raw.decode('utf-8'), st
-
-
 def query_zarr_extent(zarr_path: str | Path | None) -> dict[str, Any] | None:
     """Read the time extent of a local Zarr store from its ``.zmetadata``.
 
@@ -205,12 +180,10 @@ def query_zarr_extent(zarr_path: str | Path | None) -> dict[str, Any] | None:
         return None
 
     try:
-        store_path = Path(path_str)
         resolved_store = assert_no_symlink_components(
-            store_path, label='zarr store'
+            path_str, label='zarr store'
         )
         meta_file = resolved_store / '.zmetadata'
-        assert_no_symlink_components(meta_file, label='.zmetadata')
         st = os.lstat(meta_file)
         if not stat.S_ISREG(st.st_mode):
             return None
@@ -226,11 +199,14 @@ def query_zarr_extent(zarr_path: str | Path | None) -> dict[str, Any] | None:
                 _ZARR_EXTENT_CACHE.move_to_end(cache_key)
                 return dict(cached)
 
-        read_result = _read_regular_zmetadata(store_path)
-        if read_result is None:
-            return None
-        text, read_st = read_result
-        extent = parse_zarr_metadata_time_extent(text)
+        raw, read_st = read_nofollow_regular_bytes(
+            meta_file,
+            max_bytes=_MAX_ZMETADATA_BYTES,
+            check_ancestors=False,
+            return_stat=True,
+            label='.zmetadata',
+        )
+        extent = parse_zarr_metadata_time_extent(raw.decode('utf-8'))
     except (OSError, ValueError, TypeError, OverflowError):
         return None
 

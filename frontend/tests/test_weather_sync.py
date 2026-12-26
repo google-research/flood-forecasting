@@ -706,9 +706,11 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
 
     def test_weather_data_root_and_sync_latest_security_guards(self) -> None:
         """Verify env root rejects symlinks/traversal and empty models fail."""
-        from frontend._safety import validate_public_https_url  # noqa: PLC0415
         from frontend._zarr_common import (  # noqa: PLC0415
             validate_remote_zarr_url,
+        )
+        from openhydronet.utils.safety import (  # noqa: PLC0415
+            validate_public_https_url,
         )
 
         # NAT64-embedded metadata/loopback and multicast IP literals blocked.
@@ -741,3 +743,36 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
         # sync_latest(models=[]) must raise consistently with subprocess/CLI.
         with pytest.raises(ValueError, match='at least one model'):
             ws.sync_latest(root=self.root, models=[])
+
+    @mock.patch('subprocess.run')
+    def test_record_subprocess_error_respects_sync_lock(
+        self, mock_run: mock.MagicMock
+    ) -> None:
+        """Error status write acquires .sync.lock and skips if already held."""
+        root = Path(self.root)
+        status_path = root / 'sync_status.json'
+        healthy = {'last_result': 'updated', 'message': 'healthy'}
+        ws._write_json_atomic(status_path, healthy)  # noqa: SLF001
+        before = status_path.read_bytes()
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=1, stdout='', stderr='boom\n'
+        )
+        with _sync_lock(root, 1_800_000_000.0) as held:
+            assert held is True
+            status = ws.run_sync_subprocess(python='fake_python', root=root)
+        assert status['last_result'] == 'error'
+        assert status_path.read_bytes() == before
+
+        # When lock is free, _write_json_atomic runs while lock is held.
+        real_write = ws._write_json_atomic  # noqa: SLF001
+        locked_during_write: list[bool] = []
+
+        def spy_write(path: str | Path, data: Any) -> None:  # noqa: ANN401
+            with _sync_lock(root, 1_800_000_000.0) as reacquired:
+                locked_during_write.append(not reacquired)
+            real_write(path, data)
+
+        with mock.patch.object(ws, '_write_json_atomic', spy_write):
+            status2 = ws.run_sync_subprocess(python='fake_python', root=root)
+        assert status2['last_result'] == 'error'
+        assert locked_during_write == [True]

@@ -25,7 +25,6 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import geopandas as gpd
 import numpy as np
 import pandas as pd
 import shapely.geometry
@@ -36,22 +35,25 @@ from frontend._zarr_common import (
     DEPTH_MM_UNITS,
     RATE_M_S_UNITS,
     RATE_MM_S_UNITS,
-    atomic_write_zarr_v2,
+    basin_metadata_vars_and_coords,
     clamp_nonnegative_finite,
     convert_variable_units,
     decode_coord,
     dir_size_bytes,
     extract_grid_axes,
     extract_outlet_coords,
+    locked_merge_write_zarr,
     normalize_basin_coords,
     normalize_unit_str,
+    parse_and_dedupe_batch,
     parse_polygon_input,
+    relative_to_parent,
     sanitize_preview_list,
+    slice_and_build_zonal_matrix,
     to_naive_utc_index,
     validate_and_open_zarr,
     validate_output_dir,
-    validate_positive_area_km2,
-    zarr_path_lock,
+    variable_kind_for_name,
 )
 from frontend.config import (
     FORECAST_DIR,
@@ -60,11 +62,7 @@ from frontend.config import (
     GITHUB_REPO_URL,
 )
 from frontend.jobs import check_current_job_cancelled
-from openhydronet.multimet.utils.spatial import slice_coordinates_by_bounds
-from openhydronet.multimet.utils.zonal import (
-    MIN_VALID_COVERAGE_FRACTION,
-    ZonalWeightMatrix,
-)
+from openhydronet.multimet.utils.zonal import MIN_VALID_COVERAGE_FRACTION
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -82,104 +80,73 @@ _MAX_HORIZON_DAYS: int = 15
 _STEP_COMPLETENESS_TOL_H: float = 1e-3
 _MAX_CLUSTER_SPAN_DEG: float = 10.0
 
-# Feature definitions matching floodhub-settings-config.yml (forecast_inputs).
-FORECAST_FEATURE_SPECS: dict[str, dict[str, Any]] = {
-    'hres_surface_net_solar_radiation': {
-        'model': 'hres',
-        'units': 'W/m^2',
-        'standard_name': 'surface_net_downward_shortwave_flux',
-        'long_name': 'ECMWF HRES Daily Mean Surface Net Solar Radiation',
-        'description': (
-            'Daily mean surface net solar radiation flux from ECMWF HRES'
-        ),
-        'candidates': (
-            'hres_surface_net_solar_radiation',
-            'surface_net_solar_radiation',
-            'ssr',
-        ),
-    },
-    'hres_surface_net_thermal_radiation': {
-        'model': 'hres',
-        'units': 'W/m^2',
-        'standard_name': 'surface_net_thermal_radiation_flux',
-        'long_name': 'ECMWF HRES Daily Mean Surface Net Thermal Radiation',
-        'description': (
-            'Daily mean surface net thermal radiation flux from ECMWF HRES'
-        ),
-        'candidates': (
-            'hres_surface_net_thermal_radiation',
-            'surface_net_thermal_radiation',
-            'str',
-        ),
-    },
-    'hres_surface_pressure': {
-        'model': 'hres',
-        'units': 'kPa',
-        'standard_name': 'surface_air_pressure',
-        'long_name': 'ECMWF HRES Daily Mean Surface Pressure',
-        'description': (
-            'Daily mean surface atmospheric pressure in kPa from ECMWF HRES'
-        ),
-        'candidates': (
-            'hres_surface_pressure',
-            'surface_pressure',
-            'pressure_surface',
-            'sp',
-        ),
-    },
-    'hres_temperature_2m': {
-        'model': 'hres',
-        'units': 'degC',
-        'standard_name': 'air_temperature',
-        'long_name': 'ECMWF HRES Daily Mean 2m Temperature',
-        'description': 'Daily mean 2m air temperature from ECMWF HRES',
-        'candidates': (
-            'hres_temperature_2m',
-            'temperature_2m',
-            '2m_temperature',
-            't2m',
-        ),
-    },
-    'hres_total_precipitation': {
-        'model': 'hres',
-        'units': 'mm/day',
-        'standard_name': 'precipitation_flux',
-        'long_name': 'ECMWF HRES Daily Total Precipitation',
-        'description': 'Daily accumulated total precipitation from ECMWF HRES',
-        'candidates': (
-            'hres_total_precipitation',
-            'total_precipitation',
-            'precipitation_surface',
-            'tp',
-        ),
-    },
-    'graphcast_temperature_2m': {
-        'model': 'graphcast',
-        'units': 'degC',
-        'standard_name': 'air_temperature',
-        'long_name': 'GraphCast Daily Mean 2m Temperature',
-        'description': 'Daily mean 2m air temperature from GraphCast',
-        'candidates': (
-            'graphcast_temperature_2m',
-            'temperature_2m',
-            '2m_temperature',
-            't2m',
-        ),
-    },
-    'graphcast_total_precipitation': {
-        'model': 'graphcast',
-        'units': 'mm/day',
-        'standard_name': 'precipitation_flux',
-        'long_name': 'GraphCast Daily Total Precipitation',
-        'description': 'Daily accumulated total precipitation from GraphCast',
-        'candidates': (
-            'graphcast_total_precipitation',
-            'total_precipitation',
-            'precipitation_surface',
-            'tp',
-        ),
-    },
+_PRECIP_SUM_UNITS = (
+    RATE_MM_S_UNITS | RATE_M_S_UNITS | DEPTH_M_UNITS | DEPTH_MM_UNITS
+)
+_FEATURE_TEMPLATES: dict[str, tuple[str, str, str, str, tuple[str, ...]]] = {
+    'surface_net_solar_radiation': (
+        'W/m^2',
+        'surface_net_downward_shortwave_flux',
+        'Daily Mean Surface Net Solar Radiation',
+        'Daily mean surface net solar radiation flux',
+        ('surface_net_solar_radiation', 'ssr'),
+    ),
+    'surface_net_thermal_radiation': (
+        'W/m^2',
+        'surface_net_thermal_radiation_flux',
+        'Daily Mean Surface Net Thermal Radiation',
+        'Daily mean surface net thermal radiation flux',
+        ('surface_net_thermal_radiation', 'str'),
+    ),
+    'surface_pressure': (
+        'kPa',
+        'surface_air_pressure',
+        'Daily Mean Surface Pressure',
+        'Daily mean surface atmospheric pressure in kPa',
+        ('surface_pressure', 'pressure_surface', 'sp'),
+    ),
+    'temperature_2m': (
+        'degC',
+        'air_temperature',
+        'Daily Mean 2m Temperature',
+        'Daily mean 2m air temperature',
+        ('temperature_2m', '2m_temperature', 't2m'),
+    ),
+    'total_precipitation': (
+        'mm/day',
+        'precipitation_flux',
+        'Daily Total Precipitation',
+        'Daily accumulated total precipitation',
+        ('total_precipitation', 'precipitation_surface', 'tp'),
+    ),
 }
+
+
+def _build_forecast_feature_specs() -> dict[str, dict[str, Any]]:
+    """Build canonical HRES and GraphCast feature metadata definitions."""
+    specs: dict[str, dict[str, Any]] = {}
+    for model, label, suffixes in (
+        ('hres', 'ECMWF HRES', tuple(_FEATURE_TEMPLATES)),
+        ('graphcast', 'GraphCast', ('temperature_2m', 'total_precipitation')),
+    ):
+        for suffix in suffixes:
+            units, std_name, title, desc, cands = _FEATURE_TEMPLATES[suffix]
+            feat = f'{model}_{suffix}'
+            specs[feat] = {
+                'model': model,
+                'units': units,
+                'standard_name': std_name,
+                'long_name': f'{label} {title}',
+                'description': f'{desc} from {label}',
+                'candidates': (feat, *cands),
+            }
+    return specs
+
+
+# Feature definitions matching floodhub-settings-config.yml (forecast_inputs).
+FORECAST_FEATURE_SPECS: dict[str, dict[str, Any]] = (
+    _build_forecast_feature_specs()
+)
 
 # Operational dynamical.org stand-ins for HRES (IFS ENS control member 0) and
 # GraphCast (deterministic AIFS).
@@ -311,37 +278,53 @@ def _open_fresh_dynamical_datasets() -> tuple[xr.Dataset, xr.Dataset]:
     return ds_hres, ds_graphcast
 
 
+def _is_entry_fresh(entry: _DynamicalCacheEntry | None, now: float) -> bool:
+    """Return True if cached ``entry`` is active and within its TTL."""
+    return (
+        entry is not None
+        and not entry.retired
+        and (now - entry.created_at) < _CACHE_TTL_SECONDS
+    )
+
+
+def _acquire_dynamical_entry() -> _DynamicalCacheEntry:
+    """Return a refcounted fresh entry without holding the lock over I/O."""
+    global _DYNAMICAL_CACHE_ENTRY  # noqa: PLW0603
+    with _DYNAMICAL_CACHE_LOCK:
+        entry = _DYNAMICAL_CACHE_ENTRY
+        if entry is not None and _is_entry_fresh(entry, time.monotonic()):
+            entry.active_readers += 1
+            return entry
+
+    ds_hres, ds_graphcast = _open_fresh_dynamical_datasets()
+    candidate = _DynamicalCacheEntry(
+        ds_hres=ds_hres,
+        ds_graphcast=ds_graphcast,
+        created_at=time.monotonic(),
+        active_readers=1,
+    )
+    to_close: _DynamicalCacheEntry | None = None
+    with _DYNAMICAL_CACHE_LOCK:
+        current = _DYNAMICAL_CACHE_ENTRY
+        if current is not None and _is_entry_fresh(current, time.monotonic()):
+            current.active_readers += 1
+            chosen, to_close = current, candidate
+        else:
+            if current is not None:
+                current.retired = True
+                if current.active_readers == 0:
+                    to_close = current
+            _DYNAMICAL_CACHE_ENTRY = candidate
+            chosen = candidate
+    if to_close is not None:
+        to_close.close_datasets()
+    return chosen
+
+
 @contextlib.contextmanager
 def _checkout_dynamical_datasets() -> Iterator[tuple[xr.Dataset, xr.Dataset]]:
     """Check out refcounted dynamical.org datasets without use-after-close."""
-    global _DYNAMICAL_CACHE_ENTRY  # noqa: PLW0603
-    retired_to_close: _DynamicalCacheEntry | None = None
-    with _DYNAMICAL_CACHE_LOCK:
-        now = time.monotonic()
-        entry = _DYNAMICAL_CACHE_ENTRY
-        if (
-            entry is not None
-            and not entry.retired
-            and (now - entry.created_at) < _CACHE_TTL_SECONDS
-        ):
-            entry.active_readers += 1
-        else:
-            ds_hres, ds_graphcast = _open_fresh_dynamical_datasets()
-            if entry is not None:
-                entry.retired = True
-                if entry.active_readers == 0:
-                    retired_to_close = entry
-            entry = _DynamicalCacheEntry(
-                ds_hres=ds_hres,
-                ds_graphcast=ds_graphcast,
-                created_at=time.monotonic(),
-                active_readers=1,
-            )
-            _DYNAMICAL_CACHE_ENTRY = entry
-
-    if retired_to_close is not None:
-        retired_to_close.close_datasets()
-
+    entry = _acquire_dynamical_entry()
     try:
         yield entry.ds_hres, entry.ds_graphcast
     finally:
@@ -591,67 +574,32 @@ def _convert_step_units(
     dt_sec: np.ndarray,
 ) -> tuple[np.ndarray, str]:
     """Convert step-level values to canonical units and return agg mode."""
+    kind = variable_kind_for_name(feat_name)
     unit = normalize_unit_str(raw_units)
-    period_sec = dt_sec[np.newaxis, :]
-
-    if 'precipitation' in feat_name:
-        effective_units = (
-            'kg m**-2 s**-1'
-            if unit == '' and matched_var == 'precipitation_surface'
-            else raw_units
-        )
-        converted = convert_variable_units(
-            step_means,
-            'precipitation',
-            effective_units,
-            period_sec=period_sec,
-        )
-        norm_eff = normalize_unit_str(effective_units)
+    effective_units = raw_units
+    if (
+        unit == ''
+        and kind == 'precipitation'
+        and matched_var == 'precipitation_surface'
+    ):
+        effective_units = 'kg m**-2 s**-1'
+    elif (
+        unit == ''
+        and kind == 'pressure'
+        and matched_var in _RAW_PRESSURE_PA_VARS
+    ):
+        effective_units = 'Pa'
+    converted = convert_variable_units(
+        step_means, kind, effective_units, period_sec=dt_sec[np.newaxis, :]
+    )
+    if kind == 'precipitation':
         agg_mode = (
             'precip_sum'
-            if (
-                norm_eff in RATE_MM_S_UNITS
-                or norm_eff in RATE_M_S_UNITS
-                or norm_eff in DEPTH_M_UNITS
-                or norm_eff in DEPTH_MM_UNITS
-            )
+            if normalize_unit_str(effective_units) in _PRECIP_SUM_UNITS
             else 'precip_daily_mean'
         )
         return converted, agg_mode
-
-    if 'pressure' in feat_name:
-        effective_units = (
-            'Pa'
-            if unit == '' and matched_var in _RAW_PRESSURE_PA_VARS
-            else raw_units
-        )
-        return (
-            convert_variable_units(
-                step_means,
-                'pressure',
-                effective_units,
-                period_sec=period_sec,
-            ),
-            'mean',
-        )
-
-    if 'temperature' in feat_name:
-        return (
-            convert_variable_units(
-                step_means, 'temperature', raw_units, period_sec=period_sec
-            ),
-            'mean',
-        )
-
-    if 'radiation' in feat_name:
-        return (
-            convert_variable_units(
-                step_means, 'radiation', raw_units, period_sec=period_sec
-            ),
-            'mean',
-        )
-
-    return np.asarray(step_means, dtype=np.float64), 'mean'
+    return converted, 'mean'
 
 
 def _aggregate_steps_to_daily(
@@ -742,9 +690,8 @@ def _extract_model_features_for_basins(
 ) -> dict[str, np.ndarray]:
     """Reduce gridded forecast fields for all basins using ZonalWeightMatrix."""
     ds_latest = _slice_dataset_at_init_time(ds, target_init)
-    lat_dim, lon_dim, full_lats, full_lons, dlat, dlon = extract_grid_axes(
-        ds_latest, default_step=0.25
-    )
+    axes = extract_grid_axes(ds_latest, default_step=0.25)
+    lat_dim, lon_dim, _, _, dlat, dlon = axes
 
     lead_hours = _resolve_lead_hours(ds_latest)
     dt_hours = _compute_step_durations_hours(lead_hours)
@@ -770,25 +717,14 @@ def _extract_model_features_for_basins(
             max(g.bounds[2] for g in cluster_geoms),
             max(g.bounds[3] for g in cluster_geoms),
         )
-        sub_lats, sub_lons, lat_slice, lon_slice = slice_coordinates_by_bounds(
-            full_lats, full_lons, cluster_bounds, buffer_degrees=buffer_deg
+        ds_sub, zonal_matrix = slice_and_build_zonal_matrix(
+            ds_latest,
+            axes,
+            cluster_bounds,
+            cluster_ids,
+            cluster_geoms,
+            buffer_degrees=buffer_deg,
         )
-        ds_sub = ds_latest.isel({lat_dim: lat_slice, lon_dim: lon_slice})
-
-        zonal_matrix: ZonalWeightMatrix | None = None
-        if len(sub_lats) > 0 and len(sub_lons) > 0:
-            cluster_gdf = gpd.GeoDataFrame(
-                {'geometry': cluster_geoms},
-                index=pd.Index(cluster_ids, name='basin_id'),
-                crs='EPSG:4326',
-            )
-            zonal_matrix = ZonalWeightMatrix.from_geodataframe(
-                basins_gdf=cluster_gdf,
-                lats=sub_lats,
-                lons=sub_lons,
-                cell_res_lat=dlat,
-                cell_res_lon=dlon,
-            )
 
         for feat_name in feature_names:
             da, matched_var = _select_variable_dataarray(ds_sub, feat_name)
@@ -897,31 +833,19 @@ def _build_basin_forecast_dataset(  # noqa: PLR0913
                 'source_dataset': src_dataset,
             },
         )
-    data_vars['area_km2'] = (
-        ['basin'],
-        np.array([area_km2], dtype=np.float32),
-        {'units': 'km2', 'long_name': 'Contributing Drainage Area'},
+    meta_vars, coords = basin_metadata_vars_and_coords(
+        cid,
+        area_km2,
+        centroid_lat,
+        centroid_lon,
+        pd.DatetimeIndex([init_date]),
     )
-    data_vars['latitude'] = (
-        ['basin'],
-        np.array([centroid_lat], dtype=np.float32),
-        {'units': 'degrees_north', 'long_name': 'Catchment Outlet Latitude'},
-    )
-    data_vars['longitude'] = (
-        ['basin'],
-        np.array([centroid_lon], dtype=np.float32),
-        {'units': 'degrees_east', 'long_name': 'Catchment Outlet Longitude'},
-    )
+    data_vars.update(meta_vars)
+    coords['lead_time'] = lead_time_days
 
     ds = xr.Dataset(
         data_vars=data_vars,
-        coords={
-            'basin': [cid],
-            'basin_id': ('basin', [cid]),
-            'date': pd.DatetimeIndex([init_date]),
-            'issue_time': ('date', pd.DatetimeIndex([init_date])),
-            'lead_time': lead_time_days,
-        },
+        coords=coords,
         attrs={
             'title': f'Real-Time Weather Forecast Inference Store - {cid}',
             'source_platform': provenance['source_platform'],
@@ -943,19 +867,6 @@ def _build_basin_forecast_dataset(  # noqa: PLR0913
     ds['lead_time'].attrs['long_name'] = 'Forecast Lead Time'
     ds['date'].attrs['long_name'] = 'Forecast Issue Time'
     return ds
-
-
-def _parse_and_dedupe_batch(
-    features: Sequence[Mapping[str, Any] | BaseGeometry],
-) -> list[tuple[BaseGeometry, dict[str, Any], str, float]]:
-    """Parse, validate, and deduplicate batch features by basin ID."""
-    by_id: dict[str, tuple[BaseGeometry, dict[str, Any], str, float]] = {}
-    for feat in features:
-        geom, props, cid = parse_polygon_input(feat)
-        area_km2 = validate_positive_area_km2(props, geom, basin_id=cid)
-        props['catchment_id'] = cid
-        by_id[cid] = (geom, props, cid, area_km2)
-    return list(by_id.values())
 
 
 def _validate_horizon_days(horizon_days: int) -> int:
@@ -1190,13 +1101,13 @@ class ForecastZarrExtractor:
         dynamical.org stand-ins (IFS ENS control member 0 and AIFS). Enforces
         the 1-to-15-day horizon cap.
         """
-        if not features:
-            raise ValueError(
-                'No catchment features provided for forecast batch.'
-            )
+        parsed_basins = parse_and_dedupe_batch(
+            features,
+            empty_message='No catchment features provided for forecast batch.',
+            set_catchment_id=True,
+        )
         horizon_days = _validate_horizon_days(horizon_days)
         lead_time_days = np.arange(1, horizon_days + 1, dtype=np.int64)
-        parsed_basins = _parse_and_dedupe_batch(features)
         basin_geoms = [(cid, g) for g, _, cid, _ in parsed_basins]
 
         hres_features = [
@@ -1293,10 +1204,7 @@ class ForecastZarrExtractor:
         size_mb = round(size_bytes / (1024 * 1024), 3)
         size_kb = round(size_bytes / 1024, 2)
         total_basins = len(master_ds.basin.to_numpy())
-        try:
-            rel_path = str(unified_path.relative_to(self.output_dir.parent))
-        except ValueError:
-            rel_path = str(unified_path)
+        rel_path = relative_to_parent(unified_path, self.output_dir)
 
         for res in individual_results:
             res['zarr_path'] = str(unified_path)
@@ -1330,66 +1238,68 @@ class ForecastZarrExtractor:
         if not new_datasets:
             raise ValueError('No datasets to merge into forecast store.')
 
-        incoming_batch = (
+        incoming_batch = normalize_basin_coords(
             new_datasets[0]
             if len(new_datasets) == 1
             else xr.concat(list(new_datasets), dim='basin')
         )
-        incoming_batch = normalize_basin_coords(incoming_batch)
 
-        with zarr_path_lock(master_path):
-            if master_path.exists():
-                with validate_and_open_zarr(master_path) as existing_raw:
-                    existing_ds = normalize_basin_coords(existing_raw.load())
-                same_dates = np.array_equal(
-                    existing_ds.date.to_numpy(), incoming_batch.date.to_numpy()
+        def _merge(
+            existing_raw: xr.Dataset, incoming: xr.Dataset
+        ) -> xr.Dataset:
+            existing_ds = normalize_basin_coords(existing_raw)
+            same_dates = np.array_equal(
+                existing_ds.date.to_numpy(), incoming.date.to_numpy()
+            )
+            same_leads = np.array_equal(
+                existing_ds.lead_time.to_numpy(),
+                incoming.lead_time.to_numpy(),
+            )
+            ex_init = existing_ds.attrs.get('initialization_time')
+            in_init = incoming.attrs.get('initialization_time')
+            same_cycle = (
+                ex_init == in_init
+                if (ex_init is not None and in_init is not None)
+                else True
+            )
+            incoming_basins = {
+                decode_coord(b) for b in incoming.basin.to_numpy()
+            }
+            existing_basins = [
+                decode_coord(b)
+                for b in existing_ds.basin.to_numpy()
+                if decode_coord(b) not in incoming_basins
+            ]
+            if same_dates and same_leads and same_cycle and existing_basins:
+                return xr.concat(
+                    [existing_ds.sel(basin=existing_basins), incoming],
+                    dim='basin',
                 )
-                same_leads = np.array_equal(
-                    existing_ds.lead_time.to_numpy(),
-                    incoming_batch.lead_time.to_numpy(),
-                )
-                ex_init = existing_ds.attrs.get('initialization_time')
-                in_init = incoming_batch.attrs.get('initialization_time')
-                same_cycle = (
-                    ex_init == in_init
-                    if (ex_init is not None and in_init is not None)
-                    else True
-                )
-                incoming_basins = {
-                    decode_coord(b) for b in incoming_batch.basin.to_numpy()
-                }
-                existing_basins = [
-                    decode_coord(b)
-                    for b in existing_ds.basin.to_numpy()
-                    if decode_coord(b) not in incoming_basins
-                ]
-                if same_dates and same_leads and same_cycle and existing_basins:
-                    combined = xr.concat(
-                        [
-                            existing_ds.sel(basin=existing_basins),
-                            incoming_batch,
-                        ],
-                        dim='basin',
-                    )
-                else:
-                    combined = incoming_batch
-            else:
-                combined = incoming_batch
+            return incoming
 
+        def _postprocess(combined: xr.Dataset) -> xr.Dataset:
             combined_attrs = dict(incoming_batch.attrs)
             if combined.sizes.get('basin', 0) > 1:
                 combined_attrs['title'] = (
                     'Real-Time Weather Forecast Inference Store (Multi-Basin)'
                 )
                 combined_attrs.pop('catchment_id', None)
-            combined = combined.copy(deep=False)
-            combined.attrs = combined_attrs
+            out = combined.copy(deep=False)
+            out.attrs = combined_attrs
+            return out
 
-            chunk_spec: dict[str, int] = {'basin': 1}
+        def _chunks(combined: xr.Dataset) -> dict[str, int]:
+            spec = {'basin': 1}
             if 'date' in combined.dims:
-                chunk_spec['date'] = 1
+                spec['date'] = 1
             if 'lead_time' in combined.dims:
-                chunk_spec['lead_time'] = combined.sizes['lead_time']
+                spec['lead_time'] = combined.sizes['lead_time']
+            return spec
 
-            atomic_write_zarr_v2(combined, master_path, chunk_spec=chunk_spec)
-            return combined
+        return locked_merge_write_zarr(
+            master_path,
+            incoming_batch,
+            merge_fn=_merge,
+            chunk_spec_fn=_chunks,
+            postprocess_fn=_postprocess,
+        )

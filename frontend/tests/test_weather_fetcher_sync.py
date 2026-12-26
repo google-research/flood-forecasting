@@ -1979,7 +1979,7 @@ def test_swap_current_symlink_windows_compatibility(
 
     monkeypatch.setattr(os, 'symlink', tracked_symlink)
     monkeypatch.setattr(os, 'replace', strict_windows_replace)
-    monkeypatch.setattr('frontend._safety.Path', type(tmp_path))
+    monkeypatch.setattr('openhydronet.utils.safety.Path', type(tmp_path))
     monkeypatch.setattr('frontend.weather_fetcher.sync.Path', type(tmp_path))
     monkeypatch.setattr('openhydronet.utils.file_paths.Path', type(tmp_path))
     monkeypatch.setattr(os, 'name', 'nt')
@@ -2314,9 +2314,9 @@ def test_dangerous_roots_safe_rmtree_and_read_containment(
         _safe_rmtree(link_target, root=root)
     with pytest.raises(ValueError, match='symlink'):
         _safe_rmtree(link_target / 'child', root=root)
-    with pytest.raises(ValueError, match='strictly inside'):
+    with pytest.raises(ValueError, match=r'outside root|root .* itself'):
         _safe_rmtree(outside, root=root)
-    with pytest.raises(ValueError, match='strictly inside'):
+    with pytest.raises(ValueError, match=r'outside root|root .* itself'):
         _safe_rmtree(root, root=root)
 
     # read_json_if_exists rejects symlinks and files > 10 MiB.
@@ -3033,3 +3033,44 @@ def test_atomic_lock_negative_skew_hres_bad_index_and_np_bool_byte_range(
     assert status['last_result'] == 'partial'
     assert status['updated_models'] == ['ecmwf_aifs']
     assert 'Malformed ECMWF index file' in status['errors']['ecmwf_hres']
+
+
+@pytest.mark.unit
+def test_atomic_lock_empty_negative_skew_and_strict_json_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty lockfile survives negative skew; write_json_atomic rejects NaN."""
+    lock_dir = tmp_path / 'lock_race'
+    lock_dir.mkdir()
+    lock_path = lock_dir / '.sync.lock'
+    lock_path.write_bytes(b'')
+    now = 1_800_000_000.0
+    for future_offset in (0.1, 120.0):
+        os.utime(lock_path, (now + future_offset, now + future_offset))
+        assert _is_atomic_lock_stale(lock_path, now) is False
+
+    monkeypatch.setattr(sync, '_fcntl', None)
+    monkeypatch.setattr(sync, '_msvcrt', None)
+    with _sync_lock(lock_dir, now) as acquired:
+        assert acquired is False
+    assert lock_path.exists()
+
+    # Non-empty unreadable lockfile respects skew grace window (60 s).
+    lock_path.write_bytes(b'123')
+    os.utime(lock_path, (now + 10.0, now + 10.0))
+    monkeypatch.setattr(sync, '_pid_is_alive', lambda _pid: True)
+    assert _is_atomic_lock_stale(lock_path, now) is False
+    lock_path.write_bytes(b'bad')
+    os.utime(lock_path, (now + 10.0, now + 10.0))
+    assert _is_atomic_lock_stale(lock_path, now) is False
+    os.utime(lock_path, (now + 120.0, now + 120.0))
+    assert _is_atomic_lock_stale(lock_path, now) is True
+
+    # Expired empty lockfile is stale.
+    lock_path.write_bytes(b'')
+    os.utime(lock_path, (now - 90_000.0, now - 90_000.0))
+    assert _is_atomic_lock_stale(lock_path, now) is True
+
+    for bad_val in (float('nan'), float('inf'), float('-inf')):
+        with pytest.raises(ValueError, match=r'NaN|Inf|Out of range'):
+            sync.write_json_atomic(tmp_path / 'bad.json', {'v': bad_val})

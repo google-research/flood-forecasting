@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import functools
 import threading
 from pathlib import Path
@@ -23,6 +24,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from frontend._geo_utils import is_strict_int
+from frontend._geo_utils import validate_tile_coords as _check_tile_coords
 from frontend.weather_fetcher.config import (
     NUM_STEPS,
     STEP_HOURS,
@@ -37,7 +40,6 @@ from frontend.weather_fetcher.fetcher import (
     rate_file_steps,
 )
 from frontend.weather_viewer.colormaps import (
-    _is_strict_int,
     colorize_indexed,
     colorize_rgba,
     encode_indexed_png,
@@ -74,17 +76,8 @@ def _validate_tile_coords(
     z: int, x: int, y: int, tile_size: int = DEFAULT_TILE_SIZE
 ) -> None:
     """Validate Web Mercator tile coordinates and pixel dimensions."""
-    for name, val in (('z', z), ('x', x), ('y', y)):
-        if not _is_strict_int(val):
-            raise ValueError(f'Tile coordinate {name} must be int; got {val!r}')
-    if not (0 <= z <= MAX_ZOOM):
-        raise ValueError(f'Tile zoom z must be in [0, {MAX_ZOOM}]; got {z}')
-    n_tiles = 1 << z
-    if not (0 <= x < n_tiles) or not (0 <= y < n_tiles):
-        raise ValueError(
-            f'Tile ({z}, {x}, {y}) out of range for z={z} (0..{n_tiles - 1})'
-        )
-    if not _is_strict_int(tile_size) or not (1 <= tile_size <= MAX_TILE_SIZE):
+    _check_tile_coords(z, x, y, min_zoom=0, max_zoom=MAX_ZOOM)
+    if not is_strict_int(tile_size) or not (1 <= tile_size <= MAX_TILE_SIZE):
         raise ValueError(
             f'tile_size must be an int in [1, {MAX_TILE_SIZE}];'
             f' got {tile_size!r}'
@@ -102,7 +95,7 @@ def _validate_step_idx(step_idx: int, *, strict: bool) -> int | None:
         Validated step index, or ``None`` when ``strict=False`` and
         ``step_idx >= NUM_STEPS``.
     """
-    if not _is_strict_int(step_idx) or step_idx < 0:
+    if not is_strict_int(step_idx) or step_idx < 0:
         raise ValueError(
             f'step_idx must be a non-negative int; got {step_idx!r}'
         )
@@ -328,6 +321,22 @@ def compute_frame_index(
     )
 
 
+def _validate_tile_layer(
+    model_key: str, var_key: str, *, strict: bool
+) -> str | None:
+    """Validate ``(model_key, var_key)`` and return stream suffix or None."""
+    if model_key not in SUPPORTED_MODELS:
+        raise ValueError(f"Unknown weather model '{model_key}'")
+    if var_key not in SUPPORTED_VARIABLES:
+        raise ValueError(f"Unsupported weather variable '{var_key}'.")
+    suffix = STREAM_SUFFIX.get(var_key)
+    if suffix is None and strict:
+        raise ValueError(
+            f"Unsupported scalar forecast grid variable '{var_key}'."
+        )
+    return suffix
+
+
 def evaluate_tile_field(  # noqa: PLR0913, PLR0917
     arrays: Mapping[str, np.ndarray],
     stream_info: Mapping[str, Mapping[str, Any]],
@@ -341,16 +350,8 @@ def evaluate_tile_field(  # noqa: PLR0913, PLR0917
     strict: bool = True,
 ) -> np.ndarray | None:
     """Evaluate physical field values on `(lats, lons)` from synced streams."""
-    if model_key not in SUPPORTED_MODELS:
-        raise ValueError(f"Unknown weather model '{model_key}'")
-    if var_key not in SUPPORTED_VARIABLES:
-        msg = f"Unsupported weather variable '{var_key}'."
-        raise ValueError(msg)
-    suffix = STREAM_SUFFIX.get(var_key)
+    suffix = _validate_tile_layer(model_key, var_key, strict=strict)
     if suffix is None:
-        if strict:
-            msg = f"Unsupported scalar forecast grid variable '{var_key}'."
-            raise ValueError(msg)
         return None
     stream_id = f'{model_key}_{suffix}'
     if not strict and (stream_id not in stream_info or stream_id not in arrays):
@@ -381,14 +382,7 @@ def render_raster_tile(  # noqa: PLR0913, PLR0917
     strict: bool = True,
 ) -> bytes:
     """Render a 256x256 Web Mercator PNG tile from synced model streams."""
-    if model_key not in SUPPORTED_MODELS:
-        raise ValueError(f"Unknown weather model '{model_key}'")
-    if var_key not in SUPPORTED_VARIABLES:
-        msg = f"Unsupported weather variable '{var_key}'."
-        raise ValueError(msg)
-    if strict and var_key not in STREAM_SUFFIX:
-        msg = f"Unsupported scalar forecast grid variable '{var_key}'."
-        raise ValueError(msg)
+    _validate_tile_layer(model_key, var_key, strict=strict)
     lats, lons = tile_coordinates(z, x, y)
     step = _validate_step_idx(step_idx, strict=strict)
     if step is None:
@@ -415,22 +409,17 @@ def _stream_file_stamp(
     info: Mapping[str, Any], stream_file: str
 ) -> tuple[int, int]:
     """Return ``(mtime_ns, ino)`` from stream metadata or stat on disk."""
-    recorded_mtime = info.get('mtime_ns')
-    recorded_ino = info.get('ino')
-    if recorded_mtime is not None and recorded_ino is not None:
-        return int(recorded_mtime), int(recorded_ino)
-    disk_mtime = 0
-    disk_ino = 0
-    if stream_file:
-        try:
+    rec_mtime, rec_ino = info.get('mtime_ns'), info.get('ino')
+    st = None
+    if (rec_mtime is None or rec_ino is None) and stream_file:
+        with contextlib.suppress(OSError):
             st = Path(stream_file).stat()
-            disk_mtime = st.st_mtime_ns
-            disk_ino = st.st_ino
-        except OSError:
-            pass
-    mtime_ns = int(recorded_mtime) if recorded_mtime is not None else disk_mtime
-    ino = int(recorded_ino) if recorded_ino is not None else disk_ino
-    return mtime_ns, ino
+    return (
+        int(rec_mtime)
+        if rec_mtime is not None
+        else (st.st_mtime_ns if st else 0),
+        int(rec_ino) if rec_ino is not None else (st.st_ino if st else 0),
+    )
 
 
 def render_weather_frame(  # noqa: PLR0913

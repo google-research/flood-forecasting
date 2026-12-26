@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from frontend._geo_utils import is_strict_int
 from frontend.weather_fetcher.config import SUPPORTED_VARIABLES
 
 if TYPE_CHECKING:
@@ -67,11 +68,6 @@ RAIN_ACCUM_CLASSES: tuple[tuple[float, tuple[int, int, int, int]], ...] = (
     (50.0, (239, 68, 68, 230)),
     (100.0, (192, 38, 211, 245)),
 )
-
-
-def _is_strict_int(value: object) -> bool:
-    """Return True iff ``value`` is an ``int`` and not a ``bool``."""
-    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
@@ -268,20 +264,16 @@ def colorize_indexed(
         norm = _normalize(safe_smooth, 'pressure')
         idx = (1 + np.rint(norm * (n - 1))).astype(np.uint8)
         band = np.floor(safe_smooth / _ISOBAR_INTERVAL_HPA)
-        edge = np.zeros(band.shape, dtype=bool)
-        edge[:-1, :] |= band[:-1, :] != band[1:, :]
-        edge[:, :-1] |= band[:, :-1] != band[:, 1:]
-        if band.shape[1] > 1:
-            edge[:, -1] |= band[:, -1] != band[:, 0]
-        eroded_finite = smooth_finite.copy()
-        eroded_finite[:-1, :] &= smooth_finite[1:, :]
-        eroded_finite[1:, :] &= smooth_finite[:-1, :]
-        eroded_finite[:, :-1] &= smooth_finite[:, 1:]
-        eroded_finite[:, 1:] &= smooth_finite[:, :-1]
-        if band.shape[1] > 1:
-            eroded_finite[:, -1] &= smooth_finite[:, 0]
-            eroded_finite[:, 0] &= smooth_finite[:, -1]
-        edge &= eroded_finite
+        pad_band = _pad_spherical(band)
+        pad_fin = _pad_spherical(smooth_finite)
+        edge = (band != pad_band[2:, 1:-1]) | (band != pad_band[1:-1, 2:])
+        edge &= (
+            smooth_finite
+            & pad_fin[2:, 1:-1]
+            & pad_fin[:-2, 1:-1]
+            & pad_fin[1:-1, 2:]
+            & pad_fin[1:-1, :-2]
+        )
         idx[edge] = n + 1
         levels = np.linspace(0.0, 1.0, n)
         palette = np.zeros((n + 2, 4), dtype=np.uint8)
@@ -307,12 +299,12 @@ def render_colorbar_lut_png(
             f' {list(SUPPORTED_VARIABLES)}'
         )
         raise ValueError(msg)
-    if not _is_strict_int(width) or not (1 <= width <= _MAX_COLORBAR_WIDTH):
+    if not is_strict_int(width) or not (1 <= width <= _MAX_COLORBAR_WIDTH):
         raise ValueError(
             f'Colorbar width must be an int in [1, {_MAX_COLORBAR_WIDTH}];'
             f' got {width!r}.'
         )
-    if not _is_strict_int(height) or not (1 <= height <= _MAX_COLORBAR_HEIGHT):
+    if not is_strict_int(height) or not (1 <= height <= _MAX_COLORBAR_HEIGHT):
         raise ValueError(
             f'Colorbar height must be an int in [1, {_MAX_COLORBAR_HEIGHT}];'
             f' got {height!r}.'

@@ -1137,6 +1137,15 @@ class WeatherEngineTest(unittest.TestCase):
         assert corrupt_status['sync_status_found'] is False
         assert corrupt_status['last_result'] == 'never'
 
+        # OSError while reading sync_status.json also recovers cleanly.
+        with mock.patch(
+            'frontend.weather_fetcher.fetcher.read_sync_status',
+            side_effect=OSError('transient read error'),
+        ):
+            io_err_status = we.get_sync_status()
+        assert io_err_status['sync_status_found'] is False
+        assert io_err_status['last_result'] == 'never'
+
     def test_reload_evicts_only_retired_accum_cache_entries(self) -> None:
         """Verify _retire_run evicts retired files without clearing others."""
         wf_fetcher.clear_accum_grid_cache()
