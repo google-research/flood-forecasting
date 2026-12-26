@@ -181,6 +181,7 @@ class _DynamicalCacheEntry:
 
 _DYNAMICAL_CACHE_LOCK = threading.Lock()
 _DYNAMICAL_CACHE_ENTRY: _DynamicalCacheEntry | None = None
+_DYNAMICAL_CACHE_GEN: int = 0
 _CACHE_TTL_SECONDS: float = 600.0
 
 ForecastSource = xr.Dataset | str | Path
@@ -221,9 +222,10 @@ _LEAD_UNIT_TO_HOURS: tuple[
 
 def reset_dynamical_cache() -> None:
     """Retire cached dynamical.org datasets and close them when idle."""
-    global _DYNAMICAL_CACHE_ENTRY  # noqa: PLW0603
+    global _DYNAMICAL_CACHE_ENTRY, _DYNAMICAL_CACHE_GEN  # noqa: PLW0603
     to_close: _DynamicalCacheEntry | None = None
     with _DYNAMICAL_CACHE_LOCK:
+        _DYNAMICAL_CACHE_GEN += 1
         entry = _DYNAMICAL_CACHE_ENTRY
         _DYNAMICAL_CACHE_ENTRY = None
         if entry is not None:
@@ -287,6 +289,17 @@ def _is_entry_fresh(entry: _DynamicalCacheEntry | None, now: float) -> bool:
     )
 
 
+def _release_dynamical_entry(entry: _DynamicalCacheEntry) -> None:
+    """Decrement ``entry`` reader count and close when retired and idle."""
+    should_close = False
+    with _DYNAMICAL_CACHE_LOCK:
+        entry.active_readers -= 1
+        if entry.retired and entry.active_readers == 0:
+            should_close = True
+    if should_close:
+        entry.close_datasets()
+
+
 def _acquire_dynamical_entry() -> _DynamicalCacheEntry:
     """Return a refcounted fresh entry without holding the lock over I/O."""
     global _DYNAMICAL_CACHE_ENTRY  # noqa: PLW0603
@@ -295,6 +308,7 @@ def _acquire_dynamical_entry() -> _DynamicalCacheEntry:
         if entry is not None and _is_entry_fresh(entry, time.monotonic()):
             entry.active_readers += 1
             return entry
+        gen = _DYNAMICAL_CACHE_GEN
 
     ds_hres, ds_graphcast = _open_fresh_dynamical_datasets()
     candidate = _DynamicalCacheEntry(
@@ -305,19 +319,30 @@ def _acquire_dynamical_entry() -> _DynamicalCacheEntry:
     )
     to_close: _DynamicalCacheEntry | None = None
     with _DYNAMICAL_CACHE_LOCK:
-        current = _DYNAMICAL_CACHE_ENTRY
-        if current is not None and _is_entry_fresh(current, time.monotonic()):
-            current.active_readers += 1
-            chosen, to_close = current, candidate
-        else:
-            if current is not None:
-                current.retired = True
-                if current.active_readers == 0:
-                    to_close = current
-            _DYNAMICAL_CACHE_ENTRY = candidate
+        if gen != _DYNAMICAL_CACHE_GEN:
+            candidate.retired = True
             chosen = candidate
+        else:
+            current = _DYNAMICAL_CACHE_ENTRY
+            if current is not None and _is_entry_fresh(
+                current, time.monotonic()
+            ):
+                current.active_readers += 1
+                chosen, to_close = current, candidate
+            else:
+                if current is not None:
+                    current.retired = True
+                    if current.active_readers == 0:
+                        to_close = current
+                _DYNAMICAL_CACHE_ENTRY = candidate
+                chosen = candidate
     if to_close is not None:
-        to_close.close_datasets()
+        try:
+            to_close.close_datasets()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                _release_dynamical_entry(chosen)
+            raise
     return chosen
 
 
@@ -328,13 +353,7 @@ def _checkout_dynamical_datasets() -> Iterator[tuple[xr.Dataset, xr.Dataset]]:
     try:
         yield entry.ds_hres, entry.ds_graphcast
     finally:
-        should_close = False
-        with _DYNAMICAL_CACHE_LOCK:
-            entry.active_readers -= 1
-            if entry.retired and entry.active_readers == 0:
-                should_close = True
-        if should_close:
-            entry.close_datasets()
+        _release_dynamical_entry(entry)
 
 
 def _extract_init_times(ds: xr.Dataset) -> tuple[str | None, pd.DatetimeIndex]:
@@ -1058,7 +1077,7 @@ class ForecastZarrExtractor:
                     'horizon_hours must be a finite positive number <='
                     f' {int(max_hours)}, got {horizon_hours!r}.'
                 )
-            horizon_days = max(1, int(horizon_hours) // int(_HOURS_PER_DAY))
+            horizon_days = max(1, math.ceil(horizon_hours / _HOURS_PER_DAY))
         horizon_days = _validate_horizon_days(horizon_days)
 
         batch_res = self.fetch_and_archive_batch(

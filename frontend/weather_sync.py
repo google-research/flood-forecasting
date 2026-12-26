@@ -75,6 +75,7 @@ from openhydronet.utils.safety import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from typing import IO
 
 CHECK_INTERVAL_MINUTES = 60
 SUBPROCESS_TIMEOUT_S = 45 * 60
@@ -280,8 +281,9 @@ def _append_log(root: Path | str, text: str) -> None:
     fd = open_nofollow_regular_fd(path, flags=open_flags, mode=0o600)
     try:
         if os.fstat(fd).st_size > _LOG_ROTATE_BYTES:
-            os.close(fd)
+            fd_to_close = fd
             fd = -1
+            os.close(fd_to_close)
             rotated = Path(f'{path}.1')
             if is_link_or_junction(rotated):
                 raise ValueError(
@@ -295,7 +297,9 @@ def _append_log(root: Path | str, text: str) -> None:
             f_log.write(text)
     finally:
         if fd >= 0:
-            os.close(fd)
+            fd_to_close = fd
+            fd = -1
+            os.close(fd_to_close)
 
 
 def _record_subprocess_error(
@@ -334,6 +338,113 @@ def _record_missing_python(resolved_root: Path) -> dict[str, Any]:
     )
 
 
+_PIPE_READ_CHUNK_BYTES: int = 8192
+_PIPE_JOIN_TIMEOUT_S: float = 5.0
+
+
+def _drain_stream_bounded(
+    stream: IO[bytes] | None,
+    limit: int,
+    out: list[str],
+) -> None:
+    """Drain ``stream`` retaining at most ``limit`` bytes (head + tail)."""
+    if stream is None:
+        out.append('')
+        return
+    head_budget = limit // 2
+    tail_budget = max(0, limit - head_budget)
+    head = bytearray()
+    tail = bytearray()
+    total = 0
+    try:
+        while chunk := stream.read(_PIPE_READ_CHUNK_BYTES):
+            total += len(chunk)
+            if len(head) < head_budget:
+                take = min(len(chunk), head_budget - len(head))
+                head.extend(chunk[:take])
+                chunk = chunk[take:]
+            if chunk and tail_budget > 0:
+                if len(chunk) >= tail_budget:
+                    tail = bytearray(chunk[-tail_budget:])
+                else:
+                    overflow = len(tail) + len(chunk) - tail_budget
+                    if overflow > 0:
+                        del tail[:overflow]
+                    tail.extend(chunk)
+    finally:
+        with contextlib.suppress(OSError):
+            stream.close()
+    if total <= limit:
+        out.append(
+            (bytes(head) + bytes(tail)).decode('utf-8', errors='replace')
+        )
+        return
+    omitted = total - len(head) - len(tail)
+    marker = f'\n... [truncated {omitted} bytes] ...\n'
+    out.append(
+        head.decode('utf-8', errors='replace')
+        + marker
+        + tail.decode('utf-8', errors='replace')
+    )
+
+
+def _run_bounded_subprocess(
+    cmd: Sequence[str],
+    *,
+    cwd: str,
+    timeout: float,
+    max_bytes: int = _MAX_SUBPROCESS_LOG_CHARS,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``cmd`` draining stdout/stderr pipes with bounded memory."""
+    with subprocess.Popen(  # noqa: S603
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+    ) as proc:
+        out_buf: list[str] = []
+        err_buf: list[str] = []
+        t_out = threading.Thread(
+            target=_drain_stream_bounded,
+            args=(proc.stdout, max_bytes, out_buf),
+            daemon=True,
+        )
+        t_err = threading.Thread(
+            target=_drain_stream_bounded,
+            args=(proc.stderr, max_bytes, err_buf),
+            daemon=True,
+        )
+        t_out.start()
+        t_err.start()
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.wait()
+            t_out.join(timeout=_PIPE_JOIN_TIMEOUT_S)
+            t_err.join(timeout=_PIPE_JOIN_TIMEOUT_S)
+            raise subprocess.TimeoutExpired(
+                cmd=cmd,
+                timeout=timeout,
+                output=out_buf[0] if out_buf else '',
+                stderr=err_buf[0] if err_buf else '',
+            ) from exc
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            t_out.join(timeout=_PIPE_JOIN_TIMEOUT_S)
+            t_err.join(timeout=_PIPE_JOIN_TIMEOUT_S)
+            raise
+        t_out.join(timeout=_PIPE_JOIN_TIMEOUT_S)
+        t_err.join(timeout=_PIPE_JOIN_TIMEOUT_S)
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=returncode,
+            stdout=out_buf[0] if out_buf else '',
+            stderr=err_buf[0] if err_buf else '',
+        )
+
+
 def run_sync_subprocess(
     root: str | Path | None = None,
     python: str | None = None,
@@ -361,13 +472,10 @@ def run_sync_subprocess(
     before_stamp = _file_stamp(status_path)
 
     try:
-        proc = subprocess.run(  # noqa: S603
+        proc = _run_bounded_subprocess(
             cmd,
-            capture_output=True,
-            text=True,
             cwd=_REPO_ROOT,
             timeout=SUBPROCESS_TIMEOUT_S,
-            check=False,
         )
     except subprocess.TimeoutExpired as exc:
         combined = _coerce_text(exc.stdout) + _coerce_text(exc.stderr)

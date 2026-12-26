@@ -290,9 +290,9 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
         self.addCleanup(ws.stop_background_sync)
         self.root = temp_dir.name
 
-    @mock.patch('subprocess.run')
+    @mock.patch.object(ws, '_run_bounded_subprocess')
     def test_run_sync_subprocess_args(self, mock_run: mock.MagicMock) -> None:
-        """Verify CLI arguments, timeout, and cwd passed to subprocess.run."""
+        """Verify CLI arguments, timeout, and cwd passed to subprocess."""
         mock_run.return_value = subprocess.CompletedProcess(
             args=[], returncode=0, stdout='ok\n', stderr=''
         )
@@ -313,9 +313,8 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
         expected_repo_root = str(Path(ws.__file__).resolve().parent.parent)
         assert mock_run.call_args.kwargs['cwd'] == expected_repo_root
         assert mock_run.call_args.kwargs['timeout'] == ws.SUBPROCESS_TIMEOUT_S
-        assert mock_run.call_args.kwargs['capture_output'] is True
 
-    @mock.patch('subprocess.run')
+    @mock.patch.object(ws, '_run_bounded_subprocess')
     def test_run_sync_subprocess_rejects_unsafe_root_empty_and_flags(
         self, mock_run: mock.MagicMock
     ) -> None:
@@ -350,7 +349,7 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
                 )
         assert not mock_run.called
 
-    @mock.patch('subprocess.run')
+    @mock.patch.object(ws, '_run_bounded_subprocess')
     def test_run_sync_subprocess_recovers_from_corrupt_sync_status(
         self, mock_run: mock.MagicMock
     ) -> None:
@@ -377,7 +376,7 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
         assert status2['last_result'] == 'error'
         assert ws.read_sync_status(self.root)['last_result'] == 'error'
 
-    @mock.patch('subprocess.run')
+    @mock.patch.object(ws, '_run_bounded_subprocess')
     def test_run_sync_subprocess_timeout_returns_error_dict(
         self, mock_run: mock.MagicMock
     ) -> None:
@@ -410,7 +409,7 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
         assert 'pip install -e ".[frontend,dynamical]"' in status['message']
         assert 'OPENHYDRONET_WEATHER_SYNC_PYTHON' in status['message']
 
-    @mock.patch('subprocess.run')
+    @mock.patch.object(ws, '_run_bounded_subprocess')
     def test_run_sync_subprocess_crash_not_masked_within_same_second(
         self, mock_run: mock.MagicMock
     ) -> None:
@@ -448,7 +447,7 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
         assert status2['last_result'] == 'error'
         assert status2['message'] == 'Sync subprocess exited with code 2'
 
-    @mock.patch('subprocess.run')
+    @mock.patch.object(ws, '_run_bounded_subprocess')
     def test_run_sync_subprocess_preserves_fresh_child_status(
         self, mock_run: mock.MagicMock
     ) -> None:
@@ -486,22 +485,22 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
         assert status['message'] == 'Failed midway'
         assert 'ecmwf_hres' in status.get('models', {})
 
-    @mock.patch('subprocess.run')
-    def test_run_sync_subprocess_bounds_logged_output(
-        self, mock_run: mock.MagicMock
-    ) -> None:
-        """Verify very large subprocess output is truncated in sync.log."""
-        huge = 'A' * 100_000 + '\nEND_MARKER'
-        mock_run.return_value = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout=huge, stderr=''
+    def test_run_sync_subprocess_bounds_logged_output(self) -> None:
+        """Verify very large real subprocess output is bounded on pipe read."""
+        proc = ws._run_bounded_subprocess(  # noqa: SLF001
+            [
+                sys.executable,
+                '-c',
+                'import sys; sys.stdout.write("A" * 200000 + "\\nEND_MARKER")',
+            ],
+            cwd=self.root,
+            timeout=10.0,
+            max_bytes=4096,
         )
-        ws.run_sync_subprocess(python='fake_python', root=self.root)
-        log_text = (Path(self.root) / ws.SYNC_LOG_FILE).read_text(
-            encoding='utf-8'
-        )
-        assert len(log_text) < 70_000
-        assert 'truncated' in log_text
-        assert 'END_MARKER' in log_text
+        assert proc.returncode == 0
+        assert len(proc.stdout) < 4200
+        assert 'truncated' in proc.stdout
+        assert 'END_MARKER' in proc.stdout
 
     def test_find_sync_python_handles_timeout_and_oserror(self) -> None:
         """Verify probe exceptions skip failing candidates gracefully."""
@@ -744,7 +743,7 @@ class ManualRefreshSubprocessTest(unittest.TestCase):
         with pytest.raises(ValueError, match='at least one model'):
             ws.sync_latest(root=self.root, models=[])
 
-    @mock.patch('subprocess.run')
+    @mock.patch.object(ws, '_run_bounded_subprocess')
     def test_record_subprocess_error_respects_sync_lock(
         self, mock_run: mock.MagicMock
     ) -> None:

@@ -40,6 +40,7 @@ import dataclasses
 import datetime
 import errno
 import functools
+import inspect
 import json
 import logging
 import os
@@ -57,6 +58,7 @@ from typing import TYPE_CHECKING, Any, override
 import numpy as np
 import psutil
 import pyproj
+import requests
 import xarray as xr
 from scipy import sparse
 
@@ -115,10 +117,12 @@ from openhydronet.utils.http import (
 )
 from openhydronet.utils.locks import NETCDF_LOCK
 from openhydronet.utils.safety import (
+    PinnedHTTPSAdapter,
     assert_no_symlink_components,
     is_link_or_junction,
     open_nofollow_regular_fd,
     read_nofollow_regular_bytes,
+    resolve_public_https_ips,
     safe_rmtree,
     validate_public_https_url,
     validate_safe_directory,
@@ -126,6 +130,7 @@ from openhydronet.utils.safety import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Set as AbstractSet
 
 try:
     import fcntl as _fcntl
@@ -1302,22 +1307,119 @@ def _open_regular_lock_fd(
         raise OSError(err_no, str(exc), str(lock_path)) from exc
 
 
+_WIN_LOCK_BUSY_ERRNOS: frozenset[int] = frozenset(
+    {errno.EACCES, errno.EDEADLK, errno.EAGAIN}
+)
+_SENSITIVE_REDIRECT_HEADERS: frozenset[str] = frozenset(
+    {'authorization', 'proxy-authorization', 'cookie'}
+)
+
+
+class _PinnedHostAdapter(PinnedHTTPSAdapter):
+    """HTTPS adapter pinning requests to pre-resolved IPs with TLS SNI."""
+
+    def __init__(self, *, server_hostname: str, ips: tuple[str, ...]) -> None:
+        super().__init__(server_hostname=server_hostname)
+        self._ips = ips
+
+    @override
+    def send(
+        self,
+        request: requests.PreparedRequest,
+        stream: bool = False,
+        timeout: (
+            float | tuple[float, float] | tuple[float, None] | None
+        ) = None,
+        verify: bool | str = True,
+        cert: bytes | str | tuple[bytes | str, bytes | str] | None = None,
+        proxies: Mapping[str, str] | None = None,
+    ) -> requests.Response:
+        orig_url = request.url or ''
+        parsed = urllib.parse.urlsplit(orig_url)
+        last_exc: requests.ConnectionError | None = None
+        for ip in self._ips:
+            host = f'[{ip}]' if ':' in ip else ip
+            netloc = f'{host}:{parsed.port}' if parsed.port else host
+            pinned_req = request.copy()
+            pinned_req.url = urllib.parse.urlunsplit(
+                (parsed.scheme, netloc, parsed.path, parsed.query, '')
+            )
+            pinned_req.headers['Host'] = parsed.netloc
+            try:
+                resp = super().send(
+                    pinned_req,
+                    stream=stream,
+                    timeout=timeout,
+                    verify=verify,
+                    cert=cert,
+                    proxies=proxies,
+                )
+            except requests.ConnectionError as exc:
+                last_exc = exc
+                continue
+            resp.url = orig_url
+            return resp
+        if last_exc is not None:
+            raise last_exc
+        raise OSError(f'No validated IP addresses available for {orig_url!r}')
+
+
+def _url_origin(url: str) -> tuple[str, str, int]:
+    """Return ``(scheme, normalized_host, port)`` for an HTTPS URL."""
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or '').strip().rstrip('.').lower()
+    return (parsed.scheme, host, parsed.port or 443)
+
+
+def _mount_pinned_hop(
+    session: requests.Session, url: str, ips: tuple[str, ...]
+) -> tuple[str, str, int]:
+    """Mount a pinned HTTPS adapter for ``url`` and return its origin."""
+    origin = _url_origin(url)
+    old_adapter = session.adapters.get('https://')
+    session.mount(
+        'https://', _PinnedHostAdapter(server_hostname=origin[1], ips=ips)
+    )
+    if old_adapter is not None:
+        old_adapter.close()
+    return origin
+
+
+def _strip_cross_origin_headers(
+    headers: dict[str, str],
+    prev_origin: tuple[str, str, int],
+    next_url: str,
+) -> dict[str, str]:
+    """Drop auth/cookie headers when redirecting to a different origin."""
+    if _url_origin(next_url) == prev_origin:
+        return headers
+    return {
+        k: v
+        for k, v in headers.items()
+        if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
+    }
+
+
 @contextlib.contextmanager
 def _acquire_os_lock(
     lock_path: Path,
     lock_fn: Callable[[int], object],
     unlock_fn: Callable[[int], object],
     busy_exc: type[OSError],
+    *,
+    busy_errnos: AbstractSet[int] | None = None,
 ) -> Iterator[bool]:
     """Acquire a non-blocking exclusive OS file lock on ``lock_path``."""
     fd = _open_regular_lock_fd(lock_path)
     try:
         lock_fn(fd)
-    except busy_exc:
+    except busy_exc as exc:
         os.close(fd)
+        if busy_errnos is not None and exc.errno not in busy_errnos:
+            raise
         yield False
         return
-    except OSError:
+    except BaseException:
         os.close(fd)
         raise
     try:
@@ -1352,18 +1454,29 @@ def _acquire_atomic_lockfile(
     if acquired_fd is None:
         yield False
         return
+    owner_id: tuple[int, int] | None = None
     try:
+        st = os.fstat(acquired_fd)
+        owner_id = (st.st_dev, st.st_ino)
         os.write(acquired_fd, f'{os.getpid()}\n'.encode('ascii'))
-        os.close(acquired_fd)
+        fd_to_close = acquired_fd
         acquired_fd = None
+        os.close(fd_to_close)
         yield True
     finally:
         if acquired_fd is not None:
+            fd_to_close = acquired_fd
+            acquired_fd = None
             with contextlib.suppress(OSError):
-                os.close(acquired_fd)
-        if not is_link_or_junction(lock_path):
+                os.close(fd_to_close)
+        if owner_id is not None and not is_link_or_junction(lock_path):
             with contextlib.suppress(OSError):
-                lock_path.unlink()
+                cur_st = lock_path.lstat()
+                if (
+                    stat.S_ISREG(cur_st.st_mode)
+                    and (cur_st.st_dev, cur_st.st_ino) == owner_id
+                ):
+                    lock_path.unlink()
 
 
 @contextlib.contextmanager
@@ -1399,6 +1512,7 @@ def sync_lock(root: Path, now_epoch: float | None = None) -> Iterator[bool]:
             lambda fd: _msvcrt_op(fd, msvcrt_mod.LK_NBLCK),
             lambda fd: _msvcrt_op(fd, msvcrt_mod.LK_UNLCK),
             OSError,
+            busy_errnos=_WIN_LOCK_BUSY_ERRNOS,
         ) as acquired:
             yield acquired
         return
@@ -1447,14 +1561,14 @@ def open_dynamical_catalog(
             """Fetch STAC JSON text over public HTTPS within a wall deadline."""
             del args, kwargs
             href = str(os.fspath(source))
-            current_url = validate_public_https_url(href)
+            current_url, current_ips = resolve_public_https_ips(href)
             req_headers = {
                 'User-Agent': f'OpenHydroNet/2.0 pystac/{pystac_version}',
                 **getattr(self, 'headers', {}),
             }
             deadline = time.monotonic() + req_timeout
             with build_http_session(
-                mount_http=False, disable_redirects=True
+                mount_http=False, disable_redirects=True, trust_env=False
             ) as session:
                 for _ in range(_STAC_MAX_REDIRECTS + 1):
                     remaining = deadline - time.monotonic()
@@ -1463,6 +1577,9 @@ def open_dynamical_catalog(
                             f'STAC request timed out after {req_timeout:g}s'
                             f' while fetching {href!r}.'
                         )
+                    cur_origin = _mount_pinned_hop(
+                        session, current_url, current_ips
+                    )
                     with session.get(
                         current_url,
                         headers=req_headers,
@@ -1480,7 +1597,12 @@ def open_dynamical_catalog(
                             next_url = urllib.parse.urljoin(
                                 current_url, str(location)
                             )
-                            current_url = validate_public_https_url(next_url)
+                            current_url, current_ips = resolve_public_https_ips(
+                                next_url
+                            )
+                            req_headers = _strip_cross_origin_headers(
+                                req_headers, cur_origin, current_url
+                            )
                             continue
                         resp.raise_for_status()
                         if resp.url and resp.url != current_url:
@@ -1544,15 +1666,18 @@ def open_dynamical_dataset(
         'connect_timeout': f'{_DEFAULT_CONNECT_TIMEOUT_S}s',
     }
     try:
+        params = inspect.signature(icechunk.http_storage).parameters
+        supports_opts = 'opts' in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        supports_opts = True
+    if supports_opts:
         storage = icechunk.http_storage(href, opts=opts)
-    except TypeError as exc:
-        msg = str(exc).lower()
-        if 'opts' not in msg and 'keyword' not in msg:
-            raise
+    else:
         logger.warning(
-            'icechunk.http_storage does not support timeout opts (%s);'
+            'icechunk.http_storage does not support timeout opts;'
             ' opening %s without explicit HTTP timeouts.',
-            exc,
             dataset_id,
         )
         storage = icechunk.http_storage(href)

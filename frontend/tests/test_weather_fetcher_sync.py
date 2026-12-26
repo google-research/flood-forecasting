@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import errno
 import importlib.util
 import json
 import logging
@@ -2159,7 +2160,7 @@ def test_sync_lock_rejects_symlink_and_supports_windows_msvcrt(
         def locking(fd: int, mode: int, _nbytes: int) -> None:
             if mode == _FakeMsvcrt.LK_NBLCK:
                 if held_fds:
-                    raise OSError('locked')
+                    raise OSError(errno.EACCES, 'locked')
                 held_fds.add(fd)
             elif mode == _FakeMsvcrt.LK_UNLCK:
                 held_fds.discard(fd)
@@ -3074,3 +3075,99 @@ def test_atomic_lock_empty_negative_skew_and_strict_json_write(
     for bad_val in (float('nan'), float('inf'), float('-inf')):
         with pytest.raises(ValueError, match=r'NaN|Inf|Out of range'):
             sync.write_json_atomic(tmp_path / 'bad.json', {'v': bad_val})
+
+
+@pytest.mark.unit
+def test_stac_trust_env_false_pinned_adapter_and_icechunk_opts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify STAC uses trust_env=False, IP pinning, and strict opts check."""
+    _stub_public_dns(monkeypatch)
+    monkeypatch.setitem(sys.modules, 'pystac', _make_stub_pystac())
+    observed: list[tuple[bool, object]] = []
+    body = json.dumps({'type': 'Catalog', 'id': 'ok', 'links': []})
+
+    def fake_get(
+        sess: requests.Session, url: str, **_kw: object
+    ) -> _FakeHttpResponse:
+        observed.append((sess.trust_env, sess.adapters.get('https://')))
+        return _FakeHttpResponse(url, body)
+
+    monkeypatch.setattr(requests.Session, 'get', fake_get)
+    cat = open_dynamical_catalog('https://stac.dynamical.org/catalog.json')
+    assert cat.id == 'ok'
+    assert len(observed) == 1
+    assert observed[0][0] is False
+    adapter = observed[0][1]
+    assert isinstance(adapter, sync._PinnedHostAdapter)  # noqa: SLF001
+
+    sent: list[tuple[str | None, str | None]] = []
+
+    def fake_super_send(
+        _self: object, req: requests.PreparedRequest, **_kw: object
+    ) -> requests.Response:
+        sent.append((req.url, req.headers.get('Host')))
+        resp = requests.Response()
+        resp.status_code = 200
+        resp.url = req.url or ''
+        return resp
+
+    monkeypatch.setattr(sync.PinnedHTTPSAdapter, 'send', fake_super_send)
+    prep = requests.Request(
+        'GET', 'https://stac.dynamical.org/catalog.json'
+    ).prepare()
+    resp = adapter.send(prep)
+    assert sent == [
+        ('https://93.184.216.34/catalog.json', 'stac.dynamical.org')
+    ]
+    assert resp.url == 'https://stac.dynamical.org/catalog.json'
+
+    def strict_http_storage(_href: str, *, opts: dict[str, str]) -> str:
+        del opts
+        raise TypeError("unexpected keyword argument 'opts' inside helper")
+
+    fake_collection = types.SimpleNamespace(
+        assets={
+            'icechunk-https': types.SimpleNamespace(
+                href='https://data.dynamical.org/store.icechunk'
+            )
+        }
+    )
+    fake_catalog = types.SimpleNamespace(get_child=lambda _cid: fake_collection)
+    monkeypatch.setitem(
+        sys.modules,
+        'icechunk',
+        types.SimpleNamespace(http_storage=strict_http_storage),
+    )
+    with pytest.raises(TypeError, match='unexpected keyword'):
+        open_dynamical_dataset(fake_catalog, 'noaa-gfs-forecast')
+
+
+@pytest.mark.unit
+def test_atomic_lockfile_preserves_replaced_inode_and_win_eio_reraises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only unlink atomic lockfile when (dev, ino) matches; re-raise EIO."""
+    monkeypatch.setattr(sync, '_fcntl', None)
+    monkeypatch.setattr(sync, '_msvcrt', None)
+    lock_path = tmp_path / '.sync.lock'
+    with _sync_lock(tmp_path, 1_800_000_000.0) as acquired:
+        assert acquired is True
+        replacement = tmp_path / '.sync.lock.new'
+        replacement.write_text('99999\n', encoding='ascii')
+        replacement.replace(lock_path)
+    assert lock_path.exists()
+    assert lock_path.read_text(encoding='ascii') == '99999\n'
+
+    class _BrokenMsvcrt:
+        LK_NBLCK = 2
+        LK_UNLCK = 0
+
+        @staticmethod
+        def locking(_fd: int, _mode: int, _nbytes: int) -> None:
+            raise OSError(errno.EIO, 'disk failure')
+
+    monkeypatch.setattr(sync, '_msvcrt', _BrokenMsvcrt)
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    with pytest.raises(OSError, match='disk failure'), _sync_lock(tmp_path):
+        pass

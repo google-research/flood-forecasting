@@ -30,6 +30,8 @@ import pytest
 import xarray as xr
 from shapely.geometry import Polygon, mapping
 
+from frontend import _zarr_common as zc
+from frontend import forecast_zarr as fz
 from frontend.forecast_zarr import (
     DYNAMICAL_DATASET_IDS,
     DYNAMICAL_GRAPHCAST_DATASET_ID,
@@ -1612,6 +1614,123 @@ class ForecastZarrTest(unittest.TestCase):
         assert sorted(closed_tags) == ['p0_g', 'p0_h']
         reset_dynamical_cache()
         assert sorted(closed_tags) == ['p0_g', 'p0_h', 'p1_g', 'p1_h']
+
+    def test_validate_geojson_polygon_type_shape_error_and_nan_z(self) -> None:
+        """Verify bad type name, shape() error wrapping, and NaN Z check."""
+        with pytest.raises(ValueError, match='got list'):
+            zc.validate_geojson_polygon([], bad_type_exc=ValueError)  # type: ignore[arg-type]
+        valid_poly = {
+            'type': 'Polygon',
+            'coordinates': [
+                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]
+            ],
+        }
+        with (
+            mock.patch.object(
+                zc.shapely.geometry,
+                'shape',
+                side_effect=ValueError('boom'),
+            ),
+            pytest.raises(KeyError, match='Invalid GeoJSON geometry'),
+        ):
+            zc.validate_geojson_polygon(valid_poly, bad_type_exc=KeyError)
+        nan_z_poly = Polygon(
+            [
+                (0.0, 0.0, float('nan')),
+                (1.0, 0.0, 0.0),
+                (1.0, 1.0, 0.0),
+                (0.0, 0.0, float('nan')),
+            ]
+        )
+        with pytest.raises(ValueError, match='non-finite'):
+            zc._validate_epsg4326_bounds(nan_z_poly)  # noqa: SLF001
+
+    def test_dynamical_cache_reset_gen_race_and_close_exception(self) -> None:
+        """Verify reset during open skips caching and close BaseException."""
+        reset_dynamical_cache()
+        closed: list[str] = []
+
+        def _make_ds(tag: str) -> xr.Dataset:
+            ds = xr.Dataset()
+            ds.set_close(lambda: closed.append(tag))
+            return ds
+
+        def _open_with_reset() -> tuple[xr.Dataset, xr.Dataset]:
+            pair = (_make_ds('h'), _make_ds('g'))
+            reset_dynamical_cache()
+            return pair
+
+        with mock.patch.object(
+            fz, '_open_fresh_dynamical_datasets', _open_with_reset
+        ):
+            with _checkout_dynamical_datasets():
+                assert fz._DYNAMICAL_CACHE_ENTRY is None  # noqa: SLF001
+                assert closed == []
+            assert sorted(closed) == ['g', 'h']
+
+        reset_dynamical_cache()
+        pair_a = (_make_ds('ha'), _make_ds('ga'))
+        pair_b = (_make_ds('hb'), _make_ds('gb'))
+        calls = {'n': 0}
+
+        def _open_race() -> tuple[xr.Dataset, xr.Dataset]:
+            calls['n'] += 1
+            if calls['n'] == 1:
+                with fz._DYNAMICAL_CACHE_LOCK:  # noqa: SLF001
+                    fz._DYNAMICAL_CACHE_ENTRY = fz._DynamicalCacheEntry(  # noqa: SLF001
+                        ds_hres=pair_b[0],
+                        ds_graphcast=pair_b[1],
+                        created_at=fz.time.monotonic(),
+                        active_readers=0,
+                    )
+                return pair_a
+            return pair_b
+
+        orig_close_datasets = fz._DynamicalCacheEntry.close_datasets  # noqa: SLF001
+
+        def _boom_close(self_entry: fz._DynamicalCacheEntry) -> None:
+            if self_entry.ds_hres is pair_a[0]:
+                raise KeyboardInterrupt('abort close')
+            orig_close_datasets(self_entry)
+
+        with (
+            mock.patch.object(fz, '_open_fresh_dynamical_datasets', _open_race),
+            mock.patch.object(
+                fz._DynamicalCacheEntry,  # noqa: SLF001
+                'close_datasets',
+                _boom_close,
+            ),
+            pytest.raises(KeyboardInterrupt, match='abort close'),
+        ):
+            fz._acquire_dynamical_entry()  # noqa: SLF001
+        assert fz._DYNAMICAL_CACHE_ENTRY is not None  # noqa: SLF001
+        assert fz._DYNAMICAL_CACHE_ENTRY.active_readers == 0  # noqa: SLF001
+        reset_dynamical_cache()
+
+    def test_horizon_hours_rounds_up_like_server(self) -> None:
+        """Verify horizon_hours=25 rounds up to 2 days (matching server)."""
+        ds_hres, ds_aifs = _build_dynamical_like_datasets(
+            include_net_radiation=True,
+            hres_init_times=['2026-10-14T00:00:00'],
+            gc_init_times=['2026-10-14T00:00:00'],
+        )
+        extractor = ForecastZarrExtractor(
+            output_dir=self.root_path / 'ceil_h',
+            hres_zarr_uri=ds_hres,
+            graphcast_zarr_uri=ds_aifs,
+        )
+        with (
+            mock.patch.object(
+                extractor,
+                'fetch_and_archive_batch',
+                return_value={'results': []},
+            ) as mock_batch,
+            pytest.raises(RuntimeError, match='Failed to extract'),
+        ):
+            extractor.fetch_and_archive(
+                catchment_feature=self.feat1, horizon_hours=25
+            )
+        assert mock_batch.call_args.kwargs['horizon_days'] == 2
 
 
 if __name__ == '__main__':

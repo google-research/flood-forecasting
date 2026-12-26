@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import math
 import re
 import unicodedata
@@ -315,8 +316,36 @@ def _extract_feature_parts(
     raise ValueError('Invalid GeoJSON dictionary structure.')
 
 
+_HAS_GET_COORDS_INCLUDE_M: bool = 'include_m' in inspect.signature(
+    shapely.get_coordinates
+).parameters and hasattr(shapely, 'has_m')
+
+
+def _part_coordinates(part: BaseGeometry) -> np.ndarray:
+    """Return coordinate array for ``part``, including Z/M only when present."""
+    has_z = bool(shapely.has_z(part))
+    if _HAS_GET_COORDS_INCLUDE_M:
+        return shapely.get_coordinates(
+            part, include_z=has_z, include_m=bool(shapely.has_m(part))
+        )
+    return shapely.get_coordinates(part, include_z=has_z)
+
+
 def _validate_epsg4326_bounds(geom: BaseGeometry) -> None:
     """Enforce EPSG:4326 bounds and per-polygon longitude span <= 180 deg."""
+    parts = (
+        list(geom.geoms)
+        if isinstance(geom, shapely.geometry.MultiPolygon)
+        else [geom]
+    )
+    if not parts:
+        raise ValueError('Polygon geometry contains non-finite coordinates.')
+    for part in parts:
+        part_coords = _part_coordinates(part)
+        if part_coords.size == 0 or not np.all(np.isfinite(part_coords)):
+            raise ValueError(
+                'Polygon geometry contains non-finite coordinates.'
+            )
     coords = shapely.get_coordinates(geom)
     if coords.size == 0 or not np.all(np.isfinite(coords)):
         raise ValueError('Polygon geometry contains non-finite coordinates.')
@@ -435,7 +464,8 @@ def validate_geojson_polygon(
     """Validate a GeoJSON Polygon/MultiPolygon mapping into a Shapely shape."""
     if not isinstance(geometry, Mapping):
         raise bad_type_exc(
-            'Geometry must be Polygon or MultiPolygon, got None.'
+            'Geometry must be Polygon or MultiPolygon, '
+            f'got {type(geometry).__name__}.'
         )
     _check_raw_geojson_polygon(
         geometry,
@@ -443,8 +473,12 @@ def validate_geojson_polygon(
         max_rings=max_rings,
         bad_type_exc=bad_type_exc,
     )
+    try:
+        parsed_geom = shapely.geometry.shape(dict(geometry))
+    except (TypeError, ValueError, shapely.errors.GEOSException) as exc:
+        raise bad_type_exc(f'Invalid GeoJSON geometry: {exc}') from exc
     return _validate_polygon_geometry(
-        shapely.geometry.shape(dict(geometry)),
+        parsed_geom,
         max_vertices=max_vertices,
         allow_repair=allow_repair,
         bad_type_exc=bad_type_exc,
