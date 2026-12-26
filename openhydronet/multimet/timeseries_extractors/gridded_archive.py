@@ -67,6 +67,9 @@ from openhydronet.multimet.timeseries_extractors.config import (
     Product,
     ProductType,
 )
+from openhydronet.multimet.utils.public_uri_hints import (
+    format_archive_uri_hint,
+)
 from openhydronet.multimet.utils.spatial import slice_dataset_by_bounds
 from openhydronet.multimet.utils.storage import (
     is_remote_target,
@@ -321,18 +324,23 @@ def get_archive_spec(product: Product | str) -> GriddedArchiveSpec:
     return ARCHIVE_SPECS[product]
 
 
-def _validate_store_uri(store_uri: str | os.PathLike[str] | None) -> str:
+def _validate_store_uri(
+    store_uri: str | os.PathLike[str] | None,
+    *,
+    product: Product | str | None = None,
+) -> str:
     """Validate that a store URI was explicitly provided by the caller."""
+    hint = format_archive_uri_hint(product)
     if store_uri is None:
         raise GriddedArchiveError(
             'A gridded archive URI or path must be explicitly provided by the '
-            'user (via data_dir, archive_stores, or --archive-store). '
+            f'user (via data_dir, archive_stores, or --archive-store){hint}. '
             'Hardcoded or default archive paths are not permitted.'
         )
     uri_str = str(store_uri).strip()
     if not uri_str:
         raise GriddedArchiveError(
-            'Gridded archive store_uri cannot be an empty string.'
+            f'Gridded archive store_uri cannot be an empty string{hint}.'
         )
     return uri_str
 
@@ -470,7 +478,7 @@ def _prepare_archive_buffers(  # noqa: PLR0913 - shared archive setup helper
             f'Product {spec.product.value} is a {spec.product_type.value}, '
             f'not a {expected_type.value}.'
         )
-    uri = _validate_store_uri(store_uri)
+    uri = _validate_store_uri(store_uri, product=spec.product)
     start_dt, end_dt, date_idx = validate_date_bounds(
         start_date, end_date, return_index=True
     )

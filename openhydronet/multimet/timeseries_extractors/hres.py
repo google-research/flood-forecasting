@@ -51,6 +51,9 @@ from openhydronet.multimet.timeseries_extractors.config import (
     Product,
 )
 from openhydronet.multimet.utils.gcs import make_gcs_filesystem
+from openhydronet.multimet.utils.public_uri_hints import (
+    format_archive_uri_hint,
+)
 from openhydronet.multimet.utils.spatial import slice_dataset_by_bounds
 from openhydronet.multimet.utils.storage import is_remote_target
 from openhydronet.utils.http import (
@@ -919,9 +922,10 @@ class HRESExtractor(BaseExtractor):
         elif resolved == 'archive':
             self.source = 'archive'
             if not data_dir_str:
+                hint = format_archive_uri_hint('HRES')
                 raise ValueError(
                     "HRESExtractor with source='archive' requires an explicit "
-                    'Zarr store URI or path via data_dir.'
+                    f'Zarr store URI or path via data_dir{hint}.'
                 )
             self.data_dir = data_dir_str
         elif resolved == 'wb2' or (

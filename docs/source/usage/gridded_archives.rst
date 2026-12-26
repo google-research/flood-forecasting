@@ -17,7 +17,13 @@ gridded precipitation data and save it in standardized daily Zarr archives.
    Use these tools if you want to download raw precipitation grids directly from
    NOAA or NASA and build or update your own local or cloud (e.g.,
    ``gs://<your-bucket>/gridded-data-archives/CPC/daily_surface.zarr``) Zarr
-   archives.
+   archives. Static read-only historical snapshots are also hosted at
+   ``gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr``
+   and
+   ``gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr``
+   (see ``gs://open-multimet-public/LICENSE`` and ``NOTICE`` for dataset
+   terms); use ``build-cpc-archive`` / ``build-imerg-archive`` when you need a
+   writable archive or continuous updates.
 
 --------
 Overview
@@ -114,7 +120,7 @@ All multi-word flags use ``--kebab-case`` as the primary spelling (legacy
 
 -  ``--target-zarr`` *(required)*: Path where the output Zarr archive is saved.
    Use a local folder path (e.g., ``./data/cpc.zarr``) or a Google Cloud
-   Storage URI starting with ``gs://`` (e.g., ``gs://my-bucket/cpc.zarr``).
+   Storage URI starting with ``gs://`` (e.g., ``gs://<your-bucket>/cpc.zarr``).
 -  ``--start-year``: First year to download (integer, default: ``1979``).
 -  ``--end-year``: Last year to download, inclusive (integer, default: current
    calendar year).
@@ -242,7 +248,7 @@ What to Watch Out For (Common Questions)
    Any ``--target-zarr`` path that does not start with a URI scheme (such as
    ``./data/cpc.zarr`` or ``output/cpc.zarr``) is saved on your local computer.
    To write to Google Cloud Storage, always include ``gs://`` at the start of
-   the path (for example, ``gs://my-bucket/cpc.zarr``).
+   the path (for example, ``gs://<your-bucket>/cpc.zarr``).
 
 2. **Disk Space During Large Downloads**
    Multi-year weather downloads require tens of gigabytes of temporary space.

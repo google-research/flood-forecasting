@@ -62,7 +62,7 @@ Every benchmark in `benchmarks/` reports both **conditional** metrics (evaluated
 
 ```bash
 python -m benchmarks.catchment_delineation \
-  --dataset /path/to/benchmark_basins_500.parquet \
+  --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet \
   --tiles-dir /path/to/tiles_5deg \
   --snap-window 12 \
   --workers 16 \
@@ -91,7 +91,7 @@ python -m benchmarks.catchment_delineation \
 
 ```bash
 python -m benchmarks.static_extractor \
-  --dataset /path/to/benchmark_basins_500.parquet \
+  --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet \
   --gdb-path /path/to/BasinATLAS_v10.gdb \
   --era5-source hybas \
   --era5-cache-dir /path/to/era5_climate \
@@ -124,7 +124,7 @@ python -m benchmarks.static_extractor \
 python -m benchmarks.gridded_archive_builders \
   --product CPC \
   --start-date 2020-01-01 --end-date 2020-01-31 \
-  --reference-zarr gs://<your-bucket>/gridded-data-archives/CPC/daily_surface.zarr \
+  --reference-zarr gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
   --output-dir /path/to/cpc_archive_bench
 ```
 
@@ -146,13 +146,15 @@ python -m benchmarks.gridded_archive_builders \
 
 ```bash
 python -m benchmarks.timeseries_extractors \
-  --dataset /path/to/benchmark_basins_500.parquet \
+  --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet \
   --canonical-dir gs://caravan-multimet/v1.1 \
-  --archive-store CPC=gs://<your-bucket>/gridded-data-archives/CPC/daily_surface.zarr \
+  --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
   --date-windows 2016-01-01:2023-12-31 \
   --output-dir /path/to/timeseries_bench \
   --num-workers 8
 ```
+
+*(See the repository [`NOTICE`](../NOTICE) alongside `gs://open-multimet-public/LICENSE` and `gs://open-multimet-public/NOTICE` for per-dataset attribution and license terms covering `benchmark_basins_500.parquet` and hosted gridded archives.)*
 
 ### 3.5 `python -m benchmarks.return_periods`
 
