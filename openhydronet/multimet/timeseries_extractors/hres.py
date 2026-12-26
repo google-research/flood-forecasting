@@ -956,10 +956,7 @@ class HRESExtractor(BaseExtractor):
 
         try:
             with gridded_archive.open_gridded_archive(self.data_dir) as ds:
-                if 'latitude' not in ds.coords or 'longitude' not in ds.coords:
-                    return None
-                lats = np.asarray(ds['latitude'].values, dtype=np.float64)
-                lons = np.asarray(ds['longitude'].values, dtype=np.float64)
+                return gridded_archive.extract_normalized_archive_coords(ds)
         except (
             gridded_archive.GriddedArchiveError,
             OSError,
@@ -967,15 +964,6 @@ class HRESExtractor(BaseExtractor):
             ValueError,
         ):
             return None
-        if len(lats) == 0 or len(lons) == 0:
-            return None
-        if np.any(lons >= _HALF_CIRCLE_DEG):
-            lons = np.sort(
-                np.where(
-                    lons >= _HALF_CIRCLE_DEG, lons - _FULL_CIRCLE_DEG, lons
-                )
-            )
-        return lats, lons
 
     def _get_open_data_fs(self) -> fsspec.AbstractFileSystem:
         """Return the GCS filesystem client for ECMWF Open Data."""

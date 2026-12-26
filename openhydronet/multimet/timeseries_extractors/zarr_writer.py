@@ -49,10 +49,10 @@ from openhydronet.multimet.timeseries_extractors.config import (
 from openhydronet.multimet.utils.gcs import configure_gcp_project
 from openhydronet.multimet.utils.storage import (
     is_remote_target,
+    remove_local_store_dir,
     resolve_zarr_target,
 )
 from openhydronet.utils.file_paths import atomic_write_path, is_dangerous_root
-from openhydronet.utils.safety import safe_rmtree
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -137,11 +137,7 @@ def remove_store_path(store_path: str | os.PathLike[str]) -> None:
         return
 
     local_path = Path(resolved_path)
-    if is_dangerous_root(local_path):
-        raise ValueError(
-            f'Refusing to delete dangerous root path: {local_path}'
-        )
-    safe_rmtree(local_path, label='Zarr store')
+    remove_local_store_dir(local_path, label='Zarr store')
 
 
 def _swap_remote_store_directory(
@@ -217,8 +213,24 @@ def _swap_store_directory(
             and backup_path.exists()
             and not target_path.exists()
         ):
-            shutil.move(str(backup_path), str(target_path))
-        remove_store_path(tmp_parent_dir)
+            try:
+                shutil.move(str(backup_path), str(target_path))
+            except OSError:
+                logger.warning(
+                    'Failed to restore backup store %s to %s during rollback.',
+                    backup_path,
+                    target_path,
+                    exc_info=True,
+                )
+        try:
+            remove_store_path(tmp_parent_dir)
+        except Exception:
+            logger.warning(
+                'Failed to clean up temporary staging directory %s during '
+                'rollback.',
+                tmp_parent_dir,
+                exc_info=True,
+            )
         raise
 
     if moved_to_backup and backup_path.exists():
@@ -1109,7 +1121,11 @@ class MultiMetZarrWriter:
             if arr.ndim == _NDIM_4D:
                 slice_data = np.asarray(arr[:, day_idx, :, :], dtype=np.float32)
                 has_finite = np.any(np.isfinite(slice_data), axis=(1, 2))
-                marked_missing = ens_marked_missing
+                marked_missing = (
+                    ens_marked_missing
+                    if ens_marked_missing is not None
+                    else basin_marked_missing
+                )
             elif arr.ndim == _NDIM_3D:
                 slice_data = np.asarray(arr[:, day_idx, :], dtype=np.float32)
                 has_finite = np.any(np.isfinite(slice_data), axis=1)
@@ -1347,10 +1363,18 @@ class MultiMetZarrWriter:
             _safe_to_zarr(coord_ds, store_path, mode='a', consolidated=True)
         except BaseException:
             if backed_up and fs.exists(backup_path):
-                if fs.exists(basin_path):
-                    fs.rm(basin_path, recursive=True)
-                fs.copy(backup_path, basin_path, recursive=True)
-                fs.rm(backup_path, recursive=True)
+                try:
+                    if fs.exists(basin_path):
+                        fs.rm(basin_path, recursive=True)
+                    fs.copy(backup_path, basin_path, recursive=True)
+                    fs.rm(backup_path, recursive=True)
+                except Exception:
+                    logger.warning(
+                        'Failed to restore remote backup basin coordinate %s '
+                        'during rollback.',
+                        backup_path,
+                        exc_info=True,
+                    )
             raise
         if backed_up and fs.exists(backup_path):
             fs.rm(backup_path, recursive=True)
@@ -1381,8 +1405,25 @@ class MultiMetZarrWriter:
                 and backup_basin_dir.exists()
                 and not target_basin_dir.exists()
             ):
-                backup_basin_dir.replace(target_basin_dir)
-            remove_store_path(tmp_coord_store)
+                try:
+                    backup_basin_dir.replace(target_basin_dir)
+                except OSError:
+                    logger.warning(
+                        'Failed to restore backup basin coordinate %s to %s '
+                        'during rollback.',
+                        backup_basin_dir,
+                        target_basin_dir,
+                        exc_info=True,
+                    )
+            try:
+                remove_store_path(tmp_coord_store)
+            except Exception:
+                logger.warning(
+                    'Failed to clean up temporary basin coordinate store %s '
+                    'during rollback.',
+                    tmp_coord_store,
+                    exc_info=True,
+                )
             raise
         remove_store_path(tmp_coord_store)
         self.consolidate_metadata(product)
@@ -1635,7 +1676,15 @@ class MultiMetZarrWriter:
                 consolidated=True,
             )
         except Exception:
-            remove_store_path(tmp_swap_dir)
+            try:
+                remove_store_path(tmp_swap_dir)
+            except Exception:
+                logger.warning(
+                    'Failed to clean up temporary swap directory %s during '
+                    'rollback.',
+                    tmp_swap_dir,
+                    exc_info=True,
+                )
             raise
         _swap_store_directory(
             tmp_swap_path, store_path, tmp_parent_dir=tmp_swap_dir

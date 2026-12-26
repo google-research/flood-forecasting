@@ -44,6 +44,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import logging
+import math
 import os
 import time
 from typing import TYPE_CHECKING
@@ -89,6 +90,7 @@ _MAX_LON = 180.0
 _FULL_CIRCLE_DEG = 360.0
 _NEG_180_ATOL = 1e-6
 _MAX_RETRY_DELAY_S = 16.0
+_MAX_EXACT_FLOAT_INT = float(2**53)
 
 
 class GriddedArchiveError(ValueError):
@@ -502,6 +504,35 @@ def _prepare_archive_buffers(  # noqa: PLR0913 - shared archive setup helper
     )
 
 
+def extract_normalized_archive_coords(
+    ds: object,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return ``(lats, lons)`` as ``float64`` wrapped to ``[-180, 180)``."""
+    coords = getattr(ds, 'coords', None)
+    if coords is None or 'latitude' not in coords or 'longitude' not in coords:
+        return None
+    lats = np.asarray(coords['latitude'].to_numpy(), dtype=np.float64)
+    lons = np.asarray(coords['longitude'].to_numpy(), dtype=np.float64)
+    if lats.size == 0 or lons.size == 0:
+        return None
+    if np.any(lons > _MAX_LON):
+        has_neg_180 = bool(
+            np.any(np.isclose(lons, -_MAX_LON, atol=_NEG_180_ATOL))
+        )
+        wrap_mask = lons > _MAX_LON if has_neg_180 else lons >= _MAX_LON
+        lons = np.sort(np.where(wrap_mask, lons - _FULL_CIRCLE_DEG, lons))
+    return lats, lons
+
+
+def precheck_archive_source(
+    product: Product, archive_uri: str
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Open an archive once to log missing bands and return normalized grid."""
+    with open_gridded_archive(archive_uri) as ds_pre:
+        resolve_band_sources(ds_pre, get_archive_spec(product), archive_uri)
+        return extract_normalized_archive_coords(ds_pre)
+
+
 def _normalize_archive_longitudes(sub: xr.Dataset) -> xr.Dataset:
     """Wrap ``[0, 360)`` longitudes to ``[-180, 180)`` without duplicating."""
     lon_vals = np.asarray(sub['longitude'].to_numpy(), dtype=np.float64)
@@ -728,7 +759,9 @@ def extract_nowcast_from_archive(  # noqa: PLR0913 - flat explicit public API
         combined_missing = np.zeros(
             (n_basins, len(aligned.valid_target_indices)), dtype=np.float32
         )
-        any_active_band = False
+        any_active_band = np.zeros(
+            len(aligned.valid_target_indices), dtype=bool
+        )
 
         for target_band, (
             band_spec,
@@ -742,7 +775,7 @@ def extract_nowcast_from_archive(  # noqa: PLR0913 - flat explicit public API
 
             converted_3d = band_spec.transform(raw_vals, src_name)
             del raw_vals
-            band_has_data = bool(np.isfinite(converted_3d).any())
+            band_day_has_data = np.isfinite(converted_3d).any(axis=(1, 2))
             reduced_vals, reduced_missing = (
                 aligned.matrix.reduce_3d_with_coverage(converted_3d)
             )
@@ -751,19 +784,74 @@ def extract_nowcast_from_archive(  # noqa: PLR0913 - flat explicit public API
                 buf.data_vars[target_band][1][
                     :, aligned.valid_target_indices
                 ] = reduced_vals[:, aligned.valid_sub_indices]
-                if band_has_data:
-                    combined_missing = np.maximum(
-                        combined_missing,
-                        reduced_missing[:, aligned.valid_sub_indices],
-                    )
-                    any_active_band = True
+                miss_slice = reduced_missing[:, aligned.valid_sub_indices]
+                band_active = band_day_has_data[aligned.valid_sub_indices]
+                combined_missing = np.where(
+                    band_active[None, :],
+                    np.maximum(combined_missing, miss_slice),
+                    combined_missing,
+                )
+                any_active_band = any_active_band | band_active
 
         if aligned.valid_target_indices and aligned.resolved_bands:
-            buf.missing_out[:, aligned.valid_target_indices] = (
-                combined_missing if any_active_band else np.float32(1.0)
+            buf.missing_out[:, aligned.valid_target_indices] = np.where(
+                any_active_band[None, :],
+                combined_missing,
+                np.float32(1.0),
             )
 
     return buf.to_dataset()
+
+
+def _coerce_object_lead_day(item: object, raw_leads: np.ndarray) -> int:
+    """Coerce one object-array ``lead_time`` element to a whole-day int."""
+    if isinstance(item, (int, np.integer)) and not isinstance(
+        item, (bool, np.bool_)
+    ):
+        return int(item)
+    if isinstance(item, (float, np.floating)):
+        fval = float(item)
+        if (
+            math.isfinite(fval)
+            and fval == math.trunc(fval)
+            and abs(fval) <= _MAX_EXACT_FLOAT_INT
+        ):
+            return int(fval)
+    raise ValueError(
+        'Archive lead_time values must be finite whole-day integers, '
+        f'got {raw_leads.tolist()!r}.'
+    )
+
+
+def _parse_numeric_lead_days(raw_leads: np.ndarray) -> np.ndarray:
+    """Validate non-timedelta ``lead_time`` coordinates as exact integers."""
+    if np.issubdtype(raw_leads.dtype, np.bool_):
+        raise ValueError(
+            'Archive lead_time values must be whole-day integers, not '
+            f'booleans: {raw_leads.tolist()!r}.'
+        )
+    if np.issubdtype(raw_leads.dtype, np.integer):
+        return raw_leads.astype(int, copy=False)
+    if np.issubdtype(raw_leads.dtype, np.floating):
+        if (
+            not bool(np.all(np.isfinite(raw_leads)))
+            or not bool(np.all(raw_leads == np.trunc(raw_leads)))
+            or bool(np.any(np.abs(raw_leads) > _MAX_EXACT_FLOAT_INT))
+        ):
+            raise ValueError(
+                'Archive lead_time values must be finite whole-day integers, '
+                f'got {raw_leads.tolist()!r}.'
+            )
+        return raw_leads.astype(int)
+    if raw_leads.dtype == object:
+        return np.asarray(
+            [_coerce_object_lead_day(x, raw_leads) for x in raw_leads.ravel()],
+            dtype=int,
+        )
+    raise ValueError(
+        'Archive lead_time values must be timedelta64 or whole-day integers, '
+        f'got dtype {raw_leads.dtype}: {raw_leads.tolist()!r}.'
+    )
 
 
 def _align_forecast_leads(
@@ -783,7 +871,7 @@ def _align_forecast_leads(
             )
         lead_days_arr = (lead_td // one_day).to_numpy(dtype=int)
     else:
-        lead_days_arr = np.asarray(raw_leads, dtype=int)
+        lead_days_arr = _parse_numeric_lead_days(raw_leads)
 
     valid_sub_leads: list[int] = []
     valid_target_leads: list[int] = []

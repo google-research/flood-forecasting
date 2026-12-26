@@ -33,7 +33,9 @@ from openhydronet.multimet.utils.storage import normalize_utc_date
 from openhydronet.utils.file_paths import atomic_write_path
 from openhydronet.utils.http import (
     close_response,
+    noop_auth,
     read_bounded_json,
+    suppress_redirect_credentials,
     validate_https_url,
 )
 from openhydronet.utils.http import (
@@ -57,9 +59,6 @@ _HTTP_NOT_FOUND = 404
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 _REDIRECT_HTTP_STATUSES = frozenset({301, 302, 303, 307, 308})
 _DEFAULT_MAX_REDIRECTS = 10
-_SENSITIVE_REDIRECT_HEADERS = frozenset(
-    {'authorization', 'proxy-authorization', 'cookie'}
-)
 
 _EARTHDATA_EXACT_HOSTS: frozenset[str] = frozenset({'urs.earthdata.nasa.gov'})
 _EARTHDATA_SUFFIX_HOSTS: tuple[str, ...] = (
@@ -211,6 +210,21 @@ def _resolve_next_redirect(
     )
 
 
+def _strip_redirect_headers(
+    hop_headers: dict[str, str | None] | None, *, has_session: bool
+) -> dict[str, str | None] | None:
+    """Strip sensitive headers across origins, using ``None`` for sessions."""
+    if has_session:
+        return suppress_redirect_credentials(hop_headers)
+    if hop_headers is None:
+        return None
+    return {
+        k: v
+        for k, v in suppress_redirect_credentials(hop_headers).items()
+        if v is not None
+    }
+
+
 def _open_http_stream(  # noqa: PLR0913 - internal stream opener
     url: str,
     *,
@@ -223,7 +237,10 @@ def _open_http_stream(  # noqa: PLR0913 - internal stream opener
     """Open a streaming GET, validating each redirect hop before following."""
     getter = session.get if session is not None else requests.get
     current_url = url
-    hop_headers = dict(headers) if headers is not None else None
+    hop_headers: dict[str, str | None] | None = (
+        dict(headers) if headers is not None else None
+    )
+    origin_changed = False
     history: list[requests.Response] = []
 
     for hop in range(max_redirects + 1):
@@ -234,6 +251,8 @@ def _open_http_stream(  # noqa: PLR0913 - internal stream opener
         }
         if hop_headers is not None:
             kwargs['headers'] = dict(hop_headers)
+        if origin_changed:
+            kwargs['auth'] = noop_auth
         resp = getter(current_url, **kwargs)
         status_code = getattr(resp, 'status_code', None)
         if (
@@ -258,14 +277,13 @@ def _open_http_stream(  # noqa: PLR0913 - internal stream opener
                 )
             finally:
                 close_response(resp)
-            if hop_headers is not None and _url_origin(next_url) != _url_origin(
+            if origin_changed or _url_origin(next_url) != _url_origin(
                 current_url
             ):
-                hop_headers = {
-                    k: v
-                    for k, v in hop_headers.items()
-                    if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
-                }
+                origin_changed = True
+                hop_headers = _strip_redirect_headers(
+                    hop_headers, has_session=session is not None
+                )
             history.append(resp)
             current_url = next_url
             continue

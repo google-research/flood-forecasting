@@ -41,6 +41,7 @@ from openhydronet.multimet.timeseries_extractors.era5_land import (
 from openhydronet.multimet.timeseries_extractors.gridded_archive import (
     _WARNED_MISSING_VARS,
     GriddedArchiveError,
+    extract_forecast_from_archive,
     extract_nowcast_from_archive,
     open_gridded_archive,
 )
@@ -175,7 +176,10 @@ def test_multi_band_missing_fraction_uses_maximum_across_bands(
     stations = np.full(
         (len(times), len(lats), len(lons)), 5.0, dtype=np.float32
     )
-    stations[0, :, :] = np.nan
+    _, min_lat, _, max_lat = us_basins_gdf.total_bounds
+    # Keep stations active outside the basins on day 0 (so it is not treated as
+    # an unpublished all-NaN band day) while completely missing over all basins.
+    stations[0, (lats >= min_lat - 0.5) & (lats <= max_lat + 0.5), :] = np.nan
 
     ds_archive = xr.Dataset(
         data_vars={
@@ -926,3 +930,300 @@ def test_nowcast_all_nan_secondary_band_and_non_integer_leads(
     )
     with pytest.raises(ValueError, match='whole-day'):
         gridded_archive._align_forecast_leads(bad_sub, lead_days=10)  # noqa: SLF001
+
+
+def test_nowcast_missing_fraction_is_batch_size_invariant(
+    tmp_path: Path, us_basins_gdf: gpd.GeoDataFrame
+) -> None:
+    """Verify per-day active-band masking does not depend on batch length."""
+    lats = np.linspace(37.25, 41.75, 10, dtype=np.float32)
+    lons = np.linspace(-88.75, -84.25, 10, dtype=np.float32)
+    times = pd.date_range('2022-05-01', '2022-05-03', freq='D')
+    precip = np.full((3, len(lats), len(lons)), 4.0, dtype=np.float32)
+    precip[2] = np.nan
+    stations = np.full(precip.shape, np.nan, dtype=np.float32)
+    stations[0] = 2.0
+    store_path = tmp_path / 'cpc_batch_inv.zarr'
+    xr.Dataset(
+        data_vars={
+            'cpc_precipitation': (['time', 'latitude', 'longitude'], precip),
+            'cpc_num_stations': (['time', 'latitude', 'longitude'], stations),
+        },
+        coords={'time': times.to_numpy(), 'latitude': lats, 'longitude': lons},
+    ).to_zarr(store_path)
+
+    ds_single = extract_nowcast_from_archive(
+        Product.CPC,
+        str(store_path),
+        us_basins_gdf,
+        start_date='2022-05-02',
+        end_date='2022-05-02',
+    )
+    ds_multi = extract_nowcast_from_archive(
+        Product.CPC,
+        str(store_path),
+        us_basins_gdf,
+        start_date='2022-05-01',
+        end_date='2022-05-03',
+    )
+    np.testing.assert_allclose(
+        ds_multi['cpc_missing_fraction'].to_numpy()[:, 1],
+        ds_single['cpc_missing_fraction'].to_numpy()[:, 0],
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        ds_multi['cpc_missing_fraction'].to_numpy()[:, :2], 0.0, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        ds_multi['cpc_missing_fraction'].to_numpy()[:, 2], 1.0, atol=1e-6
+    )
+
+
+def test_align_forecast_leads_rejects_non_integral_bool_and_non_finite() -> (
+    None
+):
+    """Verify _align_forecast_leads accepts exact ints and rejects bad types."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        gridded_archive,
+    )
+
+    for valid in (
+        np.array([1, 2], dtype=int),
+        np.array([1.0, 2.0], dtype=float),
+        np.array([1, 2.0], dtype=object),
+    ):
+        ds_ok = xr.Dataset(coords={'lead_time': valid})
+        assert gridded_archive._align_forecast_leads(ds_ok, 10) == (  # noqa: SLF001
+            [0, 1],
+            [0, 1],
+        )
+
+    for bad in (
+        np.array([0.5, 1.5], dtype=float),
+        np.array([1.0, np.nan], dtype=float),
+        np.array([1.0, np.inf], dtype=float),
+        np.array([1e300], dtype=float),
+        np.array([True, False], dtype=bool),
+        np.array([True, 1], dtype=object),
+        np.array([None, 1], dtype=object),
+        np.array(['1'], dtype=object),
+        np.array(['1', '2']),
+    ):
+        ds_bad = xr.Dataset(coords={'lead_time': bad})
+        with pytest.raises(ValueError, match='lead_time'):
+            gridded_archive._align_forecast_leads(ds_bad, 10)  # noqa: SLF001
+
+
+def _write_hres_0p1_archive(store_path: Path) -> None:
+    """Write a small 0.1-deg HRES archive with 100.0 at (50.0, 5.0)."""
+    lats = np.round(np.arange(49.0, 51.01, 0.1, dtype=np.float64), 4)
+    lons = np.round(np.arange(4.0, 6.01, 0.1, dtype=np.float64), 4)
+    times = pd.date_range('2024-06-01', periods=2, freq='D')
+    leads = np.array([np.timedelta64(1, 'D')])
+    vals = np.zeros((2, 1, len(lats), len(lons)), dtype=np.float32)
+    lat_i = int(np.argmin(np.abs(lats - 50.0)))
+    lon_i = int(np.argmin(np.abs(lons - 5.0)))
+    vals[:, :, lat_i, lon_i] = 100.0
+    xr.Dataset(
+        data_vars={
+            band: (['time', 'lead_time', 'latitude', 'longitude'], vals.copy())
+            for band in PRODUCT_BANDS[Product.HRES]
+        },
+        coords={
+            'time': times.to_numpy(),
+            'lead_time': leads,
+            'latitude': lats,
+            'longitude': lons,
+        },
+    ).to_zarr(store_path)
+
+
+def test_hres_archive_rejects_mismatched_025_weights_and_single_cell(
+    tmp_path: Path,
+) -> None:
+    """Verify 0.25-deg weights fail on 0.1-deg archive and 1-cell works."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        _common,
+    )
+
+    store_path = tmp_path / 'hres_0p1.zarr'
+    _write_hres_0p1_archive(store_path)
+    lats_025 = np.arange(49.0, 51.01, 0.25, dtype=np.float64)
+    lons_025 = np.arange(4.0, 6.01, 0.25, dtype=np.float64)
+
+    for poly in (
+        shapely.geometry.box(4.9, 49.9, 5.1, 50.1),
+        shapely.geometry.box(5.0, 50.0, 5.5, 50.5),
+    ):
+        gdf = gpd.GeoDataFrame({'geometry': [poly]}, index=['b1'])
+        wm_025 = ZonalWeightMatrix.from_geodataframe(
+            gdf, lats_025, lons_025, cell_res_lat=0.25, cell_res_lon=0.25
+        )
+        with pytest.raises(ValueError, match='spacing mismatch'):
+            extract_forecast_from_archive(
+                Product.HRES,
+                str(store_path),
+                gdf,
+                start_date='2024-06-01',
+                end_date='2024-06-01',
+                weights_matrix=wm_025,
+            )
+
+    # strict_weights=False warns and rebuilds on spacing mismatch.
+    gdf_small = gpd.GeoDataFrame(
+        {'geometry': [shapely.geometry.box(4.9, 49.9, 5.1, 50.1)]},
+        index=['b1'],
+    )
+    wm_025 = ZonalWeightMatrix.from_geodataframe(
+        gdf_small, lats_025, lons_025, cell_res_lat=0.25, cell_res_lon=0.25
+    )
+    lats_01 = np.round(np.arange(49.5, 50.51, 0.1, dtype=np.float64), 4)
+    lons_01 = np.round(np.arange(4.5, 5.51, 0.1, dtype=np.float64), 4)
+    rebuilt = _common.align_or_build_weights(
+        gdf_small,
+        lats_01,
+        lons_01,
+        weights_matrix=wm_025,
+        strict_weights=False,
+        default_res=0.1,
+    )
+    assert rebuilt.grid_shape == (len(lats_01), len(lons_01))
+
+    # Single-cell archive and weight matrix do not crash spacing inference.
+    one_store = tmp_path / 'hres_1cell.zarr'
+    xr.Dataset(
+        data_vars={
+            band: (
+                ['time', 'lead_time', 'latitude', 'longitude'],
+                np.full((1, 1, 1, 1), 7.0, dtype=np.float32),
+            )
+            for band in PRODUCT_BANDS[Product.HRES]
+        },
+        coords={
+            'time': pd.date_range('2024-06-01', periods=1).to_numpy(),
+            'lead_time': np.array([np.timedelta64(1, 'D')]),
+            'latitude': np.array([50.0]),
+            'longitude': np.array([5.0]),
+        },
+    ).to_zarr(one_store)
+    wm_one = ZonalWeightMatrix.from_geodataframe(
+        gdf_small,
+        np.array([50.0]),
+        np.array([5.0]),
+        cell_res_lat=0.5,
+        cell_res_lon=0.5,
+    )
+    ds_one = extract_forecast_from_archive(
+        Product.HRES,
+        str(one_store),
+        gdf_small,
+        start_date='2024-06-01',
+        end_date='2024-06-01',
+        weights_matrix=wm_one,
+        use_bounding_box=False,
+    )
+    hres_one = ds_one['hres_total_precipitation'].to_numpy()
+    np.testing.assert_allclose(hres_one[0, 0, 0], 7.0)
+    assert np.isnan(hres_one[0, 0, 1:]).all()
+
+
+def test_remote_hres_archive_invalidates_stale_weights_and_caches_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify remote HRES resolves coords on driver before weight lookup."""
+    from openhydronet.multimet.timeseries_extractors import (  # noqa: PLC0415
+        dask_runner,
+        gridded_archive,
+    )
+
+    local_store = tmp_path / 'hres_0p1.zarr'
+    _write_hres_0p1_archive(local_store)
+    remote_uri = 'gs://fake-bucket/hres_0p1.zarr'
+
+    ext = HRESExtractor(remote_uri, source='archive')
+    assert ext.lats is None
+    assert ext.lons is None
+
+    def _fake_open(uri: str, **_kwargs: object) -> xr.Dataset:
+        assert uri == remote_uri
+        return xr.open_zarr(local_store, consolidated=False)
+
+    monkeypatch.setattr(gridded_archive, 'open_gridded_archive', _fake_open)
+    monkeypatch.setattr(dask_runner, 'open_gridded_archive', _fake_open)
+
+    gdf = gpd.GeoDataFrame(
+        {'geometry': [shapely.geometry.box(4.9, 49.9, 5.1, 50.1)]},
+        index=pd.Index(['b1'], name='basin'),
+        crs='EPSG:4326',
+    )
+    stale_cache = tmp_path / 'stale_cache'
+    wm_025 = ZonalWeightMatrix.from_geodataframe(
+        gdf,
+        np.arange(49.0, 51.01, 0.25, dtype=np.float64),
+        np.arange(4.0, 6.01, 0.25, dtype=np.float64),
+        cell_res_lat=0.25,
+        cell_res_lon=0.25,
+    )
+    wm_025.save(stale_cache / 'weights_hres.npz')
+
+    # Serial runner invalidates stale 0.25-deg cache and yields ~25.0 (not 100).
+    serial_out = extract_multimet_serial(
+        gdf,
+        tmp_path / 'serial_out',
+        products=['HRES'],
+        start_date='2024-06-01',
+        end_date='2024-06-01',
+        source='archive',
+        archive_stores={'HRES': remote_uri},
+        weights_cache=str(stale_cache),
+    )
+    with xr.open_zarr(serial_out['HRES'], consolidated=True) as ds_serial:
+        val = float(ds_serial['hres_total_precipitation'].to_numpy()[0, 0, 0])
+        assert val == pytest.approx(25.0, abs=0.5)
+
+    # Dask runner invalidates stale 0.25-deg cache and scatters 0.1-deg weights.
+    captured_weights: list[ZonalWeightMatrix | None] = []
+    cached_before_dispatch: list[bool] = []
+    fresh_cache = tmp_path / 'fresh_cache'
+
+    def _fake_run_batches(_client: object, **kwargs: object) -> None:
+        wm = kwargs['weights_matrix']
+        assert wm is None or isinstance(wm, ZonalWeightMatrix)
+        captured_weights.append(wm)
+        cached_before_dispatch.append(
+            (fresh_cache / 'weights_hres.npz').exists()
+        )
+
+    monkeypatch.setattr(dask_runner, '_run_dask_batches', _fake_run_batches)
+    monkeypatch.setattr(dask_runner, 'init_dask_client', lambda **_kw: object())
+
+    dask_runner.extract_product_dask(
+        'HRES',
+        gdf,
+        tmp_path / 'dask_stale_out',
+        start_date='2024-06-01',
+        end_date='2024-06-02',
+        source='archive',
+        data_dir=remote_uri,
+        weights_cache=str(stale_cache),
+    )
+    assert captured_weights[-1] is not None
+    assert abs(
+        float(captured_weights[-1].lats[1] - captured_weights[-1].lats[0])
+    ) == pytest.approx(0.1)
+
+    # Uncached remote archive builds & writes weights_hres.npz once on driver.
+    dask_runner.extract_product_dask(
+        'HRES',
+        gdf,
+        tmp_path / 'dask_fresh_out',
+        start_date='2024-06-01',
+        end_date='2024-06-02',
+        source='archive',
+        data_dir=remote_uri,
+        weights_cache=str(fresh_cache),
+    )
+    assert captured_weights[-1] is not None
+    assert cached_before_dispatch[-1] is True
+    saved = ZonalWeightMatrix.load(fresh_cache / 'weights_hres.npz')
+    assert abs(float(saved.lats[1] - saved.lats[0])) == pytest.approx(0.1)
