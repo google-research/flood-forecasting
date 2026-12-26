@@ -72,7 +72,10 @@ from openhydronet.utils.http import (
     validate_https_url,
     validate_timeout,
 )
-from openhydronet.utils.safety import is_link_or_junction
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    is_link_or_junction,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1105,6 +1108,29 @@ def _fetch_forecast_from_cloudfront_zarr(
 _RP_TABLE_NDIM = 2
 
 
+def _validate_rp_periods(
+    raw_periods: object, expected_len: int, path: Path
+) -> np.ndarray:
+    """Validate 1-D finite numeric return-period headers match column count."""
+    periods = np.asarray(raw_periods)
+    is_real_numeric = (
+        np.issubdtype(periods.dtype, np.integer)
+        or np.issubdtype(periods.dtype, np.floating)
+    ) and not np.issubdtype(periods.dtype, np.bool_)
+    if (
+        periods.ndim != 1
+        or periods.shape[0] != expected_len
+        or not is_real_numeric
+        or not bool(np.all(np.isfinite(periods)))
+    ):
+        raise ValueError(
+            f'Expected 1-D finite numeric return_periods array of length '
+            f'{expected_len} in {path}, got shape {periods.shape} and dtype '
+            f'{periods.dtype}.'
+        )
+    return periods
+
+
 def _load_geoglows_rp_table(npz_path: Path) -> dict[str, Any] | None:
     """Load, sort by `river_id`, and mtime-cache `geoglows_return_periods`."""
 
@@ -1136,6 +1162,7 @@ def _load_geoglows_rp_table(npz_path: Path) -> dict[str, Any] | None:
                     f'Expected 2-D return-period array aligned with '
                     f'{len(rids)} river IDs in {path}, got shape {vals.shape}.'
                 )
+            periods = _validate_rp_periods(periods, vals.shape[1], path)
             order = np.argsort(rids)
             return {
                 'path': str(path),
@@ -1188,7 +1215,16 @@ def _resolve_geoglows_cache_file(
     """Resolve `filename` strictly inside `cache_dir` (no global fallback)."""
     if cache_dir is None:
         return None
-    for cand in (cache_dir / 'geoglows_v2' / filename, cache_dir / filename):
+    try:
+        resolved_cache = assert_no_symlink_components(
+            cache_dir, label='GEOGLOWS cache_dir'
+        )
+    except (ValueError, OSError):
+        return None
+    for cand in (
+        resolved_cache / 'geoglows_v2' / filename,
+        resolved_cache / filename,
+    ):
         try:
             if is_link_or_junction(cand.parent) or is_link_or_junction(cand):
                 continue
@@ -1300,6 +1336,7 @@ class GeoGLOWSClient(ThreadLocalSessionMixin):
 
     def fetch_river_id(self, lat: float, lon: float) -> int | None:
         """Snap `(lat, lon)` to a 9-digit GEOGLOWS LINKNO."""
+        flat, flon = float(lat), float(lon)
         npz_path = (
             _resolve_geoglows_cache_file(
                 self.cache_dir, 'geoglows_network_v1.npz'
@@ -1313,7 +1350,7 @@ class GeoGLOWSClient(ThreadLocalSessionMixin):
                 net = load_snap_index(npz_path)
                 if net:
                     snapped = snap_geoglows_reach_from_network(
-                        net, float(lat), float(lon), None, radius_deg=0.15
+                        net, flat, flon, None, radius_deg=0.15
                     )
             except (
                 OSError,
@@ -1330,7 +1367,9 @@ class GeoGLOWSClient(ThreadLocalSessionMixin):
             if snapped and snapped.get('river_id'):
                 return int(snapped['river_id'])
 
-        payload = self._get_json('/getriverid', params={'lat': lat, 'lon': lon})
+        payload = self._get_json(
+            '/getriverid', params={'lat': flat, 'lon': flon}
+        )
         return (
             as_linkno(payload['river_id'])
             if payload and 'river_id' in payload
@@ -1378,6 +1417,7 @@ class GeoGLOWSClient(ThreadLocalSessionMixin):
                 KeyError,
                 IndexError,
                 TypeError,
+                OverflowError,
             ) as exc:
                 logger.warning(
                     'Ignoring corrupt local GEOGLOWS return-period cache '
