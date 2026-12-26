@@ -18,16 +18,17 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime
+import functools
 import importlib.util
 import json
 import logging
 import struct
 import sys
 import threading
+import types
 from typing import TYPE_CHECKING, Any
 
 import dask
-import gcsfs
 import numpy as np
 import pandas as pd
 import tqdm
@@ -35,8 +36,11 @@ import xarray as xr
 
 from openhydronet.multimet.timeseries_extractors._common import (
     align_or_build_weights,
+    narrow_dataset_to_weights,
     normalize_source_mode,
     normalize_utc_date,
+    resolve_grid_subset_for_weights,
+    validate_date_bounds,
 )
 from openhydronet.multimet.timeseries_extractors.base import BaseExtractor
 from openhydronet.multimet.timeseries_extractors.config import (
@@ -46,14 +50,16 @@ from openhydronet.multimet.timeseries_extractors.config import (
     WEATHERBENCH2_HRES_ZARR_URI,
     Product,
 )
-from openhydronet.multimet.utils.spatial import (
-    slice_coordinates_by_bounds,
-    slice_dataset_by_bounds,
-)
+from openhydronet.multimet.utils.gcs import make_gcs_filesystem
+from openhydronet.multimet.utils.spatial import slice_dataset_by_bounds
 from openhydronet.multimet.utils.storage import is_remote_target
+from openhydronet.utils.http import (
+    DEFAULT_MAX_JSON_BYTES,
+    read_bounded_bytes,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     import fsspec
     import geopandas as gpd
@@ -61,6 +67,8 @@ if TYPE_CHECKING:
     from openhydronet.multimet.utils.zonal import ZonalWeightMatrix
 
 ECMWF_OPEN_DATA_BUCKET = 'ecmwf-open-data'
+DEFAULT_MAX_INDEX_BYTES = DEFAULT_MAX_JSON_BYTES
+DEFAULT_OPEN_DATA_TIMEOUT = 60.0
 OPEN_DATA_LEAD_STEPS: tuple[int, ...] = (
     24,
     48,
@@ -105,7 +113,6 @@ _SECONDS_PER_DAY = 86400.0
 _KELVIN_OFFSET = 273.15
 _HALF_CIRCLE_DEG = 180.0
 _FULL_CIRCLE_DEG = 360.0
-_COORD_MATCH_ATOL = 1e-3
 _NS_HEURISTIC_THRESHOLD = 1e9
 _PRECIP_MM_UNITS: frozenset[str] = frozenset(
     {'kg/(m^2)', 'kg m**-2', 'kg/m^2', 'kg m-2', 'mm'}
@@ -127,73 +134,43 @@ def _has_module(name: str) -> bool:
     return importlib.util.find_spec(name) is not None
 
 
-def _match_coord_mask(
-    coords: np.ndarray,
-    target_coords: np.ndarray,
-    *,
-    circular: bool = False,
-) -> np.ndarray:
-    """Return boolean mask of ``coords`` present in ``target_coords``."""
-    if circular:
-        diff = (
-            coords[:, None] - target_coords[None, :] + _HALF_CIRCLE_DEG
-        ) % _FULL_CIRCLE_DEG - _HALF_CIRCLE_DEG
-        return np.any(np.abs(diff) <= _COORD_MATCH_ATOL, axis=1)
-    return np.any(
-        np.abs(coords[:, None] - target_coords[None, :]) <= _COORD_MATCH_ATOL,
-        axis=1,
+def _make_anon_gcs_fs(
+    timeout: float = DEFAULT_OPEN_DATA_TIMEOUT,
+) -> fsspec.AbstractFileSystem:
+    """Create an anonymous GCS filesystem with bounded connect/total timeout."""
+    return make_gcs_filesystem(
+        token='anon',  # noqa: S106 - public anonymous GCS bucket access
+        timeout=timeout,
+        aiohttp_timeout={'total': timeout, 'connect': min(15.0, timeout)},
     )
 
 
-def _narrow_coords_to_weights(
-    sub_lats: np.ndarray,
-    sub_lons: np.ndarray,
-    lat_idx: np.ndarray | None,
-    lon_idx: np.ndarray | None,
-    weights_matrix: ZonalWeightMatrix,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Narrow sliced coordinates to those covered by ``weights_matrix``."""
-    wm_lats = np.asarray(weights_matrix.lats, dtype=np.float64)
-    wm_lons = np.asarray(weights_matrix.lons, dtype=np.float64)
-    lat_mask = _match_coord_mask(sub_lats, wm_lats, circular=False)
-    lon_mask = _match_coord_mask(sub_lons, wm_lons, circular=True)
-    if (
-        np.any(lat_mask)
-        and np.any(lon_mask)
-        and (not np.all(lat_mask) or not np.all(lon_mask))
-    ):
-        rel_lat = np.where(lat_mask)[0]
-        rel_lon = np.where(lon_mask)[0]
-        sub_lats = sub_lats[rel_lat]
-        sub_lons = sub_lons[rel_lon]
-        lat_idx = lat_idx[rel_lat] if lat_idx is not None else rel_lat
-        lon_idx = lon_idx[rel_lon] if lon_idx is not None else rel_lon
-    return sub_lats, sub_lons, lat_idx, lon_idx
+def hres_open_data_prefix(
+    dt: str | datetime.date | pd.Timestamp,
+    bucket: str = ECMWF_OPEN_DATA_BUCKET,
+) -> str:
+    """Return the GCS object prefix for an ECMWF Open Data 00z HRES run."""
+    bucket_clean = bucket.removeprefix('gs://').strip('/')
+    date_str = normalize_utc_date(dt).strftime('%Y%m%d')
+    return f'{bucket_clean}/{date_str}/00z/ifs/0p25/oper/{date_str}000000'
 
 
-def _narrow_dataset_to_weights(
-    sub: xr.Dataset,
-    weights_matrix: ZonalWeightMatrix | None,
-) -> xr.Dataset:
-    """Narrow a sliced WB2 dataset to ``weights_matrix`` coordinates."""
-    if weights_matrix is None:
-        return sub
-    sub_lats = sub.latitude.to_numpy().astype(np.float64)
-    sub_lons = sub.longitude.to_numpy().astype(np.float64)
-    wm_lats = np.asarray(weights_matrix.lats, dtype=np.float64)
-    wm_lons = np.asarray(weights_matrix.lons, dtype=np.float64)
-    lat_mask = _match_coord_mask(sub_lats, wm_lats, circular=False)
-    lon_mask = _match_coord_mask(sub_lons, wm_lons, circular=True)
-    if (
-        np.any(lat_mask)
-        and np.any(lon_mask)
-        and (not np.all(lat_mask) or not np.all(lon_mask))
-    ):
-        return sub.isel(
-            latitude=np.where(lat_mask)[0],
-            longitude=np.where(lon_mask)[0],
+def read_ecmwf_index_bytes(
+    idx_path: str,
+    *,
+    fs: fsspec.AbstractFileSystem | None = None,
+    max_bytes: int = DEFAULT_MAX_INDEX_BYTES,
+    timeout: float = DEFAULT_OPEN_DATA_TIMEOUT,
+) -> bytes:
+    """Read a single ECMWF ``.index`` file with bounded size and timeouts."""
+    active_fs = _make_anon_gcs_fs(timeout=timeout) if fs is None else fs
+    with active_fs.open(idx_path, 'rb') as handle:
+        stream_proxy = types.SimpleNamespace(
+            iter_content=lambda chunk_size=65536: iter(
+                lambda: handle.read(chunk_size), b''
+            )
         )
-    return sub
+        return read_bounded_bytes(stream_proxy, max_bytes=max_bytes)  # type: ignore[arg-type]
 
 
 def _has_grib2_grid_section(raw_bytes: bytes) -> bool:
@@ -530,7 +507,7 @@ def find_latest_hres_open_data_date(
 ) -> pd.Timestamp:
     """Find latest published ECMWF Open Data 00z HRES initialization date."""
     if fs is None:
-        fs = gcsfs.GCSFileSystem(token='anon')  # noqa: S106
+        fs = _make_anon_gcs_fs()
 
     bucket_clean = bucket.removeprefix('gs://').strip('/')
     if (
@@ -544,10 +521,9 @@ def find_latest_hres_open_data_date(
     check_step = 240 if require_full_10d else _HOURS_PER_DAY
     for offset in range(max_lookback_days + 1):
         cand_dt = ref_dt - pd.Timedelta(days=offset)
-        date_str = cand_dt.strftime('%Y%m%d')
         idx_path = (
-            f'{bucket_clean}/{date_str}/00z/ifs/0p25/oper/'
-            f'{date_str}000000-{check_step}h-oper-fc.index'
+            f'{hres_open_data_prefix(cand_dt, bucket_clean)}-'
+            f'{check_step}h-oper-fc.index'
         )
         if fs.exists(idx_path):
             return cand_dt
@@ -564,6 +540,8 @@ def _read_index_files(
     idx_paths: list[str],
     date_str: str,
     first_boundary_idx: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_INDEX_BYTES,
 ) -> dict[str, bytes]:
     """Batch-read ECMWF ``.index`` files and raise if any step is missing."""
     idx_contents: dict[str, bytes] = {}
@@ -581,14 +559,19 @@ def _read_index_files(
         for path, val in raw_cat.items():
             if isinstance(val, BaseException):
                 continue
-            idx_contents[path] = (
+            raw_bytes = (
                 val.encode('utf-8') if isinstance(val, str) else bytes(val)
+            )
+            idx_contents[path] = read_bounded_bytes(
+                types.SimpleNamespace(content=raw_bytes),  # type: ignore[arg-type]
+                max_bytes=max_bytes,
             )
     else:
         for path in idx_paths:
             try:
-                with fs.open(path, 'rb') as handle:
-                    idx_contents[path] = handle.read()
+                idx_contents[path] = read_ecmwf_index_bytes(
+                    path, fs=fs, max_bytes=max_bytes
+                )
             except FileNotFoundError:
                 continue
 
@@ -736,9 +719,8 @@ def _fetch_open_data_day_grids(  # noqa: PLR0913, PLR0917
     if not sorted_steps:
         raise ValueError('lead_steps cannot be empty.')
 
-    bucket_clean = bucket.removeprefix('gs://').strip('/')
     date_str = normalize_utc_date(dt).strftime('%Y%m%d')
-    prefix = f'{bucket_clean}/{date_str}/00z/ifs/0p25/oper/{date_str}000000'
+    prefix = hres_open_data_prefix(dt, bucket)
 
     first_boundary_idx = f'{prefix}-{sorted_steps[0]}h-oper-fc.index'
     if not fs.exists(first_boundary_idx):
@@ -792,7 +774,7 @@ def open_wb2_hres_dataset(zarr_url: str | xr.Dataset) -> xr.Dataset:
     if isinstance(zarr_url, xr.Dataset):
         ds = zarr_url
     elif is_remote_target(zarr_url):
-        fs = gcsfs.GCSFileSystem(token='anon')  # noqa: S106
+        fs = _make_anon_gcs_fs()
         ds = xr.open_zarr(fs.get_mapper(zarr_url), decode_timedelta=False)
     else:
         ds = xr.open_zarr(zarr_url, decode_timedelta=False)
@@ -988,30 +970,48 @@ class HRESExtractor(BaseExtractor):
     def _get_open_data_fs(self) -> fsspec.AbstractFileSystem:
         """Return the GCS filesystem client for ECMWF Open Data."""
         if self._fs is None:
-            self._fs = gcsfs.GCSFileSystem(token='anon')  # noqa: S106
+            self._fs = _make_anon_gcs_fs()
         return self._fs
 
     @staticmethod
-    def _build_empty_hres_dataset(
+    def _alloc_hres_buffers(
         basin_ids: list[str],
         date_idx: pd.DatetimeIndex,
-    ) -> xr.Dataset:
-        """Build an all-NaN HRES dataset with ``hres_missing_fraction=1.0``."""
-        lead_steps = FORECAST_LEAD_DAYS[Product.HRES]
-        lead_time_idx = pd.to_timedelta(range(1, lead_steps + 1), unit='D')
-        expected_bands = PRODUCT_BANDS[Product.HRES]
-        shape = (len(basin_ids), len(date_idx), len(lead_time_idx))
-        data_vars: dict[str, Any] = {
-            band: (
-                ['basin', 'date', 'lead_time'],
-                np.full(shape, np.nan, dtype=np.float32),
-            )
-            for band in expected_bands
-        }
-        data_vars['hres_missing_fraction'] = (
-            ['basin', 'date', 'lead_time'],
-            np.ones(shape, dtype=np.float32),
+    ) -> tuple[pd.TimedeltaIndex, dict[str, np.ndarray], np.ndarray]:
+        """Allocate NaN-filled HRES band arrays and ``missing_fraction=1``."""
+        lead_time_idx = pd.to_timedelta(
+            range(1, FORECAST_LEAD_DAYS[Product.HRES] + 1), unit='D'
         )
+        shape = (len(basin_ids), len(date_idx), len(lead_time_idx))
+        data_dict = {
+            band: np.full(shape, np.nan, dtype=np.float32)
+            for band in PRODUCT_BANDS[Product.HRES]
+        }
+        return lead_time_idx, data_dict, np.ones(shape, dtype=np.float32)
+
+    @staticmethod
+    def _assemble_hres_dataset(  # noqa: PLR0913 - compact assembler
+        basin_ids: list[str],
+        date_idx: pd.DatetimeIndex,
+        lead_time_idx: pd.TimedeltaIndex,
+        data_dict: dict[str, np.ndarray],
+        missing_fraction: np.ndarray,
+        *,
+        var_attrs_fn: Callable[[str], Mapping[str, Any]] | None = None,
+        extra_attrs: Mapping[str, Any] | None = None,
+    ) -> xr.Dataset:
+        """Assemble an HRES ``xr.Dataset`` from pre-allocated numpy buffers."""
+        dims = ['basin', 'date', 'lead_time']
+        data_vars: dict[str, Any] = {
+            band: (dims, data_dict[band], dict(var_attrs_fn(band)))
+            if var_attrs_fn is not None
+            else (dims, data_dict[band])
+            for band in PRODUCT_BANDS[Product.HRES]
+        }
+        data_vars['hres_missing_fraction'] = (dims, missing_fraction)
+        attrs = dict(PRODUCT_METADATA_ATTRS.get(Product.HRES, {}))
+        if extra_attrs:
+            attrs.update(extra_attrs)
         return xr.Dataset(
             data_vars=data_vars,
             coords={
@@ -1019,7 +1019,21 @@ class HRESExtractor(BaseExtractor):
                 'date': date_idx.to_numpy(),
                 'lead_time': lead_time_idx.to_numpy(),
             },
-            attrs=dict(PRODUCT_METADATA_ATTRS.get(Product.HRES, {})),
+            attrs=attrs,
+        )
+
+    @classmethod
+    def _build_empty_hres_dataset(
+        cls,
+        basin_ids: list[str],
+        date_idx: pd.DatetimeIndex,
+    ) -> xr.Dataset:
+        """Build an all-NaN HRES dataset with ``hres_missing_fraction=1.0``."""
+        lead_time_idx, data_dict, missing_fraction = cls._alloc_hres_buffers(
+            basin_ids, date_idx
+        )
+        return cls._assemble_hres_dataset(
+            basin_ids, date_idx, lead_time_idx, data_dict, missing_fraction
         )
 
     def _extract_public_split(  # noqa: PLR0913 - explicit split options
@@ -1123,17 +1137,11 @@ class HRESExtractor(BaseExtractor):
         **kwargs: Any,  # noqa: ANN401
     ) -> xr.Dataset:
         """Extract HRES forecast dataset for given basin geometries."""
-        if start_date is None or end_date is None:
-            raise ValueError(
-                'HRESExtractor.extract_for_basins requires both start_date and '
-                'end_date to be explicitly provided.'
-            )
-        start_dt = normalize_utc_date(start_date)
-        end_dt = normalize_utc_date(end_date)
-        if end_dt < start_dt:
-            raise ValueError(
-                f'end_date ({end_dt}) must be >= start_date ({start_dt}).'
-            )
+        start_dt, end_dt = validate_date_bounds(
+            start_date,
+            end_date,
+            caller_name='HRESExtractor.extract_for_basins',
+        )
         if self.source == 'public':
             return self._extract_public_split(
                 basins_gdf,
@@ -1258,57 +1266,51 @@ class HRESExtractor(BaseExtractor):
     ) -> None:
         """Fetch, reduce, and record all Open Data days via thread pool."""
         n_workers = max(1, min(int(max_workers), len(date_idx)))
+        worker = functools.partial(
+            self._reduce_open_data_day,
+            fs=fs,
+            bucket=bucket,
+            matrix=matrix,
+            expected_bands=expected_bands,
+            spinup_cutoff=spinup_cutoff,
+            lat_idx=lat_idx,
+            lon_idx=lon_idx,
+        )
         desc = (
             f'HRES OpenData [{date_idx[0].strftime("%Y-%m-%d")} to '
             f'{date_idx[-1].strftime("%Y-%m-%d")}]'
         )
-        with tqdm.tqdm(
-            total=len(date_idx), desc=desc, unit='init_date', leave=True
-        ) as pbar:
-            if n_workers == 1:
-                for d_pos, dt in enumerate(date_idx):
-                    res = self._reduce_open_data_day(
-                        d_pos,
-                        dt,
-                        fs,
-                        bucket,
-                        matrix,
-                        expected_bands,
-                        spinup_cutoff,
-                        lat_idx,
-                        lon_idx,
+        pool = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=n_workers)
+            if n_workers > 1
+            else None
+        )
+        try:
+            items = list(enumerate(date_idx))
+            results = (
+                (
+                    fut.result()
+                    for fut in concurrent.futures.as_completed(
+                        [pool.submit(worker, d_pos, dt) for d_pos, dt in items]
                     )
+                )
+                if pool is not None
+                else (worker(d_pos, dt) for d_pos, dt in items)
+            )
+            with tqdm.tqdm(
+                total=len(date_idx), desc=desc, unit='init_date', leave=True
+            ) as pbar:
+                for res in results:
                     self._record_open_data_day(
                         data_dict, missing_fraction, *res
                     )
                     pbar.update(1)
-                return
-            pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_workers)
-            try:
-                futures = [
-                    pool.submit(
-                        self._reduce_open_data_day,
-                        d_pos,
-                        dt,
-                        fs,
-                        bucket,
-                        matrix,
-                        expected_bands,
-                        spinup_cutoff,
-                        lat_idx,
-                        lon_idx,
-                    )
-                    for d_pos, dt in enumerate(date_idx)
-                ]
-                for fut in concurrent.futures.as_completed(futures):
-                    self._record_open_data_day(
-                        data_dict, missing_fraction, *fut.result()
-                    )
-                    pbar.update(1)
-            except BaseException:
+        except BaseException:
+            if pool is not None:
                 pool.shutdown(wait=False, cancel_futures=True)
-                raise
-            else:
+            raise
+        else:
+            if pool is not None:
                 pool.shutdown(wait=True)
 
     def extract_for_basins_open_data(  # noqa: PLR0913, PLR0917
@@ -1322,45 +1324,25 @@ class HRESExtractor(BaseExtractor):
         max_workers: int = 16,
     ) -> xr.Dataset:
         """Extract HRES forecasts from ECMWF Open Data on GCS."""
-        if start_date is None or end_date is None:
-            raise ValueError(
-                'HRESExtractor.extract_for_basins_open_data requires both '
-                'start_date and end_date to be explicitly provided.'
-            )
-        start_dt = normalize_utc_date(start_date)
-        end_dt = normalize_utc_date(end_date)
-        if end_dt < start_dt:
-            raise ValueError(
-                f'end_date ({end_dt}) must be >= start_date ({start_dt}).'
-            )
-
+        _, _, date_idx = validate_date_bounds(
+            start_date,
+            end_date,
+            caller_name='HRESExtractor.extract_for_basins_open_data',
+            return_index=True,
+        )
         spinup_cutoff = (
             normalize_utc_date(spinup_only_before)
             if spinup_only_before is not None
             else None
         )
         basin_ids = [str(b) for b in basins_gdf.index]
-        date_idx = pd.date_range(start_dt, end_dt, freq='D')
-        lead_steps_total = FORECAST_LEAD_DAYS[Product.HRES]
-        lead_time_idx = pd.to_timedelta(
-            range(1, lead_steps_total + 1), unit='D'
+        sub_lats, sub_lons, lat_idx, lon_idx = resolve_grid_subset_for_weights(
+            self.lats,
+            self.lons,
+            basins_gdf,
+            weights_matrix=weights_matrix,
+            use_bounding_box=use_bounding_box,
         )
-        expected_bands = PRODUCT_BANDS[Product.HRES]
-
-        lat_idx: np.ndarray | None = None
-        lon_idx: np.ndarray | None = None
-        if use_bounding_box:
-            sub_lats, sub_lons, lat_idx, lon_idx = slice_coordinates_by_bounds(
-                self.lats, self.lons, bounds=basins_gdf, buffer_degrees=0.5
-            )
-        else:
-            sub_lats, sub_lons = self.lats, self.lons
-
-        if weights_matrix is not None:
-            sub_lats, sub_lons, lat_idx, lon_idx = _narrow_coords_to_weights(
-                sub_lats, sub_lons, lat_idx, lon_idx, weights_matrix
-            )
-
         matrix = align_or_build_weights(
             basins_gdf,
             sub_lats,
@@ -1370,12 +1352,9 @@ class HRESExtractor(BaseExtractor):
             default_res=0.25,
         )
 
-        shape = (len(basin_ids), len(date_idx), len(lead_time_idx))
-        data_dict = {
-            band: np.full(shape, np.nan, dtype=np.float32)
-            for band in expected_bands
-        }
-        missing_fraction = np.ones(shape, dtype=np.float32)
+        lead_time_idx, data_dict, missing_fraction = self._alloc_hres_buffers(
+            basin_ids, date_idx
+        )
         bucket = (
             ECMWF_OPEN_DATA_BUCKET
             if self.source == 'public'
@@ -1386,7 +1365,7 @@ class HRESExtractor(BaseExtractor):
             data_dict,
             missing_fraction,
             matrix,
-            expected_bands,
+            PRODUCT_BANDS[Product.HRES],
             self._get_open_data_fs(),
             bucket,
             spinup_cutoff,
@@ -1394,27 +1373,17 @@ class HRESExtractor(BaseExtractor):
             lon_idx,
             max_workers,
         )
-
-        data_vars = {
-            band: (['basin', 'date', 'lead_time'], data_dict[band])
-            for band in expected_bands
-        }
-        data_vars['hres_missing_fraction'] = (
-            ['basin', 'date', 'lead_time'],
+        return self._assemble_hres_dataset(
+            basin_ids,
+            date_idx,
+            lead_time_idx,
+            data_dict,
             missing_fraction,
-        )
-        attrs = dict(PRODUCT_METADATA_ATTRS.get(Product.HRES, {}))
-        attrs['upstream_source'] = (
-            f'gs://{bucket.removeprefix("gs://").strip("/")}'
-        )
-        return xr.Dataset(
-            data_vars=data_vars,
-            coords={
-                'basin': basin_ids,
-                'date': date_idx.to_numpy(),
-                'lead_time': lead_time_idx.to_numpy(),
+            extra_attrs={
+                'upstream_source': (
+                    f'gs://{bucket.removeprefix("gs://").strip("/")}'
+                )
             },
-            attrs=attrs,
         )
 
     @staticmethod
@@ -1504,30 +1473,17 @@ class HRESExtractor(BaseExtractor):
         use_bounding_box: bool = True,  # noqa: FBT001, FBT002
     ) -> xr.Dataset:
         """Extract 10-day HRES forecasts from WeatherBench 2 Zarr."""
-        if start_date is None or end_date is None:
-            raise ValueError(
-                'HRESExtractor.extract_for_basins_wb2 requires both start_date '
-                'and end_date to be explicitly provided.'
-            )
-        start_dt = normalize_utc_date(start_date)
-        end_dt = normalize_utc_date(end_date)
-        if end_dt < start_dt:
-            raise ValueError(
-                f'end_date ({end_dt}) must be >= start_date ({start_dt}).'
-            )
-
+        start_dt, end_dt, date_idx = validate_date_bounds(
+            start_date,
+            end_date,
+            caller_name='HRESExtractor.extract_for_basins_wb2',
+            return_index=True,
+        )
         basin_ids = [str(b) for b in basins_gdf.index]
-        date_idx = pd.date_range(start_dt, end_dt, freq='D')
         lead_steps = FORECAST_LEAD_DAYS[Product.HRES]
-        lead_time_idx = pd.to_timedelta(range(1, lead_steps + 1), unit='D')
-        expected_bands = PRODUCT_BANDS[Product.HRES]
-
-        shape = (len(basin_ids), len(date_idx), len(lead_time_idx))
-        data_dict = {
-            band: np.full(shape, np.nan, dtype=np.float32)
-            for band in expected_bands
-        }
-        missing_fraction = np.ones(shape, dtype=np.float32)
+        lead_time_idx, data_dict, missing_fraction = self._alloc_hres_buffers(
+            basin_ids, date_idx
+        )
 
         wb2_source: str | xr.Dataset = (
             self._wb2_dataset
@@ -1578,7 +1534,7 @@ class HRESExtractor(BaseExtractor):
                 if use_bounding_box
                 else (-_HALF_CIRCLE_DEG, -90.0, _HALF_CIRCLE_DEG, 90.0)
             )
-            sub = _narrow_dataset_to_weights(
+            sub = narrow_dataset_to_weights(
                 slice_dataset_by_bounds(
                     ds_raw.sel(time=valid_times),
                     bounds,
@@ -1642,35 +1598,20 @@ class HRESExtractor(BaseExtractor):
             if owns_ds:
                 ds_raw.close()
 
-        data_vars: dict[str, Any] = {}
-        for band in expected_bands:
-            var_attrs = (
-                {
-                    'status': 'unavailable',
-                    'comment': (
-                        'Surface radiation flux variables are unavailable in '
-                        'WeatherBench 2 HRES archive.'
-                    ),
-                }
-                if band in _RADIATION_BANDS
-                else {}
-            )
-            data_vars[band] = (
-                ['basin', 'date', 'lead_time'],
-                data_dict[band],
-                var_attrs,
-            )
-        data_vars['hres_missing_fraction'] = (
-            ['basin', 'date', 'lead_time'],
+        wb2_rad_attrs = {
+            'status': 'unavailable',
+            'comment': (
+                'Surface radiation flux variables are unavailable in '
+                'WeatherBench 2 HRES archive.'
+            ),
+        }
+        return self._assemble_hres_dataset(
+            basin_ids,
+            date_idx,
+            lead_time_idx,
+            data_dict,
             missing_fraction,
-        )
-
-        return xr.Dataset(
-            data_vars=data_vars,
-            coords={
-                'basin': basin_ids,
-                'date': date_idx.to_numpy(),
-                'lead_time': lead_time_idx.to_numpy(),
-            },
-            attrs=dict(PRODUCT_METADATA_ATTRS.get(Product.HRES, {})),
+            var_attrs_fn=lambda b: (
+                wb2_rad_attrs if b in _RADIATION_BANDS else {}
+            ),
         )

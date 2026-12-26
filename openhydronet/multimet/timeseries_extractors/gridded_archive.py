@@ -55,7 +55,8 @@ import xarray as xr
 
 from openhydronet.multimet.timeseries_extractors._common import (
     align_or_build_weights,
-    normalize_utc_date,
+    narrow_dataset_to_weights,
+    validate_date_bounds,
 )
 from openhydronet.multimet.timeseries_extractors.config import (
     FORECAST_LEAD_DAYS,
@@ -86,7 +87,6 @@ _WARNED_MISSING_VARS: set[tuple[str, str, tuple[str, ...]]] = set()
 
 _MAX_LON = 180.0
 _FULL_CIRCLE_DEG = 360.0
-_COORD_BOUNDS_PAD = 1e-3
 _NEG_180_ATOL = 1e-6
 _MAX_RETRY_DELAY_S = 16.0
 
@@ -415,25 +415,91 @@ def open_gridded_archive(
     raise RuntimeError(f'Failed to open gridded archive {uri!r}') from last_exc
 
 
-def _parse_required_date_range(
-    start_date: str | pd.Timestamp | None,
-    end_date: str | pd.Timestamp | None,
-) -> tuple[pd.Timestamp, pd.Timestamp, pd.DatetimeIndex]:
-    """Validate that ``start_date`` and ``end_date`` were explicitly given."""
-    if start_date is None or end_date is None:
-        raise ValueError(
-            'Both start_date and end_date must be explicitly provided; '
-            'default placeholder dates are not permitted.'
+@dataclasses.dataclass(frozen=True)
+class _ArchiveBuffers:
+    """Validated metadata and pre-allocated output arrays for an archive."""
+
+    spec: GriddedArchiveSpec
+    uri: str
+    start_dt: pd.Timestamp
+    end_dt: pd.Timestamp
+    date_idx: pd.DatetimeIndex
+    basin_ids: list[str]
+    data_vars: dict[str, tuple[Sequence[str], np.ndarray]]
+    missing_out: np.ndarray
+    lead_days: int | None = None
+
+    def to_dataset(self) -> xr.Dataset:
+        """Attach missing_fraction, metadata attrs, and coords to a Dataset."""
+        is_forecast = self.lead_days is not None
+        dims = (
+            ['basin', 'date', 'lead_time'] if is_forecast else ['basin', 'date']
         )
-    start_dt = normalize_utc_date(start_date)
-    end_dt = normalize_utc_date(end_date)
-    if end_dt < start_dt:
-        raise ValueError(
-            f'end_date ({end_dt.strftime("%Y-%m-%d")}) must be >= '
-            f'start_date ({start_dt.strftime("%Y-%m-%d")}).'
+        self.data_vars[MISSING_FRACTION_VAR[self.spec.product]] = (
+            dims,
+            self.missing_out,
         )
-    date_idx = pd.date_range(start_dt, end_dt, freq='D')
-    return start_dt, end_dt, date_idx
+        coords: dict[str, object] = {
+            'basin': self.basin_ids,
+            'date': self.date_idx.to_numpy(),
+        }
+        if self.lead_days is not None:
+            coords['lead_time'] = pd.to_timedelta(
+                np.arange(1, self.lead_days + 1), unit='D'
+            ).to_numpy()
+        attrs = dict(PRODUCT_METADATA_ATTRS.get(self.spec.product, {}))
+        attrs['archive_source_uri'] = self.uri
+        return xr.Dataset(data_vars=self.data_vars, coords=coords, attrs=attrs)
+
+
+def _prepare_archive_buffers(  # noqa: PLR0913 - shared archive setup helper
+    product: Product | str,
+    store_uri: str | os.PathLike[str],
+    basins_gdf: gpd.GeoDataFrame,
+    start_date: str | pd.Timestamp,
+    end_date: str | pd.Timestamp,
+    *,
+    expected_type: ProductType,
+) -> _ArchiveBuffers:
+    """Validate spec/URI/dates and allocate NaN output & missing buffers."""
+    spec = get_archive_spec(product)
+    if spec.product_type != expected_type:
+        raise GriddedArchiveError(
+            f'Product {spec.product.value} is a {spec.product_type.value}, '
+            f'not a {expected_type.value}.'
+        )
+    uri = _validate_store_uri(store_uri)
+    start_dt, end_dt, date_idx = validate_date_bounds(
+        start_date, end_date, return_index=True
+    )
+    basin_ids = [str(b) for b in basins_gdf.index]
+    is_forecast = expected_type == ProductType.FORECAST
+    lead_days = (
+        (spec.lead_days or FORECAST_LEAD_DAYS[spec.product])
+        if is_forecast
+        else None
+    )
+    dims = ['basin', 'date', 'lead_time'] if is_forecast else ['basin', 'date']
+    shape: tuple[int, ...] = (
+        (len(basin_ids), len(date_idx), int(lead_days))
+        if lead_days is not None
+        else (len(basin_ids), len(date_idx))
+    )
+    data_vars: dict[str, tuple[Sequence[str], np.ndarray]] = {
+        band_spec.target_band: (list(dims), np.full(shape, np.nan, np.float32))
+        for band_spec in spec.bands
+    }
+    return _ArchiveBuffers(
+        spec=spec,
+        uri=uri,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        date_idx=date_idx,
+        basin_ids=basin_ids,
+        data_vars=data_vars,
+        missing_out=np.ones(shape, dtype=np.float32),
+        lead_days=lead_days,
+    )
 
 
 def _normalize_archive_longitudes(sub: xr.Dataset) -> xr.Dataset:
@@ -485,32 +551,13 @@ def _prepare_spatial_subset_and_weights(
     else:
         sub = ds_sub
 
-    sub = _normalize_archive_longitudes(sub)
+    sub = narrow_dataset_to_weights(
+        _normalize_archive_longitudes(sub),
+        weights_matrix,
+        require_overlap=True,
+    )
     sub_lats = np.asarray(sub['latitude'].to_numpy(), dtype=np.float64)
     sub_lons = np.asarray(sub['longitude'].to_numpy(), dtype=np.float64)
-
-    if weights_matrix is not None:
-        wm_lats = np.asarray(weights_matrix.lats, dtype=np.float64)
-        wm_lons = np.asarray(weights_matrix.lons, dtype=np.float64)
-        wm_lat_min = float(np.min(wm_lats)) - _COORD_BOUNDS_PAD
-        wm_lat_max = float(np.max(wm_lats)) + _COORD_BOUNDS_PAD
-        lat_mask = (sub_lats >= wm_lat_min) & (sub_lats <= wm_lat_max)
-        lon_diffs = (
-            sub_lons[:, None] - wm_lons[None, :] + _MAX_LON
-        ) % _FULL_CIRCLE_DEG - _MAX_LON
-        lon_mask = np.any(np.abs(lon_diffs) <= _COORD_BOUNDS_PAD, axis=1)
-        if not np.any(lat_mask) or not np.any(lon_mask):
-            raise ValueError(
-                'Precomputed ZonalWeightMatrix cannot be aligned: no spatial '
-                'overlap with archive grid coordinates.'
-            )
-        if not np.all(lat_mask) or not np.all(lon_mask):
-            sub = sub.isel(
-                latitude=np.where(lat_mask)[0],
-                longitude=np.where(lon_mask)[0],
-            )
-            sub_lats = np.asarray(sub['latitude'].to_numpy(), dtype=np.float64)
-            sub_lons = np.asarray(sub['longitude'].to_numpy(), dtype=np.float64)
 
     default_res = res_lat if np.isclose(res_lat, res_lon) else None
     matrix = align_or_build_weights(
@@ -657,36 +704,23 @@ def extract_nowcast_from_archive(  # noqa: PLR0913 - flat explicit public API
     max_retries: int = 6,
 ) -> xr.Dataset:
     """Extract basin-averaged daily nowcast time series from a Zarr archive."""
-    spec = get_archive_spec(product)
-    if spec.product_type != ProductType.NOWCAST:
-        raise GriddedArchiveError(
-            f'Product {spec.product.value} is a {spec.product_type.value}, '
-            'not a nowcast.'
-        )
-    uri = _validate_store_uri(store_uri)
-    start_dt, end_dt, date_idx = _parse_required_date_range(
-        start_date, end_date
+    buf = _prepare_archive_buffers(
+        product,
+        store_uri,
+        basins_gdf,
+        start_date,
+        end_date,
+        expected_type=ProductType.NOWCAST,
     )
-    basin_ids = [str(b) for b in basins_gdf.index]
-    n_basins = len(basin_ids)
-    n_dates = len(date_idx)
-
-    data_vars: dict[str, tuple[Sequence[str], np.ndarray]] = {
-        band_spec.target_band: (
-            ['basin', 'date'],
-            np.full((n_basins, n_dates), np.nan, dtype=np.float32),
-        )
-        for band_spec in spec.bands
-    }
-    missing_fraction_out = np.ones((n_basins, n_dates), dtype=np.float32)
+    n_basins = len(buf.basin_ids)
 
     with _open_and_align_archive(
-        uri,
-        spec,
+        buf.uri,
+        buf.spec,
         basins_gdf,
-        start_dt=start_dt,
-        end_dt=end_dt,
-        date_idx=date_idx,
+        start_dt=buf.start_dt,
+        end_dt=buf.end_dt,
+        date_idx=buf.date_idx,
         weights_matrix=weights_matrix,
         use_bounding_box=use_bounding_box,
         max_retries=max_retries,
@@ -712,30 +746,18 @@ def extract_nowcast_from_archive(  # noqa: PLR0913 - flat explicit public API
             )
             del converted_3d
             if aligned.valid_target_indices:
-                data_vars[target_band][1][:, aligned.valid_target_indices] = (
-                    reduced_vals[:, aligned.valid_sub_indices]
-                )
+                buf.data_vars[target_band][1][
+                    :, aligned.valid_target_indices
+                ] = reduced_vals[:, aligned.valid_sub_indices]
                 combined_missing = np.maximum(
                     combined_missing,
                     reduced_missing[:, aligned.valid_sub_indices],
                 )
 
         if aligned.valid_target_indices and aligned.resolved_bands:
-            missing_fraction_out[:, aligned.valid_target_indices] = (
-                combined_missing
-            )
+            buf.missing_out[:, aligned.valid_target_indices] = combined_missing
 
-    missing_var_name = MISSING_FRACTION_VAR[spec.product]
-    data_vars[missing_var_name] = (['basin', 'date'], missing_fraction_out)
-
-    attrs = dict(PRODUCT_METADATA_ATTRS.get(spec.product, {}))
-    attrs['archive_source_uri'] = uri
-
-    return xr.Dataset(
-        data_vars=data_vars,
-        coords={'basin': basin_ids, 'date': date_idx.to_numpy()},
-        attrs=attrs,
-    )
+    return buf.to_dataset()
 
 
 def _align_forecast_leads(
@@ -770,41 +792,25 @@ def extract_forecast_from_archive(  # noqa: PLR0913 - flat explicit public API
     use_bounding_box: bool = True,
     max_retries: int = 6,
 ) -> xr.Dataset:
-    """Extract basin-averaged daily forecast time series from a archive."""
-    spec = get_archive_spec(product)
-    if spec.product_type != ProductType.FORECAST:
-        raise GriddedArchiveError(
-            f'Product {spec.product.value} is a {spec.product_type.value}, '
-            'not a forecast.'
-        )
-    uri = _validate_store_uri(store_uri)
-    start_dt, end_dt, date_idx = _parse_required_date_range(
-        start_date, end_date
+    """Extract basin-averaged daily forecast time series from an archive."""
+    buf = _prepare_archive_buffers(
+        product,
+        store_uri,
+        basins_gdf,
+        start_date,
+        end_date,
+        expected_type=ProductType.FORECAST,
     )
-    basin_ids = [str(b) for b in basins_gdf.index]
-    n_basins = len(basin_ids)
-    n_dates = len(date_idx)
-    lead_days = spec.lead_days or FORECAST_LEAD_DAYS[spec.product]
-    leads_td = pd.to_timedelta(np.arange(1, lead_days + 1), unit='D')
-
-    data_vars: dict[str, tuple[Sequence[str], np.ndarray]] = {
-        band_spec.target_band: (
-            ['basin', 'date', 'lead_time'],
-            np.full((n_basins, n_dates, lead_days), np.nan, dtype=np.float32),
-        )
-        for band_spec in spec.bands
-    }
-    missing_fraction_out = np.ones(
-        (n_basins, n_dates, lead_days), dtype=np.float32
-    )
+    n_basins = len(buf.basin_ids)
+    lead_days = int(buf.lead_days or FORECAST_LEAD_DAYS[buf.spec.product])
 
     with _open_and_align_archive(
-        uri,
-        spec,
+        buf.uri,
+        buf.spec,
         basins_gdf,
-        start_dt=start_dt,
-        end_dt=end_dt,
-        date_idx=date_idx,
+        start_dt=buf.start_dt,
+        end_dt=buf.end_dt,
+        date_idx=buf.date_idx,
         required_dims=('lead_time',),
         weights_matrix=weights_matrix,
         use_bounding_box=use_bounding_box,
@@ -849,7 +855,7 @@ def extract_forecast_from_archive(  # noqa: PLR0913 - flat explicit public API
                 sub_slice = reduced_vals[:, aligned.valid_sub_indices, :][
                     :, :, valid_sub_leads
                 ]
-                data_vars[target_band][1][:, idx_t, idx_l] = sub_slice
+                buf.data_vars[target_band][1][:, idx_t, idx_l] = sub_slice
                 miss_slice = reduced_missing[:, aligned.valid_sub_indices, :][
                     :, :, valid_sub_leads
                 ]
@@ -876,26 +882,9 @@ def extract_forecast_from_archive(  # noqa: PLR0913 - flat explicit public API
             )
             idx_t = np.asarray(aligned.valid_target_indices)[:, None]
             idx_l = np.asarray(valid_target_leads)[None, :]
-            missing_fraction_out[:, idx_t, idx_l] = effective_missing
+            buf.missing_out[:, idx_t, idx_l] = effective_missing
 
-    missing_var_name = MISSING_FRACTION_VAR[spec.product]
-    data_vars[missing_var_name] = (
-        ['basin', 'date', 'lead_time'],
-        missing_fraction_out,
-    )
-
-    attrs = dict(PRODUCT_METADATA_ATTRS.get(spec.product, {}))
-    attrs['archive_source_uri'] = uri
-
-    return xr.Dataset(
-        data_vars=data_vars,
-        coords={
-            'basin': basin_ids,
-            'date': date_idx.to_numpy(),
-            'lead_time': leads_td.to_numpy(),
-        },
-        attrs=attrs,
-    )
+    return buf.to_dataset()
 
 
 def extract_from_archive(  # noqa: PLR0913 - flat explicit public API

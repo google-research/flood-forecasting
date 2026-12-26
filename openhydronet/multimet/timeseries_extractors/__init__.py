@@ -83,8 +83,11 @@ if TYPE_CHECKING:
         open_gridded_archive,
     )
     from openhydronet.multimet.timeseries_extractors.hres import (
+        DEFAULT_MAX_INDEX_BYTES,
         HRESExtractor,
         find_latest_hres_open_data_date,
+        hres_open_data_prefix,
+        read_ecmwf_index_bytes,
     )
     from openhydronet.multimet.timeseries_extractors.imerg import (
         IMERGExtractor,
@@ -137,133 +140,86 @@ _SUBMODULES: frozenset[str] = frozenset(
     }
 )
 
-# Public symbols re-exported from their defining submodule.
+# Public symbols grouped by defining module suffix.
+_LAZY_SYMBOL_GROUPS: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(
+    {
+        'timeseries_extractors.base': ('BaseExtractor',),
+        'timeseries_extractors.config': (
+            'DYNAMICAL_PRODUCTS',
+            'ENSEMBLE_MEMBER_BANDS',
+            'ENSEMBLE_MEMBER_COUNTS',
+            'ENSEMBLE_MISSING_FRACTION_VAR',
+            'ENSEMBLE_STAT_SUFFIXES',
+            'Product',
+            'ProductType',
+        ),
+        'timeseries_extractors.cpc': ('CPCExtractor',),
+        'timeseries_extractors.dask_runner': (
+            'extract_multimet_dask',
+            'extract_product_dask',
+        ),
+        'timeseries_extractors.dynamical': (
+            'AIFSEnsExtractor',
+            'AIFSExtractor',
+            'DynamicalBandSpec',
+            'DynamicalDataLoader',
+            'DynamicalForecastExtractor',
+            'DynamicalIMERGExtractor',
+            'GEFSExtractor',
+            'GFSExtractor',
+            'IFSEnsExtractor',
+            'find_latest_dynamical_forecast_date',
+            'list_catalog_datasets',
+        ),
+        'timeseries_extractors.era5_land': ('ERA5LandExtractor',),
+        'timeseries_extractors.gridded_archive': (
+            'ArchiveBandSpec',
+            'GriddedArchiveError',
+            'GriddedArchiveSpec',
+            'extract_forecast_from_archive',
+            'extract_from_archive',
+            'extract_nowcast_from_archive',
+            'get_archive_spec',
+            'open_gridded_archive',
+        ),
+        'timeseries_extractors.hres': (
+            'DEFAULT_MAX_INDEX_BYTES',
+            'HRESExtractor',
+            'find_latest_hres_open_data_date',
+            'hres_open_data_prefix',
+            'read_ecmwf_index_bytes',
+        ),
+        'timeseries_extractors.imerg': ('IMERGExtractor',),
+        'timeseries_extractors.realtime': (
+            'RealtimeFetchResult',
+            'RealtimeForcingFetcher',
+            'fetch_realtime_multimet',
+            'inspect_store_last_valid_date',
+            'read_hot_start_state_date',
+        ),
+        'timeseries_extractors.runner': ('extract_multimet_serial',),
+        'timeseries_extractors.zarr_writer': ('MultiMetZarrWriter',),
+        'utils.climate': ('calculate_fao_pm_pet',),
+        'utils.geometry': ('get_bounding_box', 'load_basin_geometries'),
+        'utils.spatial': (
+            'BoundingBox',
+            'find_lat_lon_dims',
+            'slice_coordinates_by_bounds',
+            'slice_dataset_by_bounds',
+        ),
+        'utils.zonal': ('ZonalWeightCalculator', 'ZonalWeightMatrix'),
+    }
+)
 _LAZY_SYMBOLS: MappingProxyType[str, str] = MappingProxyType(
     {
-        'AIFSEnsExtractor': (
-            'openhydronet.multimet.timeseries_extractors.dynamical'
-        ),
-        'AIFSExtractor': (
-            'openhydronet.multimet.timeseries_extractors.dynamical'
-        ),
-        'ArchiveBandSpec': (
-            'openhydronet.multimet.timeseries_extractors.gridded_archive'
-        ),
-        'BaseExtractor': 'openhydronet.multimet.timeseries_extractors.base',
-        'BoundingBox': 'openhydronet.multimet.utils.spatial',
-        'CPCExtractor': 'openhydronet.multimet.timeseries_extractors.cpc',
-        'DYNAMICAL_PRODUCTS': (
-            'openhydronet.multimet.timeseries_extractors.config'
-        ),
-        'DynamicalBandSpec': (
-            'openhydronet.multimet.timeseries_extractors.dynamical'
-        ),
-        'DynamicalDataLoader': (
-            'openhydronet.multimet.timeseries_extractors.dynamical'
-        ),
-        'DynamicalForecastExtractor': (
-            'openhydronet.multimet.timeseries_extractors.dynamical'
-        ),
-        'DynamicalIMERGExtractor': (
-            'openhydronet.multimet.timeseries_extractors.dynamical'
-        ),
-        'ENSEMBLE_MEMBER_BANDS': (
-            'openhydronet.multimet.timeseries_extractors.config'
-        ),
-        'ENSEMBLE_MEMBER_COUNTS': (
-            'openhydronet.multimet.timeseries_extractors.config'
-        ),
-        'ENSEMBLE_MISSING_FRACTION_VAR': (
-            'openhydronet.multimet.timeseries_extractors.config'
-        ),
-        'ENSEMBLE_STAT_SUFFIXES': (
-            'openhydronet.multimet.timeseries_extractors.config'
-        ),
-        'ERA5LandExtractor': (
-            'openhydronet.multimet.timeseries_extractors.era5_land'
-        ),
-        'GEFSExtractor': (
-            'openhydronet.multimet.timeseries_extractors.dynamical'
-        ),
-        'GFSExtractor': (
-            'openhydronet.multimet.timeseries_extractors.dynamical'
-        ),
-        'GriddedArchiveError': (
-            'openhydronet.multimet.timeseries_extractors.gridded_archive'
-        ),
-        'GriddedArchiveSpec': (
-            'openhydronet.multimet.timeseries_extractors.gridded_archive'
-        ),
-        'HRESExtractor': 'openhydronet.multimet.timeseries_extractors.hres',
-        'IFSEnsExtractor': (
-            'openhydronet.multimet.timeseries_extractors.dynamical'
-        ),
-        'IMERGExtractor': 'openhydronet.multimet.timeseries_extractors.imerg',
-        'MultiMetZarrWriter': (
-            'openhydronet.multimet.timeseries_extractors.zarr_writer'
-        ),
-        'Product': 'openhydronet.multimet.timeseries_extractors.config',
-        'ProductType': 'openhydronet.multimet.timeseries_extractors.config',
-        'RealtimeFetchResult': (
-            'openhydronet.multimet.timeseries_extractors.realtime'
-        ),
-        'RealtimeForcingFetcher': (
-            'openhydronet.multimet.timeseries_extractors.realtime'
-        ),
-        'ZonalWeightCalculator': 'openhydronet.multimet.utils.zonal',
-        'ZonalWeightMatrix': 'openhydronet.multimet.utils.zonal',
-        'calculate_fao_pm_pet': 'openhydronet.multimet.utils.climate',
-        'extract_forecast_from_archive': (
-            'openhydronet.multimet.timeseries_extractors.gridded_archive'
-        ),
-        'extract_from_archive': (
-            'openhydronet.multimet.timeseries_extractors.gridded_archive'
-        ),
-        'extract_multimet_dask': (
-            'openhydronet.multimet.timeseries_extractors.dask_runner'
-        ),
-        'extract_multimet_serial': (
-            'openhydronet.multimet.timeseries_extractors.runner'
-        ),
-        'extract_nowcast_from_archive': (
-            'openhydronet.multimet.timeseries_extractors.gridded_archive'
-        ),
-        'extract_product_dask': (
-            'openhydronet.multimet.timeseries_extractors.dask_runner'
-        ),
-        'fetch_realtime_multimet': (
-            'openhydronet.multimet.timeseries_extractors.realtime'
-        ),
-        'find_lat_lon_dims': 'openhydronet.multimet.utils.spatial',
-        'find_latest_dynamical_forecast_date': (
-            'openhydronet.multimet.timeseries_extractors.dynamical'
-        ),
-        'find_latest_hres_open_data_date': (
-            'openhydronet.multimet.timeseries_extractors.hres'
-        ),
-        'get_archive_spec': (
-            'openhydronet.multimet.timeseries_extractors.gridded_archive'
-        ),
-        'get_bounding_box': 'openhydronet.multimet.utils.geometry',
-        'inspect_store_last_valid_date': (
-            'openhydronet.multimet.timeseries_extractors.realtime'
-        ),
-        'list_catalog_datasets': (
-            'openhydronet.multimet.timeseries_extractors.dynamical'
-        ),
-        'load_basin_geometries': 'openhydronet.multimet.utils.geometry',
-        'open_gridded_archive': (
-            'openhydronet.multimet.timeseries_extractors.gridded_archive'
-        ),
-        'read_hot_start_state_date': (
-            'openhydronet.multimet.timeseries_extractors.realtime'
-        ),
-        'slice_coordinates_by_bounds': 'openhydronet.multimet.utils.spatial',
-        'slice_dataset_by_bounds': 'openhydronet.multimet.utils.spatial',
+        symbol: f'openhydronet.multimet.{mod_suffix}'
+        for mod_suffix, symbols in _LAZY_SYMBOL_GROUPS.items()
+        for symbol in symbols
     }
 )
 
 __all__ = [
+    'DEFAULT_MAX_INDEX_BYTES',
     'DYNAMICAL_PRODUCTS',
     'ENSEMBLE_MEMBER_BANDS',
     'ENSEMBLE_MEMBER_COUNTS',
@@ -315,11 +271,13 @@ __all__ = [
     'get_bounding_box',
     'gridded_archive',
     'hres',
+    'hres_open_data_prefix',
     'imerg',
     'inspect_store_last_valid_date',
     'list_catalog_datasets',
     'load_basin_geometries',
     'open_gridded_archive',
+    'read_ecmwf_index_bytes',
     'read_hot_start_state_date',
     'realtime',
     'runner',

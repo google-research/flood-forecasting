@@ -22,21 +22,21 @@ time intervals in a local serial workflow without distributed dependencies.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
 import os
-import sys
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from openhydronet.multimet.timeseries_extractors._common import (
-    DEFAULT_BBOX_BUFFER_DEGREES,
     DEFAULT_PUBLIC_PRODUCTS,
+    BasinInput,
     add_common_extraction_args,
+    load_or_build_cached_weights,
     normalize_source_mode,
-    normalize_utc_date,
-    parse_product_uri_pairs,
-    weights_match_extractor,
+    parse_cli_data_dirs,  # noqa: F401 - re-exported for callers
+    run_extraction_cli,
+    validate_date_bounds,
 )
 from openhydronet.multimet.timeseries_extractors.config import (
     DYNAMICAL_PRODUCTS,
@@ -62,9 +62,7 @@ from openhydronet.multimet.timeseries_extractors.zarr_writer import (
 )
 from openhydronet.multimet.utils.gcs import configure_gcp_project
 from openhydronet.multimet.utils.geometry import load_basin_geometries
-from openhydronet.multimet.utils.spatial import slice_coordinates_by_bounds
 from openhydronet.multimet.utils.storage import is_remote_target
-from openhydronet.multimet.utils.zonal import ZonalWeightMatrix
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -73,10 +71,6 @@ if TYPE_CHECKING:
     import pandas as pd
 
     from openhydronet.multimet.timeseries_extractors.base import BaseExtractor
-
-type BasinInput = (
-    str | os.PathLike[str] | gpd.GeoDataFrame | dict[str, Any] | Sequence[Any]
-)
 
 logger = logging.getLogger(__name__)
 
@@ -113,48 +107,6 @@ def normalize_product_list(
             f'{list(PRODUCT_MAP.keys())}'
         )
     return target_prods
-
-
-def validate_date_bounds(
-    start_date: str | pd.Timestamp | None,
-    end_date: str | pd.Timestamp | None,
-    *,
-    caller_name: str,
-) -> tuple[pd.Timestamp, pd.Timestamp]:
-    """Validate and normalize required ``start_date`` and ``end_date``."""
-    if start_date is None or end_date is None:
-        raise ValueError(
-            f'{caller_name} requires both start_date and end_date to be '
-            'explicitly provided; default placeholder dates are not permitted.'
-        )
-    start_dt = normalize_utc_date(start_date)
-    end_dt = normalize_utc_date(end_date)
-    if end_dt < start_dt:
-        raise ValueError(
-            f'end_date ({end_dt.strftime("%Y-%m-%d")}) cannot be before '
-            f'start_date ({start_dt.strftime("%Y-%m-%d")}).'
-        )
-    return start_dt, end_dt
-
-
-def parse_cli_data_dirs(
-    raw_data_dir: str | None,
-    products: Sequence[str],
-) -> dict[str, str]:
-    """Parse ``--data-dir`` supporting ``PRODUCT=PATH`` pairs or single path."""
-    if not raw_data_dir or not raw_data_dir.strip():
-        return {}
-    cleaned = raw_data_dir.strip()
-    if '=' in cleaned:
-        parts = [p.strip() for p in cleaned.split(',') if p.strip()]
-        return parse_product_uri_pairs(parts, flag_name='--data-dir')
-    if len(products) == 1:
-        return {products[0].strip().upper(): cleaned}
-    raise ValueError(
-        'When extracting multiple products, pass --data-dir as PRODUCT=PATH '
-        '(comma-separated for multiple products), e.g. '
-        '--data-dir CPC=/path/to/cpc.'
-    )
 
 
 def resolve_product_source_and_uri(
@@ -253,75 +205,92 @@ def _build_serial_extractor(  # noqa: PLR0913 - explicit extractor options
     return extractor_cls(data_dir=data_uri, source=resolved_source)
 
 
-def _load_or_build_serial_weights(
+@dataclasses.dataclass(frozen=True)
+class PreparedMultimetRun:
+    """Validated inputs and per-product plan shared by serial & Dask runners."""
+
+    start_dt: pd.Timestamp
+    end_dt: pd.Timestamp
+    target_prods: list[str]
+    norm_archive_stores: dict[str, str]
+    norm_data_dirs: dict[str, str]
+    gcp_project: str | None
+    basins_gdf: gpd.GeoDataFrame
+    writer: MultiMetZarrWriter
+    resolved_plan: list[tuple[str, Product, str, str | None]]
+
+
+def prepare_multimet_run(  # noqa: PLR0913 - shared upfront run validator
+    basins: BasinInput,
+    output_dir: str | os.PathLike[str],
+    products: Sequence[str | Product] | None,
+    start_date: str | pd.Timestamp | None,
+    end_date: str | pd.Timestamp | None,
+    *,
+    caller_name: str,
+    source: str,
+    archive_stores: Mapping[str, str] | None,
+    data_dirs: Mapping[str, str] | None,
+    id_column: str | None,
+    overwrite: bool,
+    append: bool,
     weights_cache: str | None,
-    prod_name: str,
-    basins_gdf: gpd.GeoDataFrame,
-    extractor: BaseExtractor,
-) -> ZonalWeightMatrix | None:
-    """Load, validate, or build and persist cached zonal weights."""
-    if weights_cache is None:
-        return None
-    cache_path = Path(weights_cache)
-    prod_weights_path = (
-        cache_path / f'weights_{prod_name.lower()}.npz'
-        if cache_path.is_dir()
-        else cache_path
+    gcp_project: str | None,
+) -> PreparedMultimetRun:
+    """Validate dates, products, sources, basins, and append preconditions."""
+    start_dt, end_dt = validate_date_bounds(
+        start_date, end_date, caller_name=caller_name
     )
-    ext_lats = getattr(extractor, 'lats', None)
-    ext_lons = getattr(extractor, 'lons', None)
+    if overwrite and append:
+        raise ValueError('Cannot specify both overwrite=True and append=True.')
 
-    if prod_weights_path.exists():
-        candidate = ZonalWeightMatrix.load(str(prod_weights_path))
-        if ext_lats is None or ext_lons is None:
-            if [str(b) for b in candidate.basin_ids] == [
-                str(b) for b in basins_gdf.index
-            ]:
-                logger.info(
-                    'Loaded precomputed weight matrix from %s',
-                    prod_weights_path,
-                )
-                return candidate
-        elif weights_match_extractor(
-            candidate,
-            basins_gdf,
-            ext_lats,
-            ext_lons,
-            use_bounding_box=True,
-        ):
-            logger.info(
-                'Loaded precomputed weight matrix from %s', prod_weights_path
-            )
-            return candidate
-        logger.warning(
-            'Cached weight matrix at %s does not match basins or %s grid; '
-            'recomputing fresh weights.',
-            prod_weights_path,
+    target_prods = normalize_product_list(products)
+    norm_archive_stores = {
+        (k.value if isinstance(k, Product) else str(k).strip().upper()): str(v)
+        for k, v in (archive_stores or {}).items()
+    }
+    norm_data_dirs = {
+        (k.value if isinstance(k, Product) else str(k).strip().upper()): str(v)
+        for k, v in (data_dirs or {}).items()
+    }
+    resolved_project = configure_gcs_if_needed(
+        output_dir,
+        basins,
+        weights_cache=weights_cache,
+        archive_stores=norm_archive_stores,
+        data_dirs=norm_data_dirs,
+        gcp_project=gcp_project,
+    )
+    basins_gdf = load_basin_geometries(basins, id_column=id_column)
+    writer = MultiMetZarrWriter(output_dir)
+
+    resolved_plan: list[tuple[str, Product, str, str | None]] = []
+    for prod_name in target_prods:
+        prod_enum, _ = PRODUCT_MAP[prod_name]
+        resolved_source, data_uri = resolve_product_source_and_uri(
             prod_name,
+            source,
+            archive_stores=norm_archive_stores,
+            data_dirs=norm_data_dirs,
         )
+        if append and not writer.store_exists(prod_enum):
+            raise FileNotFoundError(
+                f'Cannot append to {prod_name} store: store does not exist at '
+                f'{writer.get_store_path(prod_enum)}'
+            )
+        resolved_plan.append((prod_name, prod_enum, resolved_source, data_uri))
 
-    if ext_lats is None or ext_lons is None:
-        return None
-
-    sub_lats, sub_lons, _, _ = slice_coordinates_by_bounds(
-        ext_lats,
-        ext_lons,
-        bounds=basins_gdf,
-        buffer_degrees=DEFAULT_BBOX_BUFFER_DEGREES,
+    return PreparedMultimetRun(
+        start_dt=start_dt,
+        end_dt=end_dt,
+        target_prods=target_prods,
+        norm_archive_stores=norm_archive_stores,
+        norm_data_dirs=norm_data_dirs,
+        gcp_project=resolved_project,
+        basins_gdf=basins_gdf,
+        writer=writer,
+        resolved_plan=resolved_plan,
     )
-    res_lat = float(abs(ext_lats[1] - ext_lats[0]))
-    res_lon = float(abs(ext_lons[1] - ext_lons[0]))
-    weights = ZonalWeightMatrix.from_geodataframe(
-        basins_gdf,
-        sub_lats,
-        sub_lons,
-        cell_res_lat=res_lat,
-        cell_res_lon=res_lon,
-    )
-    if not prod_weights_path.exists():
-        weights.save(str(prod_weights_path))
-        logger.info('Saved computed weight matrix to %s', prod_weights_path)
-    return weights
 
 
 def extract_multimet_serial(  # noqa: PLR0913, PLR0917 - public extraction API
@@ -350,59 +319,31 @@ def extract_multimet_serial(  # noqa: PLR0913, PLR0917 - public extraction API
     Validates all products, source modes, dates, and store preconditions
     upfront before downloading any upstream data.
     """
-    start_dt, end_dt = validate_date_bounds(
-        start_date, end_date, caller_name='extract_multimet_serial'
-    )
-    if overwrite and append:
-        raise ValueError('Cannot specify both overwrite=True and append=True.')
-
-    target_prods = normalize_product_list(products)
-    norm_archive_stores: dict[str, str] = {
-        (k.value if isinstance(k, Product) else str(k).strip().upper()): str(v)
-        for k, v in (archive_stores or {}).items()
-    }
-    norm_data_dirs: dict[str, str] = {
-        (k.value if isinstance(k, Product) else str(k).strip().upper()): str(v)
-        for k, v in (data_dirs or {}).items()
-    }
-
-    configure_gcs_if_needed(
-        output_dir,
+    plan = prepare_multimet_run(
         basins,
+        output_dir,
+        products,
+        start_date,
+        end_date,
+        caller_name='extract_multimet_serial',
+        source=source,
+        archive_stores=archive_stores,
+        data_dirs=data_dirs,
+        id_column=id_column,
+        overwrite=overwrite,
+        append=append,
         weights_cache=weights_cache,
-        archive_stores=norm_archive_stores,
-        data_dirs=norm_data_dirs,
         gcp_project=gcp_project,
     )
-
-    basins_gdf = load_basin_geometries(basins, id_column=id_column)
-    writer = MultiMetZarrWriter(output_dir)
-
-    # Upfront validation across all requested products before any downloads.
-    resolved_plan: list[tuple[str, Product, str, str | None]] = []
-    for prod_name in target_prods:
-        prod_enum, _ = PRODUCT_MAP[prod_name]
-        resolved_source, data_uri = resolve_product_source_and_uri(
-            prod_name,
-            source,
-            archive_stores=norm_archive_stores,
-            data_dirs=norm_data_dirs,
-        )
-        if append and not writer.store_exists(prod_enum):
-            raise FileNotFoundError(
-                f'Cannot append to {prod_name} store: store does not exist at '
-                f'{writer.get_store_path(prod_enum)}'
-            )
-        resolved_plan.append((prod_name, prod_enum, resolved_source, data_uri))
 
     if not is_remote_target(os.fspath(output_dir)):
         Path(output_dir).mkdir(parents=True, exist_ok=True)
 
     output_stores: dict[str, str] = {}
-    start_str = start_dt.strftime('%Y-%m-%d')
-    end_str = end_dt.strftime('%Y-%m-%d')
+    start_str = plan.start_dt.strftime('%Y-%m-%d')
+    end_str = plan.end_dt.strftime('%Y-%m-%d')
 
-    for prod_name, prod_enum, resolved_source, data_uri in resolved_plan:
+    for prod_name, prod_enum, resolved_source, data_uri in plan.resolved_plan:
         logger.info(
             'Starting extraction for %s [%s to %s] (source=%s)...',
             prod_name,
@@ -410,7 +351,7 @@ def extract_multimet_serial(  # noqa: PLR0913, PLR0917 - public extraction API
             end_str,
             resolved_source,
         )
-        extractor = _build_serial_extractor(
+        with _build_serial_extractor(
             prod_name,
             resolved_source,
             data_uri,
@@ -419,25 +360,31 @@ def extract_multimet_serial(  # noqa: PLR0913, PLR0917 - public extraction API
             earthdata_token=earthdata_token,
             netrc_path=netrc_path,
             include_ensemble_members=include_ensemble_members,
-        )
-        weights_matrix = _load_or_build_serial_weights(
-            weights_cache, prod_name, basins_gdf, extractor
-        )
-        ds = extractor.extract_for_basins(
-            basins_gdf,
-            start_date=start_dt,
-            end_date=end_dt,
-            weights_matrix=weights_matrix,
-        )
+        ) as extractor:
+            weights_matrix = load_or_build_cached_weights(
+                weights_cache,
+                prod_name,
+                plan.basins_gdf,
+                extractor,
+                use_bounding_box=True,
+                num_workers=1,
+                build_if_missing=weights_cache is not None,
+            )
+            ds = extractor.extract_for_basins(
+                plan.basins_gdf,
+                start_date=plan.start_dt,
+                end_date=plan.end_dt,
+                weights_matrix=weights_matrix,
+            )
 
-        store_path = writer.write_or_append(
+        store_path = plan.writer.write_or_append(
             ds,
             prod_enum,
             overwrite=overwrite,
             overwrite_existing_basins=overwrite,
             preserve_existing_valid=not overwrite,
         )
-        writer.consolidate_metadata(prod_enum)
+        plan.writer.consolidate_metadata(prod_enum)
         output_stores[prod_name] = store_path
         logger.info('Successfully extracted %s to %s', prod_name, store_path)
 
@@ -457,22 +404,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for ``extract-multimet``."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
-    )
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-
-    try:
-        prods = [p.strip() for p in args.products.split(',') if p.strip()]
-        archive_stores = parse_product_uri_pairs(
-            args.archive_stores, flag_name='--archive-store'
-        )
-        data_dirs = parse_cli_data_dirs(args.data_dir, prods)
-        t0 = time.time()
-        logger.info('Starting MultiMet serial extraction for: %s', prods)
-        stores = extract_multimet_serial(
+    return run_extraction_cli(
+        _build_parser(),
+        argv,
+        lambda args, prods, archive_stores, data_dirs: extract_multimet_serial(
             basins=args.basins_path,
             output_dir=args.output_dir,
             products=prods,
@@ -489,19 +424,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             netrc_path=args.netrc_path,
             gcp_project=args.gcp_project,
             include_ensemble_members=args.include_ensemble_members,
-        )
-    except (ValueError, KeyError, FileNotFoundError, OSError) as exc:
-        print(f'Error: {exc}', file=sys.stderr)  # noqa: T201 - CLI error output
-        return 1
-
-    logger.info(
-        'Completed extraction of %d product(s) in %.2fs:',
-        len(stores),
-        time.time() - t0,
+        ),
+        start_label='serial extraction',
     )
-    for prod, store_path in stores.items():
-        logger.info('  - %-12s -> %s', prod, store_path)
-    return 0
 
 
 if __name__ == '__main__':

@@ -350,22 +350,71 @@ def _validate_variable_consistency(
         )
 
 
+def _default_chunk_spec(
+    product: Product,
+    *,
+    num_basins: int | None = None,
+    ensemble_member: int | None = None,
+) -> dict[str, int]:
+    """Build default Zarr chunking dict (date chunk = 1)."""
+    is_forecast = PRODUCT_TYPES[product] == ProductType.FORECAST
+    if num_basins is not None:
+        spec: dict[str, int] = {'basin': num_basins, 'date': 1}
+        if is_forecast:
+            spec['lead_time'] = FORECAST_LEAD_DAYS[product]
+    else:
+        spec = dict(
+            DEFAULT_CHUNKS_FORECAST if is_forecast else DEFAULT_CHUNKS_NOWCAST
+        )
+    if ensemble_member is not None:
+        spec['ensemble_member'] = ensemble_member
+    return spec
+
+
+def _forecast_lead_coord(product: Product) -> tuple[int, xr.DataArray]:
+    """Return ``(lead_steps, lead_time_coord)`` for a forecast product."""
+    lead_steps = FORECAST_LEAD_DAYS[product]
+    return lead_steps, xr.DataArray(
+        np.arange(1, lead_steps + 1, dtype=np.int64),
+        dims=['lead_time'],
+        attrs={'units': 'days', 'dtype': 'timedelta64[ns]'},
+    )
+
+
+def _date_slice_keys(
+    ndim: int, local_idx: int, store_idx: int
+) -> tuple[tuple[int | slice, ...], tuple[int | slice, ...]]:
+    """Build ``(local_key, store_key)`` tuple slices along axis 1."""
+    trailing = (slice(None),) * (ndim - 2)
+    return (
+        (slice(None), local_idx, *trailing),
+        (slice(None), store_idx, *trailing),
+    )
+
+
+def _broadcast_basin_mask(
+    in_incoming_mask: np.ndarray, ndim: int
+) -> np.ndarray:
+    """Reshape a 1D ``(basin,)`` boolean mask to broadcast across ``ndim``."""
+    return in_incoming_mask.reshape(
+        (len(in_incoming_mask), *((1,) * (ndim - 1)))
+    )
+
+
 def _load_missing_slice_caches(
     z_var: zarr.Array,
     incoming_vals: np.ndarray,
     indices: Sequence[int],
 ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
     """Load existing and incoming missing-fraction date slices into dicts."""
-    trailing = (slice(None),) * (incoming_vals.ndim - 2)
     old_cache: dict[int, np.ndarray] = {}
     new_cache: dict[int, np.ndarray] = {}
     for local_idx, store_idx in enumerate(indices):
-        old_cache[store_idx] = np.asarray(
-            z_var[(slice(None), store_idx, *trailing)], dtype=np.float32
+        local_key, store_key = _date_slice_keys(
+            incoming_vals.ndim, local_idx, store_idx
         )
-        new_cache[local_idx] = incoming_vals[
-            (slice(None), local_idx, *trailing)
-        ]
+        old_cache[store_idx] = np.asarray(z_var[store_key], dtype=np.float32)
+        new_cache[local_idx] = incoming_vals[local_key]
     return old_cache, new_cache
 
 
@@ -747,18 +796,12 @@ class MultiMetZarrWriter:
         }
         dims = ['basin', 'date']
         shape: tuple[int, ...] = (len(basin_ids), len(dates))
-        chunk_spec = {'basin': len(basin_ids), 'date': 1}
+        chunk_spec = _default_chunk_spec(product, num_basins=len(basin_ids))
 
         if is_forecast:
-            lead_steps = FORECAST_LEAD_DAYS[product]
-            coords['lead_time'] = xr.DataArray(
-                np.arange(1, lead_steps + 1, dtype=np.int64),
-                dims=['lead_time'],
-                attrs={'units': 'days', 'dtype': 'timedelta64[ns]'},
-            )
+            lead_steps, coords['lead_time'] = _forecast_lead_coord(product)
             dims.append('lead_time')
             shape = (len(basin_ids), len(dates), lead_steps)
-            chunk_spec['lead_time'] = lead_steps
 
         all_store_vars = list(PRODUCT_BANDS[product])
         missing_var = MISSING_FRACTION_VAR.get(product)
@@ -1075,12 +1118,7 @@ class MultiMetZarrWriter:
         shape: tuple[int, ...] = (num_basins, num_dates)
 
         if is_forecast:
-            lead_steps = FORECAST_LEAD_DAYS[product]
-            coords['lead_time'] = xr.DataArray(
-                np.arange(1, lead_steps + 1, dtype=np.int64),
-                dims=['lead_time'],
-                attrs={'units': 'days', 'dtype': 'timedelta64[ns]'},
-            )
+            lead_steps, coords['lead_time'] = _forecast_lead_coord(product)
             dims.append('lead_time')
             shape = (num_basins, num_dates, lead_steps)
 
@@ -1164,10 +1202,9 @@ class MultiMetZarrWriter:
         old_len = len(existing_dates)
         new_len = old_len + len(dates_to_add)
 
-        is_forecast = PRODUCT_TYPES[product] == ProductType.FORECAST
-        chunk_spec: dict[str, Any] = {'basin': len(info['basins']), 'date': 1}
-        if is_forecast:
-            chunk_spec['lead_time'] = FORECAST_LEAD_DAYS[product]
+        chunk_spec: dict[str, Any] = _default_chunk_spec(
+            product, num_basins=len(info['basins'])
+        )
         nan_ds = self._build_nan_skeleton_ds(
             store_path=store_path,
             product=product,
@@ -1237,37 +1274,21 @@ class MultiMetZarrWriter:
             union_dates.min().strftime('%Y-%m-%d'),
             union_dates.max().strftime('%Y-%m-%d'),
         )
-        chunk_spec: dict[str, Any] = {'basin': len(info['basins']), 'date': 1}
-        if PRODUCT_TYPES[product] == ProductType.FORECAST:
-            chunk_spec['lead_time'] = FORECAST_LEAD_DAYS[product]
-
-        tmp_swap_dir = join_store_path(
-            self.output_dir,
-            f'.tmp_swap_{product.value}_{unique_temp_suffix()}',
-        )
-        tmp_swap_path = MultiMetZarrWriter(tmp_swap_dir).get_store_path(product)
-
-        try:
-            with xr.open_zarr(store_path) as existing_ds:
-                if 'ensemble_member' in existing_ds.dims:
-                    chunk_spec['ensemble_member'] = int(
-                        existing_ds.sizes['ensemble_member']
-                    )
-                expanded_ds = existing_ds.reindex(
-                    date=union_dates.values, fill_value=np.nan
-                ).chunk(chunk_spec)
-                _safe_to_zarr(
-                    expanded_ds, tmp_swap_path, mode='w', consolidated=True
-                )
-        except Exception:
-            remove_store_path(tmp_swap_dir)
-            raise
-
-        _swap_store_directory(
-            tmp_swap_path, store_path, tmp_parent_dir=tmp_swap_dir
-        )
-        self._open_groups.pop(product, None)
-        self.consolidate_metadata(product)
+        with xr.open_zarr(store_path) as existing_ds:
+            ens_size = (
+                int(existing_ds.sizes['ensemble_member'])
+                if 'ensemble_member' in existing_ds.dims
+                else None
+            )
+            chunk_spec = _default_chunk_spec(
+                product,
+                num_basins=len(info['basins']),
+                ensemble_member=ens_size,
+            )
+            expanded_ds = existing_ds.reindex(
+                date=union_dates.values, fill_value=np.nan
+            ).chunk(chunk_spec)
+            self._atomic_full_rewrite(expanded_ds, product, store_path)
         return (union_dates, [int(union_dates.get_loc(d)) for d in req_dates])
 
     def _rewrite_remote_basin_coord(
@@ -1401,11 +1422,7 @@ class MultiMetZarrWriter:
 
         target_dtype = self._ensure_basin_coord_dtype(product, basins_to_add)
         existing_dates = pd.DatetimeIndex(info['dates'])
-        chunk_spec = dict(
-            DEFAULT_CHUNKS_NOWCAST
-            if PRODUCT_TYPES[product] == ProductType.NOWCAST
-            else DEFAULT_CHUNKS_FORECAST
-        )
+        chunk_spec = _default_chunk_spec(product)
         nan_ds = self._build_nan_skeleton_ds(
             store_path=store_path,
             product=product,
@@ -1468,13 +1485,12 @@ class MultiMetZarrWriter:
         new_slice = ds_to_write.sel(basin=new_basins).assign_coords(
             basin=np.array(new_basins, dtype=target_dtype)
         )
-        chunk_spec = dict(
-            DEFAULT_CHUNKS_NOWCAST
-            if PRODUCT_TYPES[product] == ProductType.NOWCAST
-            else DEFAULT_CHUNKS_FORECAST
+        chunk_spec = _default_chunk_spec(
+            product,
+            ensemble_member=(
+                -1 if 'ensemble_member' in new_slice.dims else None
+            ),
         )
-        if 'ensemble_member' in new_slice.dims:
-            chunk_spec['ensemble_member'] = -1
         new_slice = new_slice.chunk(chunk_spec)
 
         _safe_to_zarr(
@@ -1503,12 +1519,10 @@ class MultiMetZarrWriter:
         old_missing: np.ndarray | None = None,
         new_missing: np.ndarray | None = None,
         updated_masks: dict[int, np.ndarray] | None = None,
+        reduce_mask_member_axis: bool = False,
     ) -> None:
         """Merge a single 2D/3D/4D date slice into ``z_var`` along axis 1."""
-        trailing = (slice(None),) * (vals.ndim - 2)
-        local_key = (slice(None), local_idx, *trailing)
-        store_key = (slice(None), store_idx, *trailing)
-
+        local_key, store_key = _date_slice_keys(vals.ndim, local_idx, store_idx)
         new_slice_arr = vals[local_key]
         if effective_preserve:
             old_slice_arr = np.asarray(z_var[store_key], dtype=np.float32)
@@ -1522,15 +1536,20 @@ class MultiMetZarrWriter:
                 use_new = ~np.isnan(new_slice_arr) & np.isnan(old_slice_arr)
             new_slice_arr = np.where(use_new, new_slice_arr, old_slice_arr)
             if updated_masks is not None:
-                updated_masks[local_idx] = (
-                    updated_masks[local_idx] | use_new
-                    if local_idx in updated_masks
+                mask_update = (
+                    use_new.any(axis=1)
+                    if reduce_mask_member_axis and use_new.ndim == _NDIM_3D
                     else use_new
+                )
+                updated_masks[local_idx] = (
+                    updated_masks[local_idx] | mask_update
+                    if local_idx in updated_masks
+                    else mask_update
                 )
         elif not all_basins_in_incoming:
             old_slice_arr = np.asarray(z_var[store_key], dtype=np.float32)
-            mask_nd = in_incoming_mask.reshape(
-                (len(in_incoming_mask), *((1,) * (new_slice_arr.ndim - 1)))
+            mask_nd = _broadcast_basin_mask(
+                in_incoming_mask, new_slice_arr.ndim
             )
             new_slice_arr = np.where(mask_nd, new_slice_arr, old_slice_arr)
 
@@ -1550,14 +1569,9 @@ class MultiMetZarrWriter:
         updated_masks: dict[int, np.ndarray],
     ) -> None:
         """Merge a single missing-fraction date slice into ``z_var``."""
-        trailing = (slice(None),) * (vals.ndim - 2)
-        local_key = (slice(None), local_idx, *trailing)
-        store_key = (slice(None), store_idx, *trailing)
-
+        local_key, store_key = _date_slice_keys(vals.ndim, local_idx, store_idx)
         new_m = vals[local_key]
-        mask_nd = in_incoming_mask.reshape(
-            (len(in_incoming_mask), *((1,) * (new_m.ndim - 1)))
-        )
+        mask_nd = _broadcast_basin_mask(in_incoming_mask, new_m.ndim)
         if effective_preserve:
             old_m = old_missing_cache[store_idx]
             use_new = updated_masks.get(local_idx, np.isnan(old_m))
@@ -1669,6 +1683,11 @@ class MultiMetZarrWriter:
                 if target_m_var is not None
                 else None
             )
+            reduce_member_axis = (
+                is_4d
+                and target_m_var is not None
+                and target_m_var == missing_var
+            )
             for local_idx, store_idx in enumerate(indices):
                 old_m, new_m = (
                     self._resolve_missing_pair(
@@ -1692,6 +1711,7 @@ class MultiMetZarrWriter:
                     old_missing=old_m,
                     new_missing=new_m,
                     updated_masks=masks_dict,
+                    reduce_mask_member_axis=reduce_member_axis,
                 )
 
         for m_var, masks_dict in updated_masks_by_var.items():
@@ -1789,13 +1809,12 @@ class MultiMetZarrWriter:
         """Write or append ``ds`` into ``product``'s Zarr store."""
         ds_to_write = self._prepare_dataset_for_write(ds, product)
         store_path = self.get_store_path(product)
-        chunk_spec = dict(
-            DEFAULT_CHUNKS_NOWCAST
-            if PRODUCT_TYPES[product] == ProductType.NOWCAST
-            else DEFAULT_CHUNKS_FORECAST
+        chunk_spec = _default_chunk_spec(
+            product,
+            ensemble_member=(
+                -1 if 'ensemble_member' in ds_to_write.dims else None
+            ),
         )
-        if 'ensemble_member' in ds_to_write.dims:
-            chunk_spec['ensemble_member'] = -1
 
         if not check_zarr_store_exists(store_path):
             remove_store_path(store_path)

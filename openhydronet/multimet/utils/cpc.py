@@ -23,8 +23,13 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from openhydronet.multimet.utils.earthdata import NETCDF_LOCK
+from openhydronet.multimet.utils.earthdata import (
+    NETCDF_LOCK,
+    NETCDF_MAGIC_HEADERS,
+    has_valid_netcdf_header,
+)
 from openhydronet.multimet.utils.http import download_http_file
+from openhydronet.multimet.utils.storage import normalize_utc_date
 
 if TYPE_CHECKING:
     import datetime
@@ -45,20 +50,11 @@ NOAA_PSL_URL_TEMPLATE = (
 )
 
 _MIN_CPC_FILE_BYTES = 1024
-_CPC_MAGIC_HEADERS = (b'\x89HDF', b'CDF')
 _CPC_EXPECTED_NDIM = 3
 _LON_SHIFT_STEPS = 360
 _DEFAULT_MAX_LAG_DAYS = 7
 
-
-def _normalize_utc_date(
-    value: pd.Timestamp | datetime.date | str,
-) -> pd.Timestamp:
-    """Convert a date-like value to a tz-naive UTC midnight Timestamp."""
-    ts = pd.Timestamp(value)
-    if ts.tzinfo is not None:
-        ts = ts.tz_convert('UTC').tz_localize(None)
-    return ts.normalize()
+_has_valid_cpc_header = has_valid_netcdf_header
 
 
 def _last_valid_date(
@@ -84,15 +80,6 @@ def _last_valid_date(
         if np.any(np.isfinite(day_slice) & (day_slice >= 0)):
             return idx, pd.Timestamp(dates[idx]).normalize()
     return None
-
-
-def _has_valid_cpc_header(path: Path) -> bool:
-    """Return True if ``path`` starts with an HDF5 or NetCDF magic header."""
-    try:
-        with path.open('rb') as handle:
-            return handle.read(4).startswith(_CPC_MAGIC_HEADERS)
-    except OSError:
-        return False
 
 
 def is_cached_cpc_netcdf_usable(
@@ -131,7 +118,7 @@ def is_cached_cpc_netcdf_usable(
         )
         return False
     return last_valid is not None and bool(
-        last_valid[1] >= _normalize_utc_date(required_end_date)
+        last_valid[1] >= normalize_utc_date(required_end_date)
     )
 
 
@@ -162,7 +149,7 @@ def ensure_psl_cpc_netcdf(
         min_bytes=_MIN_CPC_FILE_BYTES,
         max_retries=3,
         reject_html=True,
-        expected_magic=_CPC_MAGIC_HEADERS,
+        expected_magic=NETCDF_MAGIC_HEADERS,
         resource_label=f'NOAA PSL CPC NetCDF for year {year}',
     )
     logger.info(
@@ -171,56 +158,53 @@ def ensure_psl_cpc_netcdf(
     return downloaded
 
 
-def _read_and_validate_psl_cpc(
-    nc_path: str | Path,
-) -> tuple[np.ndarray, pd.DatetimeIndex]:
-    """Read raw precip and daily date index while validating NOAA PSL layout."""
-    with NETCDF_LOCK, xr.open_dataset(nc_path, decode_timedelta=False) as ds:
-        for required_key in ('precip', 'lat', 'lon', 'time'):
-            if required_key not in ds:
-                raise KeyError(
-                    f'Required key {required_key!r} not found in CPC NetCDF '
-                    f'{nc_path}.'
-                )
-        da = ds['precip']
-        if da.dims != ('time', 'lat', 'lon'):
-            raise ValueError(
-                f"Expected 'precip' dimensions ('time', 'lat', 'lon') in "
-                f'{nc_path}, got {da.dims}.'
+def validate_psl_cpc_dataset(
+    ds: xr.Dataset, nc_path: str | Path
+) -> pd.DatetimeIndex:
+    """Validate NOAA PSL CPC NetCDF layout and return contiguous daily dates."""
+    for required_key in ('precip', 'lat', 'lon', 'time'):
+        if required_key not in ds:
+            raise KeyError(
+                f'Required key {required_key!r} not found in CPC NetCDF '
+                f'{nc_path}.'
             )
-        for axis, expected, label, desc in (
-            (
-                'lat',
-                EXPECTED_PSL_LATS,
-                'latitude',
-                '360 points descending from 89.75 to -89.75',
-            ),
-            (
-                'lon',
-                EXPECTED_PSL_LONS,
-                'longitude',
-                '720 points ascending from 0.25 to 359.75',
-            ),
+    da = ds['precip']
+    if da.dims != ('time', 'lat', 'lon'):
+        raise ValueError(
+            f"Expected 'precip' dimensions ('time', 'lat', 'lon') in "
+            f'{nc_path}, got {da.dims}.'
+        )
+    for axis, expected, label, desc in (
+        (
+            'lat',
+            EXPECTED_PSL_LATS,
+            'latitude',
+            '360 points descending from 89.75 to -89.75',
+        ),
+        (
+            'lon',
+            EXPECTED_PSL_LONS,
+            'longitude',
+            '720 points ascending from 0.25 to 359.75',
+        ),
+    ):
+        raw = np.asarray(ds[axis].to_numpy(), dtype=np.float32)
+        if raw.shape != expected.shape or not np.allclose(
+            raw, expected, atol=1e-3
         ):
-            raw = np.asarray(ds[axis].to_numpy(), dtype=np.float32)
-            if raw.shape != expected.shape or not np.allclose(
-                raw, expected, atol=1e-3
-            ):
-                raise ValueError(
-                    f'Unexpected {label} coordinates in {nc_path}: '
-                    f'expected {desc}.'
-                )
-        precip_raw = da.to_numpy()
-        time_raw = pd.to_datetime(ds['time'].to_numpy())
-
-    if precip_raw.ndim != _CPC_EXPECTED_NDIM or precip_raw.shape[1:] != (
+            raise ValueError(
+                f'Unexpected {label} coordinates in {nc_path}: expected {desc}.'
+            )
+    if da.ndim != _CPC_EXPECTED_NDIM or da.shape[1:] != (
         len(CPC_LATS),
         len(CPC_LONS),
     ):
         raise ValueError(
-            f"Unexpected 'precip' array shape {precip_raw.shape} in {nc_path}."
+            f"Unexpected 'precip' array shape {da.shape} in {nc_path}."
         )
-    dates = pd.DatetimeIndex(time_raw.strftime('%Y-%m-%d'))
+    dates = pd.DatetimeIndex(
+        pd.to_datetime(ds['time'].to_numpy()).strftime('%Y-%m-%d')
+    )
     if len(dates) == 0:
         raise ValueError(f'CPC NetCDF {nc_path} has an empty time coordinate.')
     expected_full_dates = pd.date_range(dates[0], dates[-1], freq='1D')
@@ -231,7 +215,16 @@ def _read_and_validate_psl_cpc(
         raise ValueError(
             f'Time coordinate in {nc_path} is not strictly contiguous daily.'
         )
-    return precip_raw, dates
+    return dates
+
+
+def _read_and_validate_psl_cpc(
+    nc_path: str | Path,
+) -> tuple[np.ndarray, pd.DatetimeIndex]:
+    """Read raw precip and daily date index while validating NOAA PSL layout."""
+    with NETCDF_LOCK, xr.open_dataset(nc_path, decode_timedelta=False) as ds:
+        dates = validate_psl_cpc_dataset(ds, nc_path)
+        return ds['precip'].to_numpy(), dates
 
 
 def _validate_cpc_year_bounds(  # noqa: PLR0913 - flat validation kwargs
@@ -349,17 +342,17 @@ def process_cpc_netcdf_to_dataset(  # noqa: PLR0913 - flat explicit public kwarg
     _validate_cpc_single_year(dates, nc_path, expected_year=expected_year)
 
     start_ts = (
-        _normalize_utc_date(target_start_date)
+        normalize_utc_date(target_start_date)
         if target_start_date is not None
         else None
     )
     end_ts = (
-        _normalize_utc_date(target_end_date)
+        normalize_utc_date(target_end_date)
         if target_end_date is not None
         else None
     )
     ref_ts = (
-        _normalize_utc_date(reference_date)
+        normalize_utc_date(reference_date)
         if reference_date is not None
         else None
     )
@@ -477,4 +470,5 @@ __all__ = [
     'ensure_psl_cpc_netcdf',
     'is_cached_cpc_netcdf_usable',
     'process_cpc_netcdf_to_dataset',
+    'validate_psl_cpc_dataset',
 ]

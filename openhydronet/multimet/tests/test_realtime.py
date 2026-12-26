@@ -498,10 +498,6 @@ def test_coldstart_and_hotstart_end_to_end_workflow(  # noqa: PLR0915 - E2E test
         'openhydronet.multimet.timeseries_extractors.imerg.download_daily_imerg',
         _fake_imerg_download,
     )
-    monkeypatch.setattr(
-        'openhydronet.multimet.timeseries_extractors.imerg.check_http_url_exists',
-        lambda *_a, **_k: True,
-    )
 
     def _fake_cpc_download(
         url: str, target_path: str, **_kwargs: object

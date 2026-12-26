@@ -588,7 +588,6 @@ def test_cpc_and_imerg_normalize_tz_aware_and_non_midnight_dates(
             },
             coords={'lat': imerg_ext.lats, 'lon': imerg_ext.lons},
         ).to_netcdf(nc_path)
-        monkeypatch.setattr(imerg_ext, '_has_daily_file', lambda _dt: True)
         monkeypatch.setattr(
             imerg_ext, 'get_daily_file', lambda _dt: str(nc_path)
         )
@@ -616,7 +615,11 @@ def test_imerg_version_cutover_and_missing_file_lag_handling(
         # Within 7-day publication lag: missing file -> NaN & missing_frac=1.0
         today_utc = pd.Timestamp.now('UTC').tz_localize(None).floor('D')
         recent_str = (today_utc - pd.Timedelta(days=1)).strftime('%Y-%m-%d')
-        monkeypatch.setattr(ext, '_has_daily_file', lambda _dt: False)
+
+        def _raise_missing(_dt: object) -> str:
+            raise FileNotFoundError('not published')
+
+        monkeypatch.setattr(ext, 'get_daily_file', _raise_missing)
         ds_recent = ext.extract_for_basins(
             us_basins_gdf, start_date=recent_str, end_date=recent_str
         )
@@ -691,7 +694,11 @@ def test_imerg_rejects_http_url_and_anchors_lag_cutoff_to_utc_today(
         )
 
     with IMERGExtractor(source='gesdisc') as ext:
-        monkeypatch.setattr(ext, '_has_daily_file', lambda _dt: False)
+
+        def _raise_missing(_dt: object) -> str:
+            raise FileNotFoundError('not published')
+
+        monkeypatch.setattr(ext, 'get_daily_file', _raise_missing)
         with pytest.raises(FileNotFoundError, match='Missing IMERG daily'):
             ext.extract_for_basins(
                 us_basins_gdf, start_date='2020-01-01', end_date='2020-01-01'
@@ -769,7 +776,6 @@ def test_imerg_h5_validates_48_distinct_half_hours_and_caches_weights(
             },
             coords={'lat': ext.lats, 'lon': ext.lons},
         ).to_netcdf(nc_path)
-        monkeypatch.setattr(ext, '_has_daily_file', lambda _dt: True)
         monkeypatch.setattr(ext, 'get_daily_file', lambda _dt: str(nc_path))
 
         ds_3d = ext.extract_for_basins(
@@ -1013,7 +1019,6 @@ def test_saved_buffered_weights_match_and_work_in_cpc_and_imerg(
             },
             coords={'lat': imerg_ext.lats, 'lon': imerg_ext.lons},
         ).to_netcdf(nc_imerg)
-        monkeypatch.setattr(imerg_ext, '_has_daily_file', lambda _dt: True)
         monkeypatch.setattr(
             imerg_ext, 'get_daily_file', lambda _dt: str(nc_imerg)
         )
@@ -1065,4 +1070,68 @@ def test_local_cpc_and_imerg_missing_dir_or_zero_files_raise(
     ):
         imerg_empty.extract_for_basins(
             us_basins_gdf, start_date='2020-01-01', end_date='2020-01-02'
+        )
+
+
+def test_cpc_binary_extract_day_with_matrix_and_default_weights(
+    tmp_path: Path, us_basins_gdf: gpd.GeoDataFrame
+) -> None:
+    """CPC binary extract_day reduces with matrix or builds weights on omit."""
+    yr_dir = tmp_path / '2020'
+    yr_dir.mkdir()
+    precip = np.full((360, 720), 45.0, dtype='<f4')  # 4.5 mm (0.1 mm units)
+    stations = np.full((360, 720), 3.0, dtype='<f4')
+    bin_path = yr_dir / 'PRCP_CU_GAUGE_V1.0GLB_0.50deg.lnx.20200105'
+    bin_path.write_bytes(precip.tobytes() + stations.tobytes())
+
+    with CPCExtractor(data_dir=str(tmp_path), source='binary') as ext:
+        sub_lats, sub_lons, _, _ = slice_coordinates_by_bounds(
+            ext.lats, ext.lons, bounds=us_basins_gdf, buffer_degrees=0.5
+        )
+        cropped = ZonalWeightMatrix.from_geodataframe(
+            us_basins_gdf,
+            sub_lats,
+            sub_lons,
+            cell_res_lat=0.5,
+            cell_res_lon=0.5,
+        )
+        for mat in (cropped, None):
+            res = ext.extract_day('2020-01-05', us_basins_gdf, matrix=mat)
+            np.testing.assert_allclose(res['cpc_precipitation'], 4.5, atol=1e-3)
+            np.testing.assert_allclose(res['cpc_num_stations'], 3.0, atol=1e-3)
+            np.testing.assert_allclose(
+                res['cpc_missing_fraction'], 0.0, atol=1e-6
+            )
+
+
+def test_imerg_gesdisc_extract_makes_single_fetch_per_day(
+    tmp_path: Path,
+    us_basins_gdf: gpd.GeoDataFrame,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """IMERG GES DISC calls get_daily_file once/day without pre-flight probe."""
+    with IMERGExtractor(source='gesdisc') as ext:
+        nc_path = tmp_path / 'imerg_one_get.nc4'
+        xr.Dataset(
+            data_vars={
+                'precipitation': (
+                    ['lat', 'lon'],
+                    np.full((1800, 3600), 2.5, dtype=np.float32),
+                )
+            },
+            coords={'lat': ext.lats, 'lon': ext.lons},
+        ).to_netcdf(nc_path)
+        calls: list[object] = []
+
+        def _counting_get(dt: object) -> str:
+            calls.append(dt)
+            return str(nc_path)
+
+        monkeypatch.setattr(ext, 'get_daily_file', _counting_get)
+        ds = ext.extract_for_basins(
+            us_basins_gdf, start_date='2020-01-01', end_date='2020-01-02'
+        )
+        assert len(calls) == 2
+        np.testing.assert_allclose(
+            ds['imerg_precipitation'].to_numpy(), 2.5, atol=1e-3
         )

@@ -953,3 +953,94 @@ def test_hres_is_date_chunk_written_mixed_era_radiation(
     ):
         writer.write_direct_chunk(Product.HRES, rad_band, 1, ones)
     assert writer.is_date_chunk_written(Product.HRES, 1) is True
+
+
+@pytest.mark.parametrize('four_d_first', [False, True])
+def test_merge_4d_ensemble_with_3d_missing_fraction_fallback(
+    tmp_path: Path, *, four_d_first: bool
+) -> None:
+    """4D ensemble merge reduces use_new over member axis for 3D mask."""
+    import zarr  # noqa: PLC0415
+
+    writer = MultiMetZarrWriter(tmp_path)
+    store_path = writer.get_store_path(Product.AIFS_ENS)
+    dates = pd.date_range('2025-01-01', periods=1, freq='D')
+    basins = np.array(['b1'], dtype='<U22')
+    members = np.array([0, 1], dtype=np.int64)
+    leads = np.arange(1, 3, dtype=np.int64)
+    coords = {
+        'basin': basins,
+        'date': dates.to_numpy(),
+        'ensemble_member': members,
+        'lead_time': leads,
+    }
+    init_ds = xr.Dataset(
+        data_vars={
+            'aifs_ens_temperature_2m_mean': (
+                ['basin', 'date', 'lead_time'],
+                np.full((1, 1, 2), np.nan, dtype=np.float32),
+            ),
+            'aifs_ens_temperature_2m_ensemble': (
+                ['basin', 'date', 'ensemble_member', 'lead_time'],
+                np.full((1, 1, 2, 2), np.nan, dtype=np.float32),
+            ),
+            'aifs_ens_missing_fraction': (
+                ['basin', 'date', 'lead_time'],
+                np.ones((1, 1, 2), dtype=np.float32),
+            ),
+        },
+        coords=coords,
+    )
+    init_ds.to_zarr(store_path, mode='w', zarr_format=2, consolidated=True)
+
+    ens_vals = np.array([[[[5.0, np.nan], [np.nan, np.nan]]]], dtype=np.float32)
+    mean_vals = np.full((1, 1, 2), np.nan, dtype=np.float32)
+    miss_vals = np.array([[[0.2, 0.2]]], dtype=np.float32)
+    dvars = (
+        {
+            'aifs_ens_temperature_2m_ensemble': (
+                ['basin', 'date', 'ensemble_member', 'lead_time'],
+                ens_vals,
+            ),
+            'aifs_ens_temperature_2m_mean': (
+                ['basin', 'date', 'lead_time'],
+                mean_vals,
+            ),
+            'aifs_ens_missing_fraction': (
+                ['basin', 'date', 'lead_time'],
+                miss_vals,
+            ),
+        }
+        if four_d_first
+        else {
+            'aifs_ens_temperature_2m_mean': (
+                ['basin', 'date', 'lead_time'],
+                mean_vals,
+            ),
+            'aifs_ens_temperature_2m_ensemble': (
+                ['basin', 'date', 'ensemble_member', 'lead_time'],
+                ens_vals,
+            ),
+            'aifs_ens_missing_fraction': (
+                ['basin', 'date', 'lead_time'],
+                miss_vals,
+            ),
+        }
+    )
+    ds_aligned = xr.Dataset(data_vars=dvars, coords=coords)
+    writer._merge_aligned_dataset(  # noqa: SLF001
+        ds_aligned,
+        Product.AIFS_ENS,
+        store_path,
+        [0],
+        effective_preserve=True,
+        all_basins_in_incoming=True,
+        in_incoming_mask=np.array([True]),
+    )
+    z_root = zarr.open_group(store_path, mode='r')
+    # Lead 0 had a valid member -> updated to 0.2; lead 1 stays 1.0.
+    np.testing.assert_allclose(
+        np.asarray(z_root['aifs_ens_missing_fraction'][:])[0, 0],
+        [0.2, 1.0],
+        atol=1e-6,
+    )

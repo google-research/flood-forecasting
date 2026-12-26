@@ -49,17 +49,20 @@ import contextlib
 import datetime
 import logging
 import re
-import sys
-import threading
 import urllib.parse
 from pathlib import Path
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 import tqdm
 import xarray as xr
 
+from openhydronet.multimet.gridded_archive_builders._cli import (
+    add_common_archive_args,
+    preflight_zarr_store,
+    run_archive_cli,
+)
 from openhydronet.multimet.utils import storage
 from openhydronet.multimet.utils.earthdata import (
     DEFAULT_GESDISC_URL,
@@ -82,6 +85,8 @@ from openhydronet.multimet.utils.http import (
     get_earthdata_credentials_from_netrc,
     query_cmr_granules,
 )
+from openhydronet.utils.file_paths import validate_safe_path_segment
+from openhydronet.utils.http import ThreadLocalSessionMixin
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -145,26 +150,6 @@ __all__ = [
 ]
 
 
-def _positive_int(value: str) -> int:
-    """Argparse type validator requiring an integer >= 1."""
-    parsed = int(value)
-    if parsed < 1:
-        raise argparse.ArgumentTypeError(
-            f'must be a positive integer (>= 1), got {parsed}'
-        )
-    return parsed
-
-
-def _normalize_utc_date(value: str | pd.Timestamp) -> pd.Timestamp:
-    """Parse a date-like value into a tz-naive UTC midnight Timestamp."""
-    ts = pd.Timestamp(value)
-    if pd.isna(ts):
-        raise ValueError(f'Invalid date value: {value!r}')
-    if ts.tzinfo is not None:
-        ts = ts.tz_convert('UTC').tz_localize(None)
-    return ts.normalize()
-
-
 def _date_token_regex(date_str: str) -> re.Pattern[str]:
     """Build a regex matching a delimited YYYYMMDD date token in filenames."""
     return re.compile(rf'(?:^|[._-]){re.escape(date_str)}(?:-S\d{{6}}|[._-])')
@@ -172,11 +157,10 @@ def _date_token_regex(date_str: str) -> re.Pattern[str]:
 
 def _safe_cache_dest_path(cache_dir: str | Path, target_url: str) -> Path:
     """Resolve a sanitized filename from ``target_url`` inside ``cache_dir``."""
-    filename = Path(urllib.parse.urlparse(target_url).path).name
-    if not filename or filename in {'.', '..'}:
-        raise ValueError(
-            f'Cannot determine safe filename from URL: {target_url!r}'
-        )
+    filename = validate_safe_path_segment(
+        Path(urllib.parse.urlparse(target_url).path).name,
+        label='cached IMERG filename',
+    )
     cache_root = Path(cache_dir).resolve()
     dest_path = (cache_root / filename).resolve()
     if not dest_path.is_relative_to(cache_root):
@@ -186,7 +170,7 @@ def _safe_cache_dest_path(cache_dir: str | Path, target_url: str) -> Path:
     return dest_path
 
 
-class GESDISCImergSource:
+class GESDISCImergSource(ThreadLocalSessionMixin):
     """Fetch NASA GPM IMERG V07 Daily NetCDF-4 files from NASA GES DISC.
 
     Uses per-thread ``EarthdataSession`` instances so concurrent extraction
@@ -206,6 +190,7 @@ class GESDISCImergSource:
         force_download: bool = False,
     ):
         """Initialize GES DISC source configuration."""
+        super().__init__()
         self.cache_dir = cache_dir
         self.base_url = base_url.rstrip('/')
         self.cleanup_cache = cleanup_cache
@@ -214,9 +199,6 @@ class GESDISCImergSource:
         self._password = password
         self._token = token
         self._netrc_path = netrc_path
-        self._thread_local = threading.local()
-        self._sessions_lock = threading.Lock()
-        self._sessions: list[EarthdataSession] = []
 
         tail = self.base_url.rsplit('/', 1)[-1]
         if '.' in tail:
@@ -227,50 +209,18 @@ class GESDISCImergSource:
             self.collection_short_name = tail or IMERG_DAILY_SHORT_NAME
             self.version = None
 
-    def _get_session(self) -> EarthdataSession:
-        """Return a thread-local ``EarthdataSession``, creating if needed."""
-        session: EarthdataSession | None = getattr(
-            self._thread_local, 'session', None
+    def _create_session(self) -> EarthdataSession:
+        """Create a new thread-local ``EarthdataSession``."""
+        return EarthdataSession(
+            username=self._username,
+            password=self._password,
+            token=self._token,
+            netrc_path=self._netrc_path,
         )
-        if session is None:
-            session = EarthdataSession(
-                username=self._username,
-                password=self._password,
-                token=self._token,
-                netrc_path=self._netrc_path,
-            )
-            self._thread_local.session = session
-            with self._sessions_lock:
-                self._sessions.append(session)
-        return session
-
-    @property
-    def session(self) -> EarthdataSession:
-        """Return the current thread's ``EarthdataSession``."""
-        return self._get_session()
-
-    def close(self) -> None:
-        """Close all thread-local ``EarthdataSession`` instances."""
-        with self._sessions_lock:
-            sessions = list(self._sessions)
-            self._sessions.clear()
-        for sess in sessions:
-            sess.close()
-        if hasattr(self._thread_local, 'session'):
-            delattr(self._thread_local, 'session')
-
-    def __enter__(self) -> Self:
-        """Enter context manager."""
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        """Close all sessions on context manager exit."""
-        del args
-        self.close()
 
     def _query_daily_granule_urls(self, date: pd.Timestamp) -> list[str]:
         """Query NASA CMR for daily NetCDF-4 granule URLs on ``date``."""
-        session = self._get_session()
+        session = self.session
         if self.version is not None:
             cmr_urls = query_cmr_granules(
                 self.collection_short_name,
@@ -309,7 +259,7 @@ class GESDISCImergSource:
         max_lag_days: int = MAX_PUBLICATION_LAG_DAYS,
     ) -> pd.Timestamp:
         """Find the latest published daily IMERG granule within lag window."""
-        ref_day = _normalize_utc_date(reference_date)
+        ref_day = storage.normalize_utc_date(reference_date)
         for offset in range(max_lag_days + 1):
             candidate = ref_day - pd.Timedelta(days=offset)
             nc_urls = self._query_daily_granule_urls(candidate)
@@ -361,7 +311,7 @@ class GESDISCImergSource:
             nc_path = download_daily_imerg(
                 target_url,
                 str(dest_path),
-                session=self._get_session(),
+                session=self.session,
                 force_download=self.force_download,
             )
 
@@ -411,17 +361,19 @@ class LocalImergSource:
                 seen.append(candidate)
         return seen
 
-    def _has_date(self, date: pd.Timestamp) -> bool:
-        """Return True if local files for ``date`` exist in ``local_dir``."""
-        date_str = date.strftime('%Y%m%d')
-        token_re = _date_token_regex(date_str)
+    def _find_date_files(
+        self, date: pd.Timestamp, *, require_complete_h5: bool = False
+    ) -> list[Path]:
+        """Find matching local ``nc4`` or ``h5`` files for ``date``."""
+        token_re = _date_token_regex(date.strftime('%Y%m%d'))
         candidate_dirs = self._candidate_dirs(date)
         if self.local_format == 'nc4':
-            return any(
-                p.name.endswith(('.nc4', '.nc')) and token_re.search(p.name)
+            return [
+                p
                 for d in candidate_dirs
                 for p in sorted(d.iterdir())
-            )
+                if p.name.endswith(('.nc4', '.nc')) and token_re.search(p.name)
+            ]
         expected_h5_count = len(EXPECTED_HHR_START_TOKENS)
         for d in candidate_dirs:
             h5_matches = [
@@ -430,9 +382,15 @@ class LocalImergSource:
                 if p.name.endswith(('.RT-H5', '.HDF5', '.h5'))
                 and token_re.search(p.name)
             ]
-            if len(h5_matches) == expected_h5_count:
-                return True
-        return False
+            if h5_matches and (
+                not require_complete_h5 or len(h5_matches) == expected_h5_count
+            ):
+                return h5_matches
+        return []
+
+    def _has_date(self, date: pd.Timestamp) -> bool:
+        """Return True if local files for ``date`` exist in ``local_dir``."""
+        return bool(self._find_date_files(date, require_complete_h5=True))
 
     def find_latest_published_date(
         self,
@@ -440,7 +398,7 @@ class LocalImergSource:
         max_lag_days: int = MAX_PUBLICATION_LAG_DAYS,
     ) -> pd.Timestamp:
         """Find the most recent local IMERG date within ``max_lag_days``."""
-        ref_day = _normalize_utc_date(reference_date)
+        ref_day = storage.normalize_utc_date(reference_date)
         for offset in range(max_lag_days + 1):
             candidate = ref_day - pd.Timedelta(days=offset)
             if self._has_date(candidate):
@@ -457,43 +415,22 @@ class LocalImergSource:
 
     def extract_date(self, date: pd.Timestamp) -> np.ndarray:
         """Extract the daily IMERG grid for ``date`` in ``local_format``."""
-        date_str = date.strftime('%Y%m%d')
-        token_re = _date_token_regex(date_str)
-        candidate_dirs = self._candidate_dirs(date)
-
+        matched = self._find_date_files(date)
         if self.local_format == 'nc4':
-            nc_files = [
-                p
-                for d in candidate_dirs
-                for p in sorted(d.iterdir())
-                if p.name.endswith(('.nc4', '.nc')) and token_re.search(p.name)
-            ]
-            if not nc_files:
+            if not matched:
                 raise FileNotFoundError(
                     'No local IMERG NetCDF-4 file found for '
                     f'{date.strftime("%Y-%m-%d")} in {self.local_dir}.'
                 )
-            if len(nc_files) > 1:
+            if len(matched) > 1:
                 raise ValueError(
                     'Multiple conflicting local IMERG NetCDF-4 files found for '
                     f'{date.strftime("%Y-%m-%d")} in {self.local_dir}: '
-                    f'{[str(p) for p in nc_files]}'
+                    f'{[str(p) for p in matched]}'
                 )
-            return parse_imerg_netcdf_to_grid(nc_files[0], expected_date=date)
-
-        h5_files: list[Path] = []
-        for d in candidate_dirs:
-            h5_files = [
-                p
-                for p in sorted(d.iterdir())
-                if p.name.endswith(('.RT-H5', '.HDF5', '.h5'))
-                and token_re.search(p.name)
-            ]
-            if h5_files:
-                break
-
+            return parse_imerg_netcdf_to_grid(matched[0], expected_date=date)
         return accumulate_imerg_h5_day(
-            h5_files,
+            matched,
             expected_tokens=EXPECTED_HHR_START_TOKENS,
             granule_workers=self.granule_workers,
         )
@@ -619,42 +556,35 @@ def _write_imerg_batches(  # noqa: PLR0913 - flat helper kwargs
     is_first_write: bool,
 ) -> None:
     """Extract and write IMERG in-place and append batches to Zarr."""
-    for i in tqdm.trange(
-        0,
-        len(in_place_dates),
-        batch_size,
-        desc='IMERG In-Place Update',
-        disable=len(in_place_dates) == 0,
+    for desc, dates, is_in_place in (
+        ('IMERG In-Place Update', in_place_dates, True),
+        ('Processing IMERG Batches', append_dates, False),
     ):
-        chunk = in_place_dates[i : i + batch_size]
-        extracted = _extract_date_chunk(source, chunk, num_workers=num_workers)
-        ds_batch = build_batch_dataset(
-            [dt for dt, _ in extracted], [grid for _, grid in extracted]
-        )
-        write_batch_in_place(
-            ds_batch, full_target_url, project=project, date_to_idx=date_to_idx
-        )
-
-    for i in tqdm.trange(
-        0,
-        len(append_dates),
-        batch_size,
-        desc='Processing IMERG Batches',
-        disable=len(append_dates) == 0,
-    ):
-        chunk = append_dates[i : i + batch_size]
-        extracted = _extract_date_chunk(source, chunk, num_workers=num_workers)
-        ds_batch = build_batch_dataset(
-            [dt for dt, _ in extracted], [grid for _, grid in extracted]
-        )
-        write_batch_to_zarr(
-            ds_batch,
-            full_target_url,
-            project=project,
-            is_initial_write=is_first_write,
-            consolidated=True,
-        )
-        is_first_write = False
+        for i in tqdm.trange(
+            0, len(dates), batch_size, desc=desc, disable=len(dates) == 0
+        ):
+            extracted = _extract_date_chunk(
+                source, dates[i : i + batch_size], num_workers=num_workers
+            )
+            ds_batch = build_batch_dataset(
+                [dt for dt, _ in extracted], [grid for _, grid in extracted]
+            )
+            if is_in_place:
+                write_batch_in_place(
+                    ds_batch,
+                    full_target_url,
+                    project=project,
+                    date_to_idx=date_to_idx,
+                )
+            else:
+                write_batch_to_zarr(
+                    ds_batch,
+                    full_target_url,
+                    project=project,
+                    is_initial_write=is_first_write,
+                    consolidated=True,
+                )
+                is_first_write = False
 
 
 def _parse_and_validate_imerg_dates(
@@ -664,14 +594,16 @@ def _parse_and_validate_imerg_dates(
     reference_date: str | pd.Timestamp | None,
 ) -> tuple[pd.Timestamp, pd.Timestamp | None, pd.Timestamp]:
     """Parse and validate IMERG date arguments before touching any store."""
-    start_ts = _normalize_utc_date(start_date)
-    end_ts = _normalize_utc_date(end_date) if end_date is not None else None
+    start_ts = storage.normalize_utc_date(start_date)
+    end_ts = (
+        storage.normalize_utc_date(end_date) if end_date is not None else None
+    )
     if end_ts is not None and end_ts < start_ts:
         raise ValueError(
             f'end_date ({end_date}) must be >= start_date ({start_date}).'
         )
     reference_ts = (
-        _normalize_utc_date(reference_date)
+        storage.normalize_utc_date(reference_date)
         if reference_date is not None
         else pd.Timestamp(
             datetime.datetime.now(datetime.UTC).date()
@@ -727,15 +659,13 @@ def build_imerg_archive(  # noqa: PLR0913 - flat explicit public API kwargs
     )
 
     full_target_url, _, store_exists, has_consolidated, mapper = (
-        storage.inspect_zarr_store(
-            target_zarr, project=project, overwrite=overwrite
+        preflight_zarr_store(
+            target_zarr,
+            project=project,
+            overwrite=overwrite,
+            extend_archive=extend_archive,
         )
     )
-    if extend_archive and not store_exists:
-        raise FileNotFoundError(
-            f'Cannot run --extend-archive: target store {full_target_url} '
-            'does not exist.'
-        )
 
     with contextlib.ExitStack() as stack:
         effective_cache_dir = stack.enter_context(
@@ -830,34 +760,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument(
-        '--target-zarr',
-        '--target_zarr',
-        dest='target_zarr',
-        type=str,
-        required=True,
-        help='Destination Zarr store (local path or explicit gs:// URI).',
-    )
-    parser.add_argument(
-        '--start-date',
-        '--start_date',
-        dest='start_date',
-        type=str,
-        default=DEFAULT_START_DATE,
-        help=(
+    add_common_archive_args(
+        parser,
+        start_date_default=DEFAULT_START_DATE,
+        start_date_help=(
             'First date to ingest (YYYY-MM-DD; IMERG V07 Early archive starts '
             '1998-01-01).'
         ),
-    )
-    parser.add_argument(
-        '--end-date',
-        '--end_date',
-        dest='end_date',
-        type=str,
-        default=None,
-        help=(
+        end_date_help=(
             'Last date to ingest (YYYY-MM-DD, default latest published within '
             '7 days of yesterday UTC).'
+        ),
+        num_workers_default=4,
+        num_workers_help=(
+            'Number of concurrent date download/extraction workers.'
+        ),
+        cache_dir_flags=(
+            '--cache-dir',
+            '--cache_dir',
+            '--local-cache',
+            '--local_cache',
+        ),
+        cache_dir_help=(
+            'Local directory used to stage downloaded NASA GES DISC files.'
+        ),
+        cleanup_cache_help=(
+            'Delete downloaded NetCDF files after processing and on exit.'
+        ),
+        extend_archive_help=(
+            'Extend an existing archive in place without reusing pre-cached '
+            'files; fails if the target store does not already exist.'
         ),
     )
     parser.add_argument(
@@ -877,15 +809,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Local file format when --source=local ('nc4' or 'h5').",
     )
     parser.add_argument(
-        '--gcp-project',
-        '--gcp_project',
-        '--project',
-        dest='project',
-        type=str,
-        default=None,
-        help='Optional GCP project used for billing/auth of gs:// requests.',
-    )
-    parser.add_argument(
         '--gesdisc-url',
         '--gesdisc_url',
         dest='gesdisc_url',
@@ -897,47 +820,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         '--batch-size',
         '--batch_size',
         dest='batch_size',
-        type=_positive_int,
+        type=storage.positive_int,
         default=30,
         help='Number of daily slices accumulated before each Zarr write.',
-    )
-    parser.add_argument(
-        '--num-workers',
-        '--num_workers',
-        dest='num_workers',
-        type=_positive_int,
-        default=4,
-        help='Number of concurrent date download/extraction workers.',
     )
     parser.add_argument(
         '--granule-workers',
         '--granule_workers',
         dest='granule_workers',
-        type=_positive_int,
+        type=storage.positive_int,
         default=8,
         help='Number of concurrent HDF5 granule workers per date (local mode).',
-    )
-    parser.add_argument(
-        '--cache-dir',
-        '--cache_dir',
-        '--local-cache',
-        '--local_cache',
-        dest='cache_dir',
-        type=str,
-        default=None,
-        help='Local directory used to stage downloaded NASA GES DISC files.',
-    )
-    parser.add_argument(
-        '--cleanup-cache',
-        '--cleanup_cache',
-        dest='cleanup_cache',
-        action='store_true',
-        help='Delete downloaded NetCDF files after processing and on exit.',
-    )
-    parser.add_argument(
-        '--overwrite',
-        action='store_true',
-        help='Delete and rebuild the target store instead of resuming it.',
     )
     parser.add_argument(
         '--in-place',
@@ -945,16 +838,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest='in_place',
         action='store_true',
         help='Rewrite dates that already exist in the target store in place.',
-    )
-    parser.add_argument(
-        '--extend-archive',
-        '--extend_archive',
-        dest='extend_archive',
-        action='store_true',
-        help=(
-            'Extend an existing archive in place without reusing pre-cached '
-            'files; fails if the target store does not already exist.'
-        ),
     )
     parser.add_argument(
         '--local-dir',
@@ -989,12 +872,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for ``build-imerg-archive``."""
-    logging.basicConfig(
-        level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s'
-    )
-    args = build_arg_parser().parse_args(argv)
-    try:
-        build_imerg_archive(
+    return run_archive_cli(
+        build_arg_parser(),
+        argv,
+        lambda args: build_imerg_archive(
             target_zarr=args.target_zarr,
             start_date=args.start_date,
             end_date=args.end_date,
@@ -1013,11 +894,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             local_dir=args.local_dir,
             earthdata_username=args.earthdata_username,
             netrc_path=args.netrc_path,
-        )
-    except (ValueError, FileNotFoundError, OSError) as err:
-        sys.stderr.write(f'Error: {err}\n')
-        return 1
-    return 0
+        ),
+    )
 
 
 if __name__ == '__main__':

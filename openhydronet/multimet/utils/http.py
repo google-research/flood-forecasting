@@ -16,22 +16,31 @@
 from __future__ import annotations
 
 import dataclasses
-import json
 import logging
 import netrc
 import os
 import time
+import types
 import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import pandas as pd
 import requests
 
+from openhydronet.multimet.utils.storage import normalize_utc_date
 from openhydronet.utils.file_paths import atomic_write_path
+from openhydronet.utils.http import (
+    read_bounded_json,
+    validate_https_url,
+)
+from openhydronet.utils.http import (
+    validate_response_urls as _shared_validate_response_urls,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+    import pandas as pd
 
 logger = logging.getLogger(__name__)
 
@@ -68,16 +77,17 @@ def _is_allowed_earthdata_url(url: str | None) -> bool:
 
 def _validate_http_url(url: str, *, allow_http: bool = False) -> str:
     """Validate that ``url`` uses HTTPS (or HTTP when ``allow_http=True``)."""
-    parsed = urllib.parse.urlparse(url)
-    scheme = parsed.scheme.lower()
-    allowed = ('https', 'http') if allow_http else ('https',)
-    if scheme not in allowed or not parsed.netloc:
-        if scheme == 'http' and not allow_http:
+    try:
+        validate_https_url(url, require_https=not allow_http)
+    except ValueError as exc:
+        if not allow_http and url.strip(' ').lower().startswith('http://'):
             raise ValueError(
                 f'Plain HTTP URL rejected ({url!r}); use HTTPS or pass '
                 'allow_http=True.'
-            )
-        raise ValueError(f'Invalid URL {url!r}: expected an HTTPS URL.')
+            ) from exc
+        raise ValueError(
+            f'Invalid URL {url!r}: expected an HTTPS URL.'
+        ) from exc
     return url
 
 
@@ -87,10 +97,20 @@ def _validate_response_urls(
     """Reject HTTPS-to-HTTP redirect downgrades when ``allow_http=False``."""
     if allow_http:
         return
-    for hop in (*getattr(resp, 'history', ()), resp):
-        hop_url = getattr(hop, 'url', None)
-        if hop_url:
-            _validate_http_url(str(hop_url), allow_http=False)
+    try:
+        _shared_validate_response_urls(resp, require_https=True)
+    except ValueError as exc:
+        hops = (*getattr(resp, 'history', ()), resp)
+        if any(
+            str(getattr(h, 'url', '')).strip(' ').lower().startswith('http://')
+            for h in hops
+        ):
+            raise ValueError(
+                f'Plain HTTP URL rejected during redirect: {exc}'
+            ) from exc
+        raise ValueError(
+            f'Invalid redirect URL: expected an HTTPS URL ({exc}).'
+        ) from exc
 
 
 def _check_http_status(
@@ -444,42 +464,24 @@ def _read_cmr_json_response(
     max_bytes: int,
 ) -> dict[str, Any]:
     """Decode a CMR JSON response while enforcing a ``max_bytes`` size cap."""
-    resp_headers = getattr(resp, 'headers', None) or {}
-    content_length = resp_headers.get('Content-Length')
-    if content_length is not None:
-        try:
-            parsed_len = int(content_length)
-        except (TypeError, ValueError):
-            parsed_len = None
-        if parsed_len is not None and parsed_len > max_bytes:
+    target: Any = (
+        resp
+        if isinstance(resp, requests.Response)
+        else types.SimpleNamespace(
+            headers=getattr(resp, 'headers', None),
+            content=getattr(resp, 'content', None),
+            json=resp.json,
+        )
+    )
+    try:
+        return dict(read_bounded_json(target, max_bytes=max_bytes))
+    except ValueError as exc:
+        if 'exceeds maximum allowed size' in str(exc):
             raise ValueError(
                 f'CMR response from {cmr_url} exceeded maximum allowed '
                 f'size ({max_bytes} bytes).'
-            )
-
-    if isinstance(resp, requests.Response):
-        buf = bytearray()
-        for chunk in resp.iter_content(chunk_size=_DOWNLOAD_CHUNK_BYTES):
-            if not chunk:
-                continue
-            buf.extend(chunk)
-            if len(buf) > max_bytes:
-                raise ValueError(
-                    f'CMR response from {cmr_url} exceeded maximum allowed '
-                    f'size ({max_bytes} bytes).'
-                )
-        return dict(json.loads(buf.decode('utf-8')))
-
-    raw_content = getattr(resp, 'content', None)
-    if (
-        isinstance(raw_content, (bytes, bytearray))
-        and len(raw_content) > max_bytes
-    ):
-        raise ValueError(
-            f'CMR response from {cmr_url} exceeded maximum allowed size '
-            f'({max_bytes} bytes).'
-        )
-    return dict(resp.json())
+            ) from exc
+        raise
 
 
 def _extract_cmr_data_urls(payload: Mapping[str, Any]) -> list[str]:
@@ -521,9 +523,7 @@ def query_cmr_granules(  # noqa: PLR0913 - flat explicit CMR query kwargs
     if max_bytes < 1:
         raise ValueError(f'max_bytes must be >= 1, got {max_bytes}.')
 
-    dt = pd.Timestamp(date)
-    if dt.tzinfo is not None:
-        dt = dt.tz_convert('UTC').tz_localize(None)
+    dt = normalize_utc_date(date)
     start_iso = dt.strftime('%Y-%m-%dT00:00:00Z')
     end_iso = dt.strftime('%Y-%m-%dT23:59:59Z')
     params = {
