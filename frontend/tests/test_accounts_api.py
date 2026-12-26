@@ -455,6 +455,18 @@ class AccountsApiTest(unittest.TestCase):
         _, listed = self._request('GET', '/api/watersheds', headers=carol)
         assert [f['id'] for f in listed['features']] == ['ws_b']
 
+    @pytest.mark.unit
+    def test_nonexistent_profile_gets_return_404_without_mkdir(self) -> None:
+        """Verify GET profile/current & account/summary return 404 safely."""
+        for path in (
+            '/api/profile/current?username=nobody',
+            '/api/account/summary?username=nobody',
+        ):
+            status, data = self._request('GET', path)
+            assert status == 404, path
+            assert data['code'] == 'account_not_found'
+        assert not (self.profiles_root / 'nobody').exists()
+
 
 if __name__ == '__main__':
     unittest.main()

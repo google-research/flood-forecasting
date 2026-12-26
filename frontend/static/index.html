@@ -2958,6 +2958,36 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       return trimmed;
     }
 
+    function apiHeaders(u, json = false) {
+      const h = json ? { 'Content-Type': 'application/json' } : {};
+      if (u) h['X-User-Profile'] = u;
+      return h;
+    }
+
+    function apiPostJson(url, body, u, opts) {
+      return fetch(url, { method: 'POST', headers: apiHeaders(u, true), body: JSON.stringify(body), ...opts });
+    }
+
+    function pollBackgroundJob(jobId, cbs, intervalMs = 2000) {
+      const timer = setInterval(async () => {
+        try {
+          const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, cbs.fetchOpts);
+          if (!resp.ok) return;
+          const job = await resp.json();
+          if (job.status === 'completed' || job.status === 'cancelled' || job.status === 'failed') {
+            clearInterval(timer);
+            if (cbs.onDone) cbs.onDone(job);
+            if (job.status === 'completed' && cbs.onCompleted) cbs.onCompleted(job);
+            else if (job.status === 'cancelled' && cbs.onCancelled) cbs.onCancelled(job);
+            else if (job.status === 'failed' && cbs.onFailed) cbs.onFailed(job);
+          }
+        } catch (err) {
+          console.error(cbs.errorLabel || 'Job polling error:', err);
+        }
+      }, intervalMs);
+      return timer;
+    }
+
     function prepareHiDpiCanvas(canvas, minW = 220, minH = 120, fallbackW = 256, fallbackH = 142) {
       if (!canvas) return null;
       const rect = canvas.getBoundingClientRect();
@@ -3429,11 +3459,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       let resp;
       let res;
       try {
-        resp = await fetch('/api/profile/delete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username: pending.username })
-        });
+        resp = await apiPostJson('/api/profile/delete', { username: pending.username });
         res = await resp.json().catch(() => ({}));
       } catch (err) {
         console.error('Remove account error:', err);
@@ -3630,14 +3656,10 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       }
       setAccountFormBusy(true);
       try {
-        const resp = await fetch('/api/profile/login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            username: sanitizedName,
-            email: email && email.trim() ? email.trim() : null,
-            create_if_missing: false
-          })
+        const resp = await apiPostJson('/api/profile/login', {
+          username: sanitizedName,
+          email: email && email.trim() ? email.trim() : null,
+          create_if_missing: false
         });
 
         const res = await resp.json().catch(() => ({}));
@@ -3685,14 +3707,10 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
 
       setAccountFormBusy(true);
       try {
-        const resp = await fetch('/api/profile/create', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            username: sanitizedName,
-            display_name: displayName && displayName.trim() ? displayName.trim() : null,
-            email: email && email.trim() ? email.trim() : null
-          })
+        const resp = await apiPostJson('/api/profile/create', {
+          username: sanitizedName,
+          display_name: displayName && displayName.trim() ? displayName.trim() : null,
+          email: email && email.trim() ? email.trim() : null
         });
 
         const res = await resp.json().catch(() => ({}));
@@ -3733,11 +3751,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
     async function logoutUserProfile() {
       setAccountFormBusy(true);
       try {
-        const resp = await fetch('/api/profile/logout', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({})
-        });
+        const resp = await apiPostJson('/api/profile/logout', {});
 
         const res = await resp.json().catch(() => ({}));
         if (!resp.ok) {
@@ -3787,7 +3801,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         const u = targetUsername || (activeProfileInfo && activeProfileInfo.username) || 'guest';
         const resp = await fetch(`/api/account/summary?username=${encodeURIComponent(u)}&_t=${Date.now()}`, {
           cache: 'no-store',
-          headers: { 'X-User-Profile': u }
+          headers: apiHeaders(u)
         });
         if (!resp.ok) return;
         const summary = await resp.json();
@@ -4214,9 +4228,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
     async function loadArchivesList() {
       try {
         const u = activeProfileInfo.username || 'guest';
-        const resp = await fetch(`/api/archives?username=${encodeURIComponent(u)}`, {
-          headers: { 'X-User-Profile': u }
-        });
+        const resp = await fetch(`/api/archives?username=${encodeURIComponent(u)}`, { headers: apiHeaders(u) });
         if (!resp.ok) return;
         const data = await resp.json();
         const archives = data.archives || [];
@@ -4290,9 +4302,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
     async function loadWatershedsFromServer(zoomToFit = true) {
       try {
         const u = activeProfileInfo.username || 'guest';
-        const resp = await fetch(`/api/watersheds?username=${encodeURIComponent(u)}`, {
-          headers: { 'X-User-Profile': u }
-        });
+        const resp = await fetch(`/api/watersheds?username=${encodeURIComponent(u)}`, { headers: apiHeaders(u) });
         if (!resp.ok) return;
         const data = await resp.json();
         const feats = data.features || [];
@@ -5629,17 +5639,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           const text = await file.text();
           const geojson = JSON.parse(text);
 
-          const resp = await fetch('/api/polygons/upload', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-User-Profile': activeProfileInfo.username || 'guest'
-            },
-            body: JSON.stringify({
-              polygon: geojson,
-              username: activeProfileInfo.username || 'guest'
-            })
-          });
+          const resp = await apiPostJson('/api/polygons/upload', { polygon: geojson, username: activeProfileInfo.username || 'guest' }, activeProfileInfo.username || 'guest');
 
           if (!resp.ok) {
             let err = {};
@@ -5866,11 +5866,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       if (countEl) countEl.innerText = '⏹ Download stopped by user.';
       if (targetJobId) {
         try {
-          await fetch('/api/jobs/cancel', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ job_id: targetJobId })
-          });
+          await apiPostJson('/api/jobs/cancel', { job_id: targetJobId });
         } catch (err) {
           console.warn('Could not cancel historical job:', err);
         }
@@ -5908,6 +5904,15 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       if (typeof syncAllTabActivityIndicators === 'function') syncAllTabActivityIndicators();
       lucide.createIcons();
 
+      const resetHistUi = () => {
+        currentHistJobPollInterval = null;
+        activeHistJobId = null;
+        if (stopBtn) stopBtn.classList.add('hidden');
+        btn.disabled = false;
+        updateExtractionButtonsState();
+        if (typeof syncAllTabActivityIndicators === 'function') syncAllTabActivityIndicators();
+      };
+
       try {
         const selectedSource = document.getElementById('weatherSourceSelect') ? document.getElementById('weatherSourceSelect').value : 'cpc';
         const payload = {
@@ -5930,22 +5935,12 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
 
         payload.username = activeProfileInfo.username || 'guest';
 
-        const resp = await fetch('/api/weather/historical', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-User-Profile': activeProfileInfo.username || 'guest'
-          },
-          body: JSON.stringify(payload)
-        });
+        const resp = await apiPostJson('/api/weather/historical', payload, payload.username);
 
         const res = await resp.json();
         if (!resp.ok) {
           alert('Historical extraction submission failed: ' + (res.detail || res.error || 'Error'));
-          btn.disabled = false;
-          if (stopBtn) stopBtn.classList.add('hidden');
-          updateExtractionButtonsState();
-          if (typeof syncAllTabActivityIndicators === 'function') syncAllTabActivityIndicators();
+          resetHistUi();
           return;
         }
 
@@ -5961,87 +5956,47 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         btn.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i> Processing in Background...`;
         lucide.createIcons();
 
-        // Start polling job status
         if (currentHistJobPollInterval) clearInterval(currentHistJobPollInterval);
-        
-        currentHistJobPollInterval = setInterval(async () => {
-          try {
-            const jResp = await fetch(`/api/jobs/${jobId}`);
-            if (!jResp.ok) return;
-            const jData = await jResp.json();
-            
-            if (jData.status === 'completed') {
-              clearInterval(currentHistJobPollInterval);
-              currentHistJobPollInterval = null;
-              activeHistJobId = null;
-              if (stopBtn) stopBtn.classList.add('hidden');
-              btn.disabled = false;
-              updateExtractionButtonsState();
-              if (typeof syncAllTabActivityIndicators === 'function') syncAllTabActivityIndicators();
+        currentHistJobPollInterval = pollBackgroundJob(jobId, {
+          onDone: resetHistUi,
+          onCompleted: (jData) => {
+            const r = jData.result || {};
+            document.getElementById('histPath').innerText = r.master_zarr_rel_path || r.zarr_rel_path || r.master_zarr_path;
+            document.getElementById('histBasinCount').innerText = r.batch
+              ? `✓ Batch Appended: ${r.basins_extracted_count || (r.extracted_basins ? r.extracted_basins.length : 1)} Basins | Total in Master: ${r.total_basins_in_master || r.basins_extracted_count}`
+              : `✓ Appended Basin ${r.basin_id} to Master Store | Total: ${r.total_basins_in_master || 1}`;
+            document.getElementById('histMeta').innerText = `Source: ${r.weather_source_name || r.weather_source} | Size: ${r.master_size_mb || r.size_mb} MB | ${r.n_timesteps} days`;
 
-              const r = jData.result || {};
-              document.getElementById('histPath').innerText = r.master_zarr_rel_path || r.zarr_rel_path || r.master_zarr_path;
-              
-              if (r.batch) {
-                document.getElementById('histBasinCount').innerText = `✓ Batch Appended: ${r.basins_extracted_count || (r.extracted_basins ? r.extracted_basins.length : 1)} Basins | Total in Master: ${r.total_basins_in_master || r.basins_extracted_count}`;
-              } else {
-                document.getElementById('histBasinCount').innerText = `✓ Appended Basin ${r.basin_id} to Master Store | Total: ${r.total_basins_in_master || 1}`;
-              }
-              document.getElementById('histMeta').innerText = `Source: ${r.weather_source_name || r.weather_source} | Size: ${r.master_size_mb || r.size_mb} MB | ${r.n_timesteps} days`;
-
-              // Render Chart
-              if (r.preview && r.preview.timestamps) {
-                const activeFeat = activeWatersheds.find(f => f.properties.catchment_id === activeCatchmentId);
-                const activeName = activeFeat ? (activeFeat.properties.name || activeFeat.properties.catchment_id) : 'Batch Preview';
-                const srcName = r.weather_source_name || r.weather_source || 'Historical Weather';
-                const chartTitle = r.batch
-                  ? `${srcName} (${activeName}) - Historical Query`
-                  : `${srcName} (${r.basin_id}) - Historical Query`;
-                
-                const pName = r.preview.primary_var_name || "Precipitation";
-                const pVals = r.preview.primary_var_values || r.preview.mean_precipitation_mm || [];
-                const sVals = r.preview.secondary_var_values || r.preview.mean_temperature_c || [];
-                renderWeatherChart(
-                  chartTitle,
-                  r.preview.timestamps,
-                  pVals,
-                  sVals,
-                  `${pName.replace(/_/g, ' ').toUpperCase()}`
-                );
-              }
-            } else if (jData.status === 'cancelled') {
-              clearInterval(currentHistJobPollInterval);
-              currentHistJobPollInterval = null;
-              activeHistJobId = null;
-              if (stopBtn) stopBtn.classList.add('hidden');
-              btn.disabled = false;
-              updateExtractionButtonsState();
-              if (typeof syncAllTabActivityIndicators === 'function') syncAllTabActivityIndicators();
-              document.getElementById('histBasinCount').innerText = '⏹ Download stopped by user.';
-            } else if (jData.status === 'failed') {
-              clearInterval(currentHistJobPollInterval);
-              currentHistJobPollInterval = null;
-              activeHistJobId = null;
-              if (stopBtn) stopBtn.classList.add('hidden');
-              btn.disabled = false;
-              updateExtractionButtonsState();
-              if (typeof syncAllTabActivityIndicators === 'function') syncAllTabActivityIndicators();
-              alert(`Historical extraction job failed: ${jData.error || 'Unknown error'}`);
-              document.getElementById('histBasinCount').innerText = `✗ Failed: ${jData.error || 'Error'}`;
+            if (r.preview && r.preview.timestamps) {
+              const activeFeat = activeWatersheds.find(f => f.properties.catchment_id === activeCatchmentId);
+              const activeName = activeFeat ? (activeFeat.properties.name || activeFeat.properties.catchment_id) : 'Batch Preview';
+              const srcName = r.weather_source_name || r.weather_source || 'Historical Weather';
+              const chartTitle = r.batch
+                ? `${srcName} (${activeName}) - Historical Query`
+                : `${srcName} (${r.basin_id}) - Historical Query`;
+              const pName = r.preview.primary_var_name || 'Precipitation';
+              renderWeatherChart(
+                chartTitle,
+                r.preview.timestamps,
+                r.preview.primary_var_values || r.preview.mean_precipitation_mm || [],
+                r.preview.secondary_var_values || r.preview.mean_temperature_c || [],
+                `${pName.replace(/_/g, ' ').toUpperCase()}`
+              );
             }
-          } catch (err) {
-            console.error('Job polling error:', err);
+          },
+          onCancelled: () => {
+            document.getElementById('histBasinCount').innerText = '⏹ Download stopped by user.';
+          },
+          onFailed: (jData) => {
+            alert(`Historical extraction job failed: ${jData.error || 'Unknown error'}`);
+            document.getElementById('histBasinCount').innerText = `✗ Failed: ${jData.error || 'Error'}`;
           }
-        }, 2000);
+        });
 
       } catch (err) {
         console.error(err);
         alert('Historical extraction error.');
-        activeHistJobId = null;
-        if (stopBtn) stopBtn.classList.add('hidden');
-        btn.disabled = false;
-        updateExtractionButtonsState();
-        if (typeof syncAllTabActivityIndicators === 'function') syncAllTabActivityIndicators();
+        resetHistUi();
       }
     });
 
@@ -6084,6 +6039,15 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       if (typeof syncAllTabActivityIndicators === 'function') syncAllTabActivityIndicators();
       lucide.createIcons();
 
+      const resetForecastBtn = () => {
+        currentForecastJobPollInterval = null;
+        activeForecastJobId = null;
+        btn.disabled = false;
+        btn.innerHTML = `<i data-lucide="cloud-rain" class="w-4 h-4"></i> Extract Real-Time Weather Forecasts (Zarr)`;
+        if (typeof syncAllTabActivityIndicators === 'function') syncAllTabActivityIndicators();
+        lucide.createIcons();
+      };
+
       try {
         const payload = {
           horizon_days: horizonDays,
@@ -6098,14 +6062,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           payload.polygon = activeFeat;
         }
 
-        const resp = await fetch('/api/weather/forecast', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-User-Profile': activeProfileInfo.username || 'guest'
-          },
-          body: JSON.stringify(payload)
-        });
+        const resp = await apiPostJson('/api/weather/forecast', payload, payload.username);
 
         const res = await resp.json();
 
@@ -6116,51 +6073,16 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
             btn.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i> Processing in Background...`;
             lucide.createIcons();
 
-            // Poll for background forecast job completion
             if (currentForecastJobPollInterval) clearInterval(currentForecastJobPollInterval);
-            currentForecastJobPollInterval = setInterval(async () => {
-              try {
-                const jobResp = await fetch(`/api/jobs/${res.job_id}`);
-                if (jobResp.ok) {
-                  const jobData = await jobResp.json();
-                  if (jobData.status === 'completed') {
-                    clearInterval(currentForecastJobPollInterval);
-                    currentForecastJobPollInterval = null;
-                    activeForecastJobId = null;
-                    btn.disabled = false;
-                    btn.innerHTML = `<i data-lucide="cloud-rain" class="w-4 h-4"></i> Extract Real-Time Weather Forecasts (Zarr)`;
-                    if (typeof syncAllTabActivityIndicators === 'function') syncAllTabActivityIndicators();
-                    lucide.createIcons();
-
-                    const jobResult = jobData.result || {};
-                    displayForecastResults(jobResult, scope);
-                  } else if (jobData.status === 'cancelled') {
-                    clearInterval(currentForecastJobPollInterval);
-                    currentForecastJobPollInterval = null;
-                    activeForecastJobId = null;
-                    btn.disabled = false;
-                    btn.innerHTML = `<i data-lucide="cloud-rain" class="w-4 h-4"></i> Extract Real-Time Weather Forecasts (Zarr)`;
-                    if (typeof syncAllTabActivityIndicators === 'function') syncAllTabActivityIndicators();
-                    lucide.createIcons();
-                  } else if (jobData.status === 'failed') {
-                    clearInterval(currentForecastJobPollInterval);
-                    currentForecastJobPollInterval = null;
-                    activeForecastJobId = null;
-                    btn.disabled = false;
-                    btn.innerHTML = `<i data-lucide="cloud-rain" class="w-4 h-4"></i> Extract Real-Time Weather Forecasts (Zarr)`;
-                    if (typeof syncAllTabActivityIndicators === 'function') syncAllTabActivityIndicators();
-                    lucide.createIcons();
-                    alert('Forecast extraction failed: ' + (jobData.error || 'Unknown error'));
-                  }
-                }
-              } catch (err) {
-                console.error('Forecast job poll error:', err);
-              }
-            }, 2000);
+            currentForecastJobPollInterval = pollBackgroundJob(res.job_id, {
+              onDone: resetForecastBtn,
+              onCompleted: (jobData) => displayForecastResults(jobData.result || {}, scope),
+              onFailed: (jobData) => alert('Forecast extraction failed: ' + (jobData.error || 'Unknown error')),
+              errorLabel: 'Forecast job poll error:'
+            });
             return;
           }
 
-          // Direct synchronous response
           displayForecastResults(res, scope);
         } else {
           alert('Forecast query failed: ' + (res.detail || res.error || 'Server error'));
@@ -6169,13 +6091,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         console.error(err);
         alert('Forecast query error: ' + err.message);
       } finally {
-        if (!btn.innerHTML.includes('Processing in Background')) {
-          activeForecastJobId = null;
-          btn.disabled = false;
-          btn.innerHTML = `<i data-lucide="cloud-rain" class="w-4 h-4"></i> Extract Real-Time Weather Forecasts (Zarr)`;
-          if (typeof syncAllTabActivityIndicators === 'function') syncAllTabActivityIndicators();
-          lucide.createIcons();
-        }
+        if (!btn.innerHTML.includes('Processing in Background')) resetForecastBtn();
       }
     });
 
@@ -6517,9 +6433,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
     async function loadPersistedExtractedAttributes() {
       try {
         const u = activeProfileInfo.username || 'guest';
-        const resp = await fetch(`/api/attributes/extracted?username=${encodeURIComponent(u)}`, {
-          headers: { 'X-User-Profile': u }
-        });
+        const resp = await fetch(`/api/attributes/extracted?username=${encodeURIComponent(u)}`, { headers: apiHeaders(u) });
         if (!resp.ok) return;
         const data = await resp.json();
         extractedAttributesById = (data && data.results_by_id && typeof data.results_by_id === 'object')
@@ -7361,14 +7275,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
             polygon: feat
           };
 
-          const resp = await fetch('/api/attributes/extract', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-User-Profile': username
-            },
-            body: JSON.stringify(payload)
-          });
+          const resp = await apiPostJson('/api/attributes/extract', payload, username);
 
           const res = await resp.json();
           if (resp.ok) {
@@ -7785,12 +7692,8 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       const coordsHeader = document.getElementById('activeBasinCoordsHeader');
 
       const modelingBasin = document.getElementById('modelingActiveBasinDisplay');
-      const maasBasinName = document.getElementById('maasBasinName');
-      const maasBasinCoords = document.getElementById('maasBasinCoords');
-      const floodhubStation = document.getElementById('floodhubStationId');
-      const glofasCell = document.getElementById('glofasCellId');
-      const geoglowsReach = document.getElementById('geoglowsReachId');
-      const weatherLabel = document.getElementById('weatherBasinLabel');
+      const geoBasinName = document.getElementById('geoFeaturesBasinName');
+      const trainBasin = document.getElementById('trainingActiveBasinDisplay');
 
       const feat = activeCatchmentId ? activeWatersheds.find(f => f.properties.catchment_id === activeCatchmentId) : null;
 
@@ -7799,12 +7702,9 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         const name = p.name || p.catchment_id || 'Active Catchment';
         const area = p.area_km2 ? `${p.area_km2.toLocaleString()} km²` : '— km²';
         const order = p.stream_order ? `Order ${p.stream_order}` : 'Watershed';
-        const coords = (p.outlet && p.outlet.latitude !== undefined) 
-          ? `(${p.outlet.latitude.toFixed(2)}°N, ${p.outlet.longitude.toFixed(2)}°E)` 
+        const coords = (p.outlet && p.outlet.latitude !== undefined)
+          ? `(${p.outlet.latitude.toFixed(2)}°N, ${p.outlet.longitude.toFixed(2)}°E)`
           : '';
-        const fullCoords = (p.outlet && p.outlet.latitude !== undefined)
-          ? `${p.outlet.latitude.toFixed(4)}°N, ${p.outlet.longitude.toFixed(4)}°W`
-          : 'Coordinates Auto-Resolved';
 
         if (noPrompt) noPrompt.classList.add('hidden');
         if (basinHeader) {
@@ -7816,21 +7716,10 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         if (orderHeader) orderHeader.innerText = order;
         if (coordsHeader) coordsHeader.innerText = coords;
 
-        if (modelingBasin) modelingBasin.innerText = `${name} (${area})`;
-        if (maasBasinName) maasBasinName.innerText = `${name} Outlet`;
-        if (maasBasinCoords) maasBasinCoords.innerText = fullCoords;
-        const geoBasinName = document.getElementById('geoFeaturesBasinName');
-        if (geoBasinName) geoBasinName.innerText = `${name} (${area})`;
-        const trainBasin = document.getElementById('trainingActiveBasinDisplay');
-        if (trainBasin) trainBasin.innerText = `${name} (${area})`;
-
-        const shortId = (p.catchment_id || '03338780').replace(/[^a-zA-Z0-9]/g, '').slice(-8);
-        if (floodhubStation) floodhubStation.innerText = `FH-US-${shortId}`;
-        if (glofasCell && p.outlet) {
-          glofasCell.innerText = `GloFAS 4.0 (${p.outlet.latitude.toFixed(1)}°N, ${p.outlet.longitude.toFixed(1)}°W)`;
-        }
-        if (geoglowsReach) geoglowsReach.innerText = `Reach ID 73${shortId.padStart(7, '0').slice(-7)}`;
-        if (weatherLabel) weatherLabel.innerText = `Active Basin Overlay: ${name} · ${area}`;
+        const label = `${name} (${area})`;
+        if (modelingBasin) modelingBasin.innerText = label;
+        if (geoBasinName) geoBasinName.innerText = label;
+        if (trainBasin) trainBasin.innerText = label;
       } else {
         if (noPrompt) noPrompt.classList.remove('hidden');
         if (basinHeader) {
@@ -7838,11 +7727,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           basinHeader.classList.remove('flex');
         }
         if (modelingBasin) modelingBasin.innerText = 'No Basin Selected — Select in Basin Delineation';
-        if (maasBasinName) maasBasinName.innerText = 'No Basin Selected';
-        if (weatherLabel) weatherLabel.innerText = 'Active Basin Overlay: None Selected';
-        const geoBasinName = document.getElementById('geoFeaturesBasinName');
         if (geoBasinName) geoBasinName.innerText = 'No Basin Selected';
-        const trainBasin = document.getElementById('trainingActiveBasinDisplay');
         if (trainBasin) trainBasin.innerText = 'No Basin Selected — Select in Basin Delineation';
       }
       if (typeof syncForecastTabBasin === 'function') {
@@ -8096,11 +7981,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
 
       const req = { async: true, force: false, model: modelKey };
 
-      fetch('/api/weather/refresh', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(req)
-      }).then(async (res) => {
+      apiPostJson('/api/weather/refresh', req).then(async (res) => {
         let data = {};
         try { data = await res.json(); } catch (_) {}
         if (!res.ok || data.status === 'error') {
@@ -9039,7 +8920,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         disposed: false
       };
       weatherFrames = set;
-      fetch(`/api/weather/frames/${set.model}/${set.varKey}/index.json?v=${encodeURIComponent(set.version)}`)
+      fetch(`/api/weather/frames/${encodeURIComponent(set.model)}/${encodeURIComponent(set.varKey)}/index.json?v=${encodeURIComponent(set.version)}`)
         .then(res => {
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           return res.json();
@@ -9104,7 +8985,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         if (set.blobs.has(frame) || set.pending.has(frame)) continue;
         set.pending.add(frame);
         set.active++;
-        fetch(`/api/weather/frames/${set.model}/${set.varKey}/${frame}.png?v=${encodeURIComponent(set.version)}`)
+        fetch(`/api/weather/frames/${encodeURIComponent(set.model)}/${encodeURIComponent(set.varKey)}/${encodeURIComponent(frame)}.png?v=${encodeURIComponent(set.version)}`)
           .then(res => {
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             return res.blob();
@@ -9437,7 +9318,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
     function loadWindVectors(model, step) {
       if (!isWindParticlesEnabled || currentActiveTabId !== 'tab-weather') return;
       const seq = ++windRequestSeq;
-      fetch(`/api/weather/wind-vectors?model=${model}&step=${step}&subsample=2`)
+      fetch(`/api/weather/wind-vectors?model=${encodeURIComponent(model)}&step=${encodeURIComponent(step)}&subsample=2`)
         .then(res => {
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           return res.json();
@@ -9992,9 +9873,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       const seq = ++weatherSummarySeq;
       const model = activeWeatherModel;
       const user = (typeof activeProfileInfo !== 'undefined' && activeProfileInfo && activeProfileInfo.username) || 'guest';
-      fetch(`/api/weather/catchment-summary?catchment_id=${encodeURIComponent(id)}&step=${currentWeatherStep}&model=${model}`, {
-        headers: { 'X-User-Profile': user }
-      })
+      fetch(`/api/weather/catchment-summary?catchment_id=${encodeURIComponent(id)}&step=${encodeURIComponent(currentWeatherStep)}&model=${encodeURIComponent(model)}`, { headers: apiHeaders(user) })
         .then(res => {
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           return res.json();
@@ -10163,7 +10042,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       const u = usernameOverride || ((activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest');
       try {
         const resp = await fetch(`/api/finetune/models?username=${encodeURIComponent(u)}`, {
-          headers: { 'X-User-Profile': u },
+          headers: apiHeaders(u),
           cache: 'no-store'
         });
         if (!resp.ok) return;
@@ -11305,9 +11184,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         pollInFlight = true;
         try {
           const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest';
-          const resp = await fetch(`/api/forecast/assimilate-progress?catchment_id=${encodeURIComponent(bid)}&username=${encodeURIComponent(u)}`, {
-            headers: { 'X-User-Profile': u }
-          });
+          const resp = await fetch(`/api/forecast/assimilate-progress?catchment_id=${encodeURIComponent(bid)}&username=${encodeURIComponent(u)}`, { headers: apiHeaders(u) });
           if (!resp.ok) return;
           const prog = await safeParseJsonResponse(resp);
           if (!prog || prog._nonJson) return;
@@ -11329,14 +11206,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       const st = getBasinDaState(bid);
       try {
         const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest';
-        await fetch('/api/forecast/cancel-assimilate', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-User-Profile': u
-          },
-          body: JSON.stringify({ username: u, catchment_id: bid })
-        });
+        await apiPostJson('/api/forecast/cancel-assimilate', { username: u, catchment_id: bid }, u);
       } catch (err) {
         // Ignore network errors on cancel
       }
@@ -11583,30 +11453,23 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
 
       try {
         const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest';
-        const resp = await fetch('/api/forecast/assimilate', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-User-Profile': u
-          },
-          body: JSON.stringify({
-            username: u,
-            catchment_id: bid,
-            model_id: getSelectedForecastModelId(),
-            method: 'variational',
-            window_days: state.varWindowDays,
-            regularization_weight: state.varRegWeight,
-            initial_learning_rate: state.varLearningRate,
-            epochs: state.varEpochs,
-            loss: state.varLoss || 'MSE',
-            assimilation_components: state.varComponents,
-            continue_session: continueSession,
-            reset: resetSession,
-            from_step: fromStep,
-            issue_date: issueDate,
-            observed_streamflow: (obsSeries && obsSeries.length > 0) ? obsSeries : undefined
-          })
-        });
+        const resp = await apiPostJson('/api/forecast/assimilate', {
+          username: u,
+          catchment_id: bid,
+          model_id: getSelectedForecastModelId(),
+          method: 'variational',
+          window_days: state.varWindowDays,
+          regularization_weight: state.varRegWeight,
+          initial_learning_rate: state.varLearningRate,
+          epochs: state.varEpochs,
+          loss: state.varLoss || 'MSE',
+          assimilation_components: state.varComponents,
+          continue_session: continueSession,
+          reset: resetSession,
+          from_step: fromStep,
+          issue_date: issueDate,
+          observed_streamflow: (obsSeries && obsSeries.length > 0) ? obsSeries : undefined
+        }, u);
         const data = await resp.json();
         if (!resp.ok || data.status === 'error') {
           throw new Error(data.error || data.message || `HTTP ${resp.status}`);
@@ -11730,26 +11593,19 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       if ((!obsSeries || obsSeries.length === 0) && targetResult) return;
       try {
         const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest';
-        const resp = await fetch('/api/forecast/assimilate', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-User-Profile': u
-          },
-          body: JSON.stringify({
-            username: u,
-            catchment_id: bid,
-            model_id: getSelectedForecastModelId(),
-            method: state.method,
-            rho: state.rho,
-            alpha: state.alpha,
-            window_days: state.windowDays,
-            issue_date: (targetResult && targetResult.issue_date) || (fcStatusData && fcStatusData.issue_date) || undefined,
-            forecast: (targetResult && targetResult.forecast) ? targetResult.forecast : undefined,
-            hindcast_tail: (targetResult && targetResult.hindcast_tail) ? targetResult.hindcast_tail : undefined,
-            observed_streamflow: (obsSeries && obsSeries.length > 0) ? obsSeries : undefined
-          })
-        });
+        const resp = await apiPostJson('/api/forecast/assimilate', {
+          username: u,
+          catchment_id: bid,
+          model_id: getSelectedForecastModelId(),
+          method: state.method,
+          rho: state.rho,
+          alpha: state.alpha,
+          window_days: state.windowDays,
+          issue_date: (targetResult && targetResult.issue_date) || (fcStatusData && fcStatusData.issue_date) || undefined,
+          forecast: (targetResult && targetResult.forecast) ? targetResult.forecast : undefined,
+          hindcast_tail: (targetResult && targetResult.hindcast_tail) ? targetResult.hindcast_tail : undefined,
+          observed_streamflow: (obsSeries && obsSeries.length > 0) ? obsSeries : undefined
+        }, u);
         if (resp.ok) {
           const data = await resp.json();
           if (data && data.status === 'success' && !fcModelResultsByBasin[bid] && Array.isArray(data.baseline_forecast) && data.baseline_forecast.length > 0) {
@@ -14605,20 +14461,13 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
 
         // Ensure baseline unmodified forecast exists for this catchment so What-If appears alongside it
         if (!fcModelResultsByBasin[basinId]) {
-          const baseRes = await fetch('/api/forecast/run-model', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-User-Profile': u
-            },
-            body: JSON.stringify({
-              catchment_id: basinId,
-              catchment_ids: [basinId],
-              mode: fcCurrentMode,
-              model_id: getSelectedForecastModelId(),
-              username: u
-            })
-          });
+          const baseRes = await apiPostJson('/api/forecast/run-model', {
+            catchment_id: basinId,
+            catchment_ids: [basinId],
+            mode: fcCurrentMode,
+            model_id: getSelectedForecastModelId(),
+            username: u
+          }, u);
           const baseData = await safeParseJsonResponse(baseRes);
           if (baseRes.ok && baseData.status === 'success') {
             const baseItem = (baseData.results_by_id && baseData.results_by_id[basinId])
@@ -14639,24 +14488,17 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           __is_what_if__: true
         });
 
-        const res = await fetch('/api/forecast/run-model', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-User-Profile': u
-          },
-          body: JSON.stringify({
-            catchment_id: basinId,
-            catchment_ids: [basinId],
-            mode: 'hotstart',
-            model_id: getSelectedForecastModelId(),
-            username: u,
-            precip_overrides: precipPayload,
-            temp_overrides: edits.temp_overrides || {},
-            product_overrides: edits.product_overrides || {},
-            is_what_if: true
-          })
-        });
+        const res = await apiPostJson('/api/forecast/run-model', {
+          catchment_id: basinId,
+          catchment_ids: [basinId],
+          mode: 'hotstart',
+          model_id: getSelectedForecastModelId(),
+          username: u,
+          precip_overrides: precipPayload,
+          temp_overrides: edits.temp_overrides || {},
+          product_overrides: edits.product_overrides || {},
+          is_what_if: true
+        }, u);
         const data = await safeParseJsonResponse(res);
         if (!res.ok || data.status !== 'success') {
           throw new Error(data.message || `HTTP ${res.status}`);
@@ -14718,14 +14560,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest';
       let cancelledProgress = null;
       try {
-        const res = await fetch('/api/forecast/cancel-fetch', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-User-Profile': u
-          },
-          body: JSON.stringify({ username: u })
-        });
+        const res = await apiPostJson('/api/forecast/cancel-fetch', { username: u }, u);
         if (res.ok) {
           const data = await res.json();
           if (data && data.fetch_progress) {
@@ -14965,9 +14800,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         await new Promise(resolve => setTimeout(resolve, 1000));
         if (!fcIsFetching) break;
         try {
-          const pRes = await fetch(`/api/forecast/fetch-progress?catchment_id=${encodeURIComponent(basinId || targetIds[0] || '')}${cidsParam}&username=${encodeURIComponent(u)}`, {
-            headers: { 'X-User-Profile': u }
-          });
+          const pRes = await fetch(`/api/forecast/fetch-progress?catchment_id=${encodeURIComponent(basinId || targetIds[0] || '')}${cidsParam}&username=${encodeURIComponent(u)}`, { headers: apiHeaders(u) });
           if (!pRes.ok) continue;
           const prog = await safeParseJsonResponse(pRes);
           if (prog && !prog._nonJson) {
@@ -14986,9 +14819,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         return { status: 'cancelled', cancelled: true, message: lastProg.message || 'Download stopped by user.' };
       }
       const modelParam = `&model_id=${encodeURIComponent(getSelectedForecastModelId())}`;
-      const stRes = await fetch(`/api/forecast/status?catchment_id=${encodeURIComponent(basinId || targetIds[0] || '')}${cidsParam}${modelParam}&username=${encodeURIComponent(u)}`, {
-        headers: { 'X-User-Profile': u }
-      });
+      const stRes = await fetch(`/api/forecast/status?catchment_id=${encodeURIComponent(basinId || targetIds[0] || '')}${cidsParam}${modelParam}&username=${encodeURIComponent(u)}`, { headers: apiHeaders(u) });
       const stData = await safeParseJsonResponse(stRes);
       if (!stRes.ok || stData.status !== 'success') {
         throw new Error(stData.message || `HTTP ${stRes.status}`);
@@ -15005,9 +14836,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest';
       const cidsParam = selectedIds.length > 0 ? `&catchment_ids=${encodeURIComponent(selectedIds.join(','))}` : '';
       try {
-        const res = await fetch(`/api/forecast/fetch-progress?catchment_id=${encodeURIComponent(basinId || '')}${cidsParam}&username=${encodeURIComponent(u)}`, {
-          headers: { 'X-User-Profile': u }
-        });
+        const res = await fetch(`/api/forecast/fetch-progress?catchment_id=${encodeURIComponent(basinId || '')}${cidsParam}&username=${encodeURIComponent(u)}`, { headers: apiHeaders(u) });
         if (!res.ok) return;
         const prog = await safeParseJsonResponse(res);
         if (!prog || prog._nonJson) return;
@@ -15151,9 +14980,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest';
       const cidsParam = selectedIds.length > 0 ? `&catchment_ids=${encodeURIComponent(selectedIds.join(','))}` : '';
       try {
-        const res = await fetch(`/api/forecast/run-progress?catchment_id=${encodeURIComponent(basinId || '')}${cidsParam}&username=${encodeURIComponent(u)}`, {
-          headers: { 'X-User-Profile': u }
-        });
+        const res = await fetch(`/api/forecast/run-progress?catchment_id=${encodeURIComponent(basinId || '')}${cidsParam}&username=${encodeURIComponent(u)}`, { headers: apiHeaders(u) });
         if (!res.ok) return;
         const prog = await safeParseJsonResponse(res);
         if (!prog || prog._nonJson) return;
@@ -15223,9 +15050,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest';
         const cidsParam = selectedIds.length > 0 ? `&catchment_ids=${encodeURIComponent(selectedIds.join(','))}` : '';
         const modelParam = `&model_id=${encodeURIComponent(getSelectedForecastModelId())}`;
-        const res = await fetch(`/api/forecast/status?catchment_id=${encodeURIComponent(basinId)}${cidsParam}${modelParam}&username=${encodeURIComponent(u)}`, {
-          headers: { 'X-User-Profile': u }
-        });
+        const res = await fetch(`/api/forecast/status?catchment_id=${encodeURIComponent(basinId)}${cidsParam}${modelParam}&username=${encodeURIComponent(u)}`, { headers: apiHeaders(u) });
         const data = await res.json();
         const activeUser = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest';
         if (reqSeq !== fcStatusRequestSeq || u !== activeUser) {
@@ -15389,19 +15214,12 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         }
         try {
           const csvContent = await file.text();
-          const res = await fetch('/api/forecast/upload-streamflow', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-User-Profile': u
-            },
-            body: JSON.stringify({
-              catchment_id: basinId,
-              filename: file.name,
-              csv_content: csvContent,
-              username: u
-            })
-          });
+          const res = await apiPostJson('/api/forecast/upload-streamflow', {
+            catchment_id: basinId,
+            filename: file.name,
+            csv_content: csvContent,
+            username: u
+          }, u);
           const data = await safeParseJsonResponse(res);
           if (!res.ok || data.status !== 'success') {
             throw new Error(data.message || `HTTP ${res.status}`);
@@ -15453,17 +15271,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           if (!basinId) return;
           const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest';
           try {
-            const res = await fetch('/api/forecast/clear-streamflow', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-User-Profile': u
-              },
-              body: JSON.stringify({
-                catchment_id: basinId,
-                username: u
-              })
-            });
+            const res = await apiPostJson('/api/forecast/clear-streamflow', { catchment_id: basinId, username: u }, u);
             const data = await safeParseJsonResponse(res);
             if (!res.ok || data.status !== 'success') {
               throw new Error(data.message || `HTTP ${res.status}`);
@@ -15585,24 +15393,16 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           try {
             const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest';
             fcActiveFetchAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
-            const res = await fetch('/api/forecast/fetch-realtime', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-User-Profile': u
-              },
-              signal: fcActiveFetchAbortController ? fcActiveFetchAbortController.signal : undefined,
-              body: JSON.stringify({
-                catchment_id: basinId || targetIds[0],
-                catchment_ids: targetIds,
-                mode: fcCurrentMode,
-                model_id: getSelectedForecastModelId(),
-                products: reqProds,
-                reference_date: 'latest',
-                async_poll: true,
-                username: u
-              })
-            });
+            const res = await apiPostJson('/api/forecast/fetch-realtime', {
+              catchment_id: basinId || targetIds[0],
+              catchment_ids: targetIds,
+              mode: fcCurrentMode,
+              model_id: getSelectedForecastModelId(),
+              products: reqProds,
+              reference_date: 'latest',
+              async_poll: true,
+              username: u
+            }, u, { signal: fcActiveFetchAbortController ? fcActiveFetchAbortController.signal : undefined });
             let data = await safeParseJsonResponse(res);
             if ((res.ok && (data.status === 'running' || data.async_in_progress)) || data._nonJson) {
               data = await waitForBackgroundFetchCompletion(u, basinId || targetIds[0], targetIds);
@@ -15702,20 +15502,13 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
 
           try {
             const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest';
-            const res = await fetch('/api/forecast/run-model', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-User-Profile': u
-              },
-              body: JSON.stringify({
-                catchment_id: basinId || targetIds[0],
-                catchment_ids: targetIds,
-                mode: fcCurrentMode,
-                model_id: getSelectedForecastModelId(),
-                username: u
-              })
-            });
+            const res = await apiPostJson('/api/forecast/run-model', {
+              catchment_id: basinId || targetIds[0],
+              catchment_ids: targetIds,
+              mode: fcCurrentMode,
+              model_id: getSelectedForecastModelId(),
+              username: u
+            }, u);
             const data = await safeParseJsonResponse(res);
             if (!res.ok || data.status !== 'success') {
               throw new Error(data.message || `HTTP ${res.status}`);
@@ -18919,18 +18712,12 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
 
     async function stopAllActiveDownloads() {
       const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : '';
-      const headers = { 'Content-Type': 'application/json' };
-      if (u) headers['X-User-Profile'] = u;
 
       try {
         if (typeof stopActiveForecastDownload === 'function') {
           await stopActiveForecastDownload();
         } else {
-          await fetch('/api/forecast/cancel-fetch', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ username: u || undefined }),
-          });
+          await apiPostJson('/api/forecast/cancel-fetch', { username: u || undefined }, u);
         }
       } catch (_) {}
 
@@ -18941,11 +18728,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       } catch (_) {}
 
       try {
-        await fetch('/api/jobs/cancel', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ cancel_all: true }),
-        });
+        await apiPostJson('/api/jobs/cancel', { cancel_all: true }, u);
       } catch (_) {}
 
       activeWeatherRefreshJobId = null;
@@ -20444,22 +20227,15 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       setFtStatusBanner(`Extracting global forcings (${lookbackDays} days) for ${getActiveFtBasinDisplayName()}...`, 'info');
 
       try {
-        const res = await fetch('/api/forecast/fetch-realtime', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-User-Profile': u,
-          },
-          body: JSON.stringify({
-            username: u,
-            catchment_id: basinId,
-            catchment_ids: [basinId],
-            mode: 'coldstart',
-            model_id: modelId,
-            lookback_days: lookbackDays,
-            async_poll: true,
-          }),
-        });
+        const res = await apiPostJson('/api/forecast/fetch-realtime', {
+          username: u,
+          catchment_id: basinId,
+          catchment_ids: [basinId],
+          mode: 'coldstart',
+          model_id: modelId,
+          lookback_days: lookbackDays,
+          async_poll: true,
+        }, u);
         const startData = await safeParseJsonResponse(res);
         if (!res.ok || startData.status === 'error') {
           throw new Error(startData.message || startData.error || `HTTP ${res.status}`);
@@ -20476,10 +20252,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
               wasCancelled = true;
               break;
             }
-            const pRes = await fetch(
-              `/api/forecast/fetch-progress?catchment_id=${encodeURIComponent(basinId)}&username=${encodeURIComponent(u)}`,
-              { headers: { 'X-User-Profile': u } }
-            );
+            const pRes = await fetch(`/api/forecast/fetch-progress?catchment_id=${encodeURIComponent(basinId)}&username=${encodeURIComponent(u)}`, { headers: apiHeaders(u) });
             if (!pRes.ok) continue;
             const prog = await safeParseJsonResponse(pRes);
             if (prog && !prog._nonJson) {
@@ -20520,14 +20293,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
       const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : 'guest';
       ftIsExtractingGlobal = false;
       try {
-        await fetch('/api/forecast/cancel-fetch', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-User-Profile': u,
-          },
-          body: JSON.stringify({ username: u, catchment_id: basinId }),
-        });
+        await apiPostJson('/api/forecast/cancel-fetch', { username: u, catchment_id: basinId }, u);
       } catch (_e) {
         // Ignore
       }
@@ -20756,24 +20522,18 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
         subtitle: 'Aligning uploaded observations with catchment forcings and evaluating Epoch 0 baseline simulation...',
         badgeText: 'Uploading CSV...',
       });
-      const headers = { 'Content-Type': 'application/json' };
-      if (u) headers['X-User-Profile'] = u;
       let resp;
       try {
-        resp = await fetch('/api/finetune/upload-csv', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            username: u || undefined,
-            basin_id: basinId,
-            model_id: modelId,
-            data_type: dataType,
-            filename: file.name,
-            csv_content: text,
-            units: selectedUnits,
-            area_km2: areaVal,
-          }),
-        });
+        resp = await apiPostJson('/api/finetune/upload-csv', {
+          username: u || undefined,
+          basin_id: basinId,
+          model_id: modelId,
+          data_type: dataType,
+          filename: file.name,
+          csv_content: text,
+          units: selectedUnits,
+          area_km2: areaVal,
+        }, u);
       } catch (err) {
         setFtWorkspaceLoading(false);
         setFtStatusBanner('Upload error: ' + err.message, 'error');
@@ -20980,13 +20740,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           const basinLabel = getActiveFtBasinDisplayName();
           const modelId = (modelSel && modelSel.value) || DEFAULT_FORECAST_MODEL_ID;
           const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : '';
-          const headers = { 'Content-Type': 'application/json' };
-          if (u) headers['X-User-Profile'] = u;
-          const resp = await fetch('/api/finetune/clear-data', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ username: u || undefined, basin_id: basinId, model_id: modelId }),
-          });
+          const resp = await apiPostJson('/api/finetune/clear-data', { username: u || undefined, basin_id: basinId, model_id: modelId }, u);
           if (resp.ok) {
             const payload = await resp.json();
             setFtStatusBanner('Cleared uploaded data and session for ' + basinLabel + '.', 'info');
@@ -21118,24 +20872,18 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           : (inspectedEntry ? Number(inspectedEntry.epoch) : 0);
         const modelId = (modelSel && modelSel.value) || DEFAULT_FORECAST_MODEL_ID;
         const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : '';
-        const headers = { 'Content-Type': 'application/json' };
-        if (u) headers['X-User-Profile'] = u;
 
         if (confirmSaveBtn) confirmSaveBtn.disabled = true;
         if (confirmSaveBtnTxt) confirmSaveBtnTxt.textContent = 'Saving...';
 
         try {
-          const resp = await fetch('/api/finetune/save-model', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              username: u || undefined,
-              basin_id: basinId,
-              model_id: modelId,
-              epoch: epochToSave,
-              model_name: rawName,
-            }),
-          });
+          const resp = await apiPostJson('/api/finetune/save-model', {
+            username: u || undefined,
+            basin_id: basinId,
+            model_id: modelId,
+            epoch: epochToSave,
+            model_name: rawName,
+          }, u);
           const payload = await safeParseJsonResponse(resp);
           if (!resp.ok || payload.error || payload._nonJson) {
             setFtStatusBanner(payload.error || payload.message || 'Failed to save model checkpoint', 'error');
@@ -21253,11 +21001,7 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           runBtn.disabled = true;
           setFtStatusBanner('Fine-tuning ' + modelId + ' on ' + basinLabel + ' for ' + epochs + ' epoch(s)...', 'info');
 
-          const headers = { 'Content-Type': 'application/json' };
-          if (u) headers['X-User-Profile'] = u;
-
-          const pollHeaders = {};
-          if (u) pollHeaders['X-User-Profile'] = u;
+          const pollHeaders = apiHeaders(u);
           const pollUrl = `/api/finetune/run-progress?basin_id=${encodeURIComponent(basinId)}`;
           const progressTimer = setInterval(async () => {
             if (!ftIsRunning) return;
@@ -21284,23 +21028,19 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
 
           let resp;
           try {
-            resp = await fetch('/api/finetune/run', {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({
-                username: u || undefined,
-                basin_id: basinId,
-                model_id: modelId,
-                epochs: epochs,
-                learning_rate: lr,
-                loss: lossVal,
-                learning_rate_strategy: lrStrat,
-                batch_size: batchSize,
-                finetune_modules: Array.from(ftSelectedModulesSet),
-                split_ratio: splitRatio,
-                forcing_mode: forcingMode,
-              }),
-            });
+            resp = await apiPostJson('/api/finetune/run', {
+              username: u || undefined,
+              basin_id: basinId,
+              model_id: modelId,
+              epochs: epochs,
+              learning_rate: lr,
+              loss: lossVal,
+              learning_rate_strategy: lrStrat,
+              batch_size: batchSize,
+              finetune_modules: Array.from(ftSelectedModulesSet),
+              split_ratio: splitRatio,
+              forcing_mode: forcingMode,
+            }, u);
           } catch (netErr) {
             clearInterval(progressTimer);
             ftIsRunning = false;
@@ -21357,8 +21097,6 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
           const splitRatio = splitSlider ? (parseInt(splitSlider.value, 10) / 100.0) : 0.7;
           const forcingMode = (forcingModeSel && forcingModeSel.value) || '';
           const u = (activeProfileInfo && activeProfileInfo.username) ? activeProfileInfo.username : '';
-          const headers = { 'Content-Type': 'application/json' };
-          if (u) headers['X-User-Profile'] = u;
 
           const reqSeq = ++ftRefreshRequestSeq;
           resetBtn.disabled = true;
@@ -21368,17 +21106,13 @@ openhydronet-run infer --run-dir path/to/model_run/</pre>
             badgeText: 'Resetting...',
           });
           try {
-            const resp = await fetch('/api/finetune/reset', {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({
-                username: u || undefined,
-                basin_id: basinId,
-                model_id: modelId,
-                split_ratio: splitRatio,
-                forcing_mode: forcingMode || undefined,
-              }),
-            });
+            const resp = await apiPostJson('/api/finetune/reset', {
+              username: u || undefined,
+              basin_id: basinId,
+              model_id: modelId,
+              split_ratio: splitRatio,
+              forcing_mode: forcingMode || undefined,
+            }, u);
             const payload = await safeParseJsonResponse(resp);
             if (!resp.ok || payload.error || payload._nonJson) {
               setFtStatusBanner(payload.error || payload.message || 'Failed to reset fine-tuning session', 'error');

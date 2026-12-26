@@ -21,15 +21,12 @@ import copy
 import dataclasses
 import hashlib
 import io
-import json
 import logging
 import math
 import re
 import shutil
 import threading
 import uuid
-import weakref
-from collections import OrderedDict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -40,38 +37,65 @@ import pandas as pd
 import torch
 import xarray as xr
 
-from frontend._safety import assert_no_symlink_components, is_link_or_junction
+from frontend._common import (
+    KeyedLockPool,
+    atomic_write_json,
+    atomic_write_text,
+    clean_float,
+    lru_set,
+    normalize_user_key,
+    read_json_nofollow,
+    require_finite_float,
+)
+from frontend._model_catalog import (
+    CSV_NA_STRINGS,
+    DEFAULT_PRETRAINED_MODELS_DIR,
+    RESERVED_USER_MODEL_NAMES,
+    ProgressStore,
+    extract_area_from_props,
+    find_latest_checkpoint,
+    iter_catalog_model_dirs,
+    model_label_from_meta,
+    read_model_meta,
+    read_profile_static_csv_attributes,
+    resolve_basin_area_km2,
+    resolve_model_run_dir,
+)
 from frontend._zarr_common import (
+    atomic_swap_directory,
     atomic_write_zarr_v2,
     decode_coord,
+    sanitize_preview_list,
     to_naive_utc_index,
     validate_and_open_zarr,
-    validate_positive_area_km2,
     zarr_path_lock,
 )
-from frontend.config import FLOOD_FORECASTING_REPO_DIR
 from frontend.jobs import JobCancelledError, check_current_job_cancelled
 from frontend.profile_manager import (
     get_profile_manager,
     invalidate_zarr_inspect_cache,
     zarr_cache_signature,
 )
+from openhydronet.maas.config import validate_positive_int
 from openhydronet.model.datasetzoo import get_dataset
 from openhydronet.model.datasetzoo.multimet import MultimetDataLoader
 from openhydronet.model.datautils.scaler import Scaler
 from openhydronet.model.modelzoo import (
     BaseModel,
+    apply_finetune_freeze_spec,
     get_model,
     get_model_class,
     load_model_weights,
 )
 from openhydronet.model.training import (
+    create_lr_scheduler,
     get_loss_obj,
     get_optimizer,
     get_regularization_obj,
 )
 from openhydronet.model.utils import resolve_checkpoint, safe_torch_load
 from openhydronet.model.utils.config import Config
+from openhydronet.model.utils.configutils import group_features_list
 from openhydronet.model.utils.errors import (
     AllNaNError,
     NoEvaluationDataError,
@@ -82,12 +106,25 @@ from openhydronet.utils.file_paths import (
     is_zarr_dir,
     validate_safe_path_segment,
 )
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    is_link_or_junction,
+    safe_rmtree,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
     from openhydronet.model.datasetzoo.multimet import Multimet as BaseDataset
     from openhydronet.model.training.loss import BaseLoss
+
+type _DateMatrix = tuple[pd.DatetimeIndex, np.ndarray]
+type _RtResult = tuple[pd.DatetimeIndex, np.ndarray, str]
+type _LoadedArrays = dict[str, _DateMatrix]
+type _Scheduler = (
+    torch.optim.lr_scheduler.LRScheduler
+    | torch.optim.lr_scheduler.ReduceLROnPlateau
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -111,9 +148,10 @@ _MAX_CSV_BASINS = 500
 _MAX_CSV_SPAN_DAYS = 36_525
 _MAX_RECOMMENDED_LOOKBACK_DAYS = 18_250
 _MAX_MODEL_NAME_LEN = 120
-_RESERVED_USER_MODEL_NAMES = frozenset({'hot_start', 'runs'})
 _MAX_PROGRESS_ENTRIES = 128
 _MAX_MODEL_INSPECTION_CACHE = 64
+_CORE_KEYS: tuple[str, str, str] = ('precip', 'temp', 'streamflow')
+_LOCAL_FORCING_SUBKEY = 'shared_embeddings_fc.local_forcing'
 _LOCAL_FORCING_VARS: tuple[str, str] = (
     'local_precipitation',
     'local_temperature',
@@ -136,44 +174,11 @@ _DATE_COLUMN_ALIASES = frozenset(
 _BASIN_COLUMN_ALIASES = frozenset(
     {'basin', 'basin_id', 'catchment_id', 'gauge_id', 'site_no', 'station_id'}
 )
-_REALTIME_PRECIP_CANDIDATES: tuple[tuple[str, str], ...] = (
-    ('HRES', 'hres_total_precipitation'),
-    ('HRES', 'hres_tp'),
-    ('GFS', 'gfs_total_precipitation'),
-    ('GFS', 'gfs_tp'),
-    ('NOAA_GFS', 'gfs_total_precipitation'),
-    ('NOAA_GFS', 'gfs_tp'),
-    ('AIFS', 'aifs_total_precipitation'),
-    ('AIFS', 'aifs_tp'),
-    ('ECMWF_AIFS', 'aifs_total_precipitation'),
-    ('ECMWF_AIFS', 'aifs_tp'),
-    ('IMERG', 'imerg_precipitation'),
-    ('DYNAMICAL_IMERG', 'imerg_precipitation'),
-    ('CPC', 'cpc_precipitation'),
-    ('CPC', 'cpc_precip'),
-    ('ERA5_LAND', 'era5land_total_precipitation_sum'),
-    ('ERA5', 'era5_total_precipitation'),
-)
-_REALTIME_TEMP_CANDIDATES: tuple[tuple[str, str], ...] = (
-    ('HRES', 'hres_temperature_2m'),
-    ('HRES', 'hres_2t'),
-    ('GFS', 'gfs_temperature_2m'),
-    ('GFS', 'gfs_2t'),
-    ('NOAA_GFS', 'gfs_temperature_2m'),
-    ('NOAA_GFS', 'gfs_2t'),
-    ('AIFS', 'aifs_temperature_2m'),
-    ('AIFS', 'aifs_2t'),
-    ('ECMWF_AIFS', 'aifs_temperature_2m'),
-    ('ECMWF_AIFS', 'aifs_2t'),
-    ('ERA5_LAND', 'era5land_temperature_2m'),
-    ('ERA5', 'era5_temperature_2m'),
-)
 SUPPORTED_FORCING_MODES: tuple[str, ...] = (
     'global_only',
     'global_and_local',
     'local_only',
 )
-_NA_STRINGS = frozenset({'', 'nan', 'null', 'none', 'na', 'n/a'})
 _SUPPORTED_DATA_TYPES = frozenset(
     {
         'precip',
@@ -194,9 +199,7 @@ PRETRAINED_MODEL_DIRS: tuple[tuple[str, str, Path], ...] = (
     (
         'google-floodhub-settings-110-epochs',
         'Google FloodHub Pretrained (110 Epochs)',
-        FLOOD_FORECASTING_REPO_DIR
-        / 'pretrained-models'
-        / 'google-floodhub-settings-110-epochs',
+        DEFAULT_PRETRAINED_MODELS_DIR / 'google-floodhub-settings-110-epochs',
     ),
 )
 
@@ -233,115 +236,178 @@ _AUTO_WRAPPER_NAME_RE = re.compile(
     r'^(?:Delineated Catchment|Uploaded Watershed)\s*\((catchment_.*)\)$',
     re.IGNORECASE,
 )
-_PRODUCT_DIR_ALIASES: dict[str, tuple[str, ...]] = {
-    'HRES': ('HRES', 'ECMWF_HRES'),
-    'AIFS': ('AIFS', 'ECMWF_AIFS'),
-    'IMERG': ('IMERG', 'DYNAMICAL_IMERG'),
-    'CPC': ('CPC',),
-    'GFS': ('GFS', 'NOAA_GFS'),
-    'ERA5': ('ERA5', 'ERA5_LAND'),
-    'GRAPHCAST': ('GRAPHCAST',),
-}
-_FINETUNE_INPUT_PRODUCT_SPECS: tuple[dict[str, object], ...] = (
-    {
-        'product': 'IMERG',
-        'label': 'IMERG',
-        'role': 'hindcast',
-        'model_keys': ('imerg',),
-        'folders': ('IMERG', 'DYNAMICAL_IMERG'),
-        'precip_vars': ('imerg_precipitation', 'precipitation'),
-        'temp_vars': (),
-    },
-    {
-        'product': 'CPC',
-        'label': 'CPC',
-        'role': 'hindcast',
-        'model_keys': ('cpc',),
-        'folders': ('CPC',),
-        'precip_vars': ('cpc_precipitation', 'cpc_precip', 'precipitation'),
-        'temp_vars': (),
-    },
-    {
-        'product': 'ERA5_LAND',
-        'label': 'ERA5-Land',
-        'role': 'hindcast',
-        'model_keys': ('era5', 'era5_land', 'era5land'),
-        'folders': ('ERA5_LAND', 'ERA5'),
-        'precip_vars': (
-            'era5land_total_precipitation_sum',
-            'era5_total_precipitation',
-            'total_precipitation_sum',
-        ),
-        'temp_vars': (
-            'era5land_temperature_2m',
-            'era5_temperature_2m',
-            'temperature_2m',
-        ),
-    },
-    {
-        'product': 'HRES',
-        'label': 'ECMWF HRES',
-        'role': 'forecast',
-        'model_keys': ('hres', 'ecmwf_hres'),
-        'folders': ('HRES', 'ECMWF_HRES'),
-        'precip_vars': ('hres_total_precipitation', 'hres_tp'),
-        'temp_vars': ('hres_temperature_2m', 'hres_2t'),
-    },
-    {
-        'product': 'GRAPHCAST',
-        'label': 'GraphCast',
-        'role': 'forecast',
-        'model_keys': ('graphcast',),
-        'folders': ('GRAPHCAST',),
-        'precip_vars': (
-            'graphcast_total_precipitation',
-            'graphcast_tp',
-            'total_precipitation',
-        ),
-        'temp_vars': (
-            'graphcast_temperature_2m',
-            'graphcast_2t',
-            'temperature_2m',
-        ),
-    },
-    {
-        'product': 'AIFS',
-        'label': 'ECMWF AIFS',
-        'role': 'forecast',
-        'model_keys': ('aifs', 'ecmwf_aifs'),
-        'folders': ('AIFS', 'ECMWF_AIFS'),
-        'precip_vars': ('aifs_total_precipitation', 'aifs_tp'),
-        'temp_vars': ('aifs_temperature_2m', 'aifs_2t'),
-    },
-    {
-        'product': 'GFS',
-        'label': 'NOAA GFS',
-        'role': 'forecast',
-        'model_keys': ('gfs', 'noaa_gfs'),
-        'folders': ('GFS', 'NOAA_GFS'),
-        'precip_vars': ('gfs_total_precipitation', 'gfs_tp'),
-        'temp_vars': ('gfs_temperature_2m', 'gfs_2t'),
-    },
-)
 
 
 @dataclasses.dataclass(frozen=True)
-class _FinetuneConfigParams:
-    """Parameters used to construct a per-basin fine-tuning ``Config``."""
+class _ProductSpec:
+    """Canonical metadata, folder aliases, and variable names for a product."""
 
-    base_cfg: Config
-    base_run_dir: Path
-    run_dir: Path
-    zarr_root: Path
-    global_dyn_dir: Path
-    attr_path: Path
-    partition: dict[str, object]
-    lead_time: int
-    lr_val: float
-    loss_val: str
-    lr_strat_val: str
-    bs_val: int
-    include_local_forcing: bool = True
+    product: str
+    label: str
+    role: str
+    model_keys: tuple[str, ...]
+    folders: tuple[str, ...]
+    precip_vars: tuple[str, ...] = ()
+    temp_vars: tuple[str, ...] = ()
+    rt_priority: int | None = None
+
+
+def _toks(spec: str, sep: str | None = None) -> tuple[str, ...]:
+    return tuple(spec.split(sep)) if spec else ()
+
+
+def _pspec(  # noqa: PLR0913
+    product: str,
+    label: str,
+    role: str,
+    model_keys: str,
+    folders: str,
+    *,
+    p: str = '',
+    t: str = '',
+    prio: int | None = None,
+) -> _ProductSpec:
+    return _ProductSpec(
+        product,
+        label,
+        role,
+        _toks(model_keys, '|'),
+        _toks(folders, '|'),
+        _toks(p, '|'),
+        _toks(t, '|'),
+        prio,
+    )
+
+
+_FINETUNE_INPUT_PRODUCT_SPECS: tuple[_ProductSpec, ...] = (
+    _pspec(
+        'IMERG',
+        'IMERG',
+        'hindcast',
+        'imerg',
+        'IMERG|DYNAMICAL_IMERG',
+        p='imerg_precipitation|precipitation',
+        prio=4,
+    ),
+    _pspec(
+        'CPC',
+        'CPC',
+        'hindcast',
+        'cpc',
+        'CPC',
+        p='cpc_precipitation|cpc_precip|precipitation',
+        prio=5,
+    ),
+    _pspec(
+        'ERA5_LAND',
+        'ERA5-Land',
+        'hindcast',
+        'era5|era5_land|era5land',
+        'ERA5_LAND|ERA5',
+        p='era5land_total_precipitation_sum|era5_total_precipitation|total_precipitation_sum',
+        t='era5land_temperature_2m|era5_temperature_2m|temperature_2m',
+        prio=6,
+    ),
+    _pspec(
+        'HRES',
+        'ECMWF HRES',
+        'forecast',
+        'hres|ecmwf_hres',
+        'HRES|ECMWF_HRES',
+        p='hres_total_precipitation|hres_tp',
+        t='hres_temperature_2m|hres_2t',
+        prio=1,
+    ),
+    _pspec(
+        'GRAPHCAST',
+        'GraphCast',
+        'forecast',
+        'graphcast',
+        'GRAPHCAST',
+        p='graphcast_total_precipitation|graphcast_tp|total_precipitation',
+        t='graphcast_temperature_2m|graphcast_2t|temperature_2m',
+    ),
+    _pspec(
+        'AIFS',
+        'ECMWF AIFS',
+        'forecast',
+        'aifs|ecmwf_aifs',
+        'AIFS|ECMWF_AIFS',
+        p='aifs_total_precipitation|aifs_tp',
+        t='aifs_temperature_2m|aifs_2t',
+        prio=3,
+    ),
+    _pspec(
+        'GFS',
+        'NOAA GFS',
+        'forecast',
+        'gfs|noaa_gfs',
+        'GFS|NOAA_GFS',
+        p='gfs_total_precipitation|gfs_tp',
+        t='gfs_temperature_2m|gfs_2t',
+        prio=2,
+    ),
+)
+_PRODUCT_DIR_ALIASES: dict[str, tuple[str, ...]] = {
+    (a := alias.upper()): (
+        (a, *(f for f in s.folders if f != a)) if a in s.folders else s.folders
+    )
+    for s in _FINETUNE_INPUT_PRODUCT_SPECS
+    for alias in (s.product, *s.model_keys)
+}
+_REALTIME_PRODUCT_SPECS: tuple[_ProductSpec, ...] = tuple(
+    sorted(
+        (s for s in _FINETUNE_INPUT_PRODUCT_SPECS if s.rt_priority is not None),
+        key=lambda s: int(s.rt_priority or 0),
+    )
+)
+_REALTIME_PRECIP_CANDIDATES = tuple(
+    (f, v)
+    for s in _REALTIME_PRODUCT_SPECS
+    for f in s.folders
+    for v in s.precip_vars
+)
+_REALTIME_TEMP_CANDIDATES = tuple(
+    (f, v)
+    for s in _REALTIME_PRODUCT_SPECS
+    for f in s.folders
+    for v in s.temp_vars
+)
+
+_UNAVAILABLE_MODEL_DEFAULTS: dict[str, object] = {
+    'available': False,
+    'supported_lr_strategies': list(SUPPORTED_LR_STRATEGIES),
+    **dict.fromkeys(
+        _toks(
+            'architecture architecture_class head default_loss '
+            'default_learning_rate default_lr_strategy default_batch_size '
+            'seq_length lead_time forecast_overlap predict_last_n '
+            'hidden_size total_parameters'
+        )
+    ),
+    **{
+        k: []
+        for k in _toks(
+            'allowed_losses tunable_component_names tunable_components '
+            'base_hindcast_products base_forecast_products static_attributes '
+            'target_variables'
+        )
+    },
+}
+_IDLE_PROGRESS_DEFAULTS: dict[str, object] = {
+    'active': False,
+    'status': 'idle',
+    'phase': 'idle',
+    'percent': 0.0,
+    'message': 'Idle',
+    **dict.fromkeys(
+        _toks(
+            'step_epoch completed_step_epochs total_step_epochs '
+            'current_epoch start_epoch target_total_epoch'
+        ),
+        0,
+    ),
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -378,7 +444,7 @@ class _EpochEvalContext:
     unfrozen_parts: list[str]
     clip_targets_to_zero: bool = False
     mask_untrained_local_at_epoch0: bool = False
-    progress_key: tuple[str, str, str] | None = None
+    tracker: _RunProgressTracker | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -392,40 +458,12 @@ class _RunOptions:
     lr_strat_val: str
     bs_val: int
     finetune_modules: list[str] | dict[str, object] | None
-    split_ratio: float
+    split_ratio: float | None
     forcing_mode: str | None
 
 
-@dataclasses.dataclass(frozen=True)
-class _SessionPersistMeta:
-    """Metadata needed to persist ``session_state.json`` after each epoch."""
-
-    state_path: Path
-    basin_id: str
-    model_id: str
-    partition: dict[str, object]
-    resolved_forcing_mode: str
-    input_data_digest: str
-    epochs_per_step: int
-    requested_lr: float
-    loss_val: str
-    lr_strat_val: str
-    bs_val: int
-
-
-_WORKSPACE_LOCKS_GUARD = threading.Lock()
-_WORKSPACE_LOCKS: weakref.WeakValueDictionary[
-    tuple[str, str, str], threading.RLock
-] = weakref.WeakValueDictionary()
-
-
-def _get_workspace_lock(key: tuple[str, str, str]) -> threading.RLock:
-    with _WORKSPACE_LOCKS_GUARD:
-        lock = _WORKSPACE_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _WORKSPACE_LOCKS[key] = lock
-        return lock
+_clean_user = normalize_user_key
+_WORKSPACE_LOCKS = KeyedLockPool()
 
 
 @contextlib.contextmanager
@@ -433,47 +471,102 @@ def _workspace_lock(
     username: str, basin_id: str, model_id: str = '*'
 ) -> Iterator[None]:
     """Acquire consistent per-(user, basin) and optional model locks."""
-    clean_user = (username or 'guest').strip() or 'guest'
-    clean_basin = (basin_id or '').strip()
+    prefix = f'{_clean_user(username)}\x00{(basin_id or "").strip()}\x00'
     clean_model = (model_id or '*').strip() or '*'
-    basin_lock = _get_workspace_lock((clean_user, clean_basin, '*'))
-    if clean_model == '*':
-        with basin_lock:
+    with _WORKSPACE_LOCKS.get(f'{prefix}*'):
+        if clean_model == '*':
             yield
-        return
-    model_lock = _get_workspace_lock((clean_user, clean_basin, clean_model))
-    with basin_lock, model_lock:
-        yield
+        else:
+            with _WORKSPACE_LOCKS.get(f'{prefix}{clean_model}'):
+                yield
 
 
-_FINETUNE_RUN_PROGRESS_LOCK = threading.Lock()
-_FINETUNE_RUN_PROGRESS: OrderedDict[tuple[str, str, str], dict[str, object]] = (
-    OrderedDict()
+def _resolve_default_basin_id(
+    username: str, basin_id: str, *, load_all: bool = False
+) -> tuple[str, list[dict[str, object]]]:
+    clean = (basin_id or '').strip()
+    needs_default = not clean or clean == 'custom_basin_01'
+    user_basins = (
+        list_user_clipped_basins(username)
+        if (load_all or needs_default)
+        else []
+    )
+    if needs_default and user_basins:
+        clean = str(user_basins[0]['basin_id'])
+    return clean or 'custom_basin_01', user_basins
+
+
+_FINETUNE_PROGRESS: ProgressStore[tuple[str, str, str]] = ProgressStore(
+    _MAX_PROGRESS_ENTRIES
 )
 
 
-def _update_finetune_run_progress(
-    progress_key: tuple[str, str, str] | None,
-    **fields: object,
-) -> None:
-    if progress_key is None:
-        return
-    clean_user = (progress_key[0] or 'guest').strip() or 'guest'
-    clean_basin = (progress_key[1] or '').strip()
-    clean_model = (progress_key[2] or '*').strip() or '*'
-    if not clean_basin:
-        return
-    key = (clean_user, clean_basin, clean_model)
-    with _FINETUNE_RUN_PROGRESS_LOCK:
-        cur = dict(_FINETUNE_RUN_PROGRESS.get(key, {}))
-        cur.update(fields)
-        cur['basin_id'] = clean_basin
-        cur['model_id'] = clean_model
-        cur['updated_at'] = datetime.now(UTC).isoformat()
-        _FINETUNE_RUN_PROGRESS[key] = cur
-        _FINETUNE_RUN_PROGRESS.move_to_end(key)
-        while len(_FINETUNE_RUN_PROGRESS) > _MAX_PROGRESS_ENTRIES:
-            _FINETUNE_RUN_PROGRESS.popitem(last=False)
+class _RunProgressTracker:
+    """Emit structured progress snapshots for a single fine-tuning run."""
+
+    def __init__(
+        self,
+        key: tuple[str, str, str] | None,
+        total_epochs: int,
+        start_epoch: int = 0,
+    ) -> None:
+        self.key = key
+        self.total_epochs = total_epochs
+        self.start_epoch = start_epoch
+
+    def _write(self, fields: Mapping[str, object]) -> None:
+        if self.key is None or not (basin := (self.key[1] or '').strip()):
+            return
+        model = (self.key[2] or '*').strip() or '*'
+        _FINETUNE_PROGRESS.merge(
+            (_clean_user(self.key[0]), basin, model),
+            {
+                **fields,
+                'basin_id': basin,
+                'model_id': model,
+                'updated_at': datetime.now(UTC).isoformat(),
+            },
+        )
+
+    def emit(  # noqa: PLR0913
+        self,
+        phase: str,
+        step_epoch: int,
+        percent: float,
+        message: str,
+        *,
+        completed: int | None = None,
+        status: str = 'running',
+    ) -> None:
+        """Publish an updated progress record for ``self.key``."""
+        self._write(
+            {
+                'active': status == 'running',
+                'status': status,
+                'phase': phase,
+                'step_epoch': step_epoch,
+                'completed_step_epochs': (
+                    step_epoch if completed is None else completed
+                ),
+                'total_step_epochs': self.total_epochs,
+                'current_epoch': self.start_epoch + step_epoch,
+                'start_epoch': self.start_epoch,
+                'target_total_epoch': self.start_epoch + self.total_epochs,
+                'percent': percent,
+                'message': message,
+            }
+        )
+
+    def fail(self, status: str, exc: Exception) -> None:
+        """Record a terminal ``cancelled`` or ``error`` state."""
+        self._write(
+            {
+                'active': False,
+                'status': status,
+                'phase': status,
+                'message': str(exc),
+            }
+        )
 
 
 def _clear_finetune_run_progress(
@@ -481,22 +574,13 @@ def _clear_finetune_run_progress(
     basin_id: str,
     model_id: str | None = None,
 ) -> None:
-    clean_user = (username or 'guest').strip() or 'guest'
-    clean_basin = (basin_id or '').strip()
-    clean_model = (model_id or '').strip() or None
-    with _FINETUNE_RUN_PROGRESS_LOCK:
-        if clean_model is not None:
-            _FINETUNE_RUN_PROGRESS.pop(
-                (clean_user, clean_basin, clean_model), None
-            )
-            return
-        to_delete = [
-            k
-            for k in _FINETUNE_RUN_PROGRESS
-            if k[0] == clean_user and k[1] == clean_basin
-        ]
-        for key in to_delete:
-            _FINETUNE_RUN_PROGRESS.pop(key, None)
+    clean_user, clean_basin = _clean_user(username), (basin_id or '').strip()
+    if clean_model := (model_id or '').strip():
+        _FINETUNE_PROGRESS.pop((clean_user, clean_basin, clean_model))
+    else:
+        _FINETUNE_PROGRESS.clear_matching(
+            lambda k: k[0] == clean_user and k[1] == clean_basin
+        )
 
 
 def get_finetune_run_progress(
@@ -505,57 +589,44 @@ def get_finetune_run_progress(
     model_id: str | None = None,
 ) -> dict[str, object]:
     """Return live epoch progress for an active or completed fine-tuning run."""
-    clean_user = (username or 'guest').strip() or 'guest'
-    clean_basin = (basin_id or '').strip()
-    if not clean_basin or clean_basin == 'custom_basin_01':
-        user_basins = list_user_clipped_basins(clean_user)
-        if user_basins:
-            clean_basin = str(user_basins[0]['basin_id'])
-    clean_basin = clean_basin or 'custom_basin_01'
+    clean_user = _clean_user(username)
+    clean_basin, _ = _resolve_default_basin_id(clean_user, basin_id)
     clean_model = (model_id or '').strip() or None
-    with _FINETUNE_RUN_PROGRESS_LOCK:
-        state: dict[str, object] | None = None
-        if clean_model is not None:
-            found = _FINETUNE_RUN_PROGRESS.get(
-                (clean_user, clean_basin, clean_model)
-            )
-            if found is not None:
-                state = copy.deepcopy(found)
-        else:
-            for key in reversed(_FINETUNE_RUN_PROGRESS):
-                if key[0] == clean_user and key[1] == clean_basin:
-                    state = copy.deepcopy(_FINETUNE_RUN_PROGRESS[key])
-                    break
-    if not state:
-        return {
-            'basin_id': clean_basin,
-            'model_id': clean_model,
-            'active': False,
-            'status': 'idle',
-            'phase': 'idle',
-            'step_epoch': 0,
-            'completed_step_epochs': 0,
-            'total_step_epochs': 0,
-            'current_epoch': 0,
-            'start_epoch': 0,
-            'target_total_epoch': 0,
-            'percent': 0.0,
-            'message': 'Idle',
-        }
-    return state
+    idle = {
+        **_IDLE_PROGRESS_DEFAULTS,
+        'basin_id': clean_basin,
+        'model_id': clean_model,
+    }
+    if clean_model is not None:
+        return _FINETUNE_PROGRESS.snapshot(
+            (clean_user, clean_basin, clean_model), idle
+        )
+    with _FINETUNE_PROGRESS.lock:
+        found = next(
+            (
+                _FINETUNE_PROGRESS.by_user[k]
+                for k in reversed(_FINETUNE_PROGRESS.by_user)
+                if k[0] == clean_user and k[1] == clean_basin
+            ),
+            None,
+        )
+        return copy.deepcopy(found) if found is not None else idle
+
+
+def _read_json_dict(path: Path) -> dict[str, object]:
+    """Read a regular non-symlink JSON object, returning ``{}`` on error."""
+    try:
+        raw = read_json_nofollow(path, missing_ok=True, reject_non_finite=True)
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
 
 
 def _atomic_write_json(path: Path, payload: object) -> None:
     """Atomically write strict RFC 8259 JSON (rejecting NaN/Infinity)."""
-    serialized = json.dumps(payload, indent=2, allow_nan=False)
-    with atomic_write_path(path, suffix='.json.tmp') as tmp_path:
-        tmp_path.write_text(serialized, encoding='utf-8')
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Atomically write UTF-8 text to ``path``."""
-    with atomic_write_path(path, suffix='.txt.tmp') as tmp_path:
-        tmp_path.write_text(content, encoding='utf-8')
+    atomic_write_json(
+        path, payload, sanitize_non_finite=False, suffix='.json.tmp'
+    )
 
 
 def _atomic_torch_save(payload: object, target: Path) -> None:
@@ -564,29 +635,35 @@ def _atomic_torch_save(payload: object, target: Path) -> None:
         torch.save(payload, tmp_path)
 
 
-def _write_zarr_v2_clean(
-    ds: xr.Dataset,
-    target_path: Path,
-    *,
-    chunk_spec: Mapping[str, int],
+def _fmt_date(ts: pd.Timestamp) -> str:
+    return ts.strftime('%Y-%m-%d')
+
+
+def _check_allowed_options(
+    options: Mapping[str, object], allowed: set[str]
 ) -> None:
-    """Write ``ds`` as consolidated Zarr v2 with object-typed string coords."""
-    coord_updates: dict[str, object] = {}
-    for coord_name, coord_var in ds.coords.items():
-        dtype = coord_var.dtype
-        is_string_like = (
-            dtype.kind in ('U', 'S', 'T')
-            or str(dtype) in ('str', 'string')
-            or isinstance(dtype, pd.StringDtype)
-        )
-        if is_string_like:
-            decoded = np.asarray(
-                [decode_coord(v) for v in coord_var.to_numpy()],
-                dtype=object,
-            )
-            coord_updates[str(coord_name)] = (coord_var.dims, decoded)
-    clean_ds = ds.assign_coords(coord_updates) if coord_updates else ds
-    atomic_write_zarr_v2(clean_ds, target_path, chunk_spec=chunk_spec)
+    unknown = set(options) - allowed
+    if unknown:
+        raise TypeError(f'Unexpected keyword argument(s): {sorted(unknown)}')
+
+
+def _saved_epoch(state: Mapping[str, object]) -> int:
+    val = state.get('current_epoch', 0)
+    return val if isinstance(val, int) and not isinstance(val, bool) else 0
+
+
+def _clamp_split_ratio(ratio: float) -> float:
+    return min(_MAX_SPLIT_RATIO, max(_MIN_SPLIT_RATIO, ratio))
+
+
+def _saved_split_ratio(state: Mapping[str, object]) -> float | None:
+    fval = clean_float(state.get('split_ratio'), decimals=None)
+    return _clamp_split_ratio(fval) if fval is not None else None
+
+
+def _saved_forcing_mode(state: Mapping[str, object]) -> str | None:
+    raw = str(state.get('forcing_mode') or '').strip().lower()
+    return raw if raw in SUPPORTED_FORCING_MODES else None
 
 
 @contextlib.contextmanager
@@ -619,9 +696,7 @@ def _validate_finite_float(
         value, (int, float, np.number)
     ):
         raise TypeError(f'{field_name} must be a finite number.')
-    fval = float(value)
-    if not math.isfinite(fval):
-        raise ValueError(f'{field_name} must be a finite number (got {value}).')
+    fval = require_finite_float(value, name=field_name)
     if strictly_positive and fval <= 0.0:
         raise ValueError(f'{field_name} must be > 0 (got {fval}).')
     if min_val is not None and fval < min_val:
@@ -640,11 +715,9 @@ def _validate_positive_int(
 ) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f'{field_name} must be an integer.')
-    if value < min_val:
-        raise ValueError(f'{field_name} must be >= {min_val} (got {value}).')
-    if max_val is not None and value > max_val:
-        raise ValueError(f'{field_name} must be <= {max_val} (got {value}).')
-    return value
+    return validate_positive_int(
+        value, label=field_name, min_val=min_val, max_val=max_val
+    )
 
 
 def _session_root(username: str, basin_id: str, model_id: str) -> Path:
@@ -658,18 +731,6 @@ def _basin_data_root(username: str, basin_id: str) -> Path:
     profile_dir = get_profile_manager().get_profile_dir(username)
     safe_basin = _require_safe_id(basin_id, 'basin_id')
     return profile_dir / 'finetune_data' / safe_basin
-
-
-def _find_latest_checkpoint(run_dir: Path) -> tuple[Path | None, int]:
-    if not run_dir.is_dir() or is_link_or_junction(run_dir):
-        return None, 0
-    try:
-        safe_dir = assert_no_symlink_components(run_dir, label='run_dir')
-        epoch, ckpt_path, _ = resolve_checkpoint(safe_dir, label='run_dir')
-        assert_no_symlink_components(ckpt_path, label='checkpoint')
-    except (FileNotFoundError, ValueError, OSError):
-        return None, 0
-    return ckpt_path, epoch
 
 
 def _state_dict_has_local_forcing(state_dict: Mapping[str, object]) -> bool:
@@ -686,45 +747,36 @@ def _checkpoint_has_local_forcing(ckpt_path: Path) -> bool:
     return isinstance(loaded, dict) and _state_dict_has_local_forcing(loaded)
 
 
-def _extract_product_groups(
-    inputs_cfg: dict[str, list[str]] | list[str] | list[list[str]] | None,
-) -> list[str]:
-    if isinstance(inputs_cfg, dict):
-        return list(inputs_cfg.keys())
-    if isinstance(inputs_cfg, list):
-        groups: list[str] = []
-        for entry in inputs_cfg:
-            items = entry if isinstance(entry, list) else [entry]
-            for feat in items:
-                prefix = str(feat).split('_', 1)[0]
-                if prefix and prefix not in groups:
-                    groups.append(prefix)
-        return groups
-    return []
+def _input_groups(inputs_cfg: object) -> dict[str, list[str]]:
+    if isinstance(inputs_cfg, (dict, list)):
+        return group_features_list(inputs_cfg)
+    return {}
+
+
+def _allowed_losses_for_head(head: object) -> tuple[str, ...]:
+    if str(head).lower() in ('cmal', 'cmal_deterministic'):
+        return ('CMALLoss',)
+    return ('MSE', 'NSE', 'RMSE')
 
 
 def _normalize_lr_strategy_name(raw_strategy: object) -> str:
-    text = str(raw_strategy or '').strip()
-    if not text or text.lower() == 'constant':
-        return 'ConstantLR'
-    for canonical in SUPPORTED_LR_STRATEGIES:
-        if text.lower() == canonical.lower():
-            return canonical
+    text = str(raw_strategy or '').strip().lower()
+    if text and text != 'constant':
+        for canonical in SUPPORTED_LR_STRATEGIES:
+            if text == canonical.lower():
+                return canonical
     return 'ConstantLR'
 
 
 def _default_head_component_name(component_names: Sequence[str]) -> str:
-    if 'head' in component_names:
-        return 'head'
-    if 'forecast_head' in component_names:
-        return 'forecast_head'
+    for candidate in ('head', 'forecast_head'):
+        if candidate in component_names:
+            return candidate
     return component_names[-1] if component_names else 'head'
 
 
 _MODEL_INSPECTION_CACHE_LOCK = threading.Lock()
-_MODEL_INSPECTION_CACHE: OrderedDict[tuple[object, ...], dict[str, object]] = (
-    OrderedDict()
-)
+_MODEL_INSPECTION_CACHE: dict[tuple[object, ...], dict[str, object]] = {}
 
 
 def _evict_model_inspection_cache(
@@ -735,56 +787,54 @@ def _evict_model_inspection_cache(
         if model_id is None and target_dir_str is None:
             _MODEL_INSPECTION_CACHE.clear()
             return
-        to_remove = [
-            key
-            for key in _MODEL_INSPECTION_CACHE
-            if (model_id is not None and key[0] == model_id)
-            or (target_dir_str is not None and key[2] == target_dir_str)
-        ]
-        for key in to_remove:
+        for key in [
+            k
+            for k in _MODEL_INSPECTION_CACHE
+            if (model_id is not None and k[0] == model_id)
+            or (target_dir_str is not None and k[2] == target_dir_str)
+        ]:
             _MODEL_INSPECTION_CACHE.pop(key, None)
 
 
-def _describe_tunable_components(
-    model: BaseModel,
-) -> list[dict[str, object]]:
+def _describe_tunable_components(model: BaseModel) -> list[dict[str, object]]:
     """Inspect tunable components and dynamic embeddings on a model."""
     newly_init = set(model.newly_initialized_embeddings)
     dynamic_groups = set(model.dynamic_embedding_modules)
+
+    def _entry(
+        part: str,
+        mod: torch.nn.Module,
+        *,
+        sub: str | None = None,
+        is_new: bool = False,
+    ) -> dict[str, object]:
+        return {
+            'id': part if sub is None else f'{part}.{sub}',
+            'name': part if sub is None else sub,
+            'group': part,
+            'is_subkey': sub is not None,
+            'num_parameters': int(sum(p.numel() for p in mod.parameters())),
+            'newly_initialized': is_new,
+            'required': is_new,
+        }
+
     components: list[dict[str, object]] = []
-    for part_name in model.module_parts:
-        module = getattr(model, part_name)
-        total_params = sum(p.numel() for p in module.parameters())
-        is_module_dict = isinstance(module, torch.nn.ModuleDict)
-        subcomponents: list[dict[str, object]] = []
-        if is_module_dict:
-            for sub_key, sub_mod in module.items():
-                sub_params = sum(p.numel() for p in sub_mod.parameters())
-                is_new = (part_name, sub_key) in newly_init
-                subcomponents.append(
-                    {
-                        'id': f'{part_name}.{sub_key}',
-                        'name': sub_key,
-                        'group': part_name,
-                        'is_subkey': True,
-                        'num_parameters': int(sub_params),
-                        'newly_initialized': bool(is_new),
-                        'required': bool(is_new),
-                    }
-                )
+    for part in model.module_parts:
+        mod = getattr(model, part)
+        is_md = isinstance(mod, torch.nn.ModuleDict)
+        subs = (
+            [
+                _entry(part, m, sub=k, is_new=(part, k) in newly_init)
+                for k, m in mod.items()
+            ]
+            if is_md
+            else []
+        )
         components.append(
             {
-                'id': part_name,
-                'name': part_name,
-                'group': part_name,
-                'is_subkey': False,
-                'is_dynamic_embedding_group': (
-                    part_name in dynamic_groups or is_module_dict
-                ),
-                'num_parameters': int(total_params),
-                'newly_initialized': False,
-                'required': False,
-                'subcomponents': subcomponents,
+                **_entry(part, mod),
+                'is_dynamic_embedding_group': part in dynamic_groups or is_md,
+                'subcomponents': subs,
             }
         )
     return components
@@ -801,7 +851,7 @@ def _inspect_model_from_run_dir(
     cfg_path = assert_no_symlink_components(
         safe_run_dir / 'config.yml', label='model config.yml'
     )
-    ckpt_path, ckpt_epoch = _find_latest_checkpoint(safe_run_dir)
+    ckpt_path, ckpt_epoch = find_latest_checkpoint(safe_run_dir)
     if not cfg_path.is_file() or ckpt_path is None:
         raise FileNotFoundError(
             f'Model directory {run_dir} is missing config.yml or checkpoint.'
@@ -823,65 +873,49 @@ def _inspect_model_from_run_dir(
     with _MODEL_INSPECTION_CACHE_LOCK:
         cached_info = _MODEL_INSPECTION_CACHE.get(cache_key)
         if cached_info is not None:
-            _MODEL_INSPECTION_CACHE.move_to_end(cache_key)
+            lru_set(
+                _MODEL_INSPECTION_CACHE,
+                cache_key,
+                cached_info,
+                _MAX_MODEL_INSPECTION_CACHE,
+            )
             return copy.deepcopy(cached_info)
 
     cfg = Config(cfg_path, dev_mode=True)
-    cfg_dict = cfg.as_dict().copy()
-    cfg_dict['compile'] = False
-    cfg_dict['device'] = 'cpu'
-    cfg_dict['run_dir'] = str(safe_run_dir)
-    cfg_dict['base_run_dir'] = str(safe_run_dir)
-    cfg_dict['is_finetuning'] = False
+    cfg_dict = {
+        **cfg.as_dict(),
+        'compile': False,
+        'device': 'cpu',
+        'run_dir': str(safe_run_dir),
+        'base_run_dir': str(safe_run_dir),
+        'is_finetuning': False,
+    }
 
+    model_cls = get_model_class(cfg.model)
     newly_init: set[tuple[str, str]] = set()
-    if extra_local_products and isinstance(
-        cfg_dict.get('hindcast_inputs'), dict
+    if (
+        extra_local_products
+        and 'shared_embeddings_fc'
+        in getattr(model_cls, 'dynamic_embedding_modules', ())
+        and isinstance(cfg_dict.get('hindcast_inputs'), dict)
     ):
-        hindcast_in = dict(cfg_dict.get('hindcast_inputs', {}))
+        hindcast_in = dict(cfg_dict['hindcast_inputs'])
         forecast_in = (
-            dict(cfg_dict.get('forecast_inputs', {}))
+            dict(cfg_dict['forecast_inputs'])
             if isinstance(cfg_dict.get('forecast_inputs'), dict)
             else {}
         )
         for prod_key, bands in extra_local_products.items():
-            already_present = (
-                prod_key in hindcast_in and prod_key in forecast_in
-            )
+            if prod_key not in hindcast_in or prod_key not in forecast_in:
+                newly_init.add(('shared_embeddings_fc', prod_key))
             hindcast_in[prod_key] = list(bands)
             forecast_in[prod_key] = list(bands)
-            if not already_present:
-                newly_init.add(('shared_embeddings_fc', prod_key))
         cfg_dict['hindcast_inputs'] = hindcast_in
         cfg_dict['forecast_inputs'] = forecast_in
 
-    inspect_cfg = Config(cfg_dict, dev_mode=True)
-    model_cls = get_model_class(inspect_cfg.model)
-    model = get_model(inspect_cfg)
+    model = get_model(Config(cfg_dict, dev_mode=True))
     if isinstance(model, BaseModel) and newly_init:
         model.newly_initialized_embeddings = set(newly_init)
-
-    components = (
-        _describe_tunable_components(model)
-        if isinstance(model, BaseModel)
-        else []
-    )
-    total_params = sum(p.numel() for p in model.parameters())
-
-    head_name = str(cfg.head).lower()
-    allowed_losses = (
-        ['CMALLoss']
-        if head_name in ('cmal', 'cmal_deterministic')
-        else ['MSE', 'NSE', 'RMSE']
-    )
-    default_loss = (
-        'CMALLoss'
-        if head_name in ('cmal', 'cmal_deterministic')
-        else str(cfg.loss).upper()
-    )
-    if default_loss not in allowed_losses:
-        default_loss = allowed_losses[0]
-    tunable_names = list(model_cls.module_parts)
 
     result: dict[str, object] = {
         'model_id': model_id,
@@ -893,8 +927,8 @@ def _inspect_model_from_run_dir(
         'architecture': str(cfg.model),
         'architecture_class': model_cls.__name__,
         'head': str(cfg.head),
-        'default_loss': default_loss,
-        'allowed_losses': allowed_losses,
+        'default_loss': _resolve_and_validate_loss(None, cfg),
+        'allowed_losses': list(_allowed_losses_for_head(cfg.head)),
         'supported_lr_strategies': list(SUPPORTED_LR_STRATEGIES),
         'default_learning_rate': float(cfg.initial_learning_rate or 5e-4),
         'default_lr_strategy': _normalize_lr_strategy_name(
@@ -906,32 +940,26 @@ def _inspect_model_from_run_dir(
         'forecast_overlap': int(cfg.forecast_overlap or cfg.seq_length),
         'predict_last_n': int(cfg.predict_last_n or cfg.lead_time),
         'hidden_size': int(cfg.hidden_size),
-        'total_parameters': int(total_params),
-        'tunable_component_names': tunable_names,
-        'tunable_components': components,
-        'base_hindcast_products': _extract_product_groups(cfg.hindcast_inputs),
-        'base_forecast_products': _extract_product_groups(cfg.forecast_inputs),
+        'total_parameters': int(sum(p.numel() for p in model.parameters())),
+        'tunable_component_names': list(model_cls.module_parts),
+        'tunable_components': (
+            _describe_tunable_components(model)
+            if isinstance(model, BaseModel)
+            else []
+        ),
+        'base_hindcast_products': list(_input_groups(cfg.hindcast_inputs)),
+        'base_forecast_products': list(_input_groups(cfg.forecast_inputs)),
         'static_attributes': list(cfg.static_attributes or []),
         'target_variables': list(cfg.target_variables or ['streamflow']),
     }
     with _MODEL_INSPECTION_CACHE_LOCK:
-        _MODEL_INSPECTION_CACHE[cache_key] = copy.deepcopy(result)
-        _MODEL_INSPECTION_CACHE.move_to_end(cache_key)
-        while len(_MODEL_INSPECTION_CACHE) > _MAX_MODEL_INSPECTION_CACHE:
-            _MODEL_INSPECTION_CACHE.popitem(last=False)
+        lru_set(
+            _MODEL_INSPECTION_CACHE,
+            cache_key,
+            copy.deepcopy(result),
+            _MAX_MODEL_INSPECTION_CACHE,
+        )
     return result
-
-
-def _read_user_model_meta(run_dir: Path) -> dict[str, object]:
-    """Read optional ``model_meta.json`` from a user-saved model directory."""
-    meta_path = run_dir / 'model_meta.json'
-    if not meta_path.is_file() or is_link_or_junction(meta_path):
-        return {}
-    try:
-        raw = json.loads(meta_path.read_text(encoding='utf-8'))
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, ValueError, TypeError):
-        return {}
 
 
 def _safe_inspect_model_from_run_dir(
@@ -942,7 +970,7 @@ def _safe_inspect_model_from_run_dir(
     extra_local_products: dict[str, list[str]] | None = None,
 ) -> dict[str, object] | None:
     """Inspect a model run directory; log and mark unavailable on failure."""
-    ckpt_path, ckpt_epoch = _find_latest_checkpoint(run_dir)
+    ckpt_path, ckpt_epoch = find_latest_checkpoint(run_dir)
     if not (run_dir / 'config.yml').is_file() or ckpt_path is None:
         return None
     try:
@@ -968,60 +996,19 @@ def _safe_inspect_model_from_run_dir(
             exc,
         )
         return {
+            **copy.deepcopy(_UNAVAILABLE_MODEL_DEFAULTS),
             'model_id': model_id,
             'label': label,
-            'available': False,
             'inspection_error': str(exc),
             'run_dir': str(run_dir),
             'checkpoint_path': str(ckpt_path),
             'checkpoint_epoch': ckpt_epoch,
-            'architecture': None,
-            'architecture_class': None,
-            'head': None,
-            'default_loss': None,
-            'allowed_losses': [],
-            'supported_lr_strategies': list(SUPPORTED_LR_STRATEGIES),
-            'default_learning_rate': None,
-            'default_lr_strategy': None,
-            'default_batch_size': None,
-            'seq_length': None,
-            'lead_time': None,
-            'forecast_overlap': None,
-            'predict_last_n': None,
-            'hidden_size': None,
-            'total_parameters': None,
-            'tunable_component_names': [],
-            'tunable_components': [],
-            'base_hindcast_products': [],
-            'base_forecast_products': [],
-            'static_attributes': [],
-            'target_variables': [],
         }
 
 
-def _build_user_finetune_model_entry(
-    run_dir: Path,
-    local_override: dict[str, list[str]],
-) -> dict[str, object] | None:
-    """Inspect a user model directory and attach optional metadata."""
-    if not run_dir.is_dir() or is_link_or_junction(run_dir):
-        return None
-    slug = run_dir.name
-    model_id = slug if slug.startswith('user_') else f'user_{slug}'
-    meta = _read_user_model_meta(run_dir)
-    custom_label = str(
-        meta.get('label') or meta.get('name') or f'User Model: {slug}'
-    ).strip()
-    info = _safe_inspect_model_from_run_dir(
-        model_id,
-        custom_label,
-        run_dir,
-        extra_local_products=local_override,
-    )
-    if info is None:
-        return None
-    info['is_user_model'] = True
-    info['is_global_model'] = False
+def _attach_user_model_meta(
+    info: dict[str, object], meta: Mapping[str, object]
+) -> None:
     if isinstance(meta.get('name'), str) and meta['name'].strip():
         info['saved_name'] = meta['name'].strip()
     for key in (
@@ -1034,53 +1021,10 @@ def _build_user_finetune_model_entry(
             info[key] = meta[key]
     if isinstance(meta.get('uses_local_forcing'), bool):
         info['uses_local_forcing'] = meta['uses_local_forcing']
-    if isinstance(meta.get('source_epoch'), int):
+    if isinstance(meta.get('source_epoch'), int) and not isinstance(
+        meta.get('source_epoch'), bool
+    ):
         info['source_epoch'] = meta['source_epoch']
-    return info
-
-
-def _collect_shared_global_finetune_models(
-    global_dir: Path,
-    local_override: dict[str, list[str]],
-    seen_model_ids: set[str],
-) -> list[dict[str, object]]:
-    """Collect global models from the shared global models directory."""
-    if not global_dir.is_dir() or is_link_or_junction(global_dir):
-        return []
-    shared_models: list[dict[str, object]] = []
-    for g_dir in sorted(global_dir.iterdir()):
-        if (
-            not g_dir.is_dir()
-            or g_dir.name.startswith('.')
-            or is_link_or_junction(g_dir)
-        ):
-            continue
-        meta = _read_user_model_meta(g_dir)
-        gid = str(meta.get('model_id') or g_dir.name).strip()
-        if (
-            gid.lower() in seen_model_ids
-            or g_dir.name.lower() in seen_model_ids
-        ):
-            continue
-        glabel = str(
-            meta.get('label')
-            or meta.get('name')
-            or f'Global Model: {g_dir.name}'
-        ).strip()
-        info = _safe_inspect_model_from_run_dir(
-            gid,
-            glabel,
-            g_dir,
-            extra_local_products=local_override,
-        )
-        if info is None:
-            continue
-        info['is_user_model'] = False
-        info['is_global_model'] = True
-        seen_model_ids.add(gid.lower())
-        seen_model_ids.add(g_dir.name.lower())
-        shared_models.append(info)
-    return shared_models
 
 
 def list_finetune_models(
@@ -1089,135 +1033,54 @@ def list_finetune_models(
     """Return inventory of global models and unique user-saved models."""
     inventory: list[dict[str, object]] = []
     local_override = {'local_forcing': list(_LOCAL_FORCING_VARS)}
-    seen_model_ids: set[str] = set()
-
-    for model_id, label, run_dir in PRETRAINED_MODEL_DIRS:
-        ckpt_path, _ = _find_latest_checkpoint(run_dir)
-        if (run_dir / 'config.yml').is_file() and ckpt_path is not None:
-            info = _safe_inspect_model_from_run_dir(
-                model_id,
-                label,
-                run_dir,
-                extra_local_products=local_override,
-            )
-            if info is not None:
-                info['is_user_model'] = False
-                info['is_global_model'] = True
-                seen_model_ids.add(model_id.lower())
-                seen_model_ids.add(run_dir.name.lower())
-                inventory.append(info)
-
-    pm = get_profile_manager()
-    inventory.extend(
-        _collect_shared_global_finetune_models(
-            pm.get_global_models_dir(),
-            local_override,
-            seen_model_ids,
-        )
-    )
-
-    for run_dir in pm.iter_user_model_dirs(username):
-        entry = _build_user_finetune_model_entry(run_dir, local_override)
-        if entry is not None:
-            mid_key = str(entry['model_id']).lower()
-            if mid_key not in seen_model_ids:
-                seen_model_ids.add(mid_key)
-                inventory.append(entry)
-
-    return inventory
-
-
-def _resolve_user_finetune_model_dir(
-    model_id: str,
-    clean_id: str,
-    username: str,
-) -> tuple[str, Path] | None:
-    """Resolve a ``user_*`` fine-tuning model ID within ``username``."""
-    run_name = clean_id.removeprefix('user_')
-    try:
-        validate_safe_path_segment(run_name, label='user model_id')
-    except ValueError as exc:
-        raise ValueError(f'Invalid user model_id: {model_id!r}') from exc
-    if run_name.lower() in _RESERVED_USER_MODEL_NAMES:
-        raise ValueError(f'Invalid user model_id: {model_id!r}')
-    pm = get_profile_manager()
-    for raw_root, root_label in (
-        (pm.get_models_dir(username), 'user models directory'),
-        (pm.get_model_runs_dir(username), 'user model runs directory'),
+    for rec in iter_catalog_model_dirs(
+        username,
+        pretrained_entries=PRETRAINED_MODEL_DIRS,
+        pm=get_profile_manager(),
     ):
-        base_root = assert_no_symlink_components(raw_root, label=root_label)
-        raw_candidate = raw_root / run_name
-        candidate = assert_no_symlink_components(
-            raw_candidate, label='user model directory'
+        info = _safe_inspect_model_from_run_dir(
+            rec.model_id,
+            rec.label,
+            rec.run_dir,
+            extra_local_products=local_override,
         )
-        if not candidate.is_relative_to(base_root) or (
-            candidate.parent != base_root
-        ):
-            raise ValueError(f'Invalid user model_id: {model_id!r}')
-        cfg_file = candidate / 'config.yml'
-        if cfg_file.is_file():
-            assert_no_symlink_components(cfg_file, label='model config.yml')
-            meta = _read_user_model_meta(candidate)
-            custom_label = str(
-                meta.get('label')
-                or meta.get('name')
-                or f'User Model: {run_name}'
-            ).strip()
-            return custom_label, candidate
-    return None
+        if info is None:
+            continue
+        is_user = rec.source == 'user'
+        info.update({'is_user_model': is_user, 'is_global_model': not is_user})
+        if is_user:
+            _attach_user_model_meta(info, rec.meta)
+        inventory.append(info)
+    return inventory
 
 
 def _resolve_model_dir(
     model_id: str, username: str = 'guest'
 ) -> tuple[str, Path]:
+    resolved = resolve_model_run_dir(
+        model_id,
+        username=username,
+        pretrained_entries=PRETRAINED_MODEL_DIRS,
+        include_pretrained_root=False,
+        require_config=True,
+        require_checkpoint=True,
+        require_user_checkpoint=False,
+        pm=get_profile_manager(),
+    )
     clean_id = (model_id or '').strip()
-    if not clean_id:
-        raise ValueError('model_id must be a non-empty string.')
-
-    for mid, label, run_dir in PRETRAINED_MODEL_DIRS:
-        ckpt_path, _ = _find_latest_checkpoint(run_dir)
+    for mid, label, p_dir in PRETRAINED_MODEL_DIRS:
         if (
             mid == clean_id
-            and (run_dir / 'config.yml').is_file()
-            and ckpt_path is not None
+            and p_dir.exists()
+            and not is_link_or_junction(p_dir)
+            and p_dir.resolve() == resolved
         ):
-            return label, run_dir
-
-    if clean_id.startswith('user_'):
-        user_resolved = _resolve_user_finetune_model_dir(
-            model_id, clean_id, username
-        )
-        if user_resolved is not None:
-            return user_resolved
-    else:
-        validate_safe_path_segment(clean_id, label='model_id')
-        pm = get_profile_manager()
-        raw_global_root = pm.get_global_models_dir()
-        global_root = assert_no_symlink_components(
-            raw_global_root, label='global models directory'
-        )
-        g_cand = assert_no_symlink_components(
-            raw_global_root / clean_id, label='global model directory'
-        )
-        if not g_cand.is_relative_to(global_root) or (
-            g_cand.parent != global_root
-        ):
-            raise ValueError(f'Invalid model_id: {model_id!r}')
-        ckpt_path, _ = (
-            _find_latest_checkpoint(g_cand) if g_cand.is_dir() else (None, 0)
-        )
-        cfg_file = g_cand / 'config.yml'
-        if cfg_file.is_file() and ckpt_path is not None:
-            assert_no_symlink_components(cfg_file, label='model config.yml')
-            meta = _read_user_model_meta(g_cand)
-            glabel = str(
-                meta.get('label')
-                or meta.get('name')
-                or f'Global Model: {clean_id}'
-            ).strip()
-            return glabel, g_cand
-
-    raise FileNotFoundError(f'Unknown model_id: {model_id}')
+            return label, resolved
+    prefix = 'User Model' if clean_id.startswith('user_') else 'Global Model'
+    label = model_label_from_meta(
+        read_model_meta(resolved), f'{prefix}: {resolved.name}'
+    )
+    return label, resolved
 
 
 def _parse_raw_csv(csv_content: str) -> pd.DataFrame:
@@ -1283,7 +1146,7 @@ def _extract_unique_basins_from_df(
     unique = [
         b
         for b in dict.fromkeys(basin_series.tolist())
-        if b and b.lower() not in _NA_STRINGS
+        if b and b.lower() not in CSV_NA_STRINGS
     ]
     if len(unique) > _MAX_CSV_BASINS:
         raise ValueError(
@@ -1295,30 +1158,23 @@ def _extract_unique_basins_from_df(
 
 def _validate_numeric_column(series: pd.Series, col_name: str) -> None:
     str_vals = series.astype(str).str.strip()
-    non_empty_mask = ~str_vals.str.lower().isin(_NA_STRINGS)
-    non_empty_vals = str_vals.loc[non_empty_mask]
-    if non_empty_vals.empty:
+    non_empty = str_vals.loc[~str_vals.str.lower().isin(CSV_NA_STRINGS)]
+    if non_empty.empty:
         return
-    coerced = pd.to_numeric(non_empty_vals, errors='coerce')
-    if coerced.isna().any():
-        bad_sample = str(non_empty_vals.loc[coerced.isna()].iloc[0])
-        raise ValueError(
-            f"Column '{col_name}' contains non-numeric value {bad_sample!r}."
-        )
+    coerced = pd.to_numeric(non_empty, errors='coerce')
     arr = coerced.to_numpy(dtype=np.float64)
-    if not np.isfinite(arr).all():
-        bad_idx = int(np.flatnonzero(~np.isfinite(arr))[0])
-        bad_sample = str(non_empty_vals.iloc[bad_idx])
-        raise ValueError(
-            f"Column '{col_name}' contains non-finite value {bad_sample!r}."
-        )
-    max_f32 = float(np.finfo(np.float32).max)
-    if (np.abs(arr) > max_f32).any():
-        bad_idx = int(np.flatnonzero(np.abs(arr) > max_f32)[0])
-        bad_sample = str(non_empty_vals.iloc[bad_idx])
-        raise ValueError(
-            f"Column '{col_name}' value {bad_sample!r} exceeds float32 range."
-        )
+    checks = (
+        (coerced.isna().to_numpy(), 'contains non-numeric value {!r}.'),
+        (~np.isfinite(arr), 'contains non-finite value {!r}.'),
+        (
+            np.abs(arr) > float(np.finfo(np.float32).max),
+            'value {!r} exceeds float32 range.',
+        ),
+    )
+    for bad_mask, msg in checks:
+        if bad_mask.any():
+            sample = str(non_empty.iloc[int(np.flatnonzero(bad_mask)[0])])
+            raise ValueError(f"Column '{col_name}' " + msg.format(sample))
 
 
 def _filter_dataframe_by_basin(
@@ -1347,23 +1203,25 @@ def _filter_dataframe_by_basin(
 def _parse_and_validate_daily_dates(
     df: pd.DataFrame, date_col: str
 ) -> pd.Series:
+    def _check_dates(series: pd.Series) -> None:
+        if (bad := int(series.isna().sum())) > 0:
+            raise ValueError(
+                f"Column '{date_col}' contains {bad} unparseable date "
+                'row(s). Expected strict ISO dates (YYYY-MM-DD).'
+            )
+
     date_strs = df[date_col].astype(str).str.strip()
     extracted = date_strs.str.extract(_STRICT_ISO_DATE_RE)
-    iso_dates = extracted[0]
-    time_parts = extracted[1]
-    tz_parts = extracted[2]
-
-    if iso_dates.isna().any():
-        bad_count = int(iso_dates.isna().sum())
-        raise ValueError(
-            f"Column '{date_col}' contains {bad_count} unparseable date "
-            'row(s). Expected strict ISO dates (YYYY-MM-DD).'
-        )
+    iso_dates, time_parts, tz_parts = extracted[0], extracted[1], extracted[2]
+    _check_dates(iso_dates)
 
     non_null_tz = tz_parts.dropna()
     if not non_null_tz.empty and (~non_null_tz.isin(_UTC_TZ_TOKENS)).any():
-        bad_idx = non_null_tz.loc[~non_null_tz.isin(_UTC_TZ_TOKENS)].index[0]
-        bad_tz = str(date_strs.loc[bad_idx])
+        bad_tz = str(
+            date_strs.loc[
+                non_null_tz.loc[~non_null_tz.isin(_UTC_TZ_TOKENS)].index[0]
+            ]
+        )
         raise ValueError(
             f'Non-UTC timezone suffix {bad_tz!r} is not supported; '
             'expected daily UTC ISO dates (YYYY-MM-DD).'
@@ -1380,12 +1238,7 @@ def _parse_and_validate_daily_dates(
         )
 
     raw_dates = pd.to_datetime(iso_dates, format='%Y-%m-%d', errors='coerce')
-    if raw_dates.isna().any():
-        bad_count = int(raw_dates.isna().sum())
-        raise ValueError(
-            f"Column '{date_col}' contains {bad_count} unparseable date "
-            'row(s). Expected strict ISO dates (YYYY-MM-DD).'
-        )
+    _check_dates(raw_dates)
     if raw_dates.duplicated().any():
         raise ValueError(
             'CSV contains duplicate dates; each daily timestamp must be unique.'
@@ -1444,39 +1297,31 @@ def _extract_daily_dataframe_from_df(
 def _extract_lead_columns(
     df: pd.DataFrame, data_cols: list[str]
 ) -> dict[int, np.ndarray]:
-    def _to_f32(series: pd.Series) -> np.ndarray:
-        return pd.to_numeric(series, errors='coerce').to_numpy(dtype=np.float32)
-
     lead_map: dict[int, np.ndarray] = {}
-    if len(data_cols) == 1:
-        col = data_cols[0]
+    unmatched: list[str] = []
+    single_col = len(data_cols) == 1
+    for col in data_cols:
         col_str = str(col).strip()
         match = _LEAD_COL_RE.match(col_str)
         if match:
             lead_idx = int(match.group(1))
-        elif _LEAD_LIKE_PREFIX_RE.match(col_str):
+        elif single_col and not _LEAD_LIKE_PREFIX_RE.match(col_str):
+            lead_idx = 1
+        elif single_col:
             raise ValueError(
                 f"Invalid lead column name '{col_str}'. Expected 'lead_1' .. "
                 "'lead_N' with positive daily lead indices."
             )
         else:
-            lead_idx = 1
-        lead_map[lead_idx] = _to_f32(df[col])
-        return lead_map
-
-    unmatched: list[str] = []
-    for col in data_cols:
-        col_str = str(col).strip()
-        match = _LEAD_COL_RE.match(col_str)
-        if not match:
             unmatched.append(col_str)
             continue
-        lead_idx = int(match.group(1))
         if lead_idx in lead_map:
             raise ValueError(
                 f'Duplicate column for lead_{lead_idx} in uploaded CSV.'
             )
-        lead_map[lead_idx] = _to_f32(df[col])
+        lead_map[lead_idx] = pd.to_numeric(df[col], errors='coerce').to_numpy(
+            dtype=np.float32
+        )
     if unmatched:
         raise ValueError(
             f'Unrecognized lead column names {unmatched} in multi-column CSV. '
@@ -1626,69 +1471,47 @@ def _save_single_basin_finetune_df(  # noqa: PLR0913
         _attach_overlapping_realtime_forcing(
             candidate_loaded, username, safe_basin, target_lead_time
         )
-        if all(k in candidate_loaded for k in ('precip', 'temp', 'streamflow')):
-            cand_start = max(
-                candidate_loaded[k][0][0]
-                for k in ('precip', 'temp', 'streamflow')
-            )
-            cand_end = min(
-                candidate_loaded[k][0][-1]
-                for k in ('precip', 'temp', 'streamflow')
-            )
-            if cand_start >= cand_end:
-                raise ValueError(
-                    f'Uploaded CSVs have no overlapping date range '
-                    f'(max start {cand_start.date()} >= '
-                    f'min end {cand_end.date()}).'
-                )
+        if all(k in candidate_loaded for k in _CORE_KEYS):
+            _common_date_bounds(candidate_loaded, require_overlap=True)
 
-        finite_mask = np.isfinite(matrix[:, 0])
-        min_val = float(np.nanmin(matrix[:, 0]))
-        max_val = float(np.nanmax(matrix[:, 0]))
-        mean_val = float(np.nanmean(matrix[:, 0], dtype=np.float64))
-        for stat_name, stat_val in (
-            ('min_val', min_val),
-            ('max_val', max_val),
-            ('mean_val', mean_val),
-        ):
-            if not math.isfinite(stat_val):
-                raise ValueError(
-                    f'Uploaded {data_type} CSV produced non-finite '
-                    f'{stat_name}: {stat_val}'
-                )
-
+        lead1 = matrix[:, 0]
+        stats = {
+            name: require_finite_float(val, name=f'{data_type} {name}')
+            for name, val in (
+                ('min_val', float(np.nanmin(lead1))),
+                ('max_val', float(np.nanmax(lead1))),
+                ('mean_val', float(np.nanmean(lead1, dtype=np.float64))),
+            )
+        }
         entry_meta: dict[str, object] = {
             'basin_id': safe_basin,
             'filename': filename or f'{key}.csv',
             'uploaded_at': datetime.now(UTC).isoformat(),
-            'start_date': str(dates[0].strftime('%Y-%m-%d')),
-            'end_date': str(dates[-1].strftime('%Y-%m-%d')),
+            'start_date': _fmt_date(dates[0]),
+            'end_date': _fmt_date(dates[-1]),
             'num_days': len(dates),
-            'num_valid_days': int(finite_mask.sum()),
+            'num_valid_days': int(np.isfinite(lead1).sum()),
             'num_lead_columns': len(parsed_leads),
             'parsed_leads': parsed_leads,
             'units': canonical_units,
             'original_units': units or canonical_units,
             'area_km2': area_km2,
-            'min_val': min_val,
-            'max_val': max_val,
-            'mean_val': mean_val,
+            **stats,
         }
 
         data_root = _basin_data_root(username, safe_basin)
         raw_dir = data_root / 'raw_arrays'
         raw_dir.mkdir(parents=True, exist_ok=True)
-        meta_path = data_root / 'upload_meta.json'
-        meta: dict[str, object] = (
-            json.loads(meta_path.read_text(encoding='utf-8'))
-            if meta_path.is_file() and not is_link_or_junction(meta_path)
-            else {}
+        meta_path = assert_no_symlink_components(
+            data_root / 'upload_meta.json', label='upload_meta.json'
         )
+        npz_path = assert_no_symlink_components(
+            raw_dir / f'{key}.npz', label='raw array'
+        )
+        meta = _read_json_dict(meta_path)
         meta[key] = entry_meta
         meta['basin_id'] = safe_basin
-        json.dumps(meta, allow_nan=False)
 
-        npz_path = raw_dir / f'{key}.npz'
         with (
             atomic_write_path(npz_path, suffix='.npz.tmp') as tmp_npz,
             tmp_npz.open('wb') as handle,
@@ -1708,11 +1531,33 @@ def _save_single_basin_finetune_df(  # noqa: PLR0913
             preloaded=candidate_loaded,
         )
         _invalidate_basin_sessions_for_upload(
-            username,
-            safe_basin,
-            uploaded_key=key,
+            username, safe_basin, uploaded_key=key
         )
         return entry_meta
+
+
+def _wipe_session_artifacts(
+    sess_dir: Path,
+    progress_key: tuple[str, str, str] | None = None,
+) -> None:
+    """Remove session ``run/`` and ``session_state.json`` without symlinks."""
+    if sess_dir.is_dir() and not is_link_or_junction(sess_dir):
+        safe_sess = assert_no_symlink_components(
+            sess_dir, label='finetune session directory'
+        )
+        run_sub = safe_sess / 'run'
+        if run_sub.exists() and not is_link_or_junction(run_sub):
+            safe_rmtree(
+                run_sub,
+                root=safe_sess,
+                direct_child_only=True,
+                label='finetune session run_dir',
+            )
+        state_path = safe_sess / 'session_state.json'
+        if state_path.exists() and not is_link_or_junction(state_path):
+            state_path.unlink(missing_ok=True)
+    if progress_key is not None:
+        _clear_finetune_run_progress(*progress_key)
 
 
 def _invalidate_basin_sessions_for_upload(
@@ -1722,38 +1567,25 @@ def _invalidate_basin_sessions_for_upload(
     uploaded_key: str,
 ) -> None:
     """Clear stale sessions for ``basin_id`` under the basin workspace lock."""
-    profile_dir = get_profile_manager().get_profile_dir(username)
-    ws_basin_dir = profile_dir / 'finetune_workspace' / basin_id
+    ws_basin_dir = (
+        get_profile_manager().get_profile_dir(username)
+        / 'finetune_workspace'
+        / basin_id
+    )
     if not ws_basin_dir.is_dir() or is_link_or_junction(ws_basin_dir):
         return
-    safe_ws_basin_dir = assert_no_symlink_components(
+    safe_ws_dir = assert_no_symlink_components(
         ws_basin_dir, label='finetune_workspace'
     )
-    for sess_dir in sorted(safe_ws_basin_dir.iterdir()):
+    for sess_dir in sorted(safe_ws_dir.iterdir()):
         if not sess_dir.is_dir() or is_link_or_junction(sess_dir):
             continue
-        state_path = sess_dir / 'session_state.json'
-        saved_mode: str | None = None
-        if state_path.is_file() and not is_link_or_junction(state_path):
-            with contextlib.suppress(OSError, ValueError, TypeError):
-                loaded_state = json.loads(
-                    state_path.read_text(encoding='utf-8')
-                )
-                if isinstance(loaded_state, dict) and loaded_state.get(
-                    'forcing_mode'
-                ):
-                    saved_mode = str(loaded_state['forcing_mode'])
+        saved_mode = _saved_forcing_mode(
+            _read_json_dict(sess_dir / 'session_state.json')
+        )
         if uploaded_key in ('precip', 'temp') and saved_mode == 'global_only':
             continue
-        run_sub = sess_dir / 'run'
-        if run_sub.exists() and not is_link_or_junction(run_sub):
-            safe_run_sub = assert_no_symlink_components(
-                run_sub, label='finetune session run_dir'
-            )
-            shutil.rmtree(safe_run_sub, ignore_errors=True)
-        if state_path.exists() and not is_link_or_junction(state_path):
-            state_path.unlink(missing_ok=True)
-        _clear_finetune_run_progress(username, basin_id, sess_dir.name)
+        _wipe_session_artifacts(sess_dir, (username, basin_id, sess_dir.name))
 
 
 def upload_finetune_csv(
@@ -1764,20 +1596,15 @@ def upload_finetune_csv(
     **options: object,
 ) -> dict[str, object]:
     """Parse and store per-basin local CSV data (precip, temp, streamflow)."""
-    allowed_opts = {'filename', 'units', 'area_km2', 'target_lead_time'}
-    unknown_opts = set(options) - allowed_opts
-    if unknown_opts:
-        raise TypeError(
-            f'Unexpected keyword argument(s): {sorted(unknown_opts)}'
-        )
-
+    _check_allowed_options(
+        options, {'filename', 'units', 'area_km2', 'target_lead_time'}
+    )
     filename = str(options.get('filename') or '')
     raw_units = options.get('units')
     units = str(raw_units) if raw_units is not None else None
     raw_area = options.get('area_km2')
-    raw_lead = options.get('target_lead_time', 7)
     target_lead_time = _validate_positive_int(
-        raw_lead, 'target_lead_time', min_val=1
+        options.get('target_lead_time', 7), 'target_lead_time', min_val=1
     )
 
     dtype_clean = (data_type or '').strip().lower()
@@ -1808,94 +1635,69 @@ def upload_finetune_csv(
                 f"Requested basin '{basin_id}' was not found in CSV column "
                 f"'{basin_col}'. Available basins: {csv_basins[:10]}"
             )
-        basin_series = raw_df[basin_col].astype(str).str.strip()
-        grouped = {
-            b_id: raw_df.loc[basin_series == b_id] for b_id in target_basins
-        }
-        results_by_basin: dict[str, dict[str, object]] = {}
-        for b_id in target_basins:
-            b_area = (
-                _validate_finite_float(
-                    raw_area, 'area_km2', strictly_positive=True
-                )
-                if (raw_area is not None and b_id == basin_id)
-                else _resolve_basin_area_km2(username, b_id)
-            )
-            results_by_basin[b_id] = _save_single_basin_finetune_df(
-                username,
-                b_id,
-                data_type,
-                dtype_clean,
-                grouped[b_id],
-                date_col=date_col,
-                basin_col=basin_col,
-                filename=filename,
-                units=units,
-                area_km2=b_area,
-                target_lead_time=target_lead_time,
-            )
-        primary_b = (
-            basin_id if basin_id in results_by_basin else target_basins[0]
-        )
-        primary_meta = dict(results_by_basin[primary_b])
-        primary_meta['basins_uploaded'] = target_basins
-        return primary_meta
-
-    if basin_col is not None and len(csv_basins) == 1:
+    elif basin_col is not None and len(csv_basins) == 1:
         csv_basin = csv_basins[0]
         if csv_basin != basin_id:
-            if csv_basin in clipped_ids:
-                basin_id = csv_basin
-                raw_area = None
-            else:
+            if csv_basin not in clipped_ids:
                 raise ValueError(
                     f"CSV basin '{csv_basin}' does not match target basin "
                     f"'{basin_id}' and is not among the user's clipped "
                     'watersheds.'
                 )
-        basin_series = raw_df[basin_col].astype(str).str.strip()
-        single_df = raw_df.loc[basin_series == basin_id]
+            basin_id, raw_area = csv_basin, None
+        target_basins = [basin_id]
     else:
-        single_df = raw_df
+        target_basins = [basin_id]
 
-    area_km2 = (
-        _validate_finite_float(raw_area, 'area_km2', strictly_positive=True)
-        if raw_area is not None
-        else _resolve_basin_area_km2(username, basin_id)
+    basin_series = (
+        raw_df[basin_col].astype(str).str.strip()
+        if basin_col is not None and csv_basins
+        else None
     )
-    entry_meta = _save_single_basin_finetune_df(
-        username,
-        basin_id,
-        data_type,
-        dtype_clean,
-        single_df,
-        date_col=date_col,
-        basin_col=basin_col,
-        filename=filename,
-        units=units,
-        area_km2=area_km2,
-        target_lead_time=target_lead_time,
-    )
-    entry_meta['basins_uploaded'] = [basin_id]
-    return entry_meta
+    results: dict[str, dict[str, object]] = {}
+    for b_id in target_basins:
+        df_slice = (
+            raw_df.loc[basin_series == b_id]
+            if basin_series is not None
+            else raw_df
+        )
+        b_area = (
+            _validate_finite_float(raw_area, 'area_km2', strictly_positive=True)
+            if (raw_area is not None and b_id == basin_id)
+            else _resolve_basin_area_km2(username, b_id)
+        )
+        results[b_id] = _save_single_basin_finetune_df(
+            username,
+            b_id,
+            data_type,
+            dtype_clean,
+            df_slice,
+            date_col=date_col,
+            basin_col=basin_col,
+            filename=filename,
+            units=units,
+            area_km2=b_area,
+            target_lead_time=target_lead_time,
+        )
+    primary_b = basin_id if basin_id in results else target_basins[0]
+    return {**results[primary_b], 'basins_uploaded': target_basins}
 
 
 def clear_finetune_data(username: str, basin_id: str) -> dict[str, object]:
     """Delete uploaded local CSVs and fine-tuning sessions for ``basin_id``."""
     safe_basin = _require_safe_id(basin_id, 'basin_id')
+    profile_dir = get_profile_manager().get_profile_dir(username)
     with _workspace_lock(username, safe_basin):
-        data_root = assert_no_symlink_components(
-            _basin_data_root(username, safe_basin), label='finetune_data'
-        )
-        if data_root.exists():
-            shutil.rmtree(data_root)
-        profile_dir = get_profile_manager().get_profile_dir(username)
-        ws_dir = assert_no_symlink_components(
-            profile_dir / 'finetune_workspace' / safe_basin,
-            label='finetune_workspace',
-        )
-        if ws_dir.exists():
-            shutil.rmtree(ws_dir)
+        for raw_path, label in (
+            (_basin_data_root(username, safe_basin), 'finetune_data'),
+            (
+                profile_dir / 'finetune_workspace' / safe_basin,
+                'finetune_workspace',
+            ),
+        ):
+            safe_path = assert_no_symlink_components(raw_path, label=label)
+            if safe_path.exists():
+                safe_rmtree(safe_path, label=label)
         _clear_finetune_run_progress(username, safe_basin)
     return {'status': 'cleared', 'basin_id': safe_basin}
 
@@ -1915,22 +1717,16 @@ def _find_basin_index(
     return basin_coord, None
 
 
-def _read_zarr_basin_lead_matrix(
-    zpath: Path,
-    basin_id: str,
+def _extract_var_lead_matrix(
+    ds: xr.Dataset,
+    basin_coord: str,
+    b_idx: int,
     var_name: str,
     target_lead_time: int,
-) -> tuple[pd.DatetimeIndex, np.ndarray] | None:
-    if not is_zarr_dir(zpath) or is_link_or_junction(zpath):
+) -> _DateMatrix | None:
+    if var_name not in ds.data_vars:
         return None
-    with validate_and_open_zarr(zpath) as ds:
-        if 'date' not in ds.coords or var_name not in ds.data_vars:
-            return None
-        basin_coord, b_idx = _find_basin_index(ds, basin_id)
-        if basin_coord is None or b_idx is None:
-            return None
-        sub = ds[var_name].isel({basin_coord: b_idx}).load()
-
+    sub = ds[var_name].isel({basin_coord: b_idx}).load()
     if sub.ndim == 2 and 'date' in sub.dims and 'lead_time' in sub.dims:  # noqa: PLR2004
         sub = sub.transpose('date', 'lead_time')
     dates = to_naive_utc_index(sub.coords['date'].to_numpy()).floor('D')
@@ -1949,97 +1745,169 @@ def _read_zarr_basin_lead_matrix(
     return dates, mat
 
 
+def _read_zarr_basin_lead_matrix(
+    zpath: Path,
+    basin_id: str,
+    var_name: str,
+    target_lead_time: int,
+) -> _DateMatrix | None:
+    if not is_zarr_dir(zpath) or is_link_or_junction(zpath):
+        return None
+    with validate_and_open_zarr(zpath) as ds:
+        if 'date' not in ds.coords:
+            return None
+        basin_coord, b_idx = _find_basin_index(ds, basin_id)
+        if basin_coord is None or b_idx is None:
+            return None
+        return _extract_var_lead_matrix(
+            ds, basin_coord, b_idx, var_name, target_lead_time
+        )
+
+
 def _profile_dynamics_dirs(username: str) -> tuple[Path, ...]:
     pm = get_profile_manager()
-    raw_dirs = (
-        pm.get_realtime_dir(username) / 'dynamics',
-        pm.get_realtime_dynamics_dir(username),
-        pm.get_dynamics_dir(username),
+    return tuple(
+        dict.fromkeys(
+            (
+                pm.get_realtime_dir(username) / 'dynamics',
+                pm.get_realtime_dynamics_dir(username),
+                pm.get_dynamics_dir(username),
+            )
+        )
     )
-    seen: set[Path] = set()
-    unique: list[Path] = []
-    for d in raw_dirs:
-        if d not in seen:
-            seen.add(d)
-            unique.append(d)
-    return tuple(unique)
 
 
-def _extract_realtime_forcing_matrix(
+def _iter_product_zarrs(
+    username: str, folders: Sequence[str]
+) -> Iterator[tuple[str, Path]]:
+    for base_dir in _profile_dynamics_dirs(username):
+        if is_link_or_junction(base_dir) or not base_dir.is_dir():
+            continue
+        for folder in folders:
+            zpath = base_dir / folder / 'timeseries.zarr'
+            if is_zarr_dir(zpath) and not is_link_or_junction(zpath):
+                yield folder, zpath
+
+
+def _scan_product_zarrs(
     username: str,
     basin_id: str,
-    candidates: Sequence[tuple[str, str]],
-    target_lead_time: int = 7,
-) -> tuple[pd.DatetimeIndex, np.ndarray, str] | None:
-    for base_dir in _profile_dynamics_dirs(username):
-        if not base_dir.is_dir():
+    folder_groups: Mapping[str, Mapping[str, Sequence[str]]],
+    target_lead_time: int,
+) -> dict[str, _RtResult]:
+    """Open each candidate product Zarr once to resolve pending var groups."""
+    pending = {
+        k for groups in folder_groups.values() for k, vs in groups.items() if vs
+    }
+    found: dict[str, _RtResult] = {}
+    if not pending:
+        return found
+    for folder, zpath in _iter_product_zarrs(username, tuple(folder_groups)):
+        groups = folder_groups[folder]
+        wanted = [k for k in pending if groups.get(k)]
+        if not wanted:
             continue
-        for prod_name, var_name in candidates:
-            zpath = base_dir / prod_name / 'timeseries.zarr'
-            res = _read_zarr_basin_lead_matrix(
-                zpath, basin_id, var_name, target_lead_time
-            )
-            if res is not None:
-                return res[0], res[1], prod_name
-    return None
+        with validate_and_open_zarr(zpath) as ds:
+            if 'date' not in ds.coords:
+                continue
+            basin_coord, b_idx = _find_basin_index(ds, basin_id)
+            if basin_coord is None or b_idx is None:
+                continue
+            for key in wanted:
+                res = next(
+                    (
+                        r
+                        for var in groups[key]
+                        if (
+                            r := _extract_var_lead_matrix(
+                                ds, basin_coord, b_idx, var, target_lead_time
+                            )
+                        )
+                        is not None
+                    ),
+                    None,
+                )
+                if res is not None:
+                    found[key] = (res[0], res[1], folder)
+                    pending.remove(key)
+        if not pending:
+            break
+    return found
+
+
+def _read_product_vars(
+    username: str,
+    basin_id: str,
+    folders: Sequence[str],
+    var_groups: Mapping[str, Sequence[str]],
+    target_lead_time: int,
+) -> dict[str, _RtResult]:
+    return _scan_product_zarrs(
+        username, basin_id, dict.fromkeys(folders, var_groups), target_lead_time
+    )
+
+
+def _extract_realtime_forcing_pair(
+    username: str,
+    basin_id: str,
+    target_lead_time: int = 7,
+    *,
+    need_keys: Sequence[str] = ('precip', 'temp'),
+) -> dict[str, _RtResult | None]:
+    by_folder: dict[str, dict[str, list[str]]] = {}
+    for key, cands in (
+        ('precip', _REALTIME_PRECIP_CANDIDATES),
+        ('temp', _REALTIME_TEMP_CANDIDATES),
+    ):
+        if key in need_keys:
+            for folder, var in cands:
+                by_folder.setdefault(folder, {}).setdefault(key, []).append(var)
+    found = _scan_product_zarrs(username, basin_id, by_folder, target_lead_time)
+    return {k: found.get(k) for k in need_keys}
 
 
 def _attach_overlapping_realtime_forcing(
-    loaded: dict[str, tuple[pd.DatetimeIndex, np.ndarray]],
+    loaded: _LoadedArrays,
     username: str,
     basin_id: str,
     target_lead_time: int,
     *,
-    precomputed_rt: tuple[
-        tuple[pd.DatetimeIndex, np.ndarray, str] | None,
-        tuple[pd.DatetimeIndex, np.ndarray, str] | None,
-    ]
-    | None = None,
+    precomputed_rt: tuple[_RtResult | None, _RtResult | None] | None = None,
 ) -> None:
     if 'streamflow' not in loaded:
         return
-    sf_dates = loaded['streamflow'][0]
-    sf_start, sf_end = sf_dates[0], sf_dates[-1]
-    precomputed_map = (
+    missing = [k for k in ('precip', 'temp') if k not in loaded]
+    if not missing:
+        return
+    rt_map = (
         {'precip': precomputed_rt[0], 'temp': precomputed_rt[1]}
         if precomputed_rt is not None
-        else None
-    )
-    for key, candidates in (
-        ('precip', _REALTIME_PRECIP_CANDIDATES),
-        ('temp', _REALTIME_TEMP_CANDIDATES),
-    ):
-        if key in loaded:
-            continue
-        rt = (
-            precomputed_map[key]
-            if precomputed_map is not None
-            else _extract_realtime_forcing_matrix(
-                username,
-                basin_id,
-                candidates,
-                target_lead_time=target_lead_time,
-            )
+        else _extract_realtime_forcing_pair(
+            username, basin_id, target_lead_time, need_keys=missing
         )
+    )
+    sf_dates = loaded['streamflow'][0]
+    sf_start, sf_end = sf_dates[0], sf_dates[-1]
+    for key in missing:
+        rt = rt_map.get(key)
         if rt is not None and max(sf_start, rt[0][0]) < min(sf_end, rt[0][-1]):
             loaded[key] = (rt[0], rt[1])
 
 
-def _load_raw_uploaded_arrays(
-    username: str,
-    basin_id: str,
-) -> dict[str, tuple[pd.DatetimeIndex, np.ndarray]]:
+def _load_raw_uploaded_arrays(username: str, basin_id: str) -> _LoadedArrays:
     raw_dir = _basin_data_root(username, basin_id) / 'raw_arrays'
-    loaded: dict[str, tuple[pd.DatetimeIndex, np.ndarray]] = {}
-    if not raw_dir.is_dir():
+    loaded: _LoadedArrays = {}
+    if not raw_dir.is_dir() or is_link_or_junction(raw_dir):
         return loaded
-    for key in ('precip', 'temp', 'streamflow'):
+    for key in _CORE_KEYS:
         p = raw_dir / f'{key}.npz'
         if p.is_file() and not is_link_or_junction(p):
             with np.load(p, allow_pickle=False) as archive:
                 dates = pd.to_datetime(archive['dates'], format='%Y-%m-%d')
-                matrix = archive['matrix'].astype(np.float32)
-                loaded[key] = (pd.DatetimeIndex(dates), matrix)
+                loaded[key] = (
+                    pd.DatetimeIndex(dates),
+                    archive['matrix'].astype(np.float32),
+                )
     return loaded
 
 
@@ -2061,25 +1929,15 @@ def _resolve_forcing_mode(
     return 'global_only'
 
 
-def _load_uploaded_arrays(
+def _load_uploaded_arrays(  # noqa: PLR0913
     username: str,
     basin_id: str,
     *,
     target_lead_time: int = 7,
     forcing_mode: str | None = None,
-    preloaded: tuple[
-        dict[str, tuple[pd.DatetimeIndex, np.ndarray]] | None,
-        tuple[
-            tuple[pd.DatetimeIndex, np.ndarray, str] | None,
-            tuple[pd.DatetimeIndex, np.ndarray, str] | None,
-        ]
-        | None,
-    ]
-    | None = None,
-) -> dict[str, tuple[pd.DatetimeIndex, np.ndarray]]:
-    raw_uploaded, precomputed_rt = (
-        preloaded if preloaded is not None else (None, None)
-    )
+    raw_uploaded: _LoadedArrays | None = None,
+    precomputed_rt: tuple[_RtResult | None, _RtResult | None] | None = None,
+) -> _LoadedArrays:
     raw = (
         dict(raw_uploaded)
         if raw_uploaded is not None
@@ -2088,19 +1946,11 @@ def _load_uploaded_arrays(
     mode_clean = (forcing_mode or '').strip().lower()
     if mode_clean == 'local_only':
         return raw
-    if mode_clean == 'global_only':
-        loaded: dict[str, tuple[pd.DatetimeIndex, np.ndarray]] = {}
-        if 'streamflow' in raw:
-            loaded['streamflow'] = raw['streamflow']
-        _attach_overlapping_realtime_forcing(
-            loaded,
-            username,
-            basin_id,
-            target_lead_time,
-            precomputed_rt=precomputed_rt,
-        )
-        return loaded
-    loaded = dict(raw)
+    loaded = (
+        {'streamflow': raw['streamflow']}
+        if mode_clean == 'global_only' and 'streamflow' in raw
+        else ({} if mode_clean == 'global_only' else dict(raw))
+    )
     _attach_overlapping_realtime_forcing(
         loaded,
         username,
@@ -2111,13 +1961,44 @@ def _load_uploaded_arrays(
     return loaded
 
 
+def _common_date_bounds(
+    loaded: Mapping[str, _DateMatrix],
+    keys: Sequence[str] = _CORE_KEYS,
+    *,
+    require_overlap: bool = False,
+) -> tuple[pd.Timestamp, pd.Timestamp]:
+    start_d = max(loaded[k][0][0] for k in keys)
+    end_d = min(loaded[k][0][-1] for k in keys)
+    if require_overlap and start_d >= end_d:
+        raise ValueError(
+            'Uploaded CSVs have no overlapping date range '
+            f'(max start {start_d.date()} >= min end {end_d.date()}).'
+        )
+    return start_d, end_d
+
+
+def _align_matrix_to_dates(
+    pair: _DateMatrix | None,
+    target_dates: pd.DatetimeIndex,
+    num_cols: int,
+) -> np.ndarray:
+    out = np.full((len(target_dates), num_cols), np.nan, dtype=np.float32)
+    if pair is not None:
+        src_dates, src_mat = pair
+        idx = src_dates.get_indexer(target_dates)
+        valid = idx >= 0
+        cols = min(src_mat.shape[1], num_cols)
+        out[valid, :cols] = src_mat[idx[valid], :cols]
+    return out
+
+
 def _rebuild_local_zarr_stores(
     username: str,
     basin_id: str,
     *,
     target_lead_time: int = 7,
     forcing_mode: str | None = None,
-    preloaded: dict[str, tuple[pd.DatetimeIndex, np.ndarray]] | None = None,
+    preloaded: _LoadedArrays | None = None,
 ) -> dict[str, object] | None:
     """Write ``LOCAL_FORCING/timeseries.zarr`` and ``streamflow.zarr``."""
     loaded = (
@@ -2130,46 +2011,26 @@ def _rebuild_local_zarr_stores(
             forcing_mode=forcing_mode,
         )
     )
-    if not all(k in loaded for k in ('precip', 'temp', 'streamflow')):
+    if not all(k in loaded for k in _CORE_KEYS):
         return None
 
-    start_date = max(loaded[k][0][0] for k in ('precip', 'temp', 'streamflow'))
-    end_date = min(loaded[k][0][-1] for k in ('precip', 'temp', 'streamflow'))
-    if start_date >= end_date:
-        raise ValueError(
-            f'Uploaded CSVs have no overlapping date range '
-            f'(max start {start_date.date()} >= min end {end_date.date()}).'
-        )
-
+    start_date, end_date = _common_date_bounds(loaded, require_overlap=True)
     common_dates = pd.date_range(start_date, end_date, freq='D')
-    num_dates = len(common_dates)
+    precip_mat = _align_matrix_to_dates(
+        loaded['precip'], common_dates, target_lead_time
+    )
+    temp_mat = _align_matrix_to_dates(
+        loaded['temp'], common_dates, target_lead_time
+    )
+    sf_series = _align_matrix_to_dates(loaded['streamflow'], common_dates, 1)[
+        :, 0
+    ]
 
-    def _align(key: str) -> np.ndarray:
-        dates, mat = loaded[key]
-        cols = min(mat.shape[1], target_lead_time)
-        out = np.full((num_dates, target_lead_time), np.nan, dtype=np.float32)
-        idx = dates.get_indexer(common_dates)
-        valid = idx >= 0
-        out[valid, :cols] = mat[idx[valid], :cols]
-        return out
-
-    precip_mat = _align('precip')
-    temp_mat = _align('temp')
-    sf_dates, sf_mat = loaded['streamflow']
-    sf_idx = sf_dates.get_indexer(common_dates)
-    sf_series = np.full(num_dates, np.nan, dtype=np.float32)
-    valid_sf = sf_idx >= 0
-    sf_series[valid_sf] = sf_mat[sf_idx[valid_sf], 0]
-
-    data_root = _basin_data_root(username, basin_id)
-    zarr_root = data_root / 'zarr_store'
+    zarr_root = _basin_data_root(username, basin_id) / 'zarr_store'
     local_dyn_dir = zarr_root / 'local_dyn' / 'LOCAL_FORCING'
     local_dyn_dir.mkdir(parents=True, exist_ok=True)
-
-    lead_coords = pd.timedelta_range(
-        start='1D', periods=target_lead_time, freq='D'
-    )
     basin_coord = np.array([basin_id], dtype=object)
+
     forcing_ds = xr.Dataset(
         {
             'local_precipitation': (
@@ -2184,36 +2045,34 @@ def _rebuild_local_zarr_stores(
         coords={
             'basin': basin_coord,
             'date': common_dates,
-            'lead_time': lead_coords,
+            'lead_time': pd.timedelta_range(
+                start='1D', periods=target_lead_time, freq='D'
+            ),
         },
     )
-    _write_zarr_v2_clean(
+    atomic_write_zarr_v2(
         forcing_ds,
         local_dyn_dir / 'timeseries.zarr',
         chunk_spec={'basin': 1, 'date': 365, 'lead_time': target_lead_time},
+        coerce_string_coords=True,
     )
-
-    sf_zarr_path = zarr_root / 'streamflow.zarr'
     sf_ds = xr.Dataset(
-        {
-            'streamflow': (
-                ('basin', 'date'),
-                sf_series[np.newaxis, :],
-            )
-        },
+        {'streamflow': (('basin', 'date'), sf_series[np.newaxis, :])},
         coords={'basin': basin_coord, 'date': common_dates},
     )
-    _write_zarr_v2_clean(
+    atomic_write_zarr_v2(
         sf_ds,
-        sf_zarr_path,
+        zarr_root / 'streamflow.zarr',
         chunk_spec={'basin': 1, 'date': 365},
+        coerce_string_coords=True,
     )
-
-    _atomic_write_text(zarr_root / 'basin.txt', f'{basin_id}\n')
+    atomic_write_text(
+        zarr_root / 'basin.txt', f'{basin_id}\n', suffix='.txt.tmp'
+    )
     return {
-        'start_date': common_dates[0].strftime('%Y-%m-%d'),
-        'end_date': common_dates[-1].strftime('%Y-%m-%d'),
-        'num_days': num_dates,
+        'start_date': _fmt_date(common_dates[0]),
+        'end_date': _fmt_date(common_dates[-1]),
+        'num_days': len(common_dates),
     }
 
 
@@ -2230,54 +2089,10 @@ def _read_statics_zarr_for_basin(
 
     out: dict[str, float] = {}
     for var_name in sub.data_vars:
-        arr = np.asarray(sub[var_name].values)
-        if arr.size != 1 or not (
-            np.issubdtype(arr.dtype, np.number)
-            and not np.issubdtype(arr.dtype, np.bool_)
-        ):
-            continue
-        val = float(arr.item())
-        if math.isfinite(val):
+        if (
+            val := clean_float(sub[var_name].values, decimals=None)
+        ) is not None:
             out[str(var_name)] = val
-    return out
-
-
-def _read_statics_csv_for_basin(
-    csv_path: Path, basin_id: str
-) -> dict[str, float]:
-    if (
-        not csv_path.is_file()
-        or is_link_or_junction(csv_path)
-        or csv_path.stat().st_size == 0
-    ):
-        return {}
-    df_csv = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
-    id_col = next(
-        (
-            c
-            for c in ('gauge_id', 'basin_id', 'catchment_id', 'basin', 'id')
-            if c in df_csv.columns
-        ),
-        None,
-    )
-    if id_col is None:
-        return {}
-    matches = df_csv[df_csv[id_col].astype(str).str.strip() == basin_id]
-    if matches.empty:
-        return {}
-    row = matches.iloc[-1]
-    out: dict[str, float] = {}
-    for col in df_csv.columns:
-        if col == id_col:
-            continue
-        raw_val = str(row[col]).strip()
-        if not raw_val or raw_val.lower() in _NA_STRINGS:
-            continue
-        val_num = pd.to_numeric(raw_val, errors='coerce')
-        if pd.notna(val_num):
-            fval = float(val_num)
-            if math.isfinite(fval):
-                out[str(col)] = fval
     return out
 
 
@@ -2289,13 +2104,16 @@ def _load_profile_static_attributes_for_basin(
     found = _read_statics_zarr_for_basin(
         pm.get_statics_zarr_path(username), basin_id
     )
-    for csv_dir in (
-        pm.get_caravan_attributes_dir(username),
-        pm.get_attributes_dir(username),
-    ):
-        if csv_dir.is_dir():
-            for csv_path in sorted(csv_dir.glob('*.csv')):
-                found.update(_read_statics_csv_for_basin(csv_path, basin_id))
+    found.update(
+        read_profile_static_csv_attributes(
+            (
+                pm.get_caravan_attributes_dir(username),
+                pm.get_attributes_dir(username),
+            ),
+            basin_id,
+            numeric_only=True,
+        )
+    )
     return found
 
 
@@ -2313,40 +2131,16 @@ def clean_basin_display_name(
         river_name = reach_attrs.get('river_name')
         if isinstance(river_name, str) and river_name.strip():
             return river_name.strip()
-    clean_id = _CATCHMENT_ID_PREFIX_RE.sub('', str(basin_id or '').strip())
-    return clean_id or str(basin_id)
-
-
-def _extract_polygon_area_km2(props: dict[str, object]) -> float | None:
-    try:
-        return validate_positive_area_km2(props)
-    except ValueError:
-        pass
-    for key in ('AREA', 'upstream_area_km2'):
-        val = props.get(key)
-        if val is not None:
-            try:
-                return validate_positive_area_km2({'area_km2': val})
-            except ValueError:
-                pass
-    reach_attrs = props.get('reach_attributes')
-    if isinstance(reach_attrs, dict):
-        r_area = reach_attrs.get('upstream_area_km2')
-        if r_area is not None:
-            try:
-                return validate_positive_area_km2({'area_km2': r_area})
-            except ValueError:
-                pass
-    return None
+    return _CATCHMENT_ID_PREFIX_RE.sub('', str(basin_id or '').strip()) or str(
+        basin_id
+    )
 
 
 def list_user_clipped_basins(username: str) -> list[dict[str, object]]:
     """Return clipped/delineated watersheds in the user's account."""
-    pm = get_profile_manager()
-    features = pm.load_watersheds(username)
     basins: list[dict[str, object]] = []
     seen: set[str] = set()
-    for feat in features:
+    for feat in get_profile_manager().load_watersheds(username):
         if not isinstance(feat, dict):
             continue
         raw_props = feat.get('properties')
@@ -2355,27 +2149,19 @@ def list_user_clipped_basins(username: str) -> list[dict[str, object]]:
         if not cid or cid in seen:
             continue
         seen.add(cid)
-        area_km2 = _extract_polygon_area_km2(props)
-        if area_km2 is None:
-            static_attrs = _load_profile_static_attributes_for_basin(
-                username, cid
-            )
-            stat_area = static_attrs.get('area')
-            if (
-                stat_area is not None
-                and math.isfinite(stat_area)
-                and stat_area > 0.0
-            ):
-                area_km2 = float(stat_area)
-        clean_name = clean_basin_display_name(
-            props.get('name'),
-            props.get('reach_attributes'),
-            cid,
+        area_km2 = extract_area_from_props(
+            props, cid, include_extended_keys=True
         )
+        if area_km2 is None:
+            area_km2 = extract_area_from_props(
+                _load_profile_static_attributes_for_basin(username, cid), cid
+            )
         basins.append(
             {
                 'basin_id': cid,
-                'name': clean_name,
+                'name': clean_basin_display_name(
+                    props.get('name'), props.get('reach_attributes'), cid
+                ),
                 'area_km2': area_km2,
                 'source': str(props.get('source') or 'delineated'),
             }
@@ -2386,39 +2172,16 @@ def list_user_clipped_basins(username: str) -> list[dict[str, object]]:
 def _resolve_basin_area_km2(username: str, basin_id: str) -> float | None:
     """Resolve drainage area in km² from clipped polygons or static attrs."""
     clean_id = (basin_id or '').strip()
-    if not clean_id:
-        return None
-    for b in list_user_clipped_basins(username):
-        if b['basin_id'] == clean_id and isinstance(
-            b.get('area_km2'), (int, float)
-        ):
-            return float(b['area_km2'])
-    static_attrs = _load_profile_static_attributes_for_basin(username, clean_id)
-    stat_area = static_attrs.get('area')
-    if stat_area is not None and math.isfinite(stat_area) and stat_area > 0.0:
-        return float(stat_area)
-    return None
-
-
-def _read_profile_product_band(
-    username: str,
-    prod_upper: str,
-    basin_id: str,
-    var_name: str,
-    target_lead_time: int,
-) -> tuple[pd.DatetimeIndex, np.ndarray] | None:
-    aliases = _PRODUCT_DIR_ALIASES.get(prod_upper, (prod_upper,))
-    for base_dir in _profile_dynamics_dirs(username):
-        if not base_dir.is_dir():
-            continue
-        for folder_name in aliases:
-            zpath = base_dir / folder_name / 'timeseries.zarr'
-            res = _read_zarr_basin_lead_matrix(
-                zpath, basin_id, var_name, target_lead_time
-            )
-            if res is not None:
-                return res
-    return None
+    return resolve_basin_area_km2(
+        username,
+        clean_id,
+        fallback_loader=lambda: _load_profile_static_attributes_for_basin(
+            username, clean_id
+        ),
+        allow_missing=True,
+        include_extended_keys=True,
+        pm=get_profile_manager(),
+    )
 
 
 def _build_product_dataset_for_finetune(
@@ -2433,39 +2196,29 @@ def _build_product_dataset_for_finetune(
     prod, bands = prod_bands
     dates, lead_coords = time_coords
     prod_upper = prod.upper()
-    lead_time = len(lead_coords)
+    num_cols = len(lead_coords) if is_forecast else 1
+    found = (
+        _read_product_vars(
+            username,
+            basin_id,
+            _PRODUCT_DIR_ALIASES.get(prod_upper, (prod_upper,)),
+            {v: (v,) for v in bands},
+            num_cols,
+        )
+        if use_global_data
+        else {}
+    )
+    dims: tuple[str, ...] = (
+        ('basin', 'date', 'lead_time') if is_forecast else ('basin', 'date')
+    )
     data_vars: dict[str, tuple[tuple[str, ...], np.ndarray]] = {}
     for var_name in bands:
-        band_res = (
-            _read_profile_product_band(
-                username,
-                prod_upper,
-                basin_id,
-                var_name,
-                lead_time if is_forecast else 1,
-            )
-            if use_global_data
-            else None
+        res = found.get(var_name)
+        aligned = _align_matrix_to_dates(
+            (res[0], res[1]) if res is not None else None, dates, num_cols
         )
-        if is_forecast:
-            arr_3d = np.full(
-                (1, len(dates), lead_time), np.nan, dtype=np.float32
-            )
-            if band_res is not None:
-                src_dates, src_mat = band_res
-                idx = src_dates.get_indexer(dates)
-                valid = idx >= 0
-                cols = min(src_mat.shape[1], lead_time)
-                arr_3d[0, valid, :cols] = src_mat[idx[valid], :cols]
-            data_vars[var_name] = (('basin', 'date', 'lead_time'), arr_3d)
-        else:
-            arr_2d = np.full((1, len(dates)), np.nan, dtype=np.float32)
-            if band_res is not None:
-                src_dates, src_mat = band_res
-                idx = src_dates.get_indexer(dates)
-                valid = idx >= 0
-                arr_2d[0, valid] = src_mat[idx[valid], 0]
-            data_vars[var_name] = (('basin', 'date'), arr_2d)
+        arr = aligned[np.newaxis, :, :] if is_forecast else aligned[None, :, 0]
+        data_vars[var_name] = (dims, arr)
 
     coords: dict[str, object] = {
         'basin': np.array([basin_id], dtype=object),
@@ -2495,19 +2248,11 @@ def _has_any_valid_group(
 
 
 def _has_native_global_inputs(global_dyn_dir: Path, base_cfg: Config) -> bool:
-    hindcast_in = (
-        base_cfg.hindcast_inputs
-        if isinstance(base_cfg.hindcast_inputs, dict)
-        else {}
-    )
-    forecast_in = (
-        base_cfg.forecast_inputs
-        if isinstance(base_cfg.forecast_inputs, dict)
-        else {}
-    )
     return _has_any_valid_group(
-        global_dyn_dir, hindcast_in
-    ) and _has_any_valid_group(global_dyn_dir, forecast_in)
+        global_dyn_dir, _input_groups(base_cfg.hindcast_inputs)
+    ) and _has_any_valid_group(
+        global_dyn_dir, _input_groups(base_cfg.forecast_inputs)
+    )
 
 
 def _prepare_finetune_zarr_stores(
@@ -2524,21 +2269,12 @@ def _prepare_finetune_zarr_stores(
     lead_time = int(base_cfg.lead_time)
     lead_coords = pd.timedelta_range(start='1D', periods=lead_time, freq='D')
 
-    hindcast_in = (
-        base_cfg.hindcast_inputs
-        if isinstance(base_cfg.hindcast_inputs, dict)
-        else {}
-    )
-    forecast_in = (
-        base_cfg.forecast_inputs
-        if isinstance(base_cfg.forecast_inputs, dict)
-        else {}
-    )
-    all_products = (set(hindcast_in) | set(forecast_in)) - {'local_forcing'}
-
-    for prod in sorted(all_products):
-        prod_upper = prod.upper()
-        pdir = global_dyn_dir / prod_upper / 'timeseries.zarr'
+    hindcast_in = _input_groups(base_cfg.hindcast_inputs)
+    forecast_in = _input_groups(base_cfg.forecast_inputs)
+    for prod in sorted(
+        (set(hindcast_in) | set(forecast_in)) - {'local_forcing'}
+    ):
+        pdir = global_dyn_dir / prod.upper() / 'timeseries.zarr'
         pdir.parent.mkdir(parents=True, exist_ok=True)
         bands = sorted(
             set(hindcast_in.get(prod, [])) | set(forecast_in.get(prod, []))
@@ -2556,7 +2292,9 @@ def _prepare_finetune_zarr_stores(
             if is_fc
             else {'basin': 1, 'date': 365}
         )
-        _write_zarr_v2_clean(ds, pdir, chunk_spec=chunk_spec)
+        atomic_write_zarr_v2(
+            ds, pdir, chunk_spec=chunk_spec, coerce_string_coords=True
+        )
 
     attr_path = zarr_root / 'attributes.zarr'
     required_attrs = list(base_cfg.static_attributes or [])
@@ -2575,19 +2313,23 @@ def _prepare_finetune_zarr_stores(
             f'{missing_attrs}'
         )
 
-    static_vars: dict[str, tuple[tuple[str], np.ndarray]] = {
-        attr_name: (
-            ('basin',),
-            np.array([basin_attrs[attr_name]], dtype=np.float32),
-        )
-        for attr_name in required_attrs
-    }
     attr_ds = xr.Dataset(
-        static_vars,
+        {
+            attr: (('basin',), np.array([basin_attrs[attr]], dtype=np.float32))
+            for attr in required_attrs
+        },
         coords={'basin': np.array([basin_id], dtype=object)},
     )
-    _write_zarr_v2_clean(attr_ds, attr_path, chunk_spec={'basin': 1})
+    atomic_write_zarr_v2(
+        attr_ds, attr_path, chunk_spec={'basin': 1}, coerce_string_coords=True
+    )
     return global_dyn_dir, attr_path
+
+
+def _min_required_days(lead_time: int, predict_last_n: int) -> int:
+    target_horizon = max(lead_time, predict_last_n)
+    min_seq = max(_MIN_SEQ_LENGTH, target_horizon)
+    return min_seq + lead_time + target_horizon + (_MIN_SAMPLE_DAYS - 2)
 
 
 def compute_partition_dates(
@@ -2616,9 +2358,8 @@ def compute_partition_dates(
     )
     target_horizon = max(lead_val, pred_last)
     min_seq = max(_MIN_SEQ_LENGTH, target_horizon)
-
     num_days = len(dates)
-    min_required = min_seq + lead_val + target_horizon + (_MIN_SAMPLE_DAYS - 2)
+    min_required = _min_required_days(lead_val, pred_last)
     if num_days < min_required:
         raise ValueError(
             f'Uploaded record has {num_days} overlapping days, but at least '
@@ -2660,13 +2401,13 @@ def compute_partition_dates(
         'seq_length_shortened': eff_seq_length < base_seq_val,
         'lead_time': lead_val,
         'split_ratio': round(train_count / usable_sample_days, 3),
-        'record_start_date': dates[0].strftime('%Y-%m-%d'),
-        'record_end_date': dates[-1].strftime('%Y-%m-%d'),
-        'train_start_date': dates[first_sample_idx].strftime('%Y-%m-%d'),
-        'train_end_date': dates[split_sample_idx].strftime('%Y-%m-%d'),
-        'validation_start_date': dates[val_start_idx].strftime('%Y-%m-%d'),
-        'validation_end_date': dates[last_sample_idx].strftime('%Y-%m-%d'),
-        'split_date': dates[split_sample_idx].strftime('%Y-%m-%d'),
+        'record_start_date': _fmt_date(dates[0]),
+        'record_end_date': _fmt_date(dates[-1]),
+        'train_start_date': _fmt_date(dates[first_sample_idx]),
+        'train_end_date': _fmt_date(dates[split_sample_idx]),
+        'validation_start_date': _fmt_date(dates[val_start_idx]),
+        'validation_end_date': _fmt_date(dates[last_sample_idx]),
+        'split_date': _fmt_date(dates[split_sample_idx]),
         'train_sample_days': int(train_count),
         'validation_sample_days': int(val_count),
         'total_days': int(num_days),
@@ -2711,13 +2452,9 @@ def _compute_metrics(
     else:
         kge = None
     return {
-        'nse': (
-            round(nse, 4) if nse is not None and math.isfinite(nse) else None
-        ),
-        'kge': (
-            round(kge, 4) if kge is not None and math.isfinite(kge) else None
-        ),
-        'rmse': round(rmse, 4) if math.isfinite(rmse) else None,
+        'nse': clean_float(nse),
+        'kge': clean_float(kge),
+        'rmse': clean_float(rmse),
     }
 
 
@@ -2736,11 +2473,11 @@ def _prune_missing_local_forcing_from_spec(
     target_model: torch.nn.Module,
 ) -> None:
     for grp, subspec in list(spec.items()):
+        if not (isinstance(subspec, list) and 'local_forcing' in subspec):
+            continue
         grp_mod = getattr(target_model, grp, None)
-        if (
+        if grp_mod is None or (
             isinstance(grp_mod, torch.nn.ModuleDict)
-            and isinstance(subspec, list)
-            and 'local_forcing' in subspec
             and 'local_forcing' not in grp_mod
         ):
             filtered = [k for k in subspec if k != 'local_forcing']
@@ -2790,90 +2527,18 @@ def _build_finetune_modules_spec(
     return spec
 
 
-def _unfreeze_module_dict(
-    module: torch.nn.ModuleDict,
-    module_name: str,
-    subspec: object,
-) -> list[str]:
-    if isinstance(subspec, bool):
-        if not subspec:
-            return []
-        keys_to_unfreeze = list(module.keys())
-    elif isinstance(subspec, str):
-        keys_to_unfreeze = [subspec]
-    elif isinstance(subspec, list) and all(isinstance(k, str) for k in subspec):
-        keys_to_unfreeze = [str(k) for k in subspec]
-    else:
-        raise ValueError(
-            f'Invalid value {subspec!r} for ModuleDict {module_name!r} in '
-            "'finetune_modules'; expected bool, str, or list[str]."
-        )
-
-    unfrozen: list[str] = []
-    for sub_key in keys_to_unfreeze:
-        if sub_key not in module:
-            raise KeyError(
-                f"Submodule '{sub_key}' not found in '{module_name}'. "
-                f'Available keys: {list(module.keys())}'
-            )
-        for p in module[sub_key].parameters():
-            p.requires_grad = True
-        unfrozen.append(f'{module_name}.{sub_key}')
-    return unfrozen
-
-
-def _validate_newly_init_unfrozen(target_model: torch.nn.Module) -> None:
-    if not isinstance(target_model, BaseModel):
-        return
-    for grp, prod in sorted(target_model.newly_initialized_embeddings):
-        group_obj = getattr(target_model, grp, None)
-        if (
-            isinstance(group_obj, torch.nn.ModuleDict)
-            and prod in group_obj
-            and not any(p.requires_grad for p in group_obj[prod].parameters())
-        ):
-            raise ValueError(
-                f"Newly initialized embedding '{grp}.{prod}' must be "
-                "unfrozen in 'finetune_modules'."
-            )
-
-
 def _apply_freeze_spec(
     model: torch.nn.Module, finetune_modules: dict[str, object]
 ) -> list[str]:
     """Freeze all parameters except those enabled in ``finetune_modules``."""
-    target_model = getattr(model, '_orig_mod', model)
-    allowed_parts = set(getattr(target_model, 'module_parts', []))
-    for param in target_model.parameters():
-        param.requires_grad = False
-
-    unfrozen: list[str] = []
-    for module_name, subspec in finetune_modules.items():
-        if module_name not in allowed_parts:
-            raise KeyError(
-                f"Unknown finetune module '{module_name}'. "
-                f'Available module_parts: {sorted(allowed_parts)}'
-            )
-        module = getattr(target_model, module_name)
-        if isinstance(module, torch.nn.ModuleDict):
-            unfrozen.extend(_unfreeze_module_dict(module, module_name, subspec))
-        else:
-            if not isinstance(subspec, bool):
-                raise TypeError(
-                    f'Invalid value {subspec!r} for non-ModuleDict module '
-                    f"'{module_name}'; expected bool."
-                )
-            if subspec:
-                for p in module.parameters():
-                    p.requires_grad = True
-                unfrozen.append(module_name)
-
-    _validate_newly_init_unfrozen(target_model)
-    if not any(p.requires_grad for p in target_model.parameters()):
-        raise ValueError(
-            'At least one model component must be unfrozen for fine-tuning.'
+    try:
+        return apply_finetune_freeze_spec(
+            model, finetune_modules, unknown_exc=KeyError
         )
-    return unfrozen
+    except KeyError as exc:
+        if 'Unresolved module name' in str(exc):
+            raise KeyError(f'Unknown finetune module: {exc}') from exc
+        raise
 
 
 def _mask_batch_features(
@@ -2912,6 +2577,25 @@ def _mask_batch_features(
     return masked_batch
 
 
+def _make_loader(
+    dataset: BaseDataset,
+    batch_size: int,
+    *,
+    shuffle: bool = False,
+    generator: torch.Generator | None = None,
+) -> MultimetDataLoader:
+    return MultimetDataLoader(
+        dataset,
+        lazy_load=False,
+        logging_level=logging.INFO,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=0,
+        collate_fn=dataset.collate_fn,
+        generator=generator,
+    )
+
+
 def _evaluate_dataset_predictions(
     ctx: _EpochEvalContext,
     dataset: BaseDataset,
@@ -2922,21 +2606,14 @@ def _evaluate_dataset_predictions(
     model = ctx.model
     model.eval()
     lead_time = int(getattr(dataset, 'lead_time', 1))
-    loader = MultimetDataLoader(
-        dataset,
-        lazy_load=False,
-        logging_level=logging.INFO,
-        batch_size=64,
-        shuffle=False,
-        num_workers=0,
-        collate_fn=dataset.collate_fn,
-    )
+    loader = _make_loader(dataset, 64)
 
     sf_var = ctx.scaler.scaler['streamflow']
     sf_center = float(sf_var.sel(parameter='center').values)
     sf_scale = float(sf_var.sel(parameter='scale').values)
 
-    losses: list[float] = []
+    loss_sum = 0.0
+    loss_count = 0
     full_dates = ctx.common_dates
     sim_lead1: list[float | None] = [None] * len(full_dates)
     sim_lead_last: list[float | None] = [None] * len(full_dates)
@@ -2953,10 +2630,11 @@ def _evaluate_dataset_predictions(
             xs = model.pre_model_hook(xs_in, is_train=False)
             output = model(xs)
             loss_val, _ = ctx.loss_obj(output, xs)
-            if torch.isfinite(loss_val):
-                losses.append(float(loss_val.item()))
-            point_pred = model.point_prediction(output)
-            forecast_slice = point_pred[:, -lead_time:, 0]
+            forecast_slice = model.point_prediction(output)[:, -lead_time:, 0]
+            batch_n = int(forecast_slice.shape[0])
+            if torch.isfinite(loss_val) and batch_n > 0:
+                loss_sum += float(loss_val.item()) * batch_n
+                loss_count += batch_n
             unscaled = (
                 forecast_slice.detach().cpu().numpy() * sf_scale + sf_center
             )
@@ -2964,23 +2642,25 @@ def _evaluate_dataset_predictions(
                 unscaled = np.clip(unscaled, a_min=0.0, a_max=None)
             batch_dates = np.asarray(xs_raw['date'])
             for row_idx in range(unscaled.shape[0]):
-                issue_date = pd.Timestamp(batch_dates[row_idx, -lead_time])
-                last_date = pd.Timestamp(batch_dates[row_idx, -1])
-                pos1 = date_to_pos.get(issue_date)
+                pos1 = date_to_pos.get(
+                    pd.Timestamp(batch_dates[row_idx, -lead_time])
+                )
                 if pos1 is not None and np.isfinite(unscaled[row_idx, 0]):
                     sim_lead1[pos1] = round(float(unscaled[row_idx, 0]), 4)
-                pos_last = date_to_pos.get(last_date)
+                pos_last = date_to_pos.get(
+                    pd.Timestamp(batch_dates[row_idx, -1])
+                )
                 if pos_last is not None and np.isfinite(unscaled[row_idx, -1]):
                     sim_lead_last[pos_last] = round(
                         float(unscaled[row_idx, -1]), 4
                     )
 
-    mean_loss = float(np.mean(losses)) if losses else float('nan')
+    mean_loss = loss_sum / loss_count if loss_count > 0 else float('nan')
     return mean_loss, sim_lead1, sim_lead_last
 
 
 def _populate_realtime_upload_meta(
-    loaded: dict[str, tuple[pd.DatetimeIndex, np.ndarray]],
+    loaded: _LoadedArrays,
     upload_meta: dict[str, object],
 ) -> None:
     if 'streamflow' not in loaded:
@@ -2991,8 +2671,8 @@ def _populate_realtime_upload_meta(
             upload_meta[k_name] = {
                 'filename': 'Profile Forcing',
                 'source': 'realtime_dynamics',
-                'start_date': d_idx[0].strftime('%Y-%m-%d'),
-                'end_date': d_idx[-1].strftime('%Y-%m-%d'),
+                'start_date': _fmt_date(d_idx[0]),
+                'end_date': _fmt_date(d_idx[-1]),
                 'num_days': len(d_idx),
                 'num_valid_days': int(np.isfinite(mat[:, 0]).sum()),
                 'num_lead_columns': int(mat.shape[1]),
@@ -3001,117 +2681,78 @@ def _populate_realtime_upload_meta(
 
 
 def _align_lead1_series(
-    pair: tuple[pd.DatetimeIndex, np.ndarray] | None,
-    common_dates: pd.DatetimeIndex,
+    pair: _DateMatrix | None, common_dates: pd.DatetimeIndex
 ) -> list[float | None] | None:
     if pair is None:
         return None
-    d_idx, mat = pair
-    indexer = d_idx.get_indexer(common_dates)
-    return [
-        round(float(mat[pos, 0]), 4)
-        if pos >= 0 and np.isfinite(mat[pos, 0])
-        else None
-        for pos in indexer
-    ]
+    return sanitize_preview_list(
+        _align_matrix_to_dates(pair, common_dates, 1)[:, 0]
+    )
 
 
 def _product_has_basin_in_zarr(
     username: str, basin_id: str, prod_upper: str
 ) -> bool:
     aliases = _PRODUCT_DIR_ALIASES.get(prod_upper, (prod_upper,))
-    for base_dir in _profile_dynamics_dirs(username):
-        if not base_dir.is_dir():
-            continue
-        for folder_name in aliases:
-            zpath = base_dir / folder_name / 'timeseries.zarr'
-            if not is_zarr_dir(zpath) or is_link_or_junction(zpath):
-                continue
-            with validate_and_open_zarr(zpath) as ds:
-                _, b_idx = _find_basin_index(ds, basin_id)
-                if b_idx is not None:
-                    return True
+    for _, zpath in _iter_product_zarrs(username, aliases):
+        with validate_and_open_zarr(zpath) as ds:
+            if _find_basin_index(ds, basin_id)[1] is not None:
+                return True
     return False
 
 
 def _scan_single_product_spec(
     username: str,
     basin_id: str,
-    spec: Mapping[str, object],
+    spec: _ProductSpec,
     model_prods_lower: set[str],
     target_lead_time: int,
 ) -> tuple[
     dict[str, object],
     dict[str, object] | None,
-    tuple[str, ...],
-    tuple[pd.DatetimeIndex, np.ndarray, str] | None,
-    tuple[pd.DatetimeIndex, np.ndarray, str] | None,
+    _RtResult | None,
+    _RtResult | None,
 ]:
-    prod_code = str(spec['product'])
-    label = str(spec['label'])
-    role = str(spec['role'])
-    m_keys = spec['model_keys']
-    folders = spec['folders']
-    p_vars = spec['precip_vars']
-    t_vars = spec['temp_vars']
-    if not (
-        isinstance(m_keys, tuple)
-        and isinstance(folders, tuple)
-        and isinstance(p_vars, tuple)
-        and isinstance(t_vars, tuple)
-    ):
-        raise TypeError(f'Invalid product spec tuple fields for {prod_code!r}.')
-
-    p_cands = [(str(f), str(v)) for f in folders for v in p_vars]
-    t_cands = [(str(f), str(v)) for f in folders for v in t_vars]
-    p_res = (
-        _extract_realtime_forcing_matrix(
-            username, basin_id, p_cands, target_lead_time=target_lead_time
-        )
-        if p_cands
-        else None
+    found = _read_product_vars(
+        username,
+        basin_id,
+        spec.folders,
+        {'precip': spec.precip_vars, 'temp': spec.temp_vars},
+        target_lead_time,
     )
-    t_res = (
-        _extract_realtime_forcing_matrix(
-            username, basin_id, t_cands, target_lead_time=target_lead_time
-        )
-        if t_cands
-        else None
-    )
-    available = p_res is not None or t_res is not None
-    extracted: dict[str, object] | None = None
-    if available:
-        d_list = [r[0] for r in (p_res, t_res) if r is not None]
-        p_start = min(d[0] for d in d_list)
-        p_end = max(d[-1] for d in d_list)
+    p_res = found.get('precip')
+    t_res = found.get('temp')
+    d_list = [r[0] for r in (p_res, t_res) if r is not None]
+    if d_list:
+        p_start, p_end = min(d[0] for d in d_list), max(d[-1] for d in d_list)
         p_days = max(0, int((p_end - p_start).days) + 1)
-        start_str: str | None = p_start.strftime('%Y-%m-%d')
-        end_str: str | None = p_end.strftime('%Y-%m-%d')
-        extracted = {
-            'product': prod_code,
-            'label': label,
-            'role': role,
+        start_str: str | None = _fmt_date(p_start)
+        end_str: str | None = _fmt_date(p_end)
+        extracted: dict[str, object] | None = {
+            'product': spec.product,
+            'label': spec.label,
+            'role': spec.role,
             'precip': (p_res[0], p_res[1]) if p_res is not None else None,
             'temp': (t_res[0], t_res[1]) if t_res is not None else None,
         }
     else:
-        p_days = 0
-        start_str = None
-        end_str = None
+        p_days, start_str, end_str, extracted = 0, None, None, None
 
     detail: dict[str, object] = {
-        'product': prod_code,
-        'label': label,
-        'role': role,
-        'required_by_model': any(str(k) in model_prods_lower for k in m_keys),
-        'available': available,
+        'product': spec.product,
+        'label': spec.label,
+        'role': spec.role,
+        'required_by_model': any(
+            k in model_prods_lower for k in spec.model_keys
+        ),
+        'available': bool(d_list),
         'has_precip': p_res is not None,
         'has_temp': t_res is not None,
         'start_date': start_str,
         'end_date': end_str,
         'num_days': p_days,
     }
-    return detail, extracted, tuple(str(f) for f in folders), p_res, t_res
+    return detail, extracted, p_res, t_res
 
 
 def _scan_global_products_single_pass(
@@ -3124,8 +2765,8 @@ def _scan_global_products_single_pass(
     dict[str, dict[str, object]],
     list[str],
     list[str],
-    tuple[pd.DatetimeIndex, np.ndarray, str] | None,
-    tuple[pd.DatetimeIndex, np.ndarray, str] | None,
+    _RtResult | None,
+    _RtResult | None,
 ]:
     """Read profile global dynamics once for coverage, previews, and checks."""
     hc_groups = selected_model.get('base_hindcast_products')
@@ -3142,39 +2783,35 @@ def _scan_global_products_single_pass(
     product_details: list[dict[str, object]] = []
     extracted_products: dict[str, dict[str, object]] = {}
     found_keys_lower: set[str] = set()
-    by_folder_precip: dict[str, tuple[pd.DatetimeIndex, np.ndarray, str]] = {}
-    by_folder_temp: dict[str, tuple[pd.DatetimeIndex, np.ndarray, str]] = {}
+    by_prod_p: dict[str, _RtResult] = {}
+    by_prod_t: dict[str, _RtResult] = {}
 
     for spec in _FINETUNE_INPUT_PRODUCT_SPECS:
-        detail, extracted, folders, p_res, t_res = _scan_single_product_spec(
+        detail, extracted, p_res, t_res = _scan_single_product_spec(
             username, basin_id, spec, model_prods_lower, target_lead_time
         )
         product_details.append(detail)
         if extracted is not None:
-            extracted_products[str(spec['product'])] = extracted
-            m_keys = spec['model_keys']
-            if isinstance(m_keys, tuple):
-                found_keys_lower.update(str(k).lower() for k in m_keys)
+            extracted_products[spec.product] = extracted
+            found_keys_lower.update(k.lower() for k in spec.model_keys)
             if p_res is not None:
-                for f in folders:
-                    by_folder_precip[f] = p_res
+                by_prod_p[spec.product] = p_res
             if t_res is not None:
-                for f in folders:
-                    by_folder_temp[f] = t_res
+                by_prod_t[spec.product] = t_res
 
     rt_precip = next(
         (
-            by_folder_precip[folder]
-            for folder, _ in _REALTIME_PRECIP_CANDIDATES
-            if folder in by_folder_precip
+            by_prod_p[s.product]
+            for s in _REALTIME_PRODUCT_SPECS
+            if s.product in by_prod_p
         ),
         None,
     )
     rt_temp = next(
         (
-            by_folder_temp[folder]
-            for folder, _ in _REALTIME_TEMP_CANDIDATES
-            if folder in by_folder_temp
+            by_prod_t[s.product]
+            for s in _REALTIME_PRODUCT_SPECS
+            if s.product in by_prod_t
         ),
         None,
     )
@@ -3183,12 +2820,13 @@ def _scan_global_products_single_pass(
     products_missing: list[str] = []
     for prod in model_prods:
         prod_str = str(prod)
-        if prod_str.lower() in found_keys_lower or _product_has_basin_in_zarr(
-            username, basin_id, prod_str.upper()
-        ):
-            products_found.append(prod_str)
-        else:
-            products_missing.append(prod_str)
+        target_list = (
+            products_found
+            if prod_str.lower() in found_keys_lower
+            or _product_has_basin_in_zarr(username, basin_id, prod_str.upper())
+            else products_missing
+        )
+        target_list.append(prod_str)
 
     return (
         product_details,
@@ -3204,15 +2842,17 @@ def _inspect_global_forcing_coverage(
     username: str,
     basin_id: str,
     selected_model: dict[str, object],
-    raw_uploaded: dict[str, tuple[pd.DatetimeIndex, np.ndarray]],
+    raw_uploaded: _LoadedArrays,
 ) -> tuple[
     dict[str, object],
-    tuple[pd.DatetimeIndex, np.ndarray, str] | None,
-    tuple[pd.DatetimeIndex, np.ndarray, str] | None,
+    _RtResult | None,
+    _RtResult | None,
     dict[str, dict[str, object]],
 ]:
     lead_val = int(str(selected_model['lead_time']))
-    pred_last_val = int(str(selected_model['predict_last_n']))
+    min_req_days = _min_required_days(
+        lead_val, int(str(selected_model['predict_last_n']))
+    )
     (
         product_details,
         extracted_products,
@@ -3225,32 +2865,21 @@ def _inspect_global_forcing_coverage(
     )
 
     archive_exists = rt_precip is not None and rt_temp is not None
-    if archive_exists and rt_precip is not None and rt_temp is not None:
+    if rt_precip is not None and rt_temp is not None:
         g_start = max(rt_precip[0][0], rt_temp[0][0])
         g_end = min(rt_precip[0][-1], rt_temp[0][-1])
         g_days = max(0, int((g_end - g_start).days) + 1)
-        g_start_str: str | None = g_start.strftime('%Y-%m-%d')
-        g_end_str: str | None = g_end.strftime('%Y-%m-%d')
+        g_start_str, g_end_str = _fmt_date(g_start), _fmt_date(g_end)
     else:
-        g_start = pd.Timestamp.min
-        g_end = pd.Timestamp.min
-        g_days = 0
-        g_start_str = None
-        g_end_str = None
-
-    target_horizon = max(lead_val, pred_last_val)
-    min_seq = max(_MIN_SEQ_LENGTH, target_horizon)
-    min_req_days = min_seq + lead_val + target_horizon + (_MIN_SAMPLE_DAYS - 2)
-    today_utc = pd.Timestamp.now('UTC').tz_localize(None).floor('D')
+        g_start = g_end = pd.Timestamp.min
+        g_days, g_start_str, g_end_str = 0, None, None
 
     if 'streamflow' in raw_uploaded:
         sf_dates = raw_uploaded['streamflow'][0]
-        sf_start, sf_end = sf_dates[0], sf_dates[-1]
-        sf_days = len(sf_dates)
-        sf_start_str: str | None = sf_start.strftime('%Y-%m-%d')
-        sf_end_str: str | None = sf_end.strftime('%Y-%m-%d')
-        ov_start = max(sf_start, g_start)
-        ov_end = min(sf_end, g_end)
+        sf_start, sf_end, sf_days = sf_dates[0], sf_dates[-1], len(sf_dates)
+        sf_start_str: str | None = _fmt_date(sf_start)
+        sf_end_str: str | None = _fmt_date(sf_end)
+        ov_start, ov_end = max(sf_start, g_start), min(sf_end, g_end)
         overlap_days = (
             max(0, int((ov_end - ov_start).days) + 1)
             if archive_exists and ov_start <= ov_end
@@ -3263,15 +2892,14 @@ def _inspect_global_forcing_coverage(
         )
         has_sufficient_overlap = overlap_days >= min_req_days
         full_coverage = archive_exists and overlap_days >= max(1, sf_days - 3)
+        today_utc = pd.Timestamp.now('UTC').tz_localize(None).floor('D')
         recommended_lookback_days = min(
             _MAX_RECOMMENDED_LOOKBACK_DAYS,
             max(365, int((today_utc - sf_start).days) + 14),
         )
     else:
-        sf_start_str = None
-        sf_end_str = None
-        sf_days = 0
-        overlap_days = g_days
+        sf_start_str = sf_end_str = None
+        sf_days, overlap_days = 0, g_days
         coverage_ratio = 1.0 if archive_exists else 0.0
         has_sufficient_overlap = archive_exists and g_days >= min_req_days
         full_coverage = has_sufficient_overlap
@@ -3309,81 +2937,77 @@ def _inspect_global_forcing_coverage(
     return status_info, rt_precip, rt_temp, extracted_products
 
 
+def _make_input_product_entry(  # noqa: PLR0913
+    product: str,
+    label: str,
+    role: str,
+    common_dates: pd.DatetimeIndex,
+    *,
+    p_pair: _DateMatrix | None,
+    t_pair: _DateMatrix | None,
+) -> dict[str, object]:
+    p_aligned = _align_lead1_series(p_pair, common_dates) or []
+    t_aligned = _align_lead1_series(t_pair, common_dates) or []
+    return {
+        'product': product,
+        'label': label,
+        'role': role,
+        'has_precip': any(x is not None for x in p_aligned),
+        'has_temp': any(x is not None for x in t_aligned),
+        'precip': p_aligned,
+        'temp': t_aligned,
+    }
+
+
 def _build_input_products_payload(
     common_dates: pd.DatetimeIndex,
     extracted_products: dict[str, dict[str, object]] | None,
-    raw_local_precip: tuple[pd.DatetimeIndex, np.ndarray] | None,
-    raw_local_temp: tuple[pd.DatetimeIndex, np.ndarray] | None,
+    raw_local_precip: _DateMatrix | None,
+    raw_local_temp: _DateMatrix | None,
 ) -> dict[str, dict[str, object]]:
     input_products: dict[str, dict[str, object]] = {}
     for prod_code, pdata in (extracted_products or {}).items():
-        p_pair = pdata.get('precip')
-        t_pair = pdata.get('temp')
-        p_aligned = (
-            _align_lead1_series(p_pair, common_dates)
-            if isinstance(p_pair, tuple)
-            else None
+        p_pair, t_pair = pdata.get('precip'), pdata.get('temp')
+        input_products[prod_code] = _make_input_product_entry(
+            prod_code,
+            str(pdata.get('label', prod_code)),
+            str(pdata.get('role', 'forecast')),
+            common_dates,
+            p_pair=p_pair if isinstance(p_pair, tuple) else None,
+            t_pair=t_pair if isinstance(t_pair, tuple) else None,
         )
-        t_aligned = (
-            _align_lead1_series(t_pair, common_dates)
-            if isinstance(t_pair, tuple)
-            else None
-        )
-        has_p = p_aligned is not None and any(x is not None for x in p_aligned)
-        has_t = t_aligned is not None and any(x is not None for x in t_aligned)
-        input_products[prod_code] = {
-            'product': prod_code,
-            'label': str(pdata.get('label', prod_code)),
-            'role': str(pdata.get('role', 'forecast')),
-            'has_precip': has_p,
-            'has_temp': has_t,
-            'precip': p_aligned if p_aligned is not None else [],
-            'temp': t_aligned if t_aligned is not None else [],
-        }
-
-    p_loc = _align_lead1_series(raw_local_precip, common_dates)
-    t_loc = _align_lead1_series(raw_local_temp, common_dates)
-    has_p_loc = p_loc is not None and any(x is not None for x in p_loc)
-    has_t_loc = t_loc is not None and any(x is not None for x in t_loc)
-    if has_p_loc or has_t_loc:
-        input_products['LOCAL_CSV'] = {
-            'product': 'LOCAL_CSV',
-            'label': 'LOCAL CSV',
-            'role': 'hindcast',
-            'has_precip': has_p_loc,
-            'has_temp': has_t_loc,
-            'precip': p_loc if p_loc is not None else [],
-            'temp': t_loc if t_loc is not None else [],
-        }
+    local_entry = _make_input_product_entry(
+        'LOCAL_CSV',
+        'LOCAL CSV',
+        'hindcast',
+        common_dates,
+        p_pair=raw_local_precip,
+        t_pair=raw_local_temp,
+    )
+    if local_entry['has_precip'] or local_entry['has_temp']:
+        input_products['LOCAL_CSV'] = local_entry
     return input_products
 
 
-def _build_workspace_timeseries_and_partition(
-    loaded: dict[str, tuple[pd.DatetimeIndex, np.ndarray]],
+def _build_workspace_timeseries_and_partition(  # noqa: PLR0913
+    loaded: _LoadedArrays,
     selected_model: dict[str, object],
     *,
     data_ready: bool,
     active_split: float,
-    extra_precip: tuple[
-        tuple[pd.DatetimeIndex, np.ndarray] | None,
-        tuple[pd.DatetimeIndex, np.ndarray, str] | None,
-        tuple[pd.DatetimeIndex, np.ndarray] | None,
-        dict[str, dict[str, object]] | None,
-    ]
-    | None = None,
+    raw_local_precip: _DateMatrix | None = None,
+    rt_precip: _RtResult | None = None,
+    raw_local_temp: _DateMatrix | None = None,
+    extracted_products: dict[str, dict[str, object]] | None = None,
 ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
     if not loaded:
         return None, None
-    seq_len_val = int(str(selected_model['seq_length']))
-    lead_val = int(str(selected_model['lead_time']))
-    pred_last_val = int(str(selected_model['predict_last_n']))
     active_keys = (
-        ('precip', 'temp', 'streamflow')
+        _CORE_KEYS
         if data_ready
-        else tuple(k for k in ('precip', 'temp', 'streamflow') if k in loaded)
+        else tuple(k for k in _CORE_KEYS if k in loaded)
     )
-    start_d = max(loaded[k][0][0] for k in active_keys)
-    end_d = min(loaded[k][0][-1] for k in active_keys)
+    start_d, end_d = _common_date_bounds(loaded, active_keys)
     if start_d > end_d:
         return None, None
 
@@ -3396,46 +3020,34 @@ def _build_workspace_timeseries_and_partition(
     try:
         partition_info: dict[str, object] | None = compute_partition_dates(
             common_dates,
-            base_seq_length=seq_len_val,
-            lead_time=lead_val,
+            base_seq_length=int(str(selected_model['seq_length'])),
+            lead_time=int(str(selected_model['lead_time'])),
             split_ratio=active_split,
-            predict_last_n=pred_last_val,
+            predict_last_n=int(str(selected_model['predict_last_n'])),
         )
     except ValueError:
         partition_info = None
 
-    (
-        raw_local_precip,
-        rt_precip,
-        raw_local_temp,
-        extracted_products,
-    ) = extra_precip if extra_precip is not None else (None, None, None, None)
-    precip_local = _align_lead1_series(raw_local_precip, common_dates)
     precip_global = (
         _align_lead1_series((rt_precip[0], rt_precip[1]), common_dates)
         if rt_precip is not None
         else None
     )
-    input_products = _build_input_products_payload(
-        common_dates,
-        extracted_products,
-        raw_local_precip,
-        raw_local_temp,
-    )
-
-    timeseries_payload: dict[str, object] = {
-        'dates': [d.strftime('%Y-%m-%d') for d in common_dates],
+    return {
+        'dates': [_fmt_date(d) for d in common_dates],
         'precip': _extract_lead1('precip'),
-        'precip_local': precip_local if precip_local is not None else [],
-        'precip_global': precip_global if precip_global is not None else [],
+        'precip_local': _align_lead1_series(raw_local_precip, common_dates)
+        or [],
+        'precip_global': precip_global or [],
         'precip_global_product': (
             rt_precip[2] if rt_precip is not None else None
         ),
         'temp': _extract_lead1('temp'),
-        'input_products': input_products,
+        'input_products': _build_input_products_payload(
+            common_dates, extracted_products, raw_local_precip, raw_local_temp
+        ),
         'streamflow_obs': _extract_lead1('streamflow'),
-    }
-    return timeseries_payload, partition_info
+    }, partition_info
 
 
 def _latest_mtime_ns(paths: Sequence[Path]) -> int:
@@ -3461,11 +3073,8 @@ def _compute_baseline_cache_signature(
     loss_name: str = '',
 ) -> str:
     username, basin_id, model_id = target
-    meta_path = _basin_data_root(username, basin_id) / 'upload_meta.json'
-    upload_meta: dict[str, object] = (
-        json.loads(meta_path.read_text(encoding='utf-8'))
-        if meta_path.is_file()
-        else {}
+    upload_meta = _read_json_dict(
+        _basin_data_root(username, basin_id) / 'upload_meta.json'
     )
     up_stamps = [
         str(upload_meta[k].get('uploaded_at', ''))
@@ -3479,7 +3088,7 @@ def _compute_baseline_cache_signature(
     eff_loss = loss_name
     with contextlib.suppress(FileNotFoundError, ValueError, OSError):
         _, base_run_dir = _resolve_model_dir(model_id, username)
-        base_ckpt, _ = _find_latest_checkpoint(base_run_dir)
+        base_ckpt, _ = find_latest_checkpoint(base_run_dir)
         if base_ckpt is not None:
             ckpt_mtime = base_ckpt.stat().st_mtime_ns
         cfg_file = base_run_dir / 'config.yml'
@@ -3490,17 +3099,15 @@ def _compute_baseline_cache_signature(
                 eff_loss = _resolve_and_validate_loss(None, base_cfg)
 
     pm = get_profile_manager()
-    dyn_sigs: list[str] = []
-    for base_dir in _profile_dynamics_dirs(username):
-        if base_dir.is_dir() and not is_link_or_junction(base_dir):
-            for child in sorted(base_dir.iterdir()):
-                if is_link_or_junction(child):
-                    continue
-                zpath = child / 'timeseries.zarr'
-                if is_zarr_dir(zpath) and not is_link_or_junction(zpath):
-                    dyn_sigs.append(str(zarr_cache_signature(zpath)))
-    dyn_sig = ';'.join(dyn_sigs)
-
+    dyn_sigs = [
+        str(zarr_cache_signature(zpath))
+        for base_dir in _profile_dynamics_dirs(username)
+        if base_dir.is_dir() and not is_link_or_junction(base_dir)
+        for child in sorted(base_dir.iterdir())
+        if not is_link_or_junction(child)
+        and is_zarr_dir(zpath := child / 'timeseries.zarr')
+        and not is_link_or_junction(zpath)
+    ]
     statics_zarr = pm.get_statics_zarr_path(username)
     statics_sig = (
         str(zarr_cache_signature(statics_zarr))
@@ -3508,26 +3115,28 @@ def _compute_baseline_cache_signature(
         else ''
     )
     attr_csv_mtime = _latest_mtime_ns(
-        [
+        (
             pm.get_caravan_attributes_dir(username),
             pm.get_attributes_dir(username),
-        ]
+        )
     )
-
+    part_keys = (
+        'record_start_date',
+        'record_end_date',
+        'split_date',
+        'effective_seq_length',
+    )
     return '|'.join(
         [
             model_id,
             basin_id,
             resolved_forcing_mode,
             eff_loss,
-            str(partition_info.get('record_start_date')),
-            str(partition_info.get('record_end_date')),
-            str(partition_info.get('split_date')),
-            str(partition_info.get('effective_seq_length')),
+            *(str(partition_info.get(k)) for k in part_keys),
             *up_stamps,
             str(ckpt_mtime),
             str(cfg_mtime),
-            dyn_sig,
+            ';'.join(dyn_sigs),
             statics_sig,
             str(attr_csv_mtime),
         ]
@@ -3536,21 +3145,19 @@ def _compute_baseline_cache_signature(
 
 def _compute_input_data_digest(
     resolved_forcing_mode: str,
-    loaded: Mapping[str, tuple[pd.DatetimeIndex, np.ndarray]],
+    loaded: Mapping[str, _DateMatrix],
     static_attrs: Mapping[str, float],
 ) -> str:
-    hasher = hashlib.sha256()
-    hasher.update(resolved_forcing_mode.encode('utf-8'))
-    for key in ('precip', 'temp', 'streamflow'):
-        hasher.update(b'|' + key.encode('utf-8') + b':')
+    hasher = hashlib.sha256(resolved_forcing_mode.encode('utf-8'))
+    for key in _CORE_KEYS:
+        hasher.update(f'|{key}:'.encode())
         pair = loaded.get(key)
         if pair is None:
             hasher.update(b'NONE')
             continue
         dates, mat = pair
         hasher.update(
-            f'{len(dates)}:{dates[0].strftime("%Y-%m-%d")}:'
-            f'{dates[-1].strftime("%Y-%m-%d")}:{mat.shape}:'.encode()
+            f'{len(dates)}:{_fmt_date(dates[0])}:{_fmt_date(dates[-1])}:{mat.shape}:'.encode()
         )
         hasher.update(np.ascontiguousarray(mat, dtype=np.float32).tobytes())
     for k in sorted(static_attrs):
@@ -3618,35 +3225,29 @@ def _prepare_leak_free_scaler(
             lead_days = raw_leads.astype(np.int64)
 
         train_end_d = np.datetime64(
-            pd.Timestamp(str(partition['train_end_date'])).strftime('%Y-%m-%d'),
-            'D',
+            _fmt_date(pd.Timestamp(str(partition['train_end_date']))), 'D'
         )
         val_start_d = np.datetime64(
-            pd.Timestamp(str(partition['validation_start_date'])).strftime(
-                '%Y-%m-%d'
-            ),
+            _fmt_date(pd.Timestamp(str(partition['validation_start_date']))),
             'D',
         )
         issue_d = issue_dates.to_numpy(dtype='datetime64[D]')[:, np.newaxis]
         lead_offsets = (lead_days - 1).astype('timedelta64[D]')[np.newaxis, :]
-        valid_d = issue_d + lead_offsets
-        keep_mask = (issue_d < val_start_d) & (valid_d <= train_end_d)
-
         mask_da = xr.DataArray(
-            keep_mask,
+            (issue_d < val_start_d) & (issue_d + lead_offsets <= train_end_d),
             dims=('date', 'lead_time'),
             coords={
                 'date': local_loaded.coords['date'],
                 'lead_time': local_loaded.coords['lead_time'],
             },
         )
-        masked_local = local_loaded.where(mask_da)
-        base_scaler.calculate(masked_local)
-        (computed_scaler,) = dask.compute(base_scaler.scaler)
-        base_scaler.scaler = computed_scaler
+        base_scaler.calculate(local_loaded.where(mask_da))
+        (base_scaler.scaler,) = dask.compute(base_scaler.scaler)
         base_scaler.check_zero_scale()
 
-    _write_zarr_v2_clean(base_scaler.scaler, dst_scaler, chunk_spec={})
+    atomic_write_zarr_v2(
+        base_scaler.scaler, dst_scaler, chunk_spec={}, coerce_string_coords=True
+    )
     return dst_scaler
 
 
@@ -3671,6 +3272,26 @@ def _load_multimet_dataset(
         ft_cfg.is_finetuning = prev_flag
 
 
+def _default_hyperparams(
+    base_cfg: Config,
+    *,
+    lr_val: float | None = None,
+    loss_val: object = None,
+    lr_strat_val: object = None,
+    bs_val: int | None = None,
+) -> tuple[float, str, str, int]:
+    return (
+        float(base_cfg.initial_learning_rate or 5e-4)
+        if lr_val is None
+        else lr_val,
+        _resolve_and_validate_loss(loss_val, base_cfg),
+        _resolve_and_validate_lr_strategy(lr_strat_val, base_cfg),
+        min(_MAX_BATCH_SIZE, int(base_cfg.batch_size or 16))
+        if bs_val is None
+        else bs_val,
+    )
+
+
 def _prepare_finetune_run_config(  # noqa: PLR0913
     username: str,
     basin_id: str,
@@ -3685,49 +3306,23 @@ def _prepare_finetune_run_config(  # noqa: PLR0913
     forcing_mode: str | None = None,
     partition_override: dict[str, object] | None = None,
     is_baseline_eval: bool = False,
-    preloaded_raw: dict[str, tuple[pd.DatetimeIndex, np.ndarray]] | None = None,
-    preloaded_rt: tuple[
-        tuple[pd.DatetimeIndex, np.ndarray, str] | None,
-        tuple[pd.DatetimeIndex, np.ndarray, str] | None,
-    ]
-    | None = None,
     reuse_existing_scaler: bool = False,
 ) -> _PreparedRunBundle:
     """Shared Zarr/partition/config/scaler builder for baseline & training."""
     _, base_run_dir = _resolve_model_dir(model_id, username)
-    base_ckpt, _ = _find_latest_checkpoint(base_run_dir)
+    base_ckpt, _ = find_latest_checkpoint(base_run_dir)
     if base_ckpt is None:
         raise FileNotFoundError(f'No checkpoint found in {base_run_dir}.')
 
     base_cfg = Config(base_run_dir / 'config.yml', dev_mode=True)
     lead_time = int(base_cfg.lead_time)
-
-    raw_uploaded = (
-        dict(preloaded_raw)
-        if preloaded_raw is not None
-        else _load_raw_uploaded_arrays(username, basin_id)
-    )
-    has_local_forcing = 'precip' in raw_uploaded and 'temp' in raw_uploaded
-    if preloaded_rt is not None:
-        rt_p, rt_t = preloaded_rt
-    else:
-        rt_p = _extract_realtime_forcing_matrix(
-            username,
-            basin_id,
-            _REALTIME_PRECIP_CANDIDATES,
-            target_lead_time=lead_time,
-        )
-        rt_t = _extract_realtime_forcing_matrix(
-            username,
-            basin_id,
-            _REALTIME_TEMP_CANDIDATES,
-            target_lead_time=lead_time,
-        )
-    has_global_forcing = rt_p is not None and rt_t is not None
+    raw_uploaded = _load_raw_uploaded_arrays(username, basin_id)
+    rt_pair = _extract_realtime_forcing_pair(username, basin_id, lead_time)
+    rt_p, rt_t = rt_pair['precip'], rt_pair['temp']
     resolved_forcing_mode = _resolve_forcing_mode(
         forcing_mode,
-        has_local_forcing=has_local_forcing,
-        has_global_forcing=has_global_forcing,
+        has_local_forcing='precip' in raw_uploaded and 'temp' in raw_uploaded,
+        has_global_forcing=rt_p is not None and rt_t is not None,
     )
 
     loaded = _load_uploaded_arrays(
@@ -3735,7 +3330,8 @@ def _prepare_finetune_run_config(  # noqa: PLR0913
         basin_id,
         target_lead_time=lead_time,
         forcing_mode=resolved_forcing_mode,
-        preloaded=(raw_uploaded, (rt_p, rt_t)),
+        raw_uploaded=raw_uploaded,
+        precomputed_rt=(rt_p, rt_t),
     )
     if (
         _rebuild_local_zarr_stores(
@@ -3762,8 +3358,7 @@ def _prepare_finetune_run_config(  # noqa: PLR0913
             freq='D',
         )
     else:
-        start_d = max(loaded[k][0][0] for k in ('precip', 'temp', 'streamflow'))
-        end_d = min(loaded[k][0][-1] for k in ('precip', 'temp', 'streamflow'))
+        start_d, end_d = _common_date_bounds(loaded)
         common_dates = pd.date_range(start_d, end_d, freq='D')
         partition = compute_partition_dates(
             common_dates,
@@ -3776,11 +3371,7 @@ def _prepare_finetune_run_config(  # noqa: PLR0913
     zarr_root = _basin_data_root(username, basin_id) / 'zarr_store'
     use_global = resolved_forcing_mode != 'local_only'
     global_dyn_dir, attr_path = _prepare_finetune_zarr_stores(
-        username,
-        base_cfg,
-        basin_id,
-        common_dates,
-        use_global_data=use_global,
+        username, base_cfg, basin_id, common_dates, use_global_data=use_global
     )
     has_native_global = use_global and _has_native_global_inputs(
         global_dyn_dir, base_cfg
@@ -3797,39 +3388,27 @@ def _prepare_finetune_run_config(  # noqa: PLR0913
         _validate_uploaded_forecast_leads(loaded, lead_time)
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    eff_lr = (
-        lr_val
-        if lr_val is not None
-        else float(base_cfg.initial_learning_rate or 5e-4)
+    eff_lr, eff_loss, eff_strat, eff_bs = _default_hyperparams(
+        base_cfg,
+        lr_val=lr_val,
+        loss_val=loss_val,
+        lr_strat_val=lr_strat_val,
+        bs_val=bs_val,
     )
-    eff_loss = (
-        loss_val
-        if loss_val is not None
-        else _resolve_and_validate_loss(None, base_cfg)
-    )
-    eff_strat = (
-        lr_strat_val
-        if lr_strat_val is not None
-        else _resolve_and_validate_lr_strategy(None, base_cfg)
-    )
-    eff_bs = bs_val if bs_val is not None else int(base_cfg.batch_size or 16)
-
     ft_cfg = _build_finetune_config(
-        _FinetuneConfigParams(
-            base_cfg=base_cfg,
-            base_run_dir=base_run_dir,
-            run_dir=run_dir,
-            zarr_root=zarr_root,
-            global_dyn_dir=global_dyn_dir,
-            attr_path=attr_path,
-            partition=partition,
-            lead_time=lead_time,
-            lr_val=eff_lr,
-            loss_val=eff_loss,
-            lr_strat_val=eff_strat,
-            bs_val=eff_bs,
-            include_local_forcing=include_local,
-        )
+        base_cfg,
+        base_run_dir=base_run_dir,
+        run_dir=run_dir,
+        zarr_root=zarr_root,
+        global_dyn_dir=global_dyn_dir,
+        attr_path=attr_path,
+        partition=partition,
+        lead_time=lead_time,
+        lr_val=eff_lr,
+        loss_val=eff_loss,
+        lr_strat_val=eff_strat,
+        bs_val=eff_bs,
+        include_local_forcing=include_local,
     )
     _prepare_leak_free_scaler(
         ft_cfg,
@@ -3838,9 +3417,10 @@ def _prepare_finetune_run_config(  # noqa: PLR0913
         include_local_forcing=include_local,
         reuse_existing=reuse_existing_scaler,
     )
-    basin_attrs = _load_profile_static_attributes_for_basin(username, basin_id)
     data_digest = _compute_input_data_digest(
-        resolved_forcing_mode, loaded, basin_attrs
+        resolved_forcing_mode,
+        loaded,
+        _load_profile_static_attributes_for_basin(username, basin_id),
     )
     return _PreparedRunBundle(
         base_run_dir=base_run_dir,
@@ -3863,20 +3443,15 @@ def _load_baseline_cache(
     num_dates: int,
 ) -> tuple[Path, dict[str, object] | None]:
     cache_path = sess_dir / 'baseline_eval_cache.json'
-    if cache_path.is_file() and not is_link_or_junction(cache_path):
-        try:
-            cached = json.loads(cache_path.read_text(encoding='utf-8'))
-            rec = cached.get('record') if isinstance(cached, dict) else None
-            if (
-                isinstance(cached, dict)
-                and cached.get('signature') == signature
-                and isinstance(rec, dict)
-                and isinstance(rec.get('streamflow_sim_lead1'), list)
-                and len(rec['streamflow_sim_lead1']) == num_dates
-            ):
-                return cache_path, rec
-        except (OSError, ValueError, TypeError):
-            pass
+    cached = _read_json_dict(cache_path)
+    rec = cached.get('record')
+    if (
+        cached.get('signature') == signature
+        and isinstance(rec, dict)
+        and isinstance(rec.get('streamflow_sim_lead1'), list)
+        and len(rec['streamflow_sim_lead1']) == num_dates
+    ):
+        return cache_path, rec
     return cache_path, None
 
 
@@ -3928,8 +3503,6 @@ def _get_or_compute_baseline_eval(
             forcing_mode=resolved_forcing_mode,
             partition_override=partition_info,
             is_baseline_eval=True,
-            preloaded_raw=None,
-            preloaded_rt=None,
         )
         train_ds = _load_multimet_dataset(
             bundle.ft_cfg,
@@ -3957,66 +3530,35 @@ def _get_or_compute_baseline_eval(
         return rec0
 
 
-def _read_session_state_json(state_path: Path) -> dict[str, object]:
-    """Read ``session_state.json`` safely, returning ``{}`` if absent/bad."""
-    if not state_path.is_file() or is_link_or_junction(state_path):
-        return {}
-    try:
-        raw = json.loads(state_path.read_text(encoding='utf-8'))
-    except (OSError, ValueError, TypeError):
-        return {}
-    return raw if isinstance(raw, dict) else {}
-
-
-def _recheck_and_reset_locked_session(
-    target: tuple[str, str, str],
-    sess_dir: Path,
+def _session_digest_differs(
+    username: str,
+    basin_id: str,
+    state: Mapping[str, object],
     resolved_forcing_mode: str,
-    target_lead_time: int,
-) -> dict[str, object]:
-    """Re-read state and reset stale session under ``_workspace_lock``."""
-    username, basin_id, model_id = target
-    state_path = sess_dir / 'session_state.json'
-    fresh_state = _read_session_state_json(state_path)
-    fresh_digest = fresh_state.get('input_data_digest')
+    loaded: Mapping[str, _DateMatrix] | None,
+) -> bool:
+    saved_digest = state.get('input_data_digest')
     if (
-        not isinstance(fresh_digest, str)
-        or not fresh_digest
-        or fresh_state.get('forcing_mode') != resolved_forcing_mode
+        not isinstance(saved_digest, str)
+        or not saved_digest
+        or state.get('forcing_mode') != resolved_forcing_mode
+        or loaded is None
+        or not all(k in loaded for k in _CORE_KEYS)
     ):
-        return fresh_state
-    fresh_loaded = _load_uploaded_arrays(
-        username,
-        basin_id,
-        target_lead_time=target_lead_time,
-        forcing_mode=resolved_forcing_mode,
-    )
-    if not all(k in fresh_loaded for k in ('precip', 'temp', 'streamflow')):
-        return fresh_state
-    fresh_cur_digest = _compute_input_data_digest(
+        return False
+    cur_digest = _compute_input_data_digest(
         resolved_forcing_mode,
-        fresh_loaded,
+        loaded,
         _load_profile_static_attributes_for_basin(username, basin_id),
     )
-    if fresh_digest == fresh_cur_digest:
-        return fresh_state
-    run_sub = sess_dir / 'run'
-    if run_sub.exists() and not is_link_or_junction(run_sub):
-        safe_run_sub = assert_no_symlink_components(
-            run_sub, label='finetune session run_dir'
-        )
-        shutil.rmtree(safe_run_sub, ignore_errors=True)
-    if state_path.exists() and not is_link_or_junction(state_path):
-        state_path.unlink(missing_ok=True)
-    _clear_finetune_run_progress(username, basin_id, model_id)
-    return {}
+    return saved_digest != cur_digest
 
 
 def _reset_stale_session_if_digest_changed(
     target: tuple[str, str, str],
     session_state: dict[str, object],
     resolved_forcing_mode: str,
-    loaded: Mapping[str, tuple[pd.DatetimeIndex, np.ndarray]],
+    loaded: Mapping[str, _DateMatrix],
     *,
     target_lead_time: int,
 ) -> dict[str, object]:
@@ -4026,29 +3568,42 @@ def _reset_stale_session_if_digest_changed(
     deletes a trained session; ``run_finetune_epochs`` handles mode resets when
     training actually starts.
     """
-    saved_digest = session_state.get('input_data_digest')
-    if (
-        not isinstance(saved_digest, str)
-        or not saved_digest
-        or session_state.get('forcing_mode') != resolved_forcing_mode
-    ):
-        return session_state
     username, basin_id, model_id = target
-    cur_digest = _compute_input_data_digest(
-        resolved_forcing_mode,
-        loaded,
-        _load_profile_static_attributes_for_basin(username, basin_id),
-    )
-    if saved_digest == cur_digest:
+    if not _session_digest_differs(
+        username, basin_id, session_state, resolved_forcing_mode, loaded
+    ):
         return session_state
     sess_dir = _session_root(username, basin_id, model_id)
     with _workspace_lock(username, basin_id, model_id):
-        return _recheck_and_reset_locked_session(
-            target,
-            sess_dir,
-            resolved_forcing_mode,
-            target_lead_time,
+        fresh_state = _read_json_dict(sess_dir / 'session_state.json')
+        fresh_loaded = _load_uploaded_arrays(
+            username,
+            basin_id,
+            target_lead_time=target_lead_time,
+            forcing_mode=resolved_forcing_mode,
         )
+        if not _session_digest_differs(
+            username, basin_id, fresh_state, resolved_forcing_mode, fresh_loaded
+        ):
+            return fresh_state
+        _wipe_session_artifacts(sess_dir, target)
+        return {}
+
+
+_BASELINE_EVAL_ERRORS = (
+    FileNotFoundError,
+    KeyError,
+    ValueError,
+    RuntimeError,
+    NoTrainDataError,
+    NoEvaluationDataError,
+    AllNaNError,
+    OSError,
+)
+_BASELINE_METRIC_KEYS = _toks(
+    'epoch label train_loss val_loss train_nse val_nse '
+    'train_kge val_kge train_rmse val_rmse'
+)
 
 
 def _attach_workspace_baseline_metrics(
@@ -4059,20 +3614,9 @@ def _attach_workspace_baseline_metrics(
 ) -> dict[str, object] | None:
     try:
         rec0 = _get_or_compute_baseline_eval(
-            target,
-            partition_info,
-            resolved_forcing_mode,
+            target, partition_info, resolved_forcing_mode
         )
-    except (
-        FileNotFoundError,
-        KeyError,
-        ValueError,
-        RuntimeError,
-        NoTrainDataError,
-        NoEvaluationDataError,
-        AllNaNError,
-        OSError,
-    ):
+    except _BASELINE_EVAL_ERRORS:
         return None
     if rec0 is None:
         return None
@@ -4080,21 +3624,32 @@ def _attach_workspace_baseline_metrics(
     timeseries_payload['streamflow_sim_base_lead_last'] = rec0.get(
         'streamflow_sim_lead_last'
     )
-    return {
-        k: rec0.get(k)
-        for k in (
-            'epoch',
-            'label',
-            'train_loss',
-            'val_loss',
-            'train_nse',
-            'val_nse',
-            'train_kge',
-            'val_kge',
-            'train_rmse',
-            'val_rmse',
+    return {k: rec0.get(k) for k in _BASELINE_METRIC_KEYS}
+
+
+def _default_finetune_modules_for_model(
+    selected_model: Mapping[str, object],
+) -> list[str]:
+    comp_names = selected_model.get('tunable_component_names')
+    default_head = _default_head_component_name(
+        comp_names if isinstance(comp_names, list) else ['head']
+    )
+    comps = selected_model.get('tunable_components')
+    has_local_subkey = any(
+        isinstance(sub, dict) and sub.get('id') == _LOCAL_FORCING_SUBKEY
+        for comp in (comps if isinstance(comps, list) else ())
+        if isinstance(comp, dict)
+        for sub in (
+            comp.get('subcomponents')
+            if isinstance(comp.get('subcomponents'), list)
+            else ()
         )
-    }
+    )
+    return (
+        [_LOCAL_FORCING_SUBKEY, default_head]
+        if has_local_subkey
+        else [default_head]
+    )
 
 
 def get_finetune_workspace_status(
@@ -4109,8 +3664,7 @@ def get_finetune_workspace_status(
     _resolve_model_dir(model_id, username)
     models = list_finetune_models(username)
     selected_model = next(
-        (m for m in models if m['model_id'] == model_id),
-        None,
+        (m for m in models if m['model_id'] == model_id), None
     )
     if selected_model is None:
         raise FileNotFoundError(f'Unknown model_id: {model_id}')
@@ -4120,17 +3674,11 @@ def get_finetune_workspace_status(
             f'{selected_model.get("inspection_error")}'
         )
 
-    user_basins = list_user_clipped_basins(username)
-    clean_basin_id = (basin_id or '').strip()
-    if (
-        not clean_basin_id or clean_basin_id == 'custom_basin_01'
-    ) and user_basins:
-        clean_basin_id = str(user_basins[0]['basin_id'])
-    basin_id = clean_basin_id or 'custom_basin_01'
-
+    basin_id, user_basins = _resolve_default_basin_id(
+        username, basin_id, load_all=True
+    )
     matched_basin = next(
-        (b for b in user_basins if b['basin_id'] == basin_id),
-        None,
+        (b for b in user_basins if b['basin_id'] == basin_id), None
     )
     basin_name = (
         str(matched_basin['name'])
@@ -4146,11 +3694,8 @@ def get_finetune_workspace_status(
 
     lead_val = int(str(selected_model['lead_time']))
     selected_model_id = str(selected_model['model_id'])
-    meta_path = _basin_data_root(username, basin_id) / 'upload_meta.json'
-    upload_meta = (
-        json.loads(meta_path.read_text(encoding='utf-8'))
-        if meta_path.is_file()
-        else {}
+    upload_meta = _read_json_dict(
+        _basin_data_root(username, basin_id) / 'upload_meta.json'
     )
     raw_uploaded = _load_raw_uploaded_arrays(username, basin_id)
     (
@@ -4162,26 +3707,14 @@ def get_finetune_workspace_status(
         username, basin_id, selected_model, raw_uploaded
     )
     has_local_forcing = 'precip' in raw_uploaded and 'temp' in raw_uploaded
-    has_global_forcing = bool(
-        global_forcing_status.get('archive_exists_for_basin')
-    )
-
     sess_dir = _session_root(username, basin_id, selected_model_id)
-    state_path = sess_dir / 'session_state.json'
-    session_state: dict[str, object] = (
-        json.loads(state_path.read_text(encoding='utf-8'))
-        if state_path.is_file() and not is_link_or_junction(state_path)
-        else {}
-    )
-    saved_mode = (
-        str(session_state['forcing_mode'])
-        if session_state.get('forcing_mode')
-        else None
-    )
+    session_state = _read_json_dict(sess_dir / 'session_state.json')
     resolved_forcing_mode = _resolve_forcing_mode(
-        forcing_mode or saved_mode,
+        forcing_mode or _saved_forcing_mode(session_state),
         has_local_forcing=has_local_forcing,
-        has_global_forcing=has_global_forcing,
+        has_global_forcing=bool(
+            global_forcing_status.get('archive_exists_for_basin')
+        ),
     )
 
     loaded = _load_uploaded_arrays(
@@ -4189,9 +3722,10 @@ def get_finetune_workspace_status(
         basin_id,
         target_lead_time=lead_val,
         forcing_mode=resolved_forcing_mode,
-        preloaded=(raw_uploaded, (rt_precip, rt_temp)),
+        raw_uploaded=raw_uploaded,
+        precomputed_rt=(rt_precip, rt_temp),
     )
-    data_ready = all(k in loaded for k in ('precip', 'temp', 'streamflow'))
+    data_ready = all(k in loaded for k in _CORE_KEYS)
     _populate_realtime_upload_meta(loaded, upload_meta)
     if data_ready:
         session_state = _reset_stale_session_if_digest_changed(
@@ -4202,14 +3736,7 @@ def get_finetune_workspace_status(
             target_lead_time=lead_val,
         )
 
-    raw_saved_split = session_state.get('split_ratio')
-    default_split = (
-        float(raw_saved_split)
-        if isinstance(raw_saved_split, (int, float))
-        and not isinstance(raw_saved_split, bool)
-        and math.isfinite(float(raw_saved_split))
-        else 0.7
-    )
+    default_split = _saved_split_ratio(session_state)
     active_split = (
         _validate_finite_float(
             split_ratio,
@@ -4218,7 +3745,7 @@ def get_finetune_workspace_status(
             max_val=_MAX_SPLIT_RATIO,
         )
         if split_ratio is not None
-        else default_split
+        else (0.7 if default_split is None else default_split)
     )
 
     timeseries_payload, partition_info = (
@@ -4227,34 +3754,29 @@ def get_finetune_workspace_status(
             selected_model,
             data_ready=data_ready,
             active_split=active_split,
-            extra_precip=(
-                raw_uploaded.get('precip'),
-                rt_precip,
-                raw_uploaded.get('temp'),
-                extracted_products,
-            ),
+            raw_local_precip=raw_uploaded.get('precip'),
+            rt_precip=rt_precip,
+            raw_local_temp=raw_uploaded.get('temp'),
+            extracted_products=extracted_products,
         )
     )
     if partition_info is None:
         data_ready = False
 
-    baseline_metrics: dict[str, object] | None = None
-    if (
-        data_ready
-        and partition_info is not None
-        and timeseries_payload is not None
-    ):
-        baseline_metrics = _attach_workspace_baseline_metrics(
+    baseline_metrics = (
+        _attach_workspace_baseline_metrics(
             (username, basin_id, selected_model_id),
             partition_info,
             resolved_forcing_mode,
             timeseries_payload,
         )
-
-    comp_names = selected_model.get('tunable_component_names')
-    default_head = _default_head_component_name(
-        comp_names if isinstance(comp_names, list) else ['head']
+        if data_ready
+        and partition_info is not None
+        and timeseries_payload is not None
+        else None
     )
+    raw_history = session_state.get('epoch_history')
+    epoch_history = raw_history if isinstance(raw_history, list) else []
 
     return {
         'basin_id': basin_id,
@@ -4273,7 +3795,7 @@ def get_finetune_workspace_status(
         'timeseries': timeseries_payload,
         'baseline_metrics': baseline_metrics,
         'session': {
-            'current_epoch': int(str(session_state.get('current_epoch', 0))),
+            'current_epoch': _saved_epoch(session_state),
             'status': session_state.get(
                 'status', 'ready' if data_ready else 'awaiting_data'
             ),
@@ -4287,7 +3809,7 @@ def get_finetune_workspace_status(
             ),
             'best_epoch': session_state.get('best_epoch'),
             'best_val_loss': session_state.get('best_val_loss'),
-            'epoch_history': session_state.get('epoch_history', []),
+            'epoch_history': epoch_history,
             'last_hyperparameters': session_state.get(
                 'last_hyperparameters',
                 {
@@ -4298,10 +3820,9 @@ def get_finetune_workspace_status(
                         'default_lr_strategy'
                     ],
                     'batch_size': selected_model['default_batch_size'],
-                    'finetune_modules': [
-                        'shared_embeddings_fc.local_forcing',
-                        default_head,
-                    ],
+                    'finetune_modules': _default_finetune_modules_for_model(
+                        selected_model
+                    ),
                 },
             ),
         },
@@ -4324,30 +3845,12 @@ def reset_finetune_session(
             _session_root(username, safe_basin, model_id),
             label='finetune session directory',
         )
-        saved_split = split_ratio
-        saved_mode = forcing_mode
-        if sess_dir.exists():
-            state_path = sess_dir / 'session_state.json'
-            if state_path.is_file() and not is_link_or_junction(state_path):
-                try:
-                    st = json.loads(state_path.read_text(encoding='utf-8'))
-                    if saved_split is None and isinstance(
-                        st.get('split_ratio'), (int, float)
-                    ):
-                        saved_split = float(st['split_ratio'])
-                    if not saved_mode and st.get('forcing_mode'):
-                        saved_mode = str(st['forcing_mode'])
-                except (OSError, ValueError, TypeError):
-                    pass
-            run_sub = sess_dir / 'run'
-            if run_sub.exists() and not is_link_or_junction(run_sub):
-                safe_run_sub = assert_no_symlink_components(
-                    run_sub, label='finetune session run_dir'
-                )
-                shutil.rmtree(safe_run_sub, ignore_errors=True)
-            if state_path.exists() and not is_link_or_junction(state_path):
-                state_path.unlink(missing_ok=True)
-        _clear_finetune_run_progress(username, safe_basin, model_id)
+        st = _read_json_dict(sess_dir / 'session_state.json')
+        saved_split = (
+            _saved_split_ratio(st) if split_ratio is None else split_ratio
+        )
+        saved_mode = forcing_mode or _saved_forcing_mode(st)
+        _wipe_session_artifacts(sess_dir, (username, safe_basin, model_id))
     return get_finetune_workspace_status(
         username,
         safe_basin,
@@ -4361,115 +3864,109 @@ def _create_lr_scheduler(
     optimizer: torch.optim.Optimizer,
     lr_strat_val: str,
     ft_cfg: Config,
-) -> (
-    torch.optim.lr_scheduler.LRScheduler
-    | torch.optim.lr_scheduler.ReduceLROnPlateau
-):
-    if lr_strat_val == 'ConstantLR':
-        return torch.optim.lr_scheduler.ConstantLR(
-            optimizer,
-            factor=1.0,
-            total_iters=1,
+) -> _Scheduler:
+    if lr_strat_val not in SUPPORTED_LR_STRATEGIES:
+        raise ValueError(
+            f'Unsupported learning_rate_strategy: {lr_strat_val!r}'
         )
-    if lr_strat_val == 'StepLR':
-        return torch.optim.lr_scheduler.StepLR(
-            optimizer,
-            step_size=max(
-                1,
-                int(
-                    ft_cfg.learning_rate_epochs_drop
-                    or _DEFAULT_INTERACTIVE_STEP_LR_EPOCHS
-                ),
-            ),
-            gamma=float(ft_cfg.learning_rate_drop_factor or 0.5),
-        )
-    if lr_strat_val == 'ReduceLROnPlateau':
-        return torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer,
-            mode='min',
-            factor=float(ft_cfg.learning_rate_drop_factor or 0.5),
-            patience=max(
-                1,
-                int(
-                    ft_cfg.learning_rate_epochs_drop
-                    or _DEFAULT_INTERACTIVE_PLATEAU_PATIENCE
-                ),
-            ),
-        )
-    raise ValueError(f'Unsupported learning_rate_strategy: {lr_strat_val!r}')
+    scheduler, _ = create_lr_scheduler(
+        optimizer,
+        ft_cfg,
+        default_step_size=_DEFAULT_INTERACTIVE_STEP_LR_EPOCHS,
+        default_gamma=0.5,
+        default_patience=_DEFAULT_INTERACTIVE_PLATEAU_PATIENCE,
+        default_factor=0.5,
+        default_min_lr=0.0,
+    )
+    return scheduler
 
 
-def _build_finetune_config(params: _FinetuneConfigParams) -> Config:
-    eff_seq = int(str(params.partition['effective_seq_length']))
-    cfg_dict = params.base_cfg.as_dict().copy()
-    cfg_dict['is_finetuning'] = True
-    cfg_dict['base_run_dir'] = str(params.base_run_dir)
-    cfg_dict['run_dir'] = str(params.run_dir)
-    cfg_dict['compile'] = False
-    cfg_dict['device'] = 'cpu'
-    cfg_dict['num_workers'] = 0
-    cfg_dict['lazy_load'] = False
-    cfg_dict['seq_length'] = eff_seq
-    cfg_dict['forecast_overlap'] = eff_seq
-    cfg_dict['lead_time'] = params.lead_time
-    base_pred_last = int(params.base_cfg.predict_last_n or params.lead_time)
-    cfg_dict['predict_last_n'] = min(eff_seq, base_pred_last)
-    cfg_dict['initial_learning_rate'] = params.lr_val
-    cfg_dict['loss'] = params.loss_val
-    cfg_dict['learning_rate_strategy'] = params.lr_strat_val
-    if params.lr_strat_val in ('StepLR', 'ReduceLROnPlateau'):
+def _build_finetune_config(  # noqa: PLR0913
+    base_cfg: Config,
+    *,
+    base_run_dir: Path,
+    run_dir: Path,
+    zarr_root: Path,
+    global_dyn_dir: Path,
+    attr_path: Path,
+    partition: dict[str, object],
+    lead_time: int,
+    lr_val: float,
+    loss_val: str,
+    lr_strat_val: str,
+    bs_val: int,
+    include_local_forcing: bool = True,
+) -> Config:
+    eff_seq = int(str(partition['effective_seq_length']))
+    basin_file = str(zarr_root / 'basin.txt')
+    part_dates = {
+        key: pd.Timestamp(str(partition[key])).strftime('%d/%m/%Y')
+        for key in (
+            'train_start_date',
+            'train_end_date',
+            'validation_start_date',
+            'validation_end_date',
+        )
+    }
+    cfg_dict: dict[str, object] = {
+        **base_cfg.as_dict(),
+        **part_dates,
+        'is_finetuning': True,
+        'base_run_dir': str(base_run_dir),
+        'run_dir': str(run_dir),
+        'compile': False,
+        'device': 'cpu',
+        'num_workers': 0,
+        'lazy_load': False,
+        'seq_length': eff_seq,
+        'forecast_overlap': eff_seq,
+        'lead_time': lead_time,
+        'predict_last_n': min(
+            eff_seq, int(base_cfg.predict_last_n or lead_time)
+        ),
+        'initial_learning_rate': lr_val,
+        'loss': loss_val,
+        'learning_rate_strategy': lr_strat_val,
+        'batch_size': bs_val,
+        'union_mapping': {},
+        'train_basin_file': basin_file,
+        'validation_basin_file': basin_file,
+        'test_basin_file': basin_file,
+        'test_start_date': part_dates['validation_start_date'],
+        'test_end_date': part_dates['validation_end_date'],
+        'statics_data_dir': str(attr_path),
+        'targets_data_dir': str(zarr_root / 'streamflow.zarr'),
+        'dynamics_data_dir': (
+            [str(global_dyn_dir), str(zarr_root / 'local_dyn')]
+            if include_local_forcing
+            else [str(global_dyn_dir)]
+        ),
+    }
+    model_cls = get_model_class(base_cfg.model)
+    if 'masked_mean' in getattr(
+        model_cls, 'supported_nan_handling_methods', ()
+    ):
+        cfg_dict['nan_handling_method'] = 'masked_mean'
+    if lr_strat_val in ('StepLR', 'ReduceLROnPlateau'):
         cap_drop = (
             _DEFAULT_INTERACTIVE_STEP_LR_EPOCHS
-            if params.lr_strat_val == 'StepLR'
+            if lr_strat_val == 'StepLR'
             else _DEFAULT_INTERACTIVE_PLATEAU_PATIENCE
         )
-        raw_drop = int(cfg_dict.get('learning_rate_epochs_drop') or cap_drop)
+        raw_drop = int(
+            str(cfg_dict.get('learning_rate_epochs_drop') or cap_drop)
+        )
         cfg_dict['learning_rate_epochs_drop'] = min(max(1, raw_drop), cap_drop)
         cfg_dict['learning_rate_drop_factor'] = float(
-            cfg_dict.get('learning_rate_drop_factor') or 0.5
+            str(cfg_dict.get('learning_rate_drop_factor') or 0.5)
         )
-    cfg_dict['batch_size'] = params.bs_val
-    cfg_dict['nan_handling_method'] = 'masked_mean'
-    cfg_dict['union_mapping'] = {}
-
-    basin_file = params.zarr_root / 'basin.txt'
-    cfg_dict['train_basin_file'] = str(basin_file)
-    cfg_dict['validation_basin_file'] = str(basin_file)
-    cfg_dict['test_basin_file'] = str(basin_file)
-
-    fmt = '%d/%m/%Y'
-    cfg_dict['train_start_date'] = pd.Timestamp(
-        str(params.partition['train_start_date'])
-    ).strftime(fmt)
-    cfg_dict['train_end_date'] = pd.Timestamp(
-        str(params.partition['train_end_date'])
-    ).strftime(fmt)
-    cfg_dict['validation_start_date'] = pd.Timestamp(
-        str(params.partition['validation_start_date'])
-    ).strftime(fmt)
-    cfg_dict['validation_end_date'] = pd.Timestamp(
-        str(params.partition['validation_end_date'])
-    ).strftime(fmt)
-    cfg_dict['test_start_date'] = cfg_dict['validation_start_date']
-    cfg_dict['test_end_date'] = cfg_dict['validation_end_date']
-
-    cfg_dict['statics_data_dir'] = str(params.attr_path)
-    cfg_dict['targets_data_dir'] = str(params.zarr_root / 'streamflow.zarr')
-    hindcast_in = dict(cfg_dict.get('hindcast_inputs', {}))
-    forecast_in = dict(cfg_dict.get('forecast_inputs', {}))
-    if params.include_local_forcing:
-        cfg_dict['dynamics_data_dir'] = [
-            str(params.global_dyn_dir),
-            str(params.zarr_root / 'local_dyn'),
-        ]
-        hindcast_in['local_forcing'] = list(_LOCAL_FORCING_VARS)
-        forecast_in['local_forcing'] = list(_LOCAL_FORCING_VARS)
-    else:
-        cfg_dict['dynamics_data_dir'] = [str(params.global_dyn_dir)]
-        hindcast_in.pop('local_forcing', None)
-        forecast_in.pop('local_forcing', None)
-    cfg_dict['hindcast_inputs'] = hindcast_in
-    cfg_dict['forecast_inputs'] = forecast_in
+    for field in ('hindcast_inputs', 'forecast_inputs'):
+        grouped = _input_groups(cfg_dict.get(field))
+        if include_local_forcing:
+            grouped['local_forcing'] = list(_LOCAL_FORCING_VARS)
+        else:
+            grouped.pop('local_forcing', None)
+        cfg_dict[field] = grouped
     return Config(cfg_dict, dev_mode=True)
 
 
@@ -4492,35 +3989,24 @@ def _evaluate_and_build_epoch_record(
         mask_features=mask_features,
     )
 
-    combined_sim1 = [
-        v if v is not None else t
-        for t, v in zip(tr_sim1, val_sim1, strict=True)
-    ]
-    combined_sim_last = [
-        v if v is not None else t
-        for t, v in zip(tr_sim_last, val_sim_last, strict=True)
-    ]
-    sim_arr = np.array(
-        [np.nan if x is None else x for x in combined_sim1],
-        dtype=np.float32,
+    combined_sim1, combined_sim_last = (
+        [v if v is not None else t for t, v in zip(tr, va, strict=True)]
+        for tr, va in ((tr_sim1, val_sim1), (tr_sim_last, val_sim_last))
     )
-    tr_metrics = _compute_metrics(
+    sim_arr = np.array(
+        [np.nan if x is None else x for x in combined_sim1], dtype=np.float32
+    )
+    tr_m = _compute_metrics(
         ctx.obs_series[ctx.train_mask], sim_arr[ctx.train_mask]
     )
-    val_metrics = _compute_metrics(
-        ctx.obs_series[ctx.val_mask], sim_arr[ctx.val_mask]
-    )
+    va_m = _compute_metrics(ctx.obs_series[ctx.val_mask], sim_arr[ctx.val_mask])
     record: dict[str, object] = {
         'epoch': epoch,
         'label': label,
-        'train_loss': round(tr_loss, 5) if math.isfinite(tr_loss) else None,
-        'val_loss': round(val_loss, 5) if math.isfinite(val_loss) else None,
-        'train_nse': tr_metrics['nse'],
-        'val_nse': val_metrics['nse'],
-        'train_kge': tr_metrics['kge'],
-        'val_kge': val_metrics['kge'],
-        'train_rmse': tr_metrics['rmse'],
-        'val_rmse': val_metrics['rmse'],
+        'train_loss': clean_float(tr_loss, decimals=5),
+        'val_loss': clean_float(val_loss, decimals=5),
+        **{f'train_{k}': tr_m[k] for k in ('nse', 'kge', 'rmse')},
+        **{f'val_{k}': va_m[k] for k in ('nse', 'kge', 'rmse')},
         'learning_rate': learning_rate,
         'unfrozen_components': ctx.unfrozen_parts,
         'streamflow_sim_lead1': combined_sim1,
@@ -4543,18 +4029,21 @@ def _train_single_epoch(
     nan_count = 0
     batch_losses: list[float] = []
 
+    def _bump_nan(kind: str) -> None:
+        nonlocal nan_count
+        nan_count += 1
+        if nan_count > allow_nan:
+            raise RuntimeError(
+                f'{kind} was non-finite for {nan_count} consecutive batch '
+                'step(s). Stopped fine-tuning.'
+            )
+
     for xs_raw in train_loader:
         check_current_job_cancelled()
         xs = model.pre_model_hook(xs_raw, is_train=True)
-        output = model(xs)
-        loss_tensor, _ = loss_obj(output, xs)
+        loss_tensor, _ = loss_obj(model(xs), xs)
         if not torch.isfinite(loss_tensor):
-            nan_count += 1
-            if nan_count > allow_nan:
-                raise RuntimeError(
-                    f'Loss was non-finite for {nan_count} consecutive batch '
-                    'step(s). Stopped fine-tuning.'
-                )
+            _bump_nan('Loss')
             continue
         optimizer.zero_grad()
         loss_tensor.backward()
@@ -4574,13 +4063,8 @@ def _train_single_epoch(
                 else torch.tensor(0.0)
             )
         if not torch.isfinite(grad_norm):
-            nan_count += 1
             optimizer.zero_grad(set_to_none=True)
-            if nan_count > allow_nan:
-                raise RuntimeError(
-                    f'Gradient norm was non-finite for {nan_count} '
-                    'consecutive batch step(s). Stopped fine-tuning.'
-                )
+            _bump_nan('Gradient norm')
             continue
         nan_count = 0
         optimizer.step()
@@ -4591,13 +4075,7 @@ def _train_single_epoch(
     return float(np.mean(batch_losses))
 
 
-def _step_lr_scheduler(
-    lr_scheduler: (
-        torch.optim.lr_scheduler.LRScheduler
-        | torch.optim.lr_scheduler.ReduceLROnPlateau
-    ),
-    val_loss: float,
-) -> None:
+def _step_lr_scheduler(lr_scheduler: _Scheduler, val_loss: float) -> None:
     if isinstance(lr_scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
         if math.isfinite(val_loss):
             lr_scheduler.step(val_loss)
@@ -4606,18 +4084,13 @@ def _step_lr_scheduler(
 
 
 def _resolve_and_validate_loss(requested_loss: object, base_cfg: Config) -> str:
-    head_name = str(base_cfg.head).lower()
-    allowed = (
-        ('CMALLoss',)
-        if head_name in ('cmal', 'cmal_deterministic')
-        else ('MSE', 'NSE', 'RMSE')
-    )
-    if requested_loss is None or str(requested_loss).strip() == '':
+    allowed = _allowed_losses_for_head(base_cfg.head)
+    raw = '' if requested_loss is None else str(requested_loss).strip()
+    if not raw:
         if len(allowed) == 1:
             return allowed[0]
         base_loss = str(base_cfg.loss).upper()
         return base_loss if base_loss in allowed else allowed[0]
-    raw = str(requested_loss).strip()
     for candidate in allowed:
         if raw.lower() == candidate.lower():
             return candidate
@@ -4666,69 +4139,50 @@ def _validate_uploaded_forecast_leads(
 def _save_optimizer_state(
     opt_path: Path,
     optimizer: torch.optim.Optimizer,
-    lr_scheduler: (
-        torch.optim.lr_scheduler.LRScheduler
-        | torch.optim.lr_scheduler.ReduceLROnPlateau
-    ),
+    lr_scheduler: _Scheduler,
     *,
     unfrozen_parts: list[str],
     requested_lr: float,
 ) -> None:
-    payload = {
-        'optimizer': optimizer.state_dict(),
-        'lr_scheduler': lr_scheduler.state_dict(),
-        'unfrozen_parts': list(unfrozen_parts),
-        'lr_scheduler_cls': type(lr_scheduler).__name__,
-        'requested_lr': float(requested_lr),
-        'post_step_lr': float(optimizer.param_groups[0]['lr']),
-    }
-    _atomic_torch_save(payload, opt_path)
-
-
-def _was_requested_lr_changed(
-    saved: Mapping[str, object],
-    requested_lr: float,
-    *,
-    lr_explicit: bool,
-) -> bool:
-    """Return True when caller explicitly supplied a different learning rate."""
-    if not lr_explicit:
-        return False
-    for key in ('requested_lr', 'post_step_lr'):
-        val = saved.get(key)
-        if isinstance(val, (int, float)) and math.isclose(
-            requested_lr, float(val), rel_tol=1e-9, abs_tol=1e-12
-        ):
-            return False
-    return True
+    _atomic_torch_save(
+        {
+            'optimizer': optimizer.state_dict(),
+            'lr_scheduler': lr_scheduler.state_dict(),
+            'unfrozen_parts': list(unfrozen_parts),
+            'lr_scheduler_cls': type(lr_scheduler).__name__,
+            'requested_lr': float(requested_lr),
+            'post_step_lr': float(optimizer.param_groups[0]['lr']),
+        },
+        opt_path,
+    )
 
 
 def _sync_restored_lr_scheduler(
     optimizer: torch.optim.Optimizer,
-    lr_scheduler: (
-        torch.optim.lr_scheduler.LRScheduler
-        | torch.optim.lr_scheduler.ReduceLROnPlateau
-    ),
+    lr_scheduler: _Scheduler,
     saved: Mapping[str, object],
     *,
     requested_lr: float,
     lr_explicit: bool,
 ) -> None:
     """Sync restored optimizer LRs and scheduler state on resume."""
-    if _was_requested_lr_changed(saved, requested_lr, lr_explicit=lr_explicit):
+    lr_changed = lr_explicit and not any(
+        isinstance(val := saved.get(k), (int, float))
+        and not isinstance(val, bool)
+        and math.isclose(requested_lr, float(val), rel_tol=1e-9, abs_tol=1e-12)
+        for k in ('requested_lr', 'post_step_lr')
+    )
+    if lr_changed:
         for group in optimizer.param_groups:
             group['lr'] = float(requested_lr)
         if hasattr(lr_scheduler, 'base_lrs'):
             lr_scheduler.base_lrs = [float(requested_lr)] * len(
                 optimizer.param_groups
             )
-        return
-    if saved.get('lr_scheduler_cls') == type(lr_scheduler).__name__:
-        sched_state = saved.get('lr_scheduler')
-        if isinstance(sched_state, dict):
+    elif saved.get('lr_scheduler_cls') == type(lr_scheduler).__name__:
+        if isinstance(sched_state := saved.get('lr_scheduler'), dict):
             lr_scheduler.load_state_dict(sched_state)
-        return
-    if hasattr(lr_scheduler, 'base_lrs'):
+    elif hasattr(lr_scheduler, 'base_lrs'):
         lr_scheduler.base_lrs = [
             float(group['lr']) for group in optimizer.param_groups
         ]
@@ -4738,10 +4192,7 @@ def _restore_optimizer_state(  # noqa: PLR0913
     run_dir: Path,
     epoch: int,
     optimizer: torch.optim.Optimizer,
-    lr_scheduler: (
-        torch.optim.lr_scheduler.LRScheduler
-        | torch.optim.lr_scheduler.ReduceLROnPlateau
-    ),
+    lr_scheduler: _Scheduler,
     unfrozen_parts: list[str],
     *,
     requested_lr: float,
@@ -4752,13 +4203,11 @@ def _restore_optimizer_state(  # noqa: PLR0913
         return
     safe_opt = assert_no_symlink_components(opt_path, label='optimizer_state')
     saved = safe_torch_load(safe_opt, map_location='cpu')
-    if not isinstance(saved, dict):
-        return
-    if saved.get('unfrozen_parts') != list(unfrozen_parts):
-        return
-
-    opt_state = saved.get('optimizer')
-    if not isinstance(opt_state, dict):
+    if (
+        not isinstance(saved, dict)
+        or saved.get('unfrozen_parts') != list(unfrozen_parts)
+        or not isinstance(opt_state := saved.get('optimizer'), dict)
+    ):
         return
     optimizer.load_state_dict(opt_state)
     _sync_restored_lr_scheduler(
@@ -4773,20 +4222,19 @@ def _restore_optimizer_state(  # noqa: PLR0913
 def _parse_run_options(
     options: dict[str, object], base_cfg: Config
 ) -> _RunOptions:
-    allowed_opts = {
-        'epochs',
-        'learning_rate',
-        'loss',
-        'learning_rate_strategy',
-        'batch_size',
-        'finetune_modules',
-        'split_ratio',
-        'forcing_mode',
-    }
-    unknown = set(options) - allowed_opts
-    if unknown:
-        raise TypeError(f'Unexpected keyword argument(s): {sorted(unknown)}')
-
+    _check_allowed_options(
+        options,
+        {
+            'epochs',
+            'learning_rate',
+            'loss',
+            'learning_rate_strategy',
+            'batch_size',
+            'finetune_modules',
+            'split_ratio',
+            'forcing_mode',
+        },
+    )
     raw_epochs = options.get('epochs')
     epochs = _validate_positive_int(
         5 if raw_epochs is None else raw_epochs,
@@ -4795,8 +4243,7 @@ def _parse_run_options(
         max_val=_MAX_EPOCHS_PER_STEP,
     )
     raw_lr = options.get('learning_rate')
-    lr_explicit = raw_lr is not None
-    lr_val = (
+    parsed_lr = (
         _validate_finite_float(
             raw_lr,
             'learning_rate',
@@ -4804,19 +4251,22 @@ def _parse_run_options(
             max_val=_MAX_LEARNING_RATE,
         )
         if raw_lr is not None
-        else float(base_cfg.initial_learning_rate or 5e-4)
-    )
-    loss_val = _resolve_and_validate_loss(options.get('loss'), base_cfg)
-    lr_strat_val = _resolve_and_validate_lr_strategy(
-        options.get('learning_rate_strategy'), base_cfg
+        else None
     )
     raw_bs = options.get('batch_size')
-    bs_val = (
+    parsed_bs = (
         _validate_positive_int(
             raw_bs, 'batch_size', min_val=1, max_val=_MAX_BATCH_SIZE
         )
         if raw_bs is not None
-        else min(_MAX_BATCH_SIZE, int(base_cfg.batch_size or 16))
+        else None
+    )
+    lr_val, loss_val, lr_strat_val, bs_val = _default_hyperparams(
+        base_cfg,
+        lr_val=parsed_lr,
+        loss_val=options.get('loss'),
+        lr_strat_val=options.get('learning_rate_strategy'),
+        bs_val=parsed_bs,
     )
     raw_modules = options.get('finetune_modules')
     if raw_modules is not None and not isinstance(raw_modules, (list, dict)):
@@ -4835,7 +4285,7 @@ def _parse_run_options(
             max_val=_MAX_SPLIT_RATIO,
         )
         if raw_split is not None
-        else 0.7
+        else None
     )
     raw_fmode = options.get('forcing_mode')
     forcing_mode = (
@@ -4843,11 +4293,7 @@ def _parse_run_options(
         if raw_fmode is not None and str(raw_fmode).strip()
         else None
     )
-    if (
-        forcing_mode is not None
-        and forcing_mode != 'auto'
-        and forcing_mode not in SUPPORTED_FORCING_MODES
-    ):
+    if forcing_mode not in (None, 'auto', *SUPPORTED_FORCING_MODES):
         raise ValueError(
             f"Unsupported forcing_mode '{forcing_mode}'. "
             f'Supported modes: {list(SUPPORTED_FORCING_MODES)}'
@@ -4855,7 +4301,7 @@ def _parse_run_options(
     return _RunOptions(
         epochs=epochs,
         lr_val=lr_val,
-        lr_explicit=lr_explicit,
+        lr_explicit=raw_lr is not None,
         loss_val=loss_val,
         lr_strat_val=lr_strat_val,
         bs_val=bs_val,
@@ -4871,53 +4317,46 @@ def _compute_best_epoch(
     best_ep: int | None = None
     best_val: float | None = None
     for rec in epoch_history:
-        val_loss = rec.get('val_loss')
+        fval = clean_float(rec.get('val_loss'), decimals=None)
         ep = rec.get('epoch')
         if (
-            isinstance(val_loss, (int, float))
-            and not isinstance(val_loss, bool)
-            and math.isfinite(float(val_loss))
+            fval is not None
             and isinstance(ep, int)
+            and not isinstance(ep, bool)
+            and (best_val is None or fval < best_val)
         ):
-            fval = float(val_loss)
-            if best_val is None or fval < best_val:
-                best_val = fval
-                best_ep = ep
+            best_val, best_ep = fval, ep
     return best_ep, best_val
 
 
 def _persist_session_state(
-    meta: _SessionPersistMeta,
+    state_path: Path,
+    base_state: Mapping[str, object],
     epoch_state: tuple[int, str, float],
     unfrozen_parts: list[str],
     epoch_history: list[dict[str, object]],
 ) -> None:
     current_epoch, status, active_lr = epoch_state
     best_ep, best_val = _compute_best_epoch(epoch_history)
-    payload: dict[str, object] = {
-        'basin_id': meta.basin_id,
-        'model_id': meta.model_id,
-        'current_epoch': current_epoch,
-        'status': status,
-        'split_ratio': float(str(meta.partition['split_ratio'])),
-        'split_date': meta.partition['split_date'],
-        'forcing_mode': meta.resolved_forcing_mode,
-        'input_data_digest': meta.input_data_digest,
-        'best_epoch': best_ep,
-        'best_val_loss': best_val,
-        'updated_at': datetime.now(UTC).isoformat(),
-        'last_hyperparameters': {
-            'epochs_per_step': meta.epochs_per_step,
-            'learning_rate': meta.requested_lr,
-            'active_learning_rate': active_lr,
-            'loss': meta.loss_val,
-            'learning_rate_strategy': meta.lr_strat_val,
-            'batch_size': meta.bs_val,
-            'finetune_modules': unfrozen_parts,
+    base_hp = base_state['last_hyperparameters']
+    hp = dict(base_hp) if isinstance(base_hp, dict) else {}
+    _atomic_write_json(
+        state_path,
+        {
+            **base_state,
+            'current_epoch': current_epoch,
+            'status': status,
+            'best_epoch': best_ep,
+            'best_val_loss': best_val,
+            'updated_at': datetime.now(UTC).isoformat(),
+            'last_hyperparameters': {
+                **hp,
+                'active_learning_rate': active_lr,
+                'finetune_modules': unfrozen_parts,
+            },
+            'epoch_history': epoch_history,
         },
-        'epoch_history': epoch_history,
-    }
-    _atomic_write_json(meta.state_path, payload)
+    )
 
 
 def _execute_epoch_training_steps(  # noqa: PLR0913
@@ -4928,20 +4367,23 @@ def _execute_epoch_training_steps(  # noqa: PLR0913
     epoch_history: list[dict[str, object]],
     *,
     lr_explicit: bool,
-    persist_meta: _SessionPersistMeta,
+    state_path: Path,
+    state_seed: Mapping[str, object],
 ) -> list[dict[str, object]]:
     run_dir = Path(str(ft_cfg.run_dir))
     lr_val = float(ft_cfg.initial_learning_rate)
-    lr_strat_val = str(ft_cfg.learning_rate_strategy)
-    bs_val = int(ft_cfg.batch_size)
-    epochs = int(ft_cfg.epochs)
-    base_seed = int(ft_cfg.seed or 42)
-
+    bs_val, epochs, base_seed = (
+        int(ft_cfg.batch_size),
+        int(ft_cfg.epochs),
+        int(ft_cfg.seed or 42),
+    )
     trainable_params = [
         p for p in eval_ctx.model.parameters() if p.requires_grad
     ]
     optimizer = get_optimizer(trainable_params, ft_cfg)
-    lr_scheduler = _create_lr_scheduler(optimizer, lr_strat_val, ft_cfg)
+    lr_scheduler = _create_lr_scheduler(
+        optimizer, str(ft_cfg.learning_rate_strategy), ft_cfg
+    )
     if current_epoch > 0:
         _restore_optimizer_state(
             run_dir,
@@ -4953,32 +4395,15 @@ def _execute_epoch_training_steps(  # noqa: PLR0913
             lr_explicit=lr_explicit,
         )
 
-    def _emit_progress(
-        phase: str,
-        step_epoch: int,
-        percent: float,
-        message: str,
-        *,
-        completed: int,
-    ) -> None:
-        _update_finetune_run_progress(
-            eval_ctx.progress_key,
-            active=True,
-            status='running',
-            phase=phase,
-            step_epoch=step_epoch,
-            completed_step_epochs=completed,
-            total_step_epochs=epochs,
-            current_epoch=current_epoch + step_epoch,
-            start_epoch=current_epoch,
-            target_total_epoch=current_epoch + epochs,
-            percent=percent,
-            message=message,
-        )
+    tracker = eval_ctx.tracker or _RunProgressTracker(None, epochs)
+    tracker.start_epoch = current_epoch
+
+    def _pct(step_offset: float) -> float:
+        return round((step_offset / max(1, epochs)) * 90.0 + 6.0, 1)
 
     if current_epoch == 0 and not epoch_history:
         check_current_job_cancelled()
-        _emit_progress(
+        tracker.emit(
             'evaluating_baseline',
             0,
             4.0,
@@ -5002,28 +4427,23 @@ def _execute_epoch_training_steps(  # noqa: PLR0913
     for step_idx in range(1, epochs + 1):
         check_current_job_cancelled()
         target_epoch = current_epoch + step_idx
-        pct_start = round(((step_idx - 1) / max(1, epochs)) * 90.0 + 6.0, 1)
-        _emit_progress(
+        step_label = (
+            f'Epoch {step_idx} of {epochs} (Total Epoch {target_epoch})'
+        )
+        tracker.emit(
             'training',
             step_idx,
-            pct_start,
-            f'Training Epoch {step_idx} of {epochs} '
-            f'(Total Epoch {target_epoch})...',
+            _pct(step_idx - 1),
+            f'Training {step_label}...',
             completed=step_idx - 1,
         )
 
         epoch_seed = base_seed + target_epoch
-        epoch_gen = torch.Generator()
-        epoch_gen.manual_seed(epoch_seed)
-        train_loader = MultimetDataLoader(
+        train_loader = _make_loader(
             train_ds,
-            lazy_load=False,
-            logging_level=logging.INFO,
-            batch_size=bs_val,
+            bs_val,
             shuffle=True,
-            num_workers=0,
-            collate_fn=train_ds.collate_fn,
-            generator=epoch_gen,
+            generator=torch.Generator().manual_seed(epoch_seed),
         )
         active_lr = float(optimizer.param_groups[0]['lr'])
         with _isolated_torch_seed(epoch_seed):
@@ -5036,21 +4456,16 @@ def _execute_epoch_training_steps(  # noqa: PLR0913
             )
 
         check_current_job_cancelled()
-        pct_eval = round(((step_idx - 0.35) / max(1, epochs)) * 90.0 + 6.0, 1)
-        _emit_progress(
+        tracker.emit(
             'evaluating',
             step_idx,
-            pct_eval,
-            f'Evaluating Epoch {step_idx} of {epochs} '
-            f'(Total Epoch {target_epoch})...',
+            _pct(step_idx - 0.35),
+            f'Evaluating {step_label}...',
             completed=step_idx - 1,
         )
 
         rec_ep, val_loss = _evaluate_and_build_epoch_record(
-            eval_ctx,
-            target_epoch,
-            f'Epoch {target_epoch}',
-            active_lr,
+            eval_ctx, target_epoch, f'Epoch {target_epoch}', active_lr
         )
         _step_lr_scheduler(lr_scheduler, val_loss)
         post_step_lr = float(optimizer.param_groups[0]['lr'])
@@ -5058,8 +4473,10 @@ def _execute_epoch_training_steps(  # noqa: PLR0913
 
         # Persist checkpoint, optimizer state, and session state atomically
         # AFTER evaluation completes so failed/cancelled steps leave no orphans.
-        ckpt_out = run_dir / f'model_epoch{target_epoch:03d}.pt'
-        _atomic_torch_save(eval_ctx.model.state_dict(), ckpt_out)
+        _atomic_torch_save(
+            eval_ctx.model.state_dict(),
+            run_dir / f'model_epoch{target_epoch:03d}.pt',
+        )
         _save_optimizer_state(
             run_dir / f'optimizer_state_epoch{target_epoch:03d}.pt',
             optimizer,
@@ -5069,24 +4486,14 @@ def _execute_epoch_training_steps(  # noqa: PLR0913
         )
         epoch_history.append(rec_ep)
         _persist_session_state(
-            persist_meta,
-            (
-                target_epoch,
-                'paused',
-                post_step_lr,
-            ),
+            state_path,
+            state_seed,
+            (target_epoch, 'paused', post_step_lr),
             eval_ctx.unfrozen_parts,
             epoch_history,
         )
-
-        pct_done = round((step_idx / max(1, epochs)) * 90.0 + 6.0, 1)
-        _emit_progress(
-            'training',
-            step_idx,
-            pct_done,
-            f'Completed Epoch {step_idx} of {epochs} '
-            f'(Total Epoch {target_epoch})',
-            completed=step_idx,
+        tracker.emit(
+            'training', step_idx, _pct(step_idx), f'Completed {step_label}'
         )
 
     return epoch_history
@@ -5100,7 +4507,7 @@ def _load_or_init_finetune_model(
 ) -> tuple[torch.nn.Module, int, list[str]]:
     with _isolated_torch_seed(int(ft_cfg.seed or 42)):
         model = get_model(ft_cfg).to(torch.device('cpu'))
-    latest_sess_ckpt, current_epoch = _find_latest_checkpoint(run_dir)
+    latest_sess_ckpt, current_epoch = find_latest_checkpoint(run_dir)
     if latest_sess_ckpt is not None and current_epoch > 0:
         load_model_weights(
             model, latest_sess_ckpt, device='cpu', allow_new_embeddings=False
@@ -5110,18 +4517,6 @@ def _load_or_init_finetune_model(
         load_model_weights(
             model, base_ckpt, device='cpu', allow_new_embeddings=True
         )
-    shared_fc = getattr(model, 'shared_embeddings_fc', None)
-    if (
-        isinstance(model, BaseModel)
-        and isinstance(shared_fc, torch.nn.ModuleDict)
-        and 'local_forcing' in shared_fc
-        and (
-            current_epoch == 0 and not _checkpoint_has_local_forcing(base_ckpt)
-        )
-    ):
-        existing_new = set(model.newly_initialized_embeddings)
-        existing_new.add(('shared_embeddings_fc', 'local_forcing'))
-        model.newly_initialized_embeddings = existing_new
 
     ft_spec = _build_finetune_modules_spec(finetune_modules, model)
     unfrozen_parts = _apply_freeze_spec(model, ft_spec)
@@ -5156,12 +4551,11 @@ def _build_epoch_eval_context(
             sf_ds['streamflow'].to_numpy()[0], dtype=np.float32
         )
 
-    train_mask = (
-        common_dates >= pd.Timestamp(str(partition['train_start_date']))
-    ) & (common_dates <= pd.Timestamp(str(partition['train_end_date'])))
-    val_mask = (
-        common_dates >= pd.Timestamp(str(partition['validation_start_date']))
-    ) & (common_dates <= pd.Timestamp(str(partition['validation_end_date'])))
+    train_mask, val_mask = (
+        (common_dates >= pd.Timestamp(str(partition[f'{p}_start_date'])))
+        & (common_dates <= pd.Timestamp(str(partition[f'{p}_end_date'])))
+        for p in ('train', 'validation')
+    )
 
     clip_targets = set(ft_cfg.clip_targets_to_zero or [])
     target_vars = set(ft_cfg.target_variables or ['streamflow'])
@@ -5183,51 +4577,43 @@ def _build_epoch_eval_context(
     )
 
 
-def _run_finetune_training_phase(
+def _run_finetune_training_phase(  # noqa: PLR0913
     prog_key: tuple[str, str, str],
     bundle: _PreparedRunBundle,
     run_opts: _RunOptions,
-    persist_meta: _SessionPersistMeta,
+    *,
+    state_path: Path,
+    state_seed: Mapping[str, object],
     prior_epoch_history: list[dict[str, object]],
 ) -> tuple[int, list[str], list[dict[str, object]]]:
     ft_cfg = bundle.ft_cfg
     epochs = int(ft_cfg.epochs)
-    run_dir = Path(str(ft_cfg.run_dir))
-
-    _update_finetune_run_progress(
-        prog_key,
-        active=True,
-        status='running',
-        phase='preparing',
-        step_epoch=0,
-        completed_step_epochs=0,
-        total_step_epochs=epochs,
-        current_epoch=0,
-        start_epoch=0,
-        target_total_epoch=epochs,
-        percent=2.0,
-        message=f'Preparing dataset & model for {epochs} epoch(s)...',
+    tracker = _RunProgressTracker(prog_key, epochs)
+    tracker.emit(
+        'preparing',
+        0,
+        2.0,
+        f'Preparing dataset & model for {epochs} epoch(s)...',
+        completed=0,
     )
     try:
         train_ds = _load_multimet_dataset(ft_cfg, is_train=True, period='train')
         model, current_epoch, unfrozen_parts = _load_or_init_finetune_model(
-            ft_cfg, run_dir, bundle.base_ckpt, run_opts.finetune_modules
-        )
-        mask_local_ep0 = (
-            bundle.include_local
-            and bundle.has_native_global
-            and not bundle.base_has_local_weights
+            ft_cfg,
+            Path(str(ft_cfg.run_dir)),
+            bundle.base_ckpt,
+            run_opts.finetune_modules,
         )
         eval_ctx = dataclasses.replace(
             _build_epoch_eval_context(
-                model,
-                ft_cfg,
-                train_ds,
-                bundle.partition,
-                unfrozen_parts,
+                model, ft_cfg, train_ds, bundle.partition, unfrozen_parts
             ),
-            mask_untrained_local_at_epoch0=mask_local_ep0,
-            progress_key=prog_key,
+            mask_untrained_local_at_epoch0=(
+                bundle.include_local
+                and bundle.has_native_global
+                and not bundle.base_has_local_weights
+            ),
+            tracker=tracker,
         )
         epoch_history = _execute_epoch_training_steps(
             eval_ctx,
@@ -5236,57 +4622,32 @@ def _run_finetune_training_phase(
             current_epoch,
             list(prior_epoch_history),
             lr_explicit=run_opts.lr_explicit,
-            persist_meta=persist_meta,
+            state_path=state_path,
+            state_seed=state_seed,
         )
-    except JobCancelledError as exc:
-        _update_finetune_run_progress(
-            prog_key,
-            active=False,
-            status='cancelled',
-            phase='cancelled',
-            message=str(exc),
-        )
-        raise
-    except (NoTrainDataError, NoEvaluationDataError, AllNaNError) as exc:
-        _update_finetune_run_progress(
-            prog_key,
-            active=False,
-            status='error',
-            phase='error',
-            message=str(exc),
-        )
-        raise ValueError(
-            'No valid training or validation sequences found in the selected '
-            f'date partition for basin {prog_key[1]!r} ({exc}). Ensure forcing '
-            'and streamflow data have sufficient non-NaN coverage across both '
-            'train and validation windows.'
-        ) from exc
     except Exception as exc:
-        _update_finetune_run_progress(
-            prog_key,
-            active=False,
-            status='error',
-            phase='error',
-            message=str(exc),
+        tracker.fail(
+            'cancelled' if isinstance(exc, JobCancelledError) else 'error', exc
         )
+        if isinstance(
+            exc, (NoTrainDataError, NoEvaluationDataError, AllNaNError)
+        ):
+            raise ValueError(  # noqa: TRY004
+                'No valid training or validation sequences found in the '
+                f'selected date partition for basin {prog_key[1]!r} ({exc}). '
+                'Ensure forcing and streamflow data have sufficient non-NaN '
+                'coverage across both train and validation windows.'
+            ) from exc
         raise
 
-    _update_finetune_run_progress(
-        prog_key,
-        active=False,
+    tracker.start_epoch = current_epoch
+    tracker.emit(
+        'completed',
+        epochs,
+        100.0,
+        f'Completed {epochs} of {epochs} tuning epoch(s) '
+        f'(Total Epoch {current_epoch + epochs})',
         status='completed',
-        phase='completed',
-        step_epoch=epochs,
-        completed_step_epochs=epochs,
-        total_step_epochs=epochs,
-        current_epoch=current_epoch + epochs,
-        start_epoch=current_epoch,
-        target_total_epoch=current_epoch + epochs,
-        percent=100.0,
-        message=(
-            f'Completed {epochs} of {epochs} tuning epoch(s) '
-            f'(Total Epoch {current_epoch + epochs})'
-        ),
     )
     return current_epoch, unfrozen_parts, epoch_history
 
@@ -5307,14 +4668,22 @@ def run_finetune_epochs(
         sess_dir = _session_root(username, safe_basin, model_id)
         run_dir = sess_dir / 'run'
         state_path = sess_dir / 'session_state.json'
-        session_state: dict[str, object] = (
-            json.loads(state_path.read_text(encoding='utf-8'))
-            if state_path.is_file()
-            else {}
-        )
+        session_state = _read_json_dict(state_path)
         has_existing_run = (
-            int(str(session_state.get('current_epoch', 0))) > 0
+            _saved_epoch(session_state) > 0
             and run_dir.is_dir()
+            and not is_link_or_junction(run_dir)
+        )
+        saved_split = _saved_split_ratio(session_state)
+        eff_split = (
+            run_opts.split_ratio
+            if run_opts.split_ratio is not None
+            else (0.7 if saved_split is None else saved_split)
+        )
+        eff_forcing_mode = (
+            _saved_forcing_mode(session_state)
+            if run_opts.forcing_mode is None
+            else run_opts.forcing_mode
         )
 
         bundle = _prepare_finetune_run_config(
@@ -5326,34 +4695,21 @@ def run_finetune_epochs(
             loss_val=run_opts.loss_val,
             lr_strat_val=run_opts.lr_strat_val,
             bs_val=run_opts.bs_val,
-            split_ratio=run_opts.split_ratio,
-            forcing_mode=run_opts.forcing_mode,
+            split_ratio=eff_split,
+            forcing_mode=eff_forcing_mode,
             reuse_existing_scaler=has_existing_run,
         )
 
-        prev_split = session_state.get('split_date')
-        prev_mode = session_state.get('forcing_mode')
-        prev_digest = session_state.get('input_data_digest')
-        state_stale = (
-            (
-                prev_split is not None
-                and prev_split != bundle.partition['split_date']
-            )
-            or (
-                prev_mode is not None
-                and prev_mode != bundle.resolved_forcing_mode
-            )
-            or (
-                prev_digest is not None
-                and prev_digest != bundle.input_data_digest
+        state_stale = any(
+            (prev := session_state.get(key)) is not None and prev != cur
+            for key, cur in (
+                ('split_date', bundle.partition['split_date']),
+                ('forcing_mode', bundle.resolved_forcing_mode),
+                ('input_data_digest', bundle.input_data_digest),
             )
         )
         if state_stale:
-            if run_dir.exists() and not is_link_or_junction(run_dir):
-                safe_run_dir = assert_no_symlink_components(
-                    run_dir, label='finetune session run_dir'
-                )
-                shutil.rmtree(safe_run_dir)
+            _wipe_session_artifacts(sess_dir, (username, safe_basin, model_id))
             run_dir.mkdir(parents=True, exist_ok=True)
             session_state = {}
             _prepare_leak_free_scaler(
@@ -5365,25 +4721,30 @@ def run_finetune_epochs(
             )
 
         bundle.ft_cfg.update_config({'epochs': run_opts.epochs})
-        persist_meta = _SessionPersistMeta(
-            state_path=state_path,
-            basin_id=safe_basin,
-            model_id=model_id,
-            partition=bundle.partition,
-            resolved_forcing_mode=bundle.resolved_forcing_mode,
-            input_data_digest=bundle.input_data_digest,
-            epochs_per_step=run_opts.epochs,
-            requested_lr=run_opts.lr_val,
-            loss_val=run_opts.loss_val,
-            lr_strat_val=run_opts.lr_strat_val,
-            bs_val=run_opts.bs_val,
-        )
+        state_seed: dict[str, object] = {
+            'basin_id': safe_basin,
+            'model_id': model_id,
+            'split_ratio': float(str(bundle.partition['split_ratio'])),
+            'split_date': bundle.partition['split_date'],
+            'forcing_mode': bundle.resolved_forcing_mode,
+            'input_data_digest': bundle.input_data_digest,
+            'last_hyperparameters': {
+                'epochs_per_step': run_opts.epochs,
+                'learning_rate': run_opts.lr_val,
+                'loss': run_opts.loss_val,
+                'learning_rate_strategy': run_opts.lr_strat_val,
+                'batch_size': run_opts.bs_val,
+            },
+        }
+        raw_prior = session_state.get('epoch_history')
+        prior_history = list(raw_prior) if isinstance(raw_prior, list) else []
         _, _, epoch_history = _run_finetune_training_phase(
             (username, safe_basin, model_id),
             bundle,
             run_opts,
-            persist_meta,
-            list(session_state.get('epoch_history') or []),
+            state_path=state_path,
+            state_seed=state_seed,
+            prior_epoch_history=prior_history,
         )
         if (
             epoch_history
@@ -5405,7 +4766,9 @@ def run_finetune_epochs(
         username,
         safe_basin,
         model_id,
-        split_ratio=float(str(bundle.partition['split_ratio'])),
+        split_ratio=_clamp_split_ratio(
+            float(str(bundle.partition['split_ratio']))
+        ),
         forcing_mode=bundle.resolved_forcing_mode,
     )
 
@@ -5415,20 +4778,16 @@ def _select_scaler_source_for_save(
     sess_dir: Path,
     *,
     has_local_weights: bool,
+    prefer_base: bool = False,
 ) -> Path:
     """Select a valid ``scaler.zarr`` consistent with exported model weights."""
+    run_scaler = sess_dir / 'run' / 'scaler.zarr'
+    base_scaler = base_run_dir / 'scaler.zarr'
+    eval_scaler = sess_dir / 'baseline_eval_run' / 'scaler.zarr'
     candidates = (
-        (
-            sess_dir / 'run' / 'scaler.zarr',
-            base_run_dir / 'scaler.zarr',
-            sess_dir / 'baseline_eval_run' / 'scaler.zarr',
-        )
-        if has_local_weights
-        else (
-            base_run_dir / 'scaler.zarr',
-            sess_dir / 'run' / 'scaler.zarr',
-            sess_dir / 'baseline_eval_run' / 'scaler.zarr',
-        )
+        (run_scaler, base_scaler, eval_scaler)
+        if has_local_weights and not prefer_base
+        else (base_scaler, run_scaler, eval_scaler)
     )
     for candidate in candidates:
         if not is_zarr_dir(candidate) or is_link_or_junction(candidate):
@@ -5455,63 +4814,35 @@ def _write_saved_model_config(  # noqa: PLR0913
     preserve_local_forcing: bool,
 ) -> tuple[list[str], list[str]]:
     """Write ``config.yml`` into ``stage_dir`` consistent with state_dict."""
-    cfg_dict = source_cfg.as_dict().copy()
-    if isinstance(cfg_dict.get('hindcast_inputs'), dict):
-        hc_in = dict(cfg_dict['hindcast_inputs'])
-        if preserve_local_forcing:
-            hc_in.setdefault('local_forcing', list(_LOCAL_FORCING_VARS))
-        else:
-            hc_in.pop('local_forcing', None)
-        cfg_dict['hindcast_inputs'] = hc_in
-    if isinstance(cfg_dict.get('forecast_inputs'), dict):
-        fc_in = dict(cfg_dict['forecast_inputs'])
-        if preserve_local_forcing:
-            fc_in.setdefault('local_forcing', list(_LOCAL_FORCING_VARS))
-        else:
-            fc_in.pop('local_forcing', None)
-        cfg_dict['forecast_inputs'] = fc_in
-
-    cfg_dict['is_finetuning'] = False
-    cfg_dict['compile'] = False
-    cfg_dict['device'] = 'cpu'
-    cfg_dict['run_dir'] = str(final_target_dir)
-    cfg_dict['base_run_dir'] = str(base_run_dir)
-    cfg_dict['experiment_name'] = run_slug
+    cfg_dict: dict[str, object] = {
+        **source_cfg.as_dict(),
+        'is_finetuning': False,
+        'compile': False,
+        'device': 'cpu',
+        'run_dir': str(final_target_dir),
+        'base_run_dir': str(base_run_dir),
+        'experiment_name': run_slug,
+    }
+    for field in ('hindcast_inputs', 'forecast_inputs'):
+        raw_in = cfg_dict.get(field)
+        if isinstance(raw_in, dict):
+            updated = dict(raw_in)
+            if preserve_local_forcing:
+                updated.setdefault('local_forcing', list(_LOCAL_FORCING_VARS))
+            else:
+                updated.pop('local_forcing', None)
+            cfg_dict[field] = updated
 
     Config(cfg_dict, dev_mode=True).dump_config(folder=stage_dir)
-
-    fc_prods = [
-        p.upper()
-        for p in _extract_product_groups(cfg_dict.get('forecast_inputs'))
-        if p.lower() != 'local_forcing'
-    ]
-    hc_prods = [
-        p.upper()
-        for p in _extract_product_groups(cfg_dict.get('hindcast_inputs'))
-        if p.lower() != 'local_forcing'
-    ]
+    fc_prods, hc_prods = (
+        [
+            p.upper()
+            for p in _input_groups(cfg_dict.get(field))
+            if p.lower() != 'local_forcing'
+        ]
+        for field in ('forecast_inputs', 'hindcast_inputs')
+    )
     return fc_prods, hc_prods
-
-
-def _atomic_swap_directory(
-    stage_dir: Path,
-    target_dir: Path,
-    *,
-    token: str,
-) -> None:
-    """Atomically swap ``stage_dir`` into ``target_dir`` with 3-way rollback."""
-    bak_dir = target_dir.with_name(f'.{target_dir.name}.{token}.bak')
-    had_existing = target_dir.exists()
-    if had_existing:
-        target_dir.replace(bak_dir)
-    try:
-        stage_dir.replace(target_dir)
-    except BaseException:
-        if had_existing and not target_dir.exists() and bak_dir.exists():
-            bak_dir.replace(target_dir)
-        raise
-    if had_existing and bak_dir.exists():
-        shutil.rmtree(bak_dir, ignore_errors=True)
 
 
 def _resolve_checkpoint_for_save(
@@ -5575,34 +4906,26 @@ def _stage_and_swap_saved_model(  # noqa: PLR0913
             'saved_at': datetime.now(UTC).isoformat(),
         }
         _atomic_write_json(stage_dir / 'model_meta.json', meta_payload)
-        _atomic_swap_directory(stage_dir, target_dir, token=token)
+        atomic_swap_directory(stage_dir, target_dir, lock_path=target_dir)
     finally:
-        if stage_dir.exists():
+        if stage_dir.exists() and not is_link_or_junction(stage_dir):
             shutil.rmtree(stage_dir, ignore_errors=True)
     return meta_payload
 
 
-def _cleanup_legacy_model_run_dir(
-    raw_runs_dir: Path,
-    raw_legacy_dir: Path,
-    target_dir: Path,
-) -> Path | None:
-    """Safely remove a real legacy ``models/runs/<slug>`` directory."""
-    if is_link_or_junction(raw_legacy_dir) or is_link_or_junction(raw_runs_dir):
+def _resolve_legacy_model_run_dir(
+    raw_runs_dir: Path, run_slug: str
+) -> tuple[Path, Path] | None:
+    """Resolve a non-symlink legacy ``models/runs/<slug>`` and its root."""
+    raw_legacy_dir = raw_runs_dir / run_slug
+    if is_link_or_junction(raw_runs_dir) or is_link_or_junction(raw_legacy_dir):
         return None
-    safe_legacy = assert_no_symlink_components(
-        raw_legacy_dir, label='legacy model directory'
+    return (
+        assert_no_symlink_components(raw_runs_dir, label='legacy models root'),
+        assert_no_symlink_components(
+            raw_legacy_dir, label='legacy model directory'
+        ),
     )
-    safe_runs_root = assert_no_symlink_components(
-        raw_runs_dir, label='legacy models root'
-    )
-    if (
-        safe_legacy.exists()
-        and safe_legacy != target_dir
-        and safe_legacy.parent == safe_runs_root
-    ):
-        shutil.rmtree(safe_legacy, ignore_errors=True)
-    return safe_legacy
 
 
 def _normalize_saved_model_slug(model_name: str) -> tuple[str, str]:
@@ -5623,7 +4946,7 @@ def _normalize_saved_model_slug(model_name: str) -> tuple[str, str]:
             'model_name must contain at least one alphanumeric character.'
         )
     run_slug = validate_safe_path_segment(run_slug, label='model_name')
-    if run_slug.lower() in _RESERVED_USER_MODEL_NAMES:
+    if run_slug.lower() in RESERVED_USER_MODEL_NAMES:
         raise ValueError(
             f'Invalid model_name {model_name!r}: reserved directory name.'
         )
@@ -5638,14 +4961,14 @@ def save_finetune_checkpoint_to_inventory(
     model_name: str,
 ) -> dict[str, object]:
     """Atomically export an epoch checkpoint to the user's model inventory."""
-    clean_user = (username or 'guest').strip() or 'guest'
+    clean_user = _clean_user(username)
     safe_basin = _require_safe_id(basin_id, 'basin_id')
     epoch_val = _validate_positive_int(epoch, 'epoch', min_val=0)
     clean_name, run_slug = _normalize_saved_model_slug(model_name)
 
     with _workspace_lock(clean_user, safe_basin, model_id):
         base_label, base_run_dir = _resolve_model_dir(model_id, clean_user)
-        base_ckpt, _ = _find_latest_checkpoint(base_run_dir)
+        base_ckpt, _ = find_latest_checkpoint(base_run_dir)
         if base_ckpt is None:
             raise FileNotFoundError(f'No checkpoint found in {base_run_dir}.')
 
@@ -5653,19 +4976,15 @@ def save_finetune_checkpoint_to_inventory(
         src_ckpt, has_local_weights = _resolve_checkpoint_for_save(
             base_ckpt, sess_dir, epoch_val
         )
-        state_path = sess_dir / 'session_state.json'
-        sess_state: dict[str, object] = (
-            json.loads(state_path.read_text(encoding='utf-8'))
-            if state_path.is_file() and not is_link_or_junction(state_path)
-            else {}
-        )
-        if epoch_val == 0 and not has_local_weights:
-            saved_forcing_mode = 'global_only'
-        else:
-            saved_forcing_mode = str(
+        sess_state = _read_json_dict(sess_dir / 'session_state.json')
+        saved_forcing_mode = (
+            'global_only'
+            if epoch_val == 0 and not has_local_weights
+            else str(
                 sess_state.get('forcing_mode')
                 or ('global_and_local' if has_local_weights else 'global_only')
             )
+        )
         source_cfg_path = assert_no_symlink_components(
             sess_dir / 'run' / 'config.yml'
             if epoch_val > 0 and (sess_dir / 'run' / 'config.yml').is_file()
@@ -5674,7 +4993,10 @@ def save_finetune_checkpoint_to_inventory(
         )
         source_cfg = Config(source_cfg_path, dev_mode=True)
         scaler_src = _select_scaler_source_for_save(
-            base_run_dir, sess_dir, has_local_weights=has_local_weights
+            base_run_dir,
+            sess_dir,
+            has_local_weights=has_local_weights,
+            prefer_base=epoch_val == 0,
         )
 
         pm = get_profile_manager()
@@ -5696,17 +5018,11 @@ def save_finetune_checkpoint_to_inventory(
                 f'{model_name!r}'
             )
         target_dir.parent.mkdir(parents=True, exist_ok=True)
-        raw_runs_dir = pm.get_model_runs_dir(clean_user)
-        raw_legacy_dir = raw_runs_dir / run_slug
-        resolved_legacy_dir: Path | None = (
-            None
-            if (
-                is_link_or_junction(raw_legacy_dir)
-                or is_link_or_junction(raw_runs_dir)
-            )
-            else assert_no_symlink_components(
-                raw_legacy_dir, label='legacy model directory'
-            )
+        legacy_pair = _resolve_legacy_model_run_dir(
+            pm.get_model_runs_dir(clean_user), run_slug
+        )
+        resolved_legacy_dir = (
+            legacy_pair[1] if legacy_pair is not None else None
         )
 
         saved_model_id = f'user_{run_slug}'
@@ -5742,19 +5058,26 @@ def save_finetune_checkpoint_to_inventory(
                     'uses_local_forcing': has_local_weights,
                 },
             )
-
             # Only clean up legacy_run_dir AFTER the atomic swap succeeds.
-            cleaned_legacy = _cleanup_legacy_model_run_dir(
-                raw_runs_dir, raw_legacy_dir, target_dir
-            )
-
+            if (
+                legacy_pair is not None
+                and legacy_pair[1].exists()
+                and legacy_pair[1] != target_dir
+                and legacy_pair[1].parent == legacy_pair[0]
+            ):
+                safe_rmtree(
+                    legacy_pair[1],
+                    root=legacy_pair[0],
+                    direct_child_only=True,
+                    label='legacy model directory',
+                )
             invalidate_zarr_inspect_cache(target_dir / 'scaler.zarr')
             _evict_model_inspection_cache(
                 model_id=saved_model_id, run_dir=target_dir
             )
-            if cleaned_legacy is not None:
+            if resolved_legacy_dir is not None:
                 _evict_model_inspection_cache(
-                    model_id=saved_model_id, run_dir=cleaned_legacy
+                    model_id=saved_model_id, run_dir=resolved_legacy_dir
                 )
 
     models = list_finetune_models(clean_user)

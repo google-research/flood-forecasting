@@ -1031,6 +1031,37 @@ class ServerApiIntegrationTest(unittest.TestCase):
                 self._get(bad_url)
             assert exc_info.value.code == 400
 
+    def test_async_extraction_returns_http_200_queued(self) -> None:
+        """Verify async weather extraction returns HTTP 200 (not 202)."""
+        poly = {
+            'type': 'Polygon',
+            'coordinates': [
+                [
+                    [-86.5, 40.2],
+                    [-86.1, 40.2],
+                    [-86.1, 40.6],
+                    [-86.5, 40.2],
+                ]
+            ],
+        }
+        fake_mgr = mock.Mock()
+        fake_mgr.submit_job.return_value = 'job_async_200'
+        with mock.patch.object(
+            server_mod, 'get_job_manager', return_value=fake_mgr
+        ):
+            for route in ('/api/weather/historical', '/api/weather/forecast'):
+                status, payload = self._post(
+                    route,
+                    {
+                        'catchment_id': 'async_b1',
+                        'polygon': poly,
+                        'async': True,
+                    },
+                )
+                assert status == _HTTP_OK, route
+                assert payload['status'] == 'queued'
+                assert payload['job_id'] == 'job_async_200'
+
 
 if __name__ == '__main__':
     unittest.main()

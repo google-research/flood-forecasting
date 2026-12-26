@@ -40,6 +40,7 @@ from frontend import (
     profile_manager,
     realtime_forecast_service,
 )
+from frontend._model_catalog import read_profile_static_csv_attributes
 from frontend._zarr_common import atomic_write_zarr_v2
 from frontend.config import FLOOD_FORECASTING_REPO_DIR
 from frontend.server import OpenHydroNetHandler
@@ -3698,6 +3699,291 @@ class RealtimeForecastTabTest(unittest.TestCase):
                 unscaled = float(t[0, SPINUP_DAYS, 0].item()) * scale + center
                 assert unscaled == pytest.approx(expected_val, abs=1e-3)
             realtime_forecast_service.evict_forecast_model_cache(run_dir)
+
+    def test_p1_symlink_unlink_and_corrupt_saved_state_date(self) -> None:
+        """Symlinks are never unlinked and corrupt state dates fail cleanly."""
+        with tempfile.TemporaryDirectory(prefix='p1_sym_') as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            victim_csv = tmp_root / 'victim.csv'
+            victim_csv.write_text(
+                'date,streamflow\n2026-03-29,5.0\n', encoding='utf-8'
+            )
+            sym_csv = realtime_forecast_service.get_assimilation_csv_path(
+                self.test_user, 'sym_basin'
+            )
+            make_symlink(sym_csv, victim_csv)
+            with pytest.raises(ValueError, match='symlink'):
+                realtime_forecast_service.clear_realtime_streamflow_csv(
+                    self.test_user, 'sym_basin'
+                )
+            assert victim_csv.exists()
+            sym_csv.unlink()
+
+            victim_json = tmp_root / 'victim_cache.json'
+            victim_json.write_text(
+                json.dumps({'cached_at_unix': 0, 'forecast': []}),
+                encoding='utf-8',
+            )
+            sym_cache = realtime_forecast_service.get_daily_forecast_cache_path(
+                self.test_user, 'sym_cache_basin'
+            )
+            make_symlink(sym_cache, victim_json)
+            assert (
+                realtime_forecast_service.load_cached_daily_forecast(
+                    self.test_user, 'sym_cache_basin', ttl_seconds=60.0
+                )
+                is None
+            )
+            assert victim_json.exists()
+            sym_cache.unlink()
+
+        bad_path = realtime_forecast_service.get_state_file_path(
+            self.test_user, TEST_BASIN, model_id=SYNTHETIC_USER_MODEL_ID
+        )
+        bad_path.parent.mkdir(parents=True, exist_ok=True)
+        zeros = np.zeros((1, 1, SYNTHETIC_HIDDEN_SIZE), dtype=np.float32)
+        np.savez(
+            bad_path,
+            h_hindcast=zeros,
+            c_hindcast=zeros,
+            h_forecast=zeros,
+            c_forecast=zeros,
+            date=np.array('not-a-date', dtype='U10'),
+        )
+        status = realtime_forecast_service.get_realtime_status(
+            self.test_user,
+            TEST_BASIN,
+            requested_issue_date='2026-03-30',
+            model_id=SYNTHETIC_USER_MODEL_ID,
+        )
+        assert status['can_run_hotstart'] is False
+        assert status['can_fetch_hotstart'] is False
+        assert (
+            realtime_forecast_service._is_state_date_valid_for_hotstart(  # noqa: SLF001
+                'not-a-date', pd.Timestamp('2026-03-29')
+            )
+            is False
+        )
+        bundle = realtime_forecast_service._load_forecast_model_bundle(  # noqa: SLF001
+            run_dir=self.model_run_dir
+        )
+        with pytest.raises(ValueError, match='invalid or missing state date'):
+            realtime_forecast_service._execute_model_forward_and_save_state(  # noqa: SLF001
+                bundle['model'],
+                {},
+                bad_path,
+                pd.Timestamp('2026-03-29'),
+                norm_mode='hotstart',
+                is_what_if=False,
+            )
+
+    def test_p1_multi_user_da_session_isolation(self) -> None:
+        """CSV edits and Zarr invalidation only prune matching DA sessions."""
+        sessions = realtime_forecast_service._DA_SESSIONS_BY_KEY  # noqa: SLF001
+        k_u1_b1 = (
+            self.test_user,
+            TEST_BASIN,
+            SYNTHETIC_USER_MODEL_ID,
+            '2026-03-30',
+        )
+        k_u1_b2 = (
+            self.test_user,
+            TEST_BASIN_2,
+            SYNTHETIC_USER_MODEL_ID,
+            '2026-03-30',
+        )
+        k_u2_b1 = (
+            'other_isolated_user',
+            TEST_BASIN,
+            SYNTHETIC_USER_MODEL_ID,
+            '2026-03-30',
+        )
+        try:
+            for key in (k_u1_b1, k_u1_b2, k_u2_b1):
+                sessions[key] = {'current_step': 1}
+            realtime_forecast_service.upload_realtime_streamflow_csv(
+                self.test_user,
+                TEST_BASIN,
+                'date,streamflow\n2026-03-29,12.0\n',
+            )
+            assert k_u1_b1 not in sessions
+            assert k_u1_b2 in sessions
+            assert k_u2_b1 in sessions
+
+            sessions[k_u1_b1] = {'current_step': 1}
+            realtime_forecast_service.clear_realtime_streamflow_csv(
+                self.test_user, TEST_BASIN
+            )
+            assert k_u1_b1 not in sessions
+            assert k_u1_b2 in sessions
+            assert k_u2_b1 in sessions
+
+            sessions[k_u1_b1] = {'current_step': 1}
+            realtime_forecast_service._invalidate_zarr_caches(self.test_user)  # noqa: SLF001
+            assert k_u1_b1 not in sessions
+            assert k_u1_b2 not in sessions
+            assert k_u2_b1 in sessions
+        finally:
+            for key in (k_u1_b1, k_u1_b2, k_u2_b1):
+                sessions.pop(key, None)
+
+    def test_p1_variational_da_setup_failure_and_user_lock(self) -> None:
+        """Direct variational DA setup failures close progress and serialize."""
+        with pytest.raises(FileNotFoundError):
+            realtime_forecast_service.run_variational_assimilation_for_basin(
+                self.test_user,
+                TEST_BASIN,
+                issue_date='2026-03-30',
+                model_id='user_missing_model_xyz',
+            )
+        prog = realtime_forecast_service.get_variational_assimilation_progress(
+            self.test_user
+        )
+        assert prog['active'] is False
+        assert prog['status'] == 'error'
+
+        state_lock = threading.Lock()
+        active_cnt = 0
+        max_concurrent = 0
+
+        def _slow_fail(*_args: object, **_kwargs: object) -> dict[str, object]:
+            nonlocal active_cnt, max_concurrent
+            with state_lock:
+                active_cnt += 1
+                max_concurrent = max(max_concurrent, active_cnt)
+            try:
+                time.sleep(0.05)
+                raise RuntimeError('setup boom')
+            finally:
+                with state_lock:
+                    active_cnt -= 1
+
+        def _call() -> str:
+            with pytest.raises(RuntimeError, match='setup boom'):
+                realtime_forecast_service.run_variational_assimilation_for_basin(
+                    self.test_user,
+                    TEST_BASIN,
+                    issue_date='2026-03-30',
+                    model_run_dir=self.model_run_dir,
+                )
+            return 'ok'
+
+        with (
+            mock.patch.object(
+                realtime_forecast_service,
+                '_load_forecast_model_bundle',
+                side_effect=_slow_fail,
+            ),
+            concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            assert list(pool.map(lambda _: _call(), range(2))) == ['ok', 'ok']
+        assert max_concurrent == 1
+        prog_after = (
+            realtime_forecast_service.get_variational_assimilation_progress(
+                self.test_user
+            )
+        )
+        assert prog_after['active'] is False
+        assert prog_after['status'] == 'error'
+
+    def test_p1_variational_da_iso_dates_scaler_and_nudging_area(self) -> None:
+        """Check ISO date norm, scaler validation, and nudging area_km2."""
+        _populate_synthetic_realtime_zarr_stores(
+            self.profile_dir, TEST_BASIN, '2026-03-30'
+        )
+        obs = [
+            {'date': '2026-03-28T00:00:00Z', 'discharge_cms': 25.0},
+            {'date': '2026-03-29T12:30:00+02:00', 'discharge_cms': 30.0},
+        ]
+        res = realtime_forecast_service.run_variational_assimilation_for_basin(
+            self.test_user,
+            TEST_BASIN,
+            issue_date='2026-03-30',
+            window_days=5,
+            epochs=1,
+            reset=True,
+            observed_series=obs,
+            model_run_dir=self.model_run_dir,
+        )
+        assert res['applied'] is True
+        assert res['n_valid_obs'] == 2
+        assert res['anchor_date'] == '2026-03-29'
+
+        with tempfile.TemporaryDirectory(prefix='bad_scaler_') as tmp_dir:
+            bad_dir = Path(tmp_dir) / 'bad-scaler-model'
+            shutil.copytree(self.model_run_dir, bad_dir)
+            bundle = realtime_forecast_service._load_forecast_model_bundle(  # noqa: SLF001
+                run_dir=bad_dir
+            )
+            try:
+                bundle['scaler'].scaler['streamflow'].loc[
+                    {'parameter': 'scale'}
+                ] = 0.0
+                with pytest.raises(ValueError, match='Invalid scaler'):
+                    realtime_forecast_service.run_variational_assimilation_for_basin(
+                        self.test_user,
+                        TEST_BASIN,
+                        issue_date='2026-03-30',
+                        window_days=5,
+                        epochs=1,
+                        reset=True,
+                        observed_series=obs,
+                        model_run_dir=bad_dir,
+                    )
+            finally:
+                realtime_forecast_service.evict_forecast_model_cache(bad_dir)
+
+        nudge = realtime_forecast_service.run_data_assimilation_for_basin(
+            self.test_user,
+            TEST_BASIN,
+            method='nudging',
+            issue_date='2026-03-30',
+            rho=0.5,
+            alpha=1.0,
+            hindcast_series=[
+                {
+                    'date': '2026-03-29',
+                    'discharge_cms': 0.0,
+                    'discharge_mm_day': 0.0,
+                }
+            ],
+            forecast_series=[
+                {
+                    'date': '2026-03-30',
+                    'discharge_cms': 0.0,
+                    'discharge_mm_day': 0.0,
+                }
+            ],
+            observed_series=[{'date': '2026-03-29', 'discharge_cms': 10.0}],
+        )
+        expected_mm = 5.0 / (573.6 * 1000.0 / 86400.0)
+        assert nudge['applied'] is True
+        assert nudge['forecast'][0]['discharge_cms'] == pytest.approx(5.0)
+        assert nudge['forecast'][0]['discharge_mm_day'] == pytest.approx(
+            expected_mm, rel=1e-3
+        )
+
+    def test_model_catalog_leading_zero_csv_and_progress_store(self) -> None:
+        """Static CSV reader preserves leading-zero IDs; stores stay bound."""
+        with tempfile.TemporaryDirectory(prefix='usgs_csv_') as tmp_dir:
+            csv_dir = Path(tmp_dir)
+            (csv_dir / 'attrs.csv').write_text(
+                'basin_id,area,label\n01022500,573.6,gage\n', encoding='utf-8'
+            )
+            parsed = read_profile_static_csv_attributes([csv_dir], '01022500')
+            assert parsed == {'area': 573.6, 'label': 'gage'}
+        assert (
+            realtime_forecast_service._FETCH_PROGRESS_BY_USER  # noqa: SLF001
+            is realtime_forecast_service._FETCH_PROGRESS.by_user  # noqa: SLF001
+        )
+        assert (
+            realtime_forecast_service._RUN_PROGRESS_BY_USER  # noqa: SLF001
+            is realtime_forecast_service._RUN_PROGRESS.by_user  # noqa: SLF001
+        )
+        assert (
+            realtime_forecast_service._DA_PROGRESS_BY_USER  # noqa: SLF001
+            is realtime_forecast_service._DA_PROGRESS.by_user  # noqa: SLF001
+        )
 
 
 if __name__ == '__main__':

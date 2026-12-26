@@ -27,12 +27,9 @@ Connects the Forecasting and Data Assimilation UI tab directly to:
 
 from __future__ import annotations
 
-import calendar
 import contextlib
-import copy
 import dataclasses
 import enum
-import hashlib
 import io
 import json
 import logging
@@ -43,7 +40,6 @@ import shutil
 import tempfile
 import threading
 import time
-import weakref
 import zipfile
 from pathlib import Path
 from types import MappingProxyType
@@ -57,16 +53,30 @@ import xarray as xr
 from dask.callbacks import Callback as DaskCallback
 
 from frontend import profile_manager
-from frontend._safety import (
-    assert_no_symlink_components,
-    is_link_or_junction,
-    open_nofollow_regular_fd,
+from frontend._common import (
+    KeyedLockPool,
+    atomic_write_json,
+    clean_float,
+    format_date_str,
+    lru_set,
+    normalize_user_key,
+    parse_iso_calendar_date,
+    read_json_nofollow,
+    read_text_nofollow,
+    require_finite_float,
+    sanitize_filename_token,
+)
+from frontend._model_catalog import (
+    ProgressStore,
+    iter_catalog_model_dirs,
+    read_profile_static_csv_attributes,
+    resolve_basin_area_km2,
+    resolve_model_run_dir,
 )
 from frontend._zarr_common import (
     atomic_write_zarr_v2,
     decode_coord,
     validate_and_open_zarr,
-    validate_positive_area_km2,
 )
 from frontend.config import FLOOD_FORECASTING_REPO_DIR
 from frontend.jobs import check_current_job_cancelled
@@ -101,7 +111,11 @@ from openhydronet.multimet.timeseries_extractors.zarr_writer import (
 from openhydronet.utils.file_paths import (
     atomic_write_path,
     is_zarr_dir,
-    validate_safe_path_segment,
+)
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    is_link_or_junction,
+    open_nofollow_regular_fd,
 )
 
 if TYPE_CHECKING:
@@ -112,24 +126,65 @@ logger = logging.getLogger(__name__)
 _CLIP_EPS: float = 1e-6
 
 
-def _lru_set[K, V](
-    cache: dict[K, V],
-    key: K,
-    value: V,
-    max_entries: int,
-) -> None:
-    """Insert or refresh ``key`` in ``cache`` with bounded LRU eviction."""
-    cache.pop(key, None)
-    while len(cache) >= max_entries:
-        cache.pop(next(iter(cache)))
-    cache[key] = value
+def _floor_naive_utc(ts: object) -> pd.Timestamp:
+    """Convert ``ts`` to a timezone-naive UTC-midnight ``pd.Timestamp``."""
+    stamp = pd.Timestamp(ts)  # type: ignore[arg-type]
+    if stamp.tzinfo is not None:
+        stamp = stamp.tz_convert('UTC').tz_localize(None)
+    return stamp.floor('D')
 
 
-def _read_text_nofollow(path: Path) -> str:
-    """Read a UTF-8 regular file without following symlinks or FIFOs."""
-    fd = open_nofollow_regular_fd(path)
-    with os.fdopen(fd, 'r', encoding='utf-8') as fh:
-        return fh.read()
+def _parse_iso_calendar_date(raw_val: object) -> pd.Timestamp | None:
+    """Parse an ISO calendar date/timestamp into a naive daily Timestamp."""
+    parsed = parse_iso_calendar_date(raw_val)
+    return pd.Timestamp(parsed) if parsed is not None else None
+
+
+def _normalize_iso_date_str(raw_val: object) -> str | None:
+    """Normalize an ISO date or timestamp string to ``YYYY-MM-DD``."""
+    parsed = parse_iso_calendar_date(raw_val)
+    return parsed.isoformat() if parsed is not None else None
+
+
+def _get_scaler_params(
+    scaler: Scaler,
+    var_name: str,
+    *,
+    allow_alias: bool = False,
+    kind: str = 'feature',
+) -> tuple[float, float]:
+    """Return validated finite ``(center, scale)`` with ``scale > 0``."""
+    scaler_ds = scaler.scaler
+    var_key = (
+        _resolve_var_in_ds(scaler_ds, var_name) if allow_alias else var_name
+    )
+    if var_key is None or var_key not in scaler_ds.data_vars:
+        raise KeyError(
+            f"{kind.capitalize()} '{var_name}' is missing from scaler dataset."
+        )
+    center = float(scaler_ds[var_key].sel(parameter='center').to_numpy())
+    scale = float(scaler_ds[var_key].sel(parameter='scale').to_numpy())
+    if not math.isfinite(center) or not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError(
+            f"Invalid scaler parameters for {kind} '{var_name}': "
+            f'center={center}, scale={scale}.'
+        )
+    return center, scale
+
+
+def _index_series_by_date(
+    series: Iterable[Mapping[str, Any]],
+    *,
+    non_negative: bool = False,
+) -> dict[str, float]:
+    """Index finite ``discharge_cms`` points by normalized ``YYYY-MM-DD``."""
+    indexed: dict[str, float] = {}
+    for pt in series:
+        d_str = _normalize_iso_date_str(pt.get('date'))
+        q_val = clean_float(pt.get('discharge_cms'))
+        if d_str and q_val is not None and (not non_negative or q_val >= 0.0):
+            indexed[d_str] = q_val
+    return indexed
 
 
 def _atomic_save_npz(state_path: Path, arrays: dict[str, Any]) -> None:
@@ -140,20 +195,6 @@ def _atomic_save_npz(state_path: Path, arrays: dict[str, Any]) -> None:
         tmp_path.open('wb') as fh,
     ):
         np.savez_compressed(fh, **arrays)
-
-
-def _sanitize_json_payload(value: object) -> object:
-    """Recursively replace non-finite floats with ``None`` for RFC 8259."""
-    if isinstance(value, (float, np.floating)):
-        fval = float(value)
-        return fval if math.isfinite(fval) else None
-    if isinstance(value, np.integer) and not isinstance(value, bool):
-        return int(value)
-    if isinstance(value, dict):
-        return {k: _sanitize_json_payload(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_json_payload(v) for v in value]
-    return value
 
 
 @contextlib.contextmanager
@@ -233,35 +274,19 @@ _DEFAULT_MODEL_ID = 'google-floodhub-settings-110-epochs'
 DEFAULT_MODEL_RUN_DIR = (
     FLOOD_FORECASTING_REPO_DIR / 'pretrained-models' / _DEFAULT_MODEL_ID
 )
-_RESERVED_USER_MODEL_NAMES: frozenset[str] = frozenset({'hot_start', 'runs'})
 
 PRETRAINED_FORECAST_MODELS: tuple[Mapping[str, Any], ...] = (
     MappingProxyType(
         {
-            'id': 'google-floodhub-settings-110-epochs',
+            'id': _DEFAULT_MODEL_ID,
             'label': 'FloodHub Settings (Pretrained · 110 Epochs)',
             'short_label': 'Pretrained · 110 Epochs',
             'forecast_products': ('HRES', 'GRAPHCAST'),
             'hindcast_products': ('HRES', 'GRAPHCAST', 'IMERG', 'CPC'),
-            'run_dir': (
-                FLOOD_FORECASTING_REPO_DIR
-                / 'pretrained-models'
-                / 'google-floodhub-settings-110-epochs'
-            ),
+            'run_dir': DEFAULT_MODEL_RUN_DIR,
         }
     ),
 )
-
-
-def _has_valid_checkpoint(run_dir: Path) -> bool:
-    """Return True if ``run_dir`` contains a valid numeric epoch checkpoint."""
-    if not run_dir.is_dir():
-        return False
-    try:
-        resolve_checkpoint(run_dir, label='model run_dir')
-    except FileNotFoundError:
-        return False
-    return True
 
 
 def _extract_forecast_and_hindcast_products_from_config(
@@ -273,116 +298,26 @@ def _extract_forecast_and_hindcast_products_from_config(
     if config_path.is_file():
         try:
             cfg = Config(config_path, dev_mode=True)
-            if cfg.forecast_inputs:
-                fc_prods = [
-                    str(k).upper()
-                    for k in group_features_list(cfg.forecast_inputs)
-                    if str(k).lower() != 'local_forcing'
-                ]
-            if cfg.hindcast_inputs:
-                hc_prods = [
-                    str(k).upper()
-                    for k in group_features_list(cfg.hindcast_inputs)
-                    if str(k).lower() != 'local_forcing'
-                ]
+            fc_prods = [
+                str(k).upper()
+                for k in group_features_list(cfg.forecast_inputs or [])
+                if str(k).lower() != 'local_forcing'
+            ]
+            hc_prods = [
+                str(k).upper()
+                for k in group_features_list(cfg.hindcast_inputs or [])
+                if str(k).lower() != 'local_forcing'
+            ]
         except Exception as exc:  # noqa: BLE001
             logger.debug(
                 'Could not read products from %s: %s', config_path, exc
             )
-    if not fc_prods:
-        fc_prods = ['HRES']
-    if not hc_prods:
-        hc_prods = ['HRES', 'IMERG', 'CPC']
-    return fc_prods, hc_prods
+    return fc_prods or ['HRES'], hc_prods or ['HRES', 'IMERG', 'CPC']
 
 
-def _read_user_forecast_model_meta(run_dir: Path) -> dict[str, Any]:
-    """Read optional ``model_meta.json`` from a user model directory."""
-    meta_path = run_dir / 'model_meta.json'
-    if not meta_path.is_file() or is_link_or_junction(meta_path):
-        return {}
-    try:
-        loaded = json.loads(_read_text_nofollow(meta_path))
-        return loaded if isinstance(loaded, dict) else {}
-    except (OSError, ValueError, TypeError):
-        return {}
-
-
-def _collect_shared_global_forecast_models(
-    global_dir: Path,
-    seen_ids: set[str],
-) -> list[dict[str, Any]]:
-    """Collect global forecast models from the shared global models folder."""
-    if not global_dir.is_dir():
-        return []
-    shared: list[dict[str, Any]] = []
-    for g_dir in sorted(global_dir.iterdir()):
-        if (
-            is_link_or_junction(g_dir)
-            or not g_dir.is_dir()
-            or g_dir.name.startswith('.')
-        ):
-            continue
-        if not (g_dir / 'config.yml').is_file() or not _has_valid_checkpoint(
-            g_dir
-        ):
-            continue
-        meta = _read_user_forecast_model_meta(g_dir)
-        gid = str(meta.get('model_id') or meta.get('id') or g_dir.name).strip()
-        if gid.lower() in seen_ids or g_dir.name.lower() in seen_ids:
-            continue
-        seen_ids.add(gid.lower())
-        seen_ids.add(g_dir.name.lower())
-        fc_prods, hc_prods = (
-            _extract_forecast_and_hindcast_products_from_config(
-                g_dir / 'config.yml'
-            )
-        )
-        custom_name = str(
-            meta.get('name') or meta.get('label') or g_dir.name
-        ).strip()
-        shared.append(
-            {
-                'id': gid,
-                'name': custom_name,
-                'label': str(meta.get('label') or custom_name).strip(),
-                'short_label': str(
-                    meta.get('short_label') or custom_name
-                ).strip(),
-                'forecast_products': fc_prods,
-                'hindcast_products': hc_prods,
-                'available': True,
-                'status': 'ready',
-                'is_pretrained': True,
-                'is_global_model': True,
-                'is_user_model': False,
-            }
-        )
-    return shared
-
-
-def _build_user_forecast_model_entry(
-    run_dir: Path,
-) -> dict[str, Any] | None:
-    """Inspect a user model directory for the realtime forecast catalog."""
-    if (
-        is_link_or_junction(run_dir)
-        or not (run_dir / 'config.yml').is_file()
-        or not _has_valid_checkpoint(run_dir)
-    ):
-        return None
-    meta = _read_user_forecast_model_meta(run_dir)
-    custom_name = str(meta.get('name') or meta.get('label') or '').strip()
-    label = (
-        str(meta.get('label') or custom_name).strip()
-        if custom_name
-        else f'User Fine-Tuned: {run_dir.name}'
-    )
-    short_label = (
-        str(meta.get('short_label') or custom_name).strip()
-        if custom_name
-        else run_dir.name
-    )
+def _resolve_catalog_products(
+    meta: Mapping[str, Any], config_path: Path
+) -> tuple[list[str], list[str]]:
     raw_fc = meta.get('forecast_products')
     raw_hc = meta.get('hindcast_products')
     if (
@@ -391,33 +326,11 @@ def _build_user_forecast_model_entry(
         and isinstance(raw_hc, list)
         and raw_hc
     ):
-        fc_prods = [str(p).upper() for p in raw_fc if p]
-        hc_prods = [str(p).upper() for p in raw_hc if p]
-    else:
-        fc_prods, hc_prods = (
-            _extract_forecast_and_hindcast_products_from_config(
-                run_dir / 'config.yml'
-            )
+        return (
+            [str(p).upper() for p in raw_fc if p],
+            [str(p).upper() for p in raw_hc if p],
         )
-    slug = run_dir.name
-    uid = slug if slug.startswith('user_') else f'user_{slug}'
-    return {
-        'id': uid,
-        'name': custom_name or slug,
-        'label': label,
-        'short_label': short_label,
-        'forecast_products': fc_prods,
-        'hindcast_products': hc_prods,
-        'available': True,
-        'status': 'ready',
-        'is_pretrained': False,
-        'is_global_model': False,
-        'is_user_model': True,
-        'saved_from_epoch': meta.get('saved_from_epoch')
-        or meta.get('source_epoch'),
-        'source_basin_id': meta.get('source_basin_id'),
-        'source_model_id': meta.get('source_model_id'),
-    }
+    return _extract_forecast_and_hindcast_products_from_config(config_path)
 
 
 def list_forecast_models(
@@ -425,95 +338,62 @@ def list_forecast_models(
 ) -> list[dict[str, Any]]:
     """Return available global and user-saved forecast models."""
     models: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    for entry in PRETRAINED_FORECAST_MODELS:
-        run_dir = Path(entry['run_dir'])
-        if not (
-            (run_dir / 'config.yml').is_file()
-            and _has_valid_checkpoint(run_dir)
-        ):
-            continue
-        seen_ids.add(str(entry['id']).lower())
-        seen_ids.add(run_dir.name.lower())
-        models.append(
-            {
-                'id': entry['id'],
-                'label': entry['label'],
-                'short_label': entry['short_label'],
-                'forecast_products': list(entry['forecast_products']),
-                'hindcast_products': list(entry['hindcast_products']),
-                'available': True,
-                'status': 'ready',
-                'is_pretrained': True,
-                'is_global_model': True,
-                'is_user_model': False,
-            }
-        )
-
     pm = profile_manager.get_profile_manager()
-    models.extend(
-        _collect_shared_global_forecast_models(
-            pm.get_global_models_dir(), seen_ids
-        )
-    )
-
-    user_key = _normalize_user_key(username)
-    for run_dir in pm.iter_user_model_dirs(user_key):
-        user_entry = _build_user_forecast_model_entry(run_dir)
-        if user_entry is not None:
-            uid_key = str(user_entry['id']).lower()
-            if uid_key not in seen_ids:
-                seen_ids.add(uid_key)
-                models.append(user_entry)
-    return models
-
-
-def _resolve_safe_model_subdir(
-    root: Path,
-    segment: str,
-    *,
-    label: str,
-) -> Path | None:
-    """Resolve ``root / segment`` strictly inside ``root`` without symlinks."""
-    safe_seg = validate_safe_path_segment(segment, label=label)
-    resolved_root = assert_no_symlink_components(root, label=f'{label} root')
-    candidate = root / safe_seg
-    if not candidate.exists() and not is_link_or_junction(candidate):
-        return None
-    resolved_cand = assert_no_symlink_components(candidate, label=label)
-    if resolved_cand == resolved_root or not resolved_cand.is_relative_to(
-        resolved_root
+    for rec in iter_catalog_model_dirs(
+        _normalize_user_key(username),
+        pretrained_entries=PRETRAINED_FORECAST_MODELS,
+        pm=pm,
     ):
-        raise ValueError(f'Invalid {label}: {segment!r}')
-    return resolved_cand if resolved_cand.is_dir() else None
-
-
-def _resolve_user_forecast_model_run_dir(
-    model_id: str | None,
-    clean_id: str,
-    username: str | None,
-) -> Path:
-    """Resolve a ``user_*`` forecast model ID inside ``username``'s account."""
-    raw_slug = clean_id.removeprefix('user_')
-    if not raw_slug or raw_slug.lower() in _RESERVED_USER_MODEL_NAMES:
-        raise ValueError(f'Invalid user model_id: {model_id!r}')
-    candidate_segments = (
-        validate_safe_path_segment(raw_slug, label='user model_id'),
-        validate_safe_path_segment(clean_id, label='user model_id'),
-    )
-    pm = profile_manager.get_profile_manager()
-    user_key = _normalize_user_key(username)
-    for base_root in (
-        pm.get_models_dir(user_key),
-        pm.get_model_runs_dir(user_key),
-    ):
-        for seg in candidate_segments:
-            resolved = _resolve_safe_model_subdir(
-                base_root, seg, label='user model_id'
+        is_user = rec.source == 'user'
+        base: dict[str, Any] = {
+            'id': rec.model_id,
+            'available': True,
+            'status': 'ready',
+            'is_pretrained': not is_user,
+            'is_global_model': not is_user,
+            'is_user_model': is_user,
+        }
+        if rec.source == 'pretrained' and rec.pretrained_entry is not None:
+            pe = rec.pretrained_entry
+            base.update(
+                label=pe['label'],
+                short_label=pe['short_label'],
+                forecast_products=list(pe['forecast_products']),
+                hindcast_products=list(pe['hindcast_products']),
             )
-            if resolved is not None:
-                return resolved
-    raise FileNotFoundError(f'Unknown forecast model_id: {clean_id!r}')
+            models.append(base)
+            continue
+        meta = rec.meta
+        slug = rec.run_dir.name
+        custom = str(meta.get('name') or meta.get('label') or '').strip()
+        fc_prods, hc_prods = (
+            _resolve_catalog_products(meta, rec.run_dir / 'config.yml')
+            if is_user
+            else _extract_forecast_and_hindcast_products_from_config(
+                rec.run_dir / 'config.yml'
+            )
+        )
+        name = custom or slug
+        base.update(
+            name=name,
+            label=(
+                str(meta.get('label') or name).strip()
+                if (custom or not is_user)
+                else f'User Fine-Tuned: {slug}'
+            ),
+            short_label=str(meta.get('short_label') or name).strip(),
+            forecast_products=fc_prods,
+            hindcast_products=hc_prods,
+        )
+        if is_user:
+            base.update(
+                saved_from_epoch=meta.get('saved_from_epoch')
+                or meta.get('source_epoch'),
+                source_basin_id=meta.get('source_basin_id'),
+                source_model_id=meta.get('source_model_id'),
+            )
+        models.append(base)
+    return models
 
 
 def resolve_forecast_model_run_dir(
@@ -526,37 +406,13 @@ def resolve_forecast_model_run_dir(
     if run_dir is not None:
         return assert_no_symlink_components(run_dir, label='model run_dir')
     clean_id = (model_id or _DEFAULT_MODEL_ID).strip() or _DEFAULT_MODEL_ID
-    validate_safe_path_segment(clean_id, label='model_id')
-
-    for entry in PRETRAINED_FORECAST_MODELS:
-        if entry['id'] == clean_id:
-            resolved_pretrained = assert_no_symlink_components(
-                Path(entry['run_dir']), label='pretrained model_id'
-            )
-            if resolved_pretrained.is_dir():
-                return resolved_pretrained
-
-    if clean_id.startswith('user_'):
-        return _resolve_user_forecast_model_run_dir(
-            model_id, clean_id, username
-        )
-
-    pretrained_root = FLOOD_FORECASTING_REPO_DIR / 'pretrained-models'
-    if pretrained_root.is_dir():
-        pretrained_match = _resolve_safe_model_subdir(
-            pretrained_root, clean_id, label='pretrained model_id'
-        )
-        if pretrained_match is not None:
-            return pretrained_match
-
-    pm = profile_manager.get_profile_manager()
-    global_match = _resolve_safe_model_subdir(
-        pm.get_global_models_dir(), clean_id, label='global model_id'
+    return resolve_model_run_dir(
+        clean_id,
+        username=_normalize_user_key(username),
+        pretrained_entries=PRETRAINED_FORECAST_MODELS,
+        not_found_label='forecast model_id',
+        pm=profile_manager.get_profile_manager(),
     )
-    if global_match is not None:
-        return global_match
-
-    raise FileNotFoundError(f'Unknown forecast model_id: {clean_id!r}')
 
 
 _MIN_FORECAST_LEAD_STEPS = 2
@@ -570,161 +426,103 @@ _NDIM_2D = 2
 _NDIM_3D = 3
 _MAX_NOWCAST_LAG_DAYS = 5
 
+_NOWCAST_SPECS: tuple[tuple[str, str, str, int], ...] = (
+    ('IMERG', 'NASA GPM IMERG Final/Late Run', 'imerg_precipitation', 1),
+    (
+        'DYNAMICAL_IMERG',
+        'NASA GPM IMERG Early (Dynamical)',
+        'dynamical_imerg_precipitation',
+        1,
+    ),
+    ('CPC', 'NOAA CPC Unified Gauge-Based Analysis', 'cpc_precipitation', 2),
+    ('ERA5_LAND', 'ECMWF ERA5-Land Nowcast', 'era5land_total_precipitation', 5),
+)
 NOWCAST_PRODUCTS_METADATA: Mapping[str, Mapping[str, Any]] = MappingProxyType(
     {
-        'IMERG': MappingProxyType(
+        pid: MappingProxyType(
             {
-                'id': 'IMERG',
-                'label': 'NASA GPM IMERG Final/Late Run',
-                'var_name': 'imerg_precipitation',
-                'typical_latency_days': 1,
+                'id': pid,
+                'label': label,
+                'var_name': var_name,
+                'typical_latency_days': lag,
             }
-        ),
-        'DYNAMICAL_IMERG': MappingProxyType(
-            {
-                'id': 'DYNAMICAL_IMERG',
-                'label': 'NASA GPM IMERG Early (Dynamical)',
-                'var_name': 'dynamical_imerg_precipitation',
-                'typical_latency_days': 1,
-            }
-        ),
-        'CPC': MappingProxyType(
-            {
-                'id': 'CPC',
-                'label': 'NOAA CPC Unified Gauge-Based Analysis',
-                'var_name': 'cpc_precipitation',
-                'typical_latency_days': 2,
-            }
-        ),
-        'ERA5_LAND': MappingProxyType(
-            {
-                'id': 'ERA5_LAND',
-                'label': 'ECMWF ERA5-Land Nowcast',
-                'var_name': 'era5land_total_precipitation',
-                'typical_latency_days': 5,
-            }
-        ),
+        )
+        for pid, label, var_name, lag in _NOWCAST_SPECS
     }
 )
 
+_FORECAST_SPECS: tuple[tuple[tuple[str, ...], str, str, str], ...] = (
+    (
+        ('HRES',),
+        'ECMWF IFS HRES (0.25° Open Data)',
+        'hres_total_precipitation',
+        'hres_temperature_2m',
+    ),
+    (
+        ('ECMWF_AIFS', 'AIFS'),
+        'ECMWF AIFS Single (AI Weather Model)',
+        'aifs_total_precipitation',
+        'aifs_temperature_2m',
+    ),
+    (
+        ('ECMWF_AIFS_ENS', 'AIFS_ENS'),
+        'ECMWF AIFS Ensemble Mean (51-Member)',
+        'aifs_ens_total_precipitation_mean',
+        'aifs_ens_temperature_2m_mean',
+    ),
+    (
+        ('NOAA_GFS', 'GFS'),
+        'NOAA GFS (Global Forecast System)',
+        'gfs_total_precipitation',
+        'gfs_temperature_2m',
+    ),
+    (
+        ('NOAA_GEFS', 'GEFS'),
+        'NOAA GEFS Ensemble Mean (31-Member)',
+        'gefs_total_precipitation_mean',
+        'gefs_temperature_2m_mean',
+    ),
+    (
+        ('ECMWF_IFS_ENS', 'IFS_ENS'),
+        'ECMWF IFS Ensemble Mean (51-Member)',
+        'ifs_ens_total_precipitation_mean',
+        'ifs_ens_temperature_2m_mean',
+    ),
+)
 FORECAST_PRODUCTS_METADATA: Mapping[str, Mapping[str, Any]] = MappingProxyType(
     {
-        'HRES': MappingProxyType(
+        pid: MappingProxyType(
             {
-                'id': 'HRES',
-                'label': 'ECMWF IFS HRES (0.25° Open Data)',
-                'precip_var': 'hres_total_precipitation',
-                'temp_var': 'hres_temperature_2m',
+                'id': pid,
+                'label': label,
+                'precip_var': p_var,
+                'temp_var': t_var,
             }
-        ),
-        'ECMWF_AIFS': MappingProxyType(
-            {
-                'id': 'ECMWF_AIFS',
-                'label': 'ECMWF AIFS Single (AI Weather Model)',
-                'precip_var': 'aifs_total_precipitation',
-                'temp_var': 'aifs_temperature_2m',
-            }
-        ),
-        'AIFS': MappingProxyType(
-            {
-                'id': 'AIFS',
-                'label': 'ECMWF AIFS Single (AI Weather Model)',
-                'precip_var': 'aifs_total_precipitation',
-                'temp_var': 'aifs_temperature_2m',
-            }
-        ),
-        'ECMWF_AIFS_ENS': MappingProxyType(
-            {
-                'id': 'ECMWF_AIFS_ENS',
-                'label': 'ECMWF AIFS Ensemble Mean (51-Member)',
-                'precip_var': 'aifs_ens_total_precipitation_mean',
-                'temp_var': 'aifs_ens_temperature_2m_mean',
-            }
-        ),
-        'AIFS_ENS': MappingProxyType(
-            {
-                'id': 'AIFS_ENS',
-                'label': 'ECMWF AIFS Ensemble Mean (51-Member)',
-                'precip_var': 'aifs_ens_total_precipitation_mean',
-                'temp_var': 'aifs_ens_temperature_2m_mean',
-            }
-        ),
-        'NOAA_GFS': MappingProxyType(
-            {
-                'id': 'NOAA_GFS',
-                'label': 'NOAA GFS (Global Forecast System)',
-                'precip_var': 'gfs_total_precipitation',
-                'temp_var': 'gfs_temperature_2m',
-            }
-        ),
-        'GFS': MappingProxyType(
-            {
-                'id': 'GFS',
-                'label': 'NOAA GFS (Global Forecast System)',
-                'precip_var': 'gfs_total_precipitation',
-                'temp_var': 'gfs_temperature_2m',
-            }
-        ),
-        'NOAA_GEFS': MappingProxyType(
-            {
-                'id': 'NOAA_GEFS',
-                'label': 'NOAA GEFS Ensemble Mean (31-Member)',
-                'precip_var': 'gefs_total_precipitation_mean',
-                'temp_var': 'gefs_temperature_2m_mean',
-            }
-        ),
-        'GEFS': MappingProxyType(
-            {
-                'id': 'GEFS',
-                'label': 'NOAA GEFS Ensemble Mean (31-Member)',
-                'precip_var': 'gefs_total_precipitation_mean',
-                'temp_var': 'gefs_temperature_2m_mean',
-            }
-        ),
-        'ECMWF_IFS_ENS': MappingProxyType(
-            {
-                'id': 'ECMWF_IFS_ENS',
-                'label': 'ECMWF IFS Ensemble Mean (51-Member)',
-                'precip_var': 'ifs_ens_total_precipitation_mean',
-                'temp_var': 'ifs_ens_temperature_2m_mean',
-            }
-        ),
-        'IFS_ENS': MappingProxyType(
-            {
-                'id': 'IFS_ENS',
-                'label': 'ECMWF IFS Ensemble Mean (51-Member)',
-                'precip_var': 'ifs_ens_total_precipitation_mean',
-                'temp_var': 'ifs_ens_temperature_2m_mean',
-            }
-        ),
+        )
+        for aliases, label, p_var, t_var in _FORECAST_SPECS
+        for pid in aliases
     }
 )
 
+_CANONICAL_PRODUCT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ('aifs', ('aifs', 'ecmwf_aifs')),
+    ('aifs_ens', ('aifs_ens', 'ecmwf_aifs_ens')),
+    ('gfs', ('gfs', 'noaa_gfs')),
+    ('gefs', ('gefs', 'noaa_gefs')),
+    ('ifs_ens', ('ifs_ens', 'ecmwf_ifs_ens')),
+    ('dynamical_imerg', ('dynamical_imerg',)),
+    ('era5_land', ('era5_land',)),
+    ('hres', ('hres',)),
+    ('graphcast', ('graphcast',)),
+    ('imerg', ('imerg',)),
+    ('cpc', ('cpc',)),
+)
 _CANONICAL_PRODUCT_ALIASES: Mapping[str, str] = MappingProxyType(
     {
-        'aifs': 'aifs',
-        'ecmwf_aifs': 'aifs',
-        'ecmwfaifs': 'aifs',
-        'aifs_ens': 'aifs_ens',
-        'ecmwf_aifs_ens': 'aifs_ens',
-        'ecmwfaifsens': 'aifs_ens',
-        'gfs': 'gfs',
-        'noaa_gfs': 'gfs',
-        'noaagfs': 'gfs',
-        'gefs': 'gefs',
-        'noaa_gefs': 'gefs',
-        'noaagefs': 'gefs',
-        'ifs_ens': 'ifs_ens',
-        'ecmwf_ifs_ens': 'ifs_ens',
-        'ecmwfifsens': 'ifs_ens',
-        'dynamical_imerg': 'dynamical_imerg',
-        'dynamicalimerg': 'dynamical_imerg',
-        'era5_land': 'era5_land',
-        'era5land': 'era5_land',
-        'hres': 'hres',
-        'graphcast': 'graphcast',
-        'imerg': 'imerg',
-        'cpc': 'cpc',
+        variant: canon
+        for canon, aliases in _CANONICAL_PRODUCT_GROUPS
+        for alias in aliases
+        for variant in (alias, alias.replace('_', ''))
     }
 )
 
@@ -815,7 +613,7 @@ def _pick_fallback_var(
     return mean_cand if mean_cand is not None else candidates[0]
 
 
-_VARIABLE_DESCRIPTORS: tuple[tuple[str, str, str, str, str], ...] = (
+_VARIABLE_DESCRIPTORS: tuple[tuple[str, str, str, str | None, str], ...] = (
     (
         'precip',
         'precipitation',
@@ -862,6 +660,8 @@ _VARIABLE_DESCRIPTORS: tuple[tuple[str, str, str, str, str], ...] = (
         'Reporting Gauge Stations (count)',
         'bar',
     ),
+    ('snow_depth', 'snow', 'mm', None, 'line'),
+    ('potential_evaporation', 'pet', 'mm/day', None, 'line'),
 )
 
 _MODEL_CACHE_LOCK = threading.Lock()
@@ -888,14 +688,16 @@ _ALL_REALTIME_PRODUCTS: tuple[str, ...] = (
     'IFS_ENS',
     'DYNAMICAL_IMERG',
 )
-_FETCH_PROGRESS_LOCK = threading.Lock()
-_FETCH_PROGRESS_BY_USER: dict[str, dict[str, Any]] = {}
-_FETCH_CANCEL_EVENTS: dict[str, threading.Event] = {}
-_RUN_PROGRESS_LOCK = threading.Lock()
-_RUN_PROGRESS_BY_USER: dict[str, dict[str, Any]] = {}
-_DA_PROGRESS_LOCK = threading.Lock()
-_DA_PROGRESS_BY_USER: dict[str, dict[str, Any]] = {}
-_DA_CANCEL_EVENTS: dict[str, threading.Event] = {}
+_FETCH_PROGRESS: ProgressStore[str] = ProgressStore(
+    _MAX_USER_STATE_ENTRIES, with_cancel=True
+)
+_FETCH_PROGRESS_BY_USER = _FETCH_PROGRESS.by_user
+_RUN_PROGRESS: ProgressStore[str] = ProgressStore(_MAX_USER_STATE_ENTRIES)
+_RUN_PROGRESS_BY_USER = _RUN_PROGRESS.by_user
+_DA_PROGRESS: ProgressStore[str] = ProgressStore(
+    _MAX_USER_STATE_ENTRIES, with_cancel=True
+)
+_DA_PROGRESS_BY_USER = _DA_PROGRESS.by_user
 _DA_SESSION_LOCK = threading.Lock()
 _DA_SESSIONS_BY_KEY: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 # Most recent (user, basin, model, issue date) Variational DA sessions kept
@@ -907,32 +709,41 @@ _TQDM_PATCH_REFCOUNT = 0
 _ORIG_TQDM_CLASS: Any = tqdm_mod.std.tqdm
 _ORIG_TQDM_TOP: Any = tqdm_mod.tqdm
 _ORIG_TQDM_STD: Any = tqdm_mod.std.tqdm
+_USER_FETCH_LOCKS = KeyedLockPool()
+_USER_DA_LOCKS = KeyedLockPool()
 
 
-class _WeakLockHolder:
-    """Weak-referenceable container wrapping a per-user ``threading.Lock``."""
-
-    __slots__ = ('__weakref__', 'lock')
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-
-
-_USER_FETCH_LOCKS_GUARD = threading.Lock()
-_USER_FETCH_LOCKS: weakref.WeakValueDictionary[str, _WeakLockHolder] = (
-    weakref.WeakValueDictionary()
-)
+def _prune_da_sessions(
+    user_key: str | None = None,
+    catchment_ids: Iterable[str] | None = None,
+) -> None:
+    """Evict cached Variational DA sessions matching ``user_key``/basins."""
+    target_cids = None if catchment_ids is None else set(catchment_ids)
+    with _DA_SESSION_LOCK:
+        if user_key is None and target_cids is None:
+            _DA_SESSIONS_BY_KEY.clear()
+            return
+        stale = [
+            key
+            for key in _DA_SESSIONS_BY_KEY
+            if (user_key is None or key[0] == user_key)
+            and (target_cids is None or key[1] in target_cids)
+        ]
+        for key in stale:
+            _DA_SESSIONS_BY_KEY.pop(key, None)
 
 
 @contextlib.contextmanager
 def _user_fetch_lock(user_key: str) -> Iterator[None]:
     """Serialize concurrent real-time forcing fetches for the same user."""
-    with _USER_FETCH_LOCKS_GUARD:
-        holder = _USER_FETCH_LOCKS.get(user_key)
-        if holder is None:
-            holder = _WeakLockHolder()
-            _USER_FETCH_LOCKS[user_key] = holder
-    with holder.lock:
+    with _USER_FETCH_LOCKS.get(user_key):
+        yield
+
+
+@contextlib.contextmanager
+def _user_da_lock(user_key: str) -> Iterator[None]:
+    """Serialize concurrent variational DA runs for the same user."""
+    with _USER_DA_LOCKS.get(user_key):
         yield
 
 
@@ -1004,27 +815,6 @@ class VariationalDAParams:
     from_step: int | None
 
 
-def _clean_float(val: object) -> float | None:
-    """Convert a numeric value to a Python float, turning NaN/Inf into None."""
-    if val is None or isinstance(val, bool):
-        return None
-    if isinstance(val, np.ndarray):
-        if val.size != 1:
-            return None
-        val = val.item()
-    if not isinstance(val, (int, float, np.number)):
-        return None
-    fval = float(val)
-    if not math.isfinite(fval):
-        return None
-    return round(fval, 4)
-
-
-def _format_date_str(ts: str | pd.Timestamp | np.datetime64) -> str:
-    """Format a timestamp-like object as ``YYYY-MM-DD``."""
-    return pd.Timestamp(ts).strftime('%Y-%m-%d')
-
-
 def get_state_file_path(
     username: str | None,
     catchment_id: str,
@@ -1032,10 +822,11 @@ def get_state_file_path(
 ) -> Path:
     """Return the canonical ``.npz`` state file path for a catchment."""
     pm = profile_manager.get_profile_manager()
-    safe_cid = _sanitize_catchment_filename_token(catchment_id)
-    safe_mid = _sanitize_catchment_filename_token(model_id)
-    states_dir = pm.get_model_states_dir(username)
-    return states_dir / f'{safe_cid}_{safe_mid}_state.npz'
+    safe_cid = sanitize_filename_token(catchment_id)
+    safe_mid = sanitize_filename_token(model_id)
+    return (
+        pm.get_model_states_dir(username) / f'{safe_cid}_{safe_mid}_state.npz'
+    )
 
 
 def inspect_saved_state(
@@ -1097,8 +888,8 @@ def get_daily_forecast_cache_path(
 ) -> Path:
     """Return the per-basin cached daily forecast JSON path."""
     pm = profile_manager.get_profile_manager()
-    safe_cid = _sanitize_catchment_filename_token(catchment_id)
-    safe_mid = _sanitize_catchment_filename_token(model_id)
+    safe_cid = sanitize_filename_token(catchment_id)
+    safe_mid = sanitize_filename_token(model_id)
     cache_dir = pm.get_profile_dir(username) / 'forecasts' / 'daily_cache'
     cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir / f'{safe_cid}_{safe_mid}_forecast.json'
@@ -1127,22 +918,23 @@ def load_cached_daily_forecast(  # noqa: PLR0911
         resolved = assert_no_symlink_components(
             cache_path, label='forecast cache'
         )
-        payload = json.loads(_read_text_nofollow(resolved))
+        payload = read_json_nofollow(resolved, label='forecast cache')
     except (OSError, json.JSONDecodeError, ValueError):
         return None
     if not isinstance(payload, dict):
         return None
 
     now = time.time()
-    cached_at = _clean_float(payload.get('cached_at_unix'))
+    cached_at = clean_float(payload.get('cached_at_unix'))
     if cached_at is None:
         try:
-            cached_at = float(cache_path.stat().st_mtime)
+            cached_at = float(resolved.lstat().st_mtime)
         except OSError:
             return None
     if ttl_seconds <= 0.0 or (now - cached_at) > float(ttl_seconds):
-        with contextlib.suppress(OSError):
-            cache_path.unlink(missing_ok=True)
+        if not is_link_or_junction(resolved):
+            with contextlib.suppress(OSError):
+                resolved.unlink(missing_ok=True)
         return None
 
     payload['cached_at_unix'] = round(cached_at, 3)
@@ -1171,7 +963,7 @@ def save_cached_daily_forecast(
         existing is not None
         and not result_payload.get('hindcast_tail')
         and isinstance(existing.get('hindcast_tail'), list)
-        and len(existing['hindcast_tail']) > 0
+        and existing['hindcast_tail']
         and existing.get('issue_date') == result_payload.get('issue_date')
     ):
         result_payload['hindcast_tail'] = existing['hindcast_tail']
@@ -1183,13 +975,7 @@ def save_cached_daily_forecast(
     cache_path = get_daily_forecast_cache_path(
         username=username, catchment_id=catchment_id, model_id=model_id
     )
-    resolved_cache = assert_no_symlink_components(
-        cache_path, label='forecast cache'
-    )
-    sanitized = _sanitize_json_payload(result_payload)
-    encoded = json.dumps(sanitized, allow_nan=False)
-    with atomic_write_path(resolved_cache) as tmp_path:
-        tmp_path.write_text(encoded, encoding='utf-8')
+    atomic_write_json(cache_path, result_payload, indent=None)
     return result_payload
 
 
@@ -1248,88 +1034,30 @@ _MISSING_VALUE_TOKENS: frozenset[str] = frozenset(
 _SENTINEL_NEGATIVE_TOKENS: frozenset[str] = frozenset(
     {'-999', '-999.0', '-9999', '-9999.0', '-99999', '-99999.0'}
 )
-_ISO_DATE_PREFIX_RE = re.compile(
-    r'^(\d{4})[-/](\d{2})[-/](\d{2})'
-    r'(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$'
-)
 _FLOAT_TOKEN_RE = re.compile(
     r'^[+-]?(?:(?:\d+\.?\d*)|(?:\.\d+))(?:[eE][+-]?\d+)?$'
 )
-_MONTHS_PER_YEAR = 12
 
 
-def _sanitize_catchment_filename_token(catchment_id: str) -> str:
-    """Sanitize ``catchment_id`` into a collision-free filename stem."""
-    raw = str(catchment_id).strip()
-    cleaned = ''.join(c for c in raw if c.isalnum() or c in ('_', '-'))
-    stem = cleaned or 'basin'
-    if cleaned == raw and raw:
-        return stem
-    digest = hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]
-    return f'{stem}_{digest}'
+class _CsvValidationError(ValueError):
+    """Internal sentinel raised on invalid uploaded streamflow CSV inputs."""
 
 
 def get_assimilation_csv_path(
     username: str | None,
     catchment_id: str,
 ) -> Path:
-    """Return the per-basin uploaded real-time streamflow CSV path.
-
-    Args:
-        username: Target profile username (or None for active profile).
-        catchment_id: Basin identifier.
-
-    Returns:
-        Filesystem ``Path`` under ``assimilation/uploads/``.
-    """
+    """Return the per-basin uploaded real-time streamflow CSV path."""
     pm = profile_manager.get_profile_manager()
-    safe_cid = _sanitize_catchment_filename_token(catchment_id)
     uploads_dir = pm.get_assimilation_dir(username) / 'uploads'
     uploads_dir.mkdir(parents=True, exist_ok=True)
-    return uploads_dir / f'{safe_cid}.csv'
+    return uploads_dir / f'{sanitize_filename_token(catchment_id)}.csv'
 
 
 def _clean_streamflow_value(val: object) -> float | None:
-    """Validate and clean a single streamflow observation (m^3/s).
-
-    Preserves missing/negative/non-finite values as ``None`` (``NaN``).
-    """
-    cleaned = _clean_float(val)
-    if cleaned is None or cleaned < 0.0:
-        return None
-    return round(cleaned, 3)
-
-
-def _parse_iso_calendar_date(raw_val: object) -> pd.Timestamp | None:
-    """Parse an ISO calendar date string into a naive daily Timestamp.
-
-    Preserves the local calendar date ``YYYY-MM-DD`` for timezone-qualified
-    ISO timestamps and returns ``None`` if ``raw_val`` is not a valid ISO date.
-    """
-    if isinstance(raw_val, pd.Timestamp):
-        ts = raw_val
-        if ts.tzinfo is not None:
-            ts = ts.tz_localize(None)
-        return ts.floor('D')
-    text = str(raw_val or '').strip()
-    if not text:
-        return None
-    m = _ISO_DATE_PREFIX_RE.match(text)
-    if m is None:
-        return None
-    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    if not (1 <= month <= _MONTHS_PER_YEAR):
-        return None
-    max_day = calendar.monthrange(year, month)[1]
-    if not (1 <= day <= max_day):
-        return None
-    return pd.Timestamp(year=year, month=month, day=day)
-
-
-def _normalize_iso_date_str(raw_val: object) -> str | None:
-    """Normalize an ISO date or timestamp string to ``YYYY-MM-DD``."""
-    ts = _parse_iso_calendar_date(raw_val)
-    return _format_date_str(ts) if ts is not None else None
+    """Clean one streamflow observation (m^3/s), mapping invalid to None."""
+    cleaned = clean_float(val)
+    return None if cleaned is None or cleaned < 0.0 else round(cleaned, 3)
 
 
 def is_valid_issue_date_str(requested_issue_date: str | None) -> bool:
@@ -1337,9 +1065,41 @@ def is_valid_issue_date_str(requested_issue_date: str | None) -> bool:
     if requested_issue_date is None:
         return True
     cleaned = str(requested_issue_date).strip()
-    if not cleaned or cleaned.lower() == 'latest':
-        return True
-    return _parse_iso_calendar_date(cleaned) is not None
+    return (
+        not cleaned
+        or cleaned.lower() == 'latest'
+        or parse_iso_calendar_date(cleaned) is not None
+    )
+
+
+def _parse_flow_token(
+    raw_flow: object,
+    *,
+    row_num: int = 0,
+    flow_col: str = 'streamflow',
+    strict: bool = True,
+) -> tuple[float | None, str]:
+    """Parse one CSV streamflow cell into ``(value_or_none, kind)``."""
+    text = str(raw_flow).strip()
+    lower = text.lower()
+    if lower in _MISSING_VALUE_TOKENS:
+        return (
+            None,
+            'negative' if lower in _SENTINEL_NEGATIVE_TOKENS else 'nonfinite',
+        )
+    if not _FLOAT_TOKEN_RE.match(text):
+        if strict:
+            raise _CsvValidationError(
+                f'Invalid numeric streamflow value {text!r} at row '
+                f"{row_num} in column '{flow_col}'."
+            )
+        return None, 'nonfinite'
+    parsed = float(text)
+    if not math.isfinite(parsed):
+        return None, 'nonfinite'
+    if parsed < 0.0:
+        return None, 'negative'
+    return round(parsed, 3), 'valid'
 
 
 def _parse_uploaded_csv_df_points(
@@ -1349,21 +1109,11 @@ def _parse_uploaded_csv_df_points(
     """Convert raw CSV date and discharge columns into sorted daily points."""
     points: list[dict[str, Any]] = []
     for raw_d, raw_q in zip(df['date'], df[val_col], strict=False):
-        ts = _parse_iso_calendar_date(raw_d)
-        if ts is None:
+        d_str = _normalize_iso_date_str(raw_d)
+        if d_str is None:
             continue
-        q_str = str(raw_q).strip()
-        q_val: float | None = None
-        if q_str.lower() not in _MISSING_VALUE_TOKENS and _FLOAT_TOKEN_RE.match(
-            q_str
-        ):
-            q_val = _clean_streamflow_value(float(q_str))
-        points.append(
-            {
-                'date': _format_date_str(ts),
-                'discharge_cms': q_val,
-            }
-        )
+        q_val, _ = _parse_flow_token(raw_q, strict=False)
+        points.append({'date': d_str, 'discharge_cms': q_val})
     points.sort(key=lambda item: item['date'])
     return points
 
@@ -1380,8 +1130,7 @@ def _read_uploaded_csv_points(
     ):
         return None
     try:
-        resolved = assert_no_symlink_components(csv_path, label='upload CSV')
-        raw_text = _read_text_nofollow(resolved)
+        raw_text = read_text_nofollow(csv_path, label='upload CSV') or ''
     except (OSError, ValueError):
         return None
     df = pd.read_csv(io.StringIO(raw_text), dtype=str, keep_default_na=False)
@@ -1529,7 +1278,7 @@ def _load_points_from_zarr(
         s_vals = sub[v_name].to_numpy()
     return [
         {
-            'date': _format_date_str(d_val),
+            'date': format_date_str(d_val),
             'discharge_cms': _clean_streamflow_value(q_val),
         }
         for d_val, q_val in zip(s_dates, s_vals, strict=False)
@@ -1575,8 +1324,8 @@ def load_realtime_streamflow_series(
         return []
 
     if start_date is not None or end_date is not None:
-        start_str = _format_date_str(start_date) if start_date else None
-        end_str = _format_date_str(end_date) if end_date else None
+        start_str = format_date_str(start_date) if start_date else None
+        end_str = format_date_str(end_date) if end_date else None
         return [
             pt
             for pt in points
@@ -1605,143 +1354,85 @@ def _format_csv_cols_preview(cols: Sequence[str]) -> str:
     return f'{shown}{suffix}'
 
 
-def _detect_csv_columns_result(
-    df: pd.DataFrame,
-) -> tuple[tuple[str | None, str, str] | None, str | None]:
+def _match_csv_column(
+    lower_to_col: Mapping[str, str],
+    candidates: Sequence[str],
+    *,
+    exclude: Sequence[str | None] = (),
+    required_kind: str | None = None,
+    all_cols: Sequence[str] = (),
+) -> str | None:
+    """Return first matching column header in ``candidates``, or raise."""
+    matched = next(
+        (
+            lower_to_col[c]
+            for c in candidates
+            if c in lower_to_col and lower_to_col[c] not in exclude
+        ),
+        None,
+    )
+    if matched is None and required_kind is not None:
+        raise _CsvValidationError(
+            f'Could not find a recognized {required_kind} column in '
+            f'{_format_csv_cols_preview(all_cols)}. '
+            f'Accepted {required_kind} headers: {list(candidates)}.'
+        )
+    return matched
+
+
+def _detect_csv_columns(df: pd.DataFrame) -> tuple[str | None, str, str]:
     """Identify ``(basin_col, date_col, flow_col)`` from header names."""
     cols = [str(c) for c in df.columns]
     if len(cols) < _MIN_CSV_COLUMNS:
-        msg = (
+        raise _CsvValidationError(
             'Uploaded CSV must contain at least 2 columns (date and '
             'streamflow).'
         )
-        return None, msg
     if len(cols) > _MAX_CSV_COLS:
-        msg = (
+        raise _CsvValidationError(
             'Uploaded CSV exceeds maximum allowed column count '
             f'({_MAX_CSV_COLS} columns).'
         )
-        return None, msg
-
     lower_to_col = {c.strip().lower(): c for c in cols}
-
-    basin_col = next(
-        (
-            lower_to_col[cand]
-            for cand in _ACCEPTED_BASIN_COLUMNS
-            if cand in lower_to_col
-        ),
-        None,
+    basin_col = _match_csv_column(lower_to_col, _ACCEPTED_BASIN_COLUMNS)
+    date_col = _match_csv_column(
+        lower_to_col,
+        _ACCEPTED_DATE_COLUMNS,
+        exclude=(basin_col,),
+        required_kind='date',
+        all_cols=cols,
     )
-
-    date_col = next(
-        (
-            lower_to_col[cand]
-            for cand in _ACCEPTED_DATE_COLUMNS
-            if cand in lower_to_col and lower_to_col[cand] != basin_col
-        ),
-        None,
+    flow_col = _match_csv_column(
+        lower_to_col,
+        _ACCEPTED_FLOW_COLUMNS,
+        exclude=(basin_col, date_col),
+        required_kind='streamflow',
+        all_cols=cols,
     )
-    if date_col is None:
-        msg = (
-            'Could not find a recognized date column in '
-            f'{_format_csv_cols_preview(cols)}. '
-            f'Accepted date headers: {list(_ACCEPTED_DATE_COLUMNS)}.'
-        )
-        return None, msg
-
-    flow_col = next(
-        (
-            lower_to_col[cand]
-            for cand in _ACCEPTED_FLOW_COLUMNS
-            if cand in lower_to_col
-            and lower_to_col[cand] not in (basin_col, date_col)
-        ),
-        None,
-    )
-    if flow_col is None:
-        msg = (
-            'Could not find a recognized streamflow column in '
-            f'{_format_csv_cols_preview(cols)}. '
-            f'Accepted streamflow headers: {list(_ACCEPTED_FLOW_COLUMNS)}.'
-        )
-        return None, msg
-
-    return (basin_col, date_col, flow_col), None
+    return basin_col, str(date_col), str(flow_col)
 
 
-def _parse_flow_token(
-    raw_flow_str: str,
-    row_idx: int,
-    flow_col: str,
-) -> tuple[float, str, str | None]:
-    """Parse a single CSV streamflow token into ``(val, kind, err_msg)``."""
-    lower_flow = raw_flow_str.lower()
-    if lower_flow in _MISSING_VALUE_TOKENS:
-        kind = (
-            'negative'
-            if lower_flow in _SENTINEL_NEGATIVE_TOKENS
-            else 'nonfinite'
-        )
-        return np.nan, kind, None
-    if not _FLOAT_TOKEN_RE.match(raw_flow_str):
-        msg = (
-            f'Invalid numeric streamflow value {raw_flow_str!r} at row '
-            f"{row_idx + 1} in column '{flow_col}'."
-        )
-        return np.nan, 'error', msg
-    parsed_float = float(raw_flow_str)
-    if not math.isfinite(parsed_float):
-        return np.nan, 'nonfinite', None
-    if parsed_float < 0.0:
-        return np.nan, 'negative', None
-    return round(parsed_float, 3), 'valid', None
-
-
-def _validate_csv_row_id_and_date(  # noqa: PLR0913
-    *,
-    row_idx: int,
-    cid_val: str,
-    basin_col: str | None,
-    raw_date_str: str,
+def _parse_csv_row_date(
+    raw_date: object,
+    row_num: int,
     date_col: str,
-    rows_by_basin: Mapping[str, Any],
     min_ts: pd.Timestamp | None,
     max_ts: pd.Timestamp | None,
-) -> tuple[
-    pd.Timestamp | None,
-    pd.Timestamp | None,
-    pd.Timestamp | None,
-    str | None,
-]:
-    """Validate one row's basin ID, ISO date, basin cap, and date-span cap."""
-    if not cid_val:
-        err = (
-            f'Missing basin identifier at row {row_idx + 1} in '
-            f"column '{basin_col}'."
-        )
-        return None, min_ts, max_ts, err
-    if cid_val not in rows_by_basin and len(rows_by_basin) >= _MAX_CSV_BASINS:
-        err = (
-            'Uploaded CSV exceeds maximum allowed basin count '
-            f'({_MAX_CSV_BASINS} basins).'
-        )
-        return None, min_ts, max_ts, err
+) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]:
+    raw_date_str = str(raw_date).strip()
     ts = _parse_iso_calendar_date(raw_date_str)
     if ts is None:
-        err = (
-            f'Could not parse date {raw_date_str!r} at row {row_idx + 1} '
+        raise _CsvValidationError(
+            f'Could not parse date {raw_date_str!r} at row {row_num} '
             f"in column '{date_col}'. Expected YYYY-MM-DD."
         )
-        return None, min_ts, max_ts, err
     new_min = ts if min_ts is None or ts < min_ts else min_ts
     new_max = ts if max_ts is None or ts > max_ts else max_ts
     if int((new_max - new_min).days) > _MAX_CSV_DATE_SPAN_DAYS:
-        err = (
+        raise _CsvValidationError(
             'Uploaded CSV date span exceeds maximum allowed range (100 years).'
         )
-        return None, new_min, new_max, err
-    return ts, new_min, new_max, None
+    return ts, new_min, new_max
 
 
 def _parse_streamflow_rows(
@@ -1750,124 +1441,117 @@ def _parse_streamflow_rows(
     date_col: str,
     flow_col: str,
     fallback_cid: str,
-) -> tuple[dict[str, Any] | None, str | None]:
+) -> dict[str, Any]:
     """Parse validated CSV rows into per-basin ``(date, flow)`` lists."""
+    if basin_col is None and not fallback_cid:
+        raise _CsvValidationError(
+            'A catchment_id is required when the CSV does not include a '
+            'basin column.'
+        )
     rows_by_basin: dict[str, list[tuple[str, float]]] = {}
     seen_dates_by_basin: dict[str, set[str]] = {}
     dup_dates_by_basin: dict[str, list[str]] = {}
     counts = {'nonfinite': 0, 'negative': 0, 'valid': 0}
     min_ts: pd.Timestamp | None = None
     max_ts: pd.Timestamp | None = None
+    basin_vals = (
+        df[basin_col] if basin_col is not None else [fallback_cid] * len(df)
+    )
 
-    for row_idx in range(len(df)):
+    for row_num, (raw_cid, raw_date, raw_flow) in enumerate(
+        zip(basin_vals, df[date_col], df[flow_col], strict=False), start=1
+    ):
         cid_val = (
-            str(df[basin_col].iloc[row_idx]).strip()
-            if basin_col is not None
-            else fallback_cid
+            str(raw_cid).strip() if basin_col is not None else fallback_cid
         )
-        raw_date_str = str(df[date_col].iloc[row_idx]).strip()
-        ts, min_ts, max_ts, row_err = _validate_csv_row_id_and_date(
-            row_idx=row_idx,
-            cid_val=cid_val,
-            basin_col=basin_col,
-            raw_date_str=raw_date_str,
-            date_col=date_col,
-            rows_by_basin=rows_by_basin,
-            min_ts=min_ts,
-            max_ts=max_ts,
+        if not cid_val:
+            raise _CsvValidationError(
+                f'Missing basin identifier at row {row_num} in '
+                f"column '{basin_col}'."
+            )
+        if (
+            cid_val not in rows_by_basin
+            and len(rows_by_basin) >= _MAX_CSV_BASINS
+        ):
+            raise _CsvValidationError(
+                'Uploaded CSV exceeds maximum allowed basin count '
+                f'({_MAX_CSV_BASINS} basins).'
+            )
+        ts, min_ts, max_ts = _parse_csv_row_date(
+            raw_date, row_num, date_col, min_ts, max_ts
         )
-        if row_err is not None or ts is None:
-            return None, row_err
-        date_str = _format_date_str(ts)
-
+        date_str = format_date_str(ts)
         seen_set = seen_dates_by_basin.setdefault(cid_val, set())
         if date_str in seen_set:
             dups = dup_dates_by_basin.setdefault(cid_val, [])
             if date_str not in dups:
                 dups.append(date_str)
         seen_set.add(date_str)
-
-        raw_flow_str = str(df[flow_col].iloc[row_idx]).strip()
-        flow_val, kind, flow_err = _parse_flow_token(
-            raw_flow_str,
-            row_idx,
-            flow_col,
+        flow_val, kind = _parse_flow_token(
+            raw_flow, row_num=row_num, flow_col=flow_col, strict=True
         )
-        if flow_err is not None:
-            return None, flow_err
         counts[kind] += 1
-        rows_by_basin.setdefault(cid_val, []).append((date_str, flow_val))
+        rows_by_basin.setdefault(cid_val, []).append(
+            (date_str, np.nan if flow_val is None else flow_val)
+        )
 
     if dup_dates_by_basin:
         first_cid, dup_list = next(iter(dup_dates_by_basin.items()))
-        err = (
+        raise _CsvValidationError(
             f"Uploaded CSV contains duplicate dates for basin '{first_cid}': "
             f'{dup_list}. Provide one daily observation per date.'
         )
-        return None, err
-
     if counts['valid'] == 0:
-        err = (
+        raise _CsvValidationError(
             f"Uploaded CSV column '{flow_col}' contains no valid non-negative "
             'streamflow observations.'
         )
-        return None, err
-
-    return (
-        {
-            'basin_col': basin_col,
-            'date_col': date_col,
-            'flow_col': flow_col,
-            'rows_by_basin': rows_by_basin,
-            'n_rows_in': len(df),
-            'n_dropped_dates': 0,
-            'n_nonfinite': counts['nonfinite'],
-            'n_negative': counts['negative'],
-        },
-        None,
-    )
+    return {
+        'basin_col': basin_col,
+        'date_col': date_col,
+        'flow_col': flow_col,
+        'rows_by_basin': rows_by_basin,
+        'n_rows_in': len(df),
+        'n_dropped_dates': 0,
+        'n_nonfinite': counts['nonfinite'],
+        'n_negative': counts['negative'],
+    }
 
 
-def _read_bounded_streamflow_csv_df(
-    csv_content: str,
-) -> tuple[pd.DataFrame | None, str | None]:
+def _read_bounded_streamflow_csv_df(csv_content: str) -> pd.DataFrame:
     """Validate raw CSV byte/row caps and parse into a string DataFrame."""
-    err_msg: str | None = None
-    raw_text = (csv_content or '').strip()
-    if len((csv_content or '').encode('utf-8')) > _MAX_CSV_BYTES:
-        err_msg = 'Uploaded CSV exceeds maximum allowed size (20 MiB).'
-    elif not raw_text:
-        err_msg = 'Uploaded CSV file is empty.'
-    else:
-        non_empty_lines = [ln for ln in raw_text.splitlines() if ln.strip()]
-        if len(non_empty_lines) < _MIN_CSV_COLUMNS:
-            err_msg = 'Uploaded CSV contains no data rows.'
-        elif len(non_empty_lines) - 1 > _MAX_CSV_ROWS:
-            err_msg = (
-                'Uploaded CSV exceeds maximum allowed row count '
-                f'({_MAX_CSV_ROWS:,} rows).'
-            )
-    if err_msg is not None:
-        return None, err_msg
+    raw = csv_content or ''
+    if len(raw.encode('utf-8')) > _MAX_CSV_BYTES:
+        raise _CsvValidationError(
+            'Uploaded CSV exceeds maximum allowed size (20 MiB).'
+        )
+    raw_text = raw.strip()
+    if not raw_text:
+        raise _CsvValidationError('Uploaded CSV file is empty.')
+    non_empty_lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+    if len(non_empty_lines) < _MIN_CSV_COLUMNS:
+        raise _CsvValidationError('Uploaded CSV contains no data rows.')
+    if len(non_empty_lines) - 1 > _MAX_CSV_ROWS:
+        raise _CsvValidationError(
+            'Uploaded CSV exceeds maximum allowed row count '
+            f'({_MAX_CSV_ROWS:,} rows).'
+        )
     try:
         df = pd.read_csv(
-            io.StringIO(raw_text),
-            dtype=str,
-            keep_default_na=False,
+            io.StringIO(raw_text), dtype=str, keep_default_na=False
         )
     except (pd.errors.ParserError, pd.errors.EmptyDataError, ValueError) as exc:
-        return None, f'Could not parse uploaded CSV: {exc}'
-    if df.empty or len(df) > _MAX_CSV_ROWS:
-        msg = (
-            'Uploaded CSV contains no data rows.'
-            if df.empty
-            else (
-                'Uploaded CSV exceeds maximum allowed row count '
-                f'({_MAX_CSV_ROWS:,} rows).'
-            )
+        raise _CsvValidationError(
+            f'Could not parse uploaded CSV: {exc}'
+        ) from exc
+    if df.empty:
+        raise _CsvValidationError('Uploaded CSV contains no data rows.')
+    if len(df) > _MAX_CSV_ROWS:
+        raise _CsvValidationError(
+            'Uploaded CSV exceeds maximum allowed row count '
+            f'({_MAX_CSV_ROWS:,} rows).'
         )
-        return None, msg
-    return df, None
+    return df
 
 
 def _parse_and_validate_streamflow_csv(
@@ -1875,30 +1559,18 @@ def _parse_and_validate_streamflow_csv(
     catchment_id: str | None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Validate and parse raw CSV text into per-basin streamflow tables."""
-    df, read_err = _read_bounded_streamflow_csv_df(csv_content)
-    if read_err is not None or df is None:
-        return None, read_err
-
-    cols_res, cols_err = _detect_csv_columns_result(df)
-    if cols_err is not None or cols_res is None:
-        return None, cols_err
-    basin_col, date_col, flow_col = cols_res
-
-    fallback_cid = str(catchment_id or '').strip()
-    if basin_col is None and not fallback_cid:
-        err = (
-            'A catchment_id is required when the CSV does not include a '
-            'basin column.'
+    try:
+        df = _read_bounded_streamflow_csv_df(csv_content)
+        basin_col, date_col, flow_col = _detect_csv_columns(df)
+        fallback_cid = str(catchment_id or '').strip()
+        return (
+            _parse_streamflow_rows(
+                df, basin_col, date_col, flow_col, fallback_cid
+            ),
+            None,
         )
-        return None, err
-
-    return _parse_streamflow_rows(
-        df=df,
-        basin_col=basin_col,
-        date_col=date_col,
-        flow_col=flow_col,
-        fallback_cid=fallback_cid,
-    )
+    except _CsvValidationError as exc:
+        return None, str(exc)
 
 
 def validate_streamflow_csv_request(
@@ -1958,8 +1630,7 @@ def upload_realtime_streamflow_csv(
         updated_basins.append(cid_str)
 
     zarr_path = _sync_assimilation_zarr_from_uploads(username)
-    with _DA_SESSION_LOCK:
-        _DA_SESSIONS_BY_KEY.clear()
+    _prune_da_sessions(_normalize_user_key(username), updated_basins)
     target_cid = (
         str(catchment_id).strip()
         if (catchment_id and str(catchment_id).strip() in updated_basins)
@@ -2036,11 +1707,21 @@ def clear_realtime_streamflow_csv(
     if not cid_str:
         raise ValueError('catchment_id is required to clear streamflow data.')
     csv_path = get_assimilation_csv_path(username, cid_str)
-    if csv_path.exists():
-        csv_path.unlink()
+    if is_link_or_junction(csv_path):
+        raise ValueError(f'Refusing to remove symlink upload CSV: {csv_path}')
+    resolved_csv = assert_no_symlink_components(csv_path, label='upload CSV')
+    if is_link_or_junction(resolved_csv):
+        raise ValueError(
+            f'Refusing to remove symlink upload CSV: {resolved_csv}'
+        )
+    if resolved_csv.exists():
+        if not resolved_csv.is_file():
+            raise ValueError(
+                f'Refusing to remove non-regular upload CSV: {resolved_csv}'
+            )
+        resolved_csv.unlink()
     _sync_assimilation_zarr_from_uploads(username)
-    with _DA_SESSION_LOCK:
-        _DA_SESSIONS_BY_KEY.clear()
+    _prune_da_sessions(_normalize_user_key(username), (cid_str,))
     status_payload = get_realtime_status(
         username=username,
         catchment_id=cid_str,
@@ -2054,46 +1735,32 @@ def clear_realtime_streamflow_csv(
     }
 
 
-_RETURN_PERIOD_KEY_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+_RP_SPECS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (2, ('warning_2yr',)),
+    (5, ('danger_5yr',)),
+    (10, ()),
+    (20, ('extreme_20yr',)),
+    (25, ()),
+    (50, ()),
+    (100, ()),
+)
+_RETURN_PERIOD_KEY_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
     (
-        'return_period_2',
-        ('return_period_2', 'rp_2', 'rp2', 'q2', '2', '2yr', 'warning_2yr'),
-    ),
-    (
-        'return_period_5',
-        ('return_period_5', 'rp_5', 'rp5', 'q5', '5', '5yr', 'danger_5yr'),
-    ),
-    (
-        'return_period_10',
-        ('return_period_10', 'rp_10', 'rp10', 'q10', '10', '10yr'),
-    ),
-    (
-        'return_period_20',
+        f'return_period_{yr}',
         (
-            'return_period_20',
-            'rp_20',
-            'rp20',
-            'q20',
-            '20',
-            '20yr',
-            'extreme_20yr',
+            f'return_period_{yr}',
+            f'rp_{yr}',
+            f'rp{yr}',
+            f'q{yr}',
+            str(yr),
+            f'{yr}yr',
+            *extra,
         ),
-    ),
-    (
-        'return_period_25',
-        ('return_period_25', 'rp_25', 'rp25', 'q25', '25', '25yr'),
-    ),
-    (
-        'return_period_50',
-        ('return_period_50', 'rp_50', 'rp50', 'q50', '50', '50yr'),
-    ),
-    (
-        'return_period_100',
-        ('return_period_100', 'rp_100', 'rp100', 'q100', '100', '100yr'),
-    ),
+    )
+    for yr, extra in _RP_SPECS
 )
 _BARE_NUMERIC_RP_ALIASES: frozenset[str] = frozenset(
-    {'2', '5', '10', '20', '25', '50', '100'}
+    str(yr) for yr, _ in _RP_SPECS
 )
 
 
@@ -2119,7 +1786,7 @@ def _extract_normalized_return_periods(
     for canonical_key, aliases in _RETURN_PERIOD_KEY_ALIASES:
         for alias in aliases:
             if alias in top_lower:
-                cleaned = _clean_float(top_lower[alias])
+                cleaned = clean_float(top_lower[alias])
                 if cleaned is not None and cleaned > 0.0:
                     normalized[canonical_key] = round(cleaned, 3)
                     break
@@ -2150,10 +1817,7 @@ def load_basin_return_periods(
         and rp_path.stat().st_size > 0
     ):
         try:
-            resolved_rp = assert_no_symlink_components(
-                rp_path, label='return periods file'
-            )
-            rp_data = json.loads(_read_text_nofollow(resolved_rp))
+            rp_data = read_json_nofollow(rp_path, label='return periods file')
         except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
             logger.warning(
                 'Ignoring unreadable or corrupt return periods file %s: %s',
@@ -2245,9 +1909,7 @@ def _get_cached_store_meta(store_path: Path) -> dict[str, Any]:
                         store_path,
                     )
                 else:
-                    last_date_str = _format_date_str(
-                        pd.Timestamp(last_raw).floor('D')
-                    )
+                    last_date_str = format_date_str(_floor_naive_utc(last_raw))
     except Exception:
         logger.warning(
             'Could not read Zarr store metadata at %s',
@@ -2274,7 +1936,7 @@ def _get_cached_store_meta(store_path: Path) -> dict[str, Any]:
         existing = _ZARR_META_CACHE.get(post_mkey)
         if existing is not None:
             return existing
-        _lru_set(_ZARR_META_CACHE, post_mkey, entry, _MAX_ZARR_CACHE_ENTRIES)
+        lru_set(_ZARR_META_CACHE, post_mkey, entry, _MAX_ZARR_CACHE_ENTRIES)
         return entry
 
 
@@ -2285,8 +1947,8 @@ def _open_cached_zarr_window(
 ) -> xr.Dataset:
     """Return an in-memory Zarr Dataset sliced to ``nowcast_dates`` + ``t0``."""
     mkey = profile_manager.zarr_cache_signature(store_path)
-    nc_start = _format_date_str(nowcast_dates[0]) if len(nowcast_dates) else ''
-    t0_str = _format_date_str(t0)
+    nc_start = format_date_str(nowcast_dates[0]) if len(nowcast_dates) else ''
+    t0_str = format_date_str(t0)
     wkey = (mkey, nc_start, t0_str, len(nowcast_dates))
     with _ZARR_CACHE_LOCK:
         cached = _ZARR_WINDOW_CACHE.get(wkey)
@@ -2317,7 +1979,7 @@ def _open_cached_zarr_window(
     post_mkey = profile_manager.zarr_cache_signature(store_path)
     post_wkey = (post_mkey, nc_start, t0_str, len(nowcast_dates))
     with _ZARR_CACHE_LOCK:
-        _lru_set(_ZARR_WINDOW_CACHE, post_wkey, ds_win, _MAX_ZARR_CACHE_ENTRIES)
+        lru_set(_ZARR_WINDOW_CACHE, post_wkey, ds_win, _MAX_ZARR_CACHE_ENTRIES)
     return ds_win
 
 
@@ -2337,29 +1999,19 @@ def _find_basin_key_in_ds(ds: xr.Dataset, catchment_id: str) -> str | None:
     return None
 
 
+_LEAD_TIME_UNIT_GROUPS: tuple[tuple[float, tuple[str, ...]], ...] = (
+    (_SECONDS_PER_DAY * 1e9, ('nanoseconds', 'nanosecond', 'ns')),
+    (_SECONDS_PER_DAY * 1e6, ('microseconds', 'microsecond', 'us')),
+    (_SECONDS_PER_DAY * 1e3, ('milliseconds', 'millisecond', 'ms')),
+    (_SECONDS_PER_DAY, ('seconds', 'second', 'sec', 's')),
+    (1440.0, ('minutes', 'minute', 'min', 'm')),
+    (24.0, ('hours', 'hour', 'hr', 'h')),
+)
 _LEAD_TIME_UNIT_DIVISORS: Mapping[str, float] = MappingProxyType(
     {
-        'nanoseconds': _SECONDS_PER_DAY * 1e9,
-        'nanosecond': _SECONDS_PER_DAY * 1e9,
-        'ns': _SECONDS_PER_DAY * 1e9,
-        'microseconds': _SECONDS_PER_DAY * 1e6,
-        'microsecond': _SECONDS_PER_DAY * 1e6,
-        'us': _SECONDS_PER_DAY * 1e6,
-        'milliseconds': _SECONDS_PER_DAY * 1e3,
-        'millisecond': _SECONDS_PER_DAY * 1e3,
-        'ms': _SECONDS_PER_DAY * 1e3,
-        'seconds': _SECONDS_PER_DAY,
-        'second': _SECONDS_PER_DAY,
-        'sec': _SECONDS_PER_DAY,
-        's': _SECONDS_PER_DAY,
-        'minutes': 1440.0,
-        'minute': 1440.0,
-        'min': 1440.0,
-        'm': 1440.0,
-        'hours': 24.0,
-        'hour': 24.0,
-        'hr': 24.0,
-        'h': 24.0,
+        unit: divisor
+        for divisor, units in _LEAD_TIME_UNIT_GROUPS
+        for unit in units
     }
 )
 
@@ -2432,18 +2084,12 @@ def _resolve_basin_latest_issue(
                         (~np.isnan(fc_vals)).any(axis=-1)
                     ]
                 if len(valid_dates) > 0:
-                    return (
-                        pd.Timestamp(valid_dates[-1])
-                        .floor('D')
-                        .tz_localize(None)
-                    )
+                    return _floor_naive_utc(valid_dates[-1])
                 if not fallback_to_last_date:
                     return None
     dates = sub['date'].to_numpy()
     valid_dates = [d for d in dates if not pd.isna(d)]
-    if valid_dates:
-        return pd.Timestamp(valid_dates[-1]).floor('D').tz_localize(None)
-    return None
+    return _floor_naive_utc(valid_dates[-1]) if valid_dates else None
 
 
 def _extract_latest_issue_from_store(
@@ -2507,34 +2153,27 @@ def _find_latest_issue_date(
     catchment_id: str,
     *,
     probe_ecmwf: bool = False,
+    stores: Mapping[str, Path] | None = None,
 ) -> pd.Timestamp | None:
     """Search forecast Zarr stores (and optionally ECMWF) for issue date."""
-    stores = _discover_zarr_stores(username)
-    for prod_key in (
-        'HRES',
-        'ECMWF_AIFS',
-        'AIFS',
-        'ECMWF_AIFS_ENS',
-        'AIFS_ENS',
-        'NOAA_GFS',
-        'GFS',
-        'NOAA_GEFS',
-        'GEFS',
-        'ECMWF_IFS_ENS',
-        'IFS_ENS',
-        'GRAPHCAST',
-    ):
-        if prod_key not in stores:
+    store_map = (
+        stores if stores is not None else _discover_zarr_stores(username)
+    )
+    for prod_key in (*FORECAST_PRODUCTS_METADATA, 'GRAPHCAST'):
+        if prod_key not in store_map:
             continue
-        found = _extract_latest_issue_from_store(stores[prod_key], catchment_id)
+        found = _extract_latest_issue_from_store(
+            store_map[prod_key], catchment_id
+        )
         if found is not None:
             return found
 
     if probe_ecmwf:
-        now_utc = pd.Timestamp.now('UTC').floor('D').tz_localize(None)
-        latest = find_latest_hres_open_data_date(now_utc)
+        latest = find_latest_hres_open_data_date(
+            _floor_naive_utc(pd.Timestamp.now('UTC'))
+        )
         if latest is not None:
-            return pd.Timestamp(latest).floor('D').tz_localize(None)
+            return _floor_naive_utc(latest)
     return None
 
 
@@ -2586,6 +2225,7 @@ def _describe_variable(var_name: str) -> dict[str, Any]:
             break
 
     lower = short_name.lower()
+    title = short_name.replace('_', ' ').title()
     for keyword, kind, unit, label, chart_type in _VARIABLE_DESCRIPTORS:
         if keyword in lower or (
             keyword == 'temperature' and lower.startswith('temp')
@@ -2595,33 +2235,15 @@ def _describe_variable(var_name: str) -> dict[str, Any]:
                 'short_name': short_name,
                 'kind': kind,
                 'unit': unit,
-                'label': label,
+                'label': label if label is not None else f'{title} ({unit})',
                 'chart_type': chart_type,
             }
-    if 'snow_depth' in lower:
-        return {
-            'name': var_name,
-            'short_name': short_name,
-            'kind': 'snow',
-            'unit': 'mm',
-            'label': f'{short_name.replace("_", " ").title()} (mm)',
-            'chart_type': 'line',
-        }
-    if 'potential_evaporation' in lower:
-        return {
-            'name': var_name,
-            'short_name': short_name,
-            'kind': 'pet',
-            'unit': 'mm/day',
-            'label': f'{short_name.replace("_", " ").title()} (mm/day)',
-            'chart_type': 'line',
-        }
     return {
         'name': var_name,
         'short_name': short_name,
         'kind': 'other',
         'unit': '',
-        'label': short_name.replace('_', ' ').title(),
+        'label': title,
         'chart_type': 'line',
     }
 
@@ -2635,191 +2257,205 @@ def _slice_window_var_maps(
 ) -> tuple[pd.DatetimeIndex, dict[str, dict[str, float | None]]]:
     """Slice ``sub`` on ``target_dates`` and return ``(dates, var_maps)``."""
     store_dates = pd.to_datetime(sub['date'].to_numpy()).floor('D')
-    target_dates_set = set(pd.to_datetime(target_dates).floor('D'))
-    keep_indices = [
-        i for i, d in enumerate(store_dates) if d in target_dates_set
-    ]
+    target_set = set(pd.to_datetime(target_dates).floor('D'))
+    keep_idx = [i for i, d in enumerate(store_dates) if d in target_set]
+    sel_kwargs: dict[str, Any] = {'date': keep_idx or slice(0, 0)}
     if lead_index is not None:
-        sub_window = (
-            sub.isel(date=keep_indices, lead_time=lead_index)
-            if keep_indices
-            else sub.isel(date=slice(0, 0), lead_time=lead_index)
-        )
-    else:
-        sub_window = (
-            sub.isel(date=keep_indices)
-            if keep_indices
-            else sub.isel(date=slice(0, 0))
-        )
-    date_strs = [_format_date_str(store_dates[i]) for i in keep_indices]
-    var_maps: dict[str, dict[str, float | None]] = {}
-    for v_name in var_names:
-        vals_1d = sub_window[v_name].to_numpy()
-        var_maps[v_name] = {
-            d_s: _clean_float(val)
-            for d_s, val in zip(date_strs, vals_1d, strict=False)
+        sel_kwargs['lead_time'] = lead_index
+    sub_window = sub.isel(**sel_kwargs)
+    date_strs = [format_date_str(store_dates[i]) for i in keep_idx]
+    var_maps = {
+        v_name: {
+            d_s: clean_float(val)
+            for d_s, val in zip(
+                date_strs, sub_window[v_name].to_numpy(), strict=False
+            )
         }
+        for v_name in var_names
+    }
     return store_dates, var_maps
+
+
+def _resolve_precip_temp_vars(  # noqa: PLR0913
+    sub: xr.Dataset,
+    compatible_vars: Sequence[str],
+    meta: Mapping[str, Any],
+    *,
+    precip_key: str,
+    temp_key: str | None = None,
+    fallback_first: bool = False,
+) -> tuple[str | None, str | None]:
+    """Resolve primary precip and optional temp summary variables."""
+    meta_p = _resolve_var_in_ds(sub, str(meta.get(precip_key) or ''))
+    p_var = (
+        meta_p
+        if meta_p in compatible_vars
+        else _pick_fallback_var(compatible_vars, kind='precip')
+    )
+    if p_var is None and fallback_first and compatible_vars:
+        p_var = compatible_vars[0]
+    meta_t = (
+        _resolve_var_in_ds(sub, str(meta.get(temp_key) or ''))
+        if temp_key
+        else None
+    )
+    t_var = (
+        meta_t
+        if meta_t in compatible_vars
+        else _pick_fallback_var(compatible_vars, kind='temp')
+    )
+    return p_var, t_var
+
+
+def _build_date_series_points(  # noqa: PLR0913
+    dates: pd.DatetimeIndex,
+    var_maps: Mapping[str, Mapping[str, float | None]],
+    compatible_vars: Sequence[str],
+    p_var: str,
+    t_var: str | None,
+    *,
+    lead_time_days: int | None = None,
+) -> list[dict[str, Any]]:
+    """Build daily point dicts from pre-sliced ``var_maps``."""
+    p_map = var_maps.get(p_var, {})
+    t_map = var_maps.get(t_var, {}) if t_var else {}
+    points: list[dict[str, Any]] = []
+    for d in dates:
+        d_str = format_date_str(d)
+        t_val = t_map.get(d_str)
+        pt: dict[str, Any] = {
+            'date': d_str,
+            'is_issue_date': False,
+            'precip_mm': p_map.get(d_str),
+            'temp_c': t_val,
+            'temperature_c': t_val,
+            'values': {v: var_maps[v].get(d_str) for v in compatible_vars},
+        }
+        if lead_time_days is not None:
+            pt['lead_time_days'] = lead_time_days
+        points.append(pt)
+    return points
+
+
+def _build_product_entry(  # noqa: PLR0913
+    *,
+    prod_id: str,
+    kind: str,
+    label: str,
+    p_var: str,
+    t_var: str | None,
+    variables_meta: list[dict[str, Any]],
+    store_path: Path,
+    series: list[dict[str, Any]],
+    **extra: Any,  # noqa: ANN401
+) -> dict[str, Any]:
+    """Assemble a normalized nowcast/hindcast/forecast stream entry."""
+    return {
+        'id': prod_id,
+        'product': prod_id,
+        'kind': kind,
+        'label': label,
+        'variable': p_var,
+        'precip_var': p_var,
+        'temp_var': t_var,
+        'has_precip': any(pt['precip_mm'] is not None for pt in series),
+        'has_temp': any(pt['temperature_c'] is not None for pt in series),
+        'variables': variables_meta,
+        'default_variable_mode': 'precip_and_temp',
+        'zarr_path': str(store_path),
+        'series': series,
+        **extra,
+    }
 
 
 def _extract_nowcast_product_entry(ctx: ProductSliceContext) -> dict[str, Any]:
     """Extract nowcast series entry from a 2D ``(basin, date)`` Zarr dataset."""
-    compatible_vars = [
-        v
-        for v in ctx.all_vars
-        if v in ctx.sub.data_vars
-        and _is_compatible_summary_var(ctx.sub[v], v, has_basin_dim=False)
-    ]
     meta = NOWCAST_PRODUCTS_METADATA.get(ctx.prod_name, MappingProxyType({}))
-    meta_var = _resolve_var_in_ds(ctx.sub, str(meta.get('var_name') or ''))
-    var_name = (
-        meta_var
-        if meta_var in compatible_vars
-        else (
-            _pick_fallback_var(compatible_vars, kind='precip')
-            or compatible_vars[0]
-        )
+    raw_var, t_var = _resolve_precip_temp_vars(
+        ctx.sub,
+        ctx.all_vars,
+        meta,
+        precip_key='var_name',
+        fallback_first=True,
     )
-    t_var = _pick_fallback_var(compatible_vars, kind='temp')
-
+    var_name = raw_var or ctx.all_vars[0]
     _, var_maps = _slice_window_var_maps(
-        ctx.sub, compatible_vars, ctx.nowcast_dates
+        ctx.sub, ctx.all_vars, ctx.nowcast_dates
     )
-
-    series_points: list[dict[str, Any]] = []
-    latest_valid_date = None
-    for d in ctx.nowcast_dates:
-        d_str = _format_date_str(d)
-        p_val = var_maps.get(var_name, {}).get(d_str)
-        t_val = var_maps.get(t_var, {}).get(d_str) if t_var else None
-        pt_values = {
-            v_name: var_maps[v_name].get(d_str) for v_name in compatible_vars
-        }
-        series_points.append(
-            {
-                'date': d_str,
-                'is_issue_date': False,
-                'precip_mm': p_val,
-                'temp_c': t_val,
-                'temperature_c': t_val,
-                'values': pt_values,
-            }
-        )
-        if p_val is not None:
-            latest_valid_date = d_str
-
-    missing_recent_days = 0
-    for pt in reversed(series_points):
-        if pt['precip_mm'] is None:
-            missing_recent_days += 1
-        else:
+    series = _build_date_series_points(
+        ctx.nowcast_dates, var_maps, ctx.all_vars, var_name, t_var
+    )
+    latest_valid = next(
+        (pt['date'] for pt in reversed(series) if pt['precip_mm'] is not None),
+        None,
+    )
+    missing_recent = 0
+    for pt in reversed(series):
+        if pt['precip_mm'] is not None:
             break
-
-    return {
-        'id': ctx.prod_name,
-        'product': ctx.prod_name,
-        'kind': 'nowcast',
-        'label': meta.get('label', ctx.prod_name),
-        'variable': var_name,
-        'precip_var': var_name,
-        'temp_var': t_var,
-        'has_precip': any(pt['precip_mm'] is not None for pt in series_points),
-        'has_temp': any(
-            pt['temperature_c'] is not None for pt in series_points
-        ),
-        'variables': [
-            v for v in ctx.variables_meta if v['name'] in compatible_vars
-        ],
-        'default_variable_mode': 'precip_and_temp',
-        'zarr_path': str(ctx.store_path),
-        'issue_date': _format_date_str(ctx.t0),
-        'latest_valid_date': latest_valid_date,
-        'trailing_latency_gap_days': missing_recent_days,
-        'series': series_points,
-    }
+        missing_recent += 1
+    return _build_product_entry(
+        prod_id=ctx.prod_name,
+        kind='nowcast',
+        label=str(meta.get('label', ctx.prod_name)),
+        p_var=var_name,
+        t_var=t_var,
+        variables_meta=ctx.variables_meta,
+        store_path=ctx.store_path,
+        series=series,
+        issue_date=format_date_str(ctx.t0),
+        latest_valid_date=latest_valid,
+        trailing_latency_gap_days=missing_recent,
+    )
 
 
 def _extract_forecast_product_entries(
     ctx: ProductSliceContext,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Extract day-1 hindcast and ``t0`` forecast entries from a Zarr store."""
-    compatible_vars = [
-        v
-        for v in ctx.all_vars
-        if v in ctx.sub.data_vars
-        and _is_compatible_summary_var(ctx.sub[v], v, has_basin_dim=False)
-    ]
-    if not compatible_vars:
+    if not ctx.all_vars:
         return None, None
     meta = FORECAST_PRODUCTS_METADATA.get(ctx.prod_name, MappingProxyType({}))
-    meta_p = _resolve_var_in_ds(ctx.sub, str(meta.get('precip_var') or ''))
-    p_var = (
-        meta_p
-        if meta_p in compatible_vars
-        else _pick_fallback_var(compatible_vars, kind='precip')
-    )
-    meta_t = _resolve_var_in_ds(ctx.sub, str(meta.get('temp_var') or ''))
-    t_var = (
-        meta_t
-        if meta_t in compatible_vars
-        else _pick_fallback_var(compatible_vars, kind='temp')
+    p_var, t_var = _resolve_precip_temp_vars(
+        ctx.sub,
+        ctx.all_vars,
+        meta,
+        precip_key='precip_var',
+        temp_key='temp_var',
     )
     if not p_var or p_var not in ctx.sub.data_vars:
         return None, None
 
-    day1_pos = _resolve_day1_lead_index(ctx.sub)
-    store_dates, hc_var_maps = _slice_window_var_maps(
+    store_dates, hc_maps = _slice_window_var_maps(
         ctx.sub,
-        compatible_vars,
+        ctx.all_vars,
         ctx.nowcast_dates,
-        lead_index=day1_pos,
+        lead_index=_resolve_day1_lead_index(ctx.sub),
     )
-    variables_meta = [
-        v for v in ctx.variables_meta if v['name'] in compatible_vars
-    ]
-
-    hc_points: list[dict[str, Any]] = []
-    for d in ctx.nowcast_dates:
-        d_str = _format_date_str(d)
-        p_val = hc_var_maps.get(p_var, {}).get(d_str)
-        t_val = hc_var_maps.get(t_var, {}).get(d_str) if t_var else None
-        hc_points.append(
-            {
-                'date': d_str,
-                'lead_time_days': 1,
-                'is_issue_date': False,
-                'precip_mm': p_val,
-                'temp_c': t_val,
-                'temperature_c': t_val,
-                'values': {
-                    v_name: hc_var_maps[v_name].get(d_str)
-                    for v_name in compatible_vars
-                },
-            }
-        )
-
+    hc_points = _build_date_series_points(
+        ctx.nowcast_dates,
+        hc_maps,
+        ctx.all_vars,
+        p_var,
+        t_var,
+        lead_time_days=1,
+    )
+    base_label = str(meta.get('label', ctx.prod_name))
     hc_entry: dict[str, Any] | None = None
     if any(
         pt['precip_mm'] is not None or pt['temperature_c'] is not None
         for pt in hc_points
     ):
-        hc_key = f'{ctx.prod_name}_1D'
-        hc_entry = {
-            'id': hc_key,
-            'product': hc_key,
-            'kind': 'nowcast_hindcast',
-            'label': f'{meta.get("label", ctx.prod_name)} (Day-1 Hindcast)',
-            'variable': p_var,
-            'precip_var': p_var,
-            'temp_var': t_var,
-            'has_precip': any(pt['precip_mm'] is not None for pt in hc_points),
-            'has_temp': any(
-                pt['temperature_c'] is not None for pt in hc_points
-            ),
-            'variables': variables_meta,
-            'default_variable_mode': 'precip_and_temp',
-            'zarr_path': str(ctx.store_path),
-            'latest_valid_date': next(
+        hc_entry = _build_product_entry(
+            prod_id=f'{ctx.prod_name}_1D',
+            kind='nowcast_hindcast',
+            label=f'{base_label} (Day-1 Hindcast)',
+            p_var=p_var,
+            t_var=t_var,
+            variables_meta=ctx.variables_meta,
+            store_path=ctx.store_path,
+            series=hc_points,
+            latest_valid_date=next(
                 (
                     pt['date']
                     for pt in reversed(hc_points)
@@ -2827,9 +2463,8 @@ def _extract_forecast_product_entries(
                 ),
                 None,
             ),
-            'trailing_latency_gap_days': 0,
-            'series': hc_points,
-        }
+            trailing_latency_gap_days=0,
+        )
 
     # Match exact floored calendar issue date by integer position (safe even
     # when stored timestamps carry a non-midnight UTC hour).
@@ -2838,60 +2473,36 @@ def _extract_forecast_product_entries(
         return hc_entry, None
 
     fc_slice = ctx.sub.isel(date=int(t0_matches[-1]))
-    sorted_pos, sorted_lead_days = _extract_sorted_lead_time_days(fc_slice)
-    fc_var_arrays: dict[str, np.ndarray] = {
-        v_name: fc_slice[v_name].to_numpy() for v_name in compatible_vars
-    }
-
-    fc_points: list[dict[str, Any]] = []
-    for pos, lt_days in zip(sorted_pos, sorted_lead_days, strict=True):
-        valid_date = ctx.t0 + pd.Timedelta(days=lt_days - 1)
-        valid_date_str = _format_date_str(valid_date)
-        p_val = (
-            _clean_float(fc_var_arrays[p_var][pos])
-            if p_var in fc_var_arrays
-            else None
-        )
-        t_val = (
-            _clean_float(fc_var_arrays[t_var][pos])
-            if (t_var and t_var in fc_var_arrays)
-            else None
-        )
-        pt_values = {
-            v_name: _clean_float(fc_var_arrays[v_name][pos])
-            for v_name in compatible_vars
+    sorted_pos, sorted_leads = _extract_sorted_lead_time_days(fc_slice)
+    fc_arrays = {v: fc_slice[v].to_numpy() for v in ctx.all_vars}
+    fc_points = [
+        {
+            'lead_time_days': lt_days,
+            'date': format_date_str(ctx.t0 + pd.Timedelta(days=lt_days - 1)),
+            'is_issue_date': lt_days == 1,
+            'precip_mm': clean_float(fc_arrays[p_var][pos]),
+            'temp_c': (
+                t_val := clean_float(fc_arrays[t_var][pos]) if t_var else None
+            ),
+            'temperature_c': t_val,
+            'values': {v: clean_float(fc_arrays[v][pos]) for v in ctx.all_vars},
         }
-        fc_points.append(
-            {
-                'lead_time_days': lt_days,
-                'date': valid_date_str,
-                'is_issue_date': bool(lt_days == 1),
-                'precip_mm': p_val,
-                'temp_c': t_val,
-                'temperature_c': t_val,
-                'values': pt_values,
-            }
-        )
-
-    fc_entry = {
-        'id': ctx.prod_name,
-        'product': ctx.prod_name,
-        'kind': 'forecast',
-        'label': meta.get('label', ctx.prod_name),
-        'variable': p_var,
-        'precip_var': p_var,
-        'temp_var': t_var,
-        'has_precip': any(pt['precip_mm'] is not None for pt in fc_points),
-        'has_temp': any(pt['temperature_c'] is not None for pt in fc_points),
-        'variables': variables_meta,
-        'default_variable_mode': 'precip_and_temp',
-        'zarr_path': str(ctx.store_path),
-        'issue_date': _format_date_str(ctx.t0),
-        'horizon_days': len(fc_points),
-        'lead_times_days': [pt['lead_time_days'] for pt in fc_points],
-        'series': fc_points,
-        'hindcast_series': hc_points,
-    }
+        for pos, lt_days in zip(sorted_pos, sorted_leads, strict=True)
+    ]
+    fc_entry = _build_product_entry(
+        prod_id=ctx.prod_name,
+        kind='forecast',
+        label=base_label,
+        p_var=p_var,
+        t_var=t_var,
+        variables_meta=ctx.variables_meta,
+        store_path=ctx.store_path,
+        series=fc_points,
+        issue_date=format_date_str(ctx.t0),
+        horizon_days=len(fc_points),
+        lead_times_days=[pt['lead_time_days'] for pt in fc_points],
+        hindcast_series=hc_points,
+    )
     return hc_entry, fc_entry
 
 
@@ -2900,19 +2511,24 @@ def extract_multi_stream_precipitation_series(
     catchment_id: str,
     issue_date: pd.Timestamp,
     lookback_days: int = _DEFAULT_LOOKBACK_DAYS,
+    *,
+    stores: Mapping[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Read real nowcast and forecast meteorological series from user stores."""
-    t0 = pd.Timestamp(issue_date).floor('D').tz_localize(None)
+    t0 = _floor_naive_utc(issue_date)
     expected_state_date = t0 - pd.Timedelta(days=1)
-    nowcast_start = t0 - pd.Timedelta(days=lookback_days)
-    nowcast_dates = pd.date_range(nowcast_start, expected_state_date, freq='D')
+    nowcast_dates = pd.date_range(
+        t0 - pd.Timedelta(days=lookback_days), expected_state_date, freq='D'
+    )
 
-    stores = _discover_zarr_stores(username)
+    store_map = (
+        stores if stores is not None else _discover_zarr_stores(username)
+    )
     nowcast_streams: dict[str, dict[str, Any]] = {}
     forecast_streams: dict[str, dict[str, Any]] = {}
     input_products: dict[str, dict[str, Any]] = {}
 
-    for prod_name, store_path in stores.items():
+    for prod_name, store_path in store_map.items():
         if is_link_or_junction(store_path) or not is_zarr_dir(store_path):
             continue
         meta = _get_cached_store_meta(store_path)
@@ -2933,7 +2549,7 @@ def extract_multi_stream_precipitation_series(
             for v in sub.data_vars
             if _is_compatible_summary_var(sub[v], str(v), has_basin_dim=False)
         ]
-        if not all_vars:
+        if not all_vars or 'date' not in sub.coords:
             continue
         ctx = ProductSliceContext(
             prod_name=prod_name,
@@ -2944,11 +2560,11 @@ def extract_multi_stream_precipitation_series(
             nowcast_dates=nowcast_dates,
             t0=t0,
         )
-        if 'lead_time' not in sub.dims and 'date' in sub.coords:
+        if 'lead_time' not in sub.dims:
             nc_entry = _extract_nowcast_product_entry(ctx)
             nowcast_streams[prod_name] = nc_entry
             input_products[prod_name] = nc_entry
-        elif 'lead_time' in sub.dims and 'date' in sub.coords:
+        else:
             hc_entry, fc_entry = _extract_forecast_product_entries(ctx)
             if hc_entry is not None:
                 nowcast_streams[hc_entry['id']] = hc_entry
@@ -2957,9 +2573,9 @@ def extract_multi_stream_precipitation_series(
                 input_products[prod_name] = fc_entry
 
     return {
-        'issue_date': _format_date_str(t0),
-        'expected_state_date': _format_date_str(expected_state_date),
-        'nowcast_dates': [_format_date_str(d) for d in nowcast_dates],
+        'issue_date': format_date_str(t0),
+        'expected_state_date': format_date_str(expected_state_date),
+        'nowcast_dates': [format_date_str(d) for d in nowcast_dates],
         'nowcast_products': nowcast_streams,
         'forecast_products': forecast_streams,
         'input_products': input_products,
@@ -2988,15 +2604,14 @@ def _normalize_catchment_id_list(
 
 
 def _collect_basins_with_realtime_data(
-    stores: dict[str, Path],
+    stores: Mapping[str, Path],
 ) -> set[str]:
     """Return lower-cased set of basin IDs present in any valid Zarr store."""
     present: set[str] = set()
     for store_path in stores.values():
         if is_link_or_junction(store_path) or not is_zarr_dir(store_path):
             continue
-        meta = _get_cached_store_meta(store_path)
-        present.update(meta['lower_map'].keys())
+        present.update(_get_cached_store_meta(store_path)['lower_map'].keys())
     return present
 
 
@@ -3006,77 +2621,89 @@ def _is_state_date_valid_for_hotstart(
     max_spinup_days: int = _DEFAULT_SPINUP_DAYS,
 ) -> bool:
     """Return True if ``saved_state_date`` is within the hindcast window."""
-    if not saved_state_date:
+    state_ts = _parse_iso_calendar_date(saved_state_date)
+    if state_ts is None:
         return False
-    state_ts = pd.Timestamp(saved_state_date).floor('D').tz_localize(None)
-    delta_days = int((expected_state_ts - state_ts).days)
-    return 0 <= delta_days <= max_spinup_days
+    return 0 <= int((expected_state_ts - state_ts).days) <= max_spinup_days
 
 
-def _build_catchments_status_map(
+def _build_catchments_status_map(  # noqa: PLR0913
     username: str | None,
     selected_ids: list[str],
     t0: pd.Timestamp,
     model_id: str,
+    *,
+    stores: Mapping[str, Path],
+    primary_id: str,
+    primary_state: dict[str, Any],
+    primary_has_obs: bool,
 ) -> dict[str, dict[str, Any]]:
     """Build per-catchment status map for all known and selected catchments."""
     expected_state_ts = t0 - pd.Timedelta(days=1)
-    expected_state_date = _format_date_str(expected_state_ts)
-    issue_date_str = _format_date_str(t0)
+    expected_state_date = format_date_str(expected_state_ts)
+    issue_date_str = format_date_str(t0)
 
-    pm = profile_manager.get_profile_manager()
-    watersheds = pm.load_watersheds(username)
-    all_known_ids: list[str] = list(selected_ids)
-    for feat in watersheds:
+    all_known_ids = list(selected_ids)
+    for feat in profile_manager.get_profile_manager().load_watersheds(username):
         props = feat.get('properties', {})
         cid = str(props.get('catchment_id') or feat.get('id') or '').strip()
         if cid and cid not in all_known_ids:
             all_known_ids.append(cid)
 
-    stores = _discover_zarr_stores(username)
     basins_with_data = _collect_basins_with_realtime_data(stores)
     catchments_status: dict[str, dict[str, Any]] = {}
     for cid in all_known_ids:
-        c_state = inspect_saved_state(
-            username=username, catchment_id=cid, model_id=model_id
+        c_state = (
+            primary_state
+            if cid == primary_id
+            else inspect_saved_state(
+                username=username, catchment_id=cid, model_id=model_id
+            )
         )
         c_has_data = cid.lower() in basins_with_data
-        c_prev = bool(
-            c_state.get('exists')
-            and c_state.get('state_date') == expected_state_date
-        )
         c_valid_hs = bool(
             c_state.get('exists')
             and _is_state_date_valid_for_hotstart(
                 c_state.get('state_date'), expected_state_ts
             )
         )
-        c_obs = load_realtime_streamflow_series(
-            username=username, catchment_id=cid, max_points=None
+        c_has_obs = (
+            primary_has_obs
+            if cid == primary_id
+            else any(
+                pt['discharge_cms'] is not None
+                for pt in load_realtime_streamflow_series(
+                    username=username, catchment_id=cid, max_points=None
+                )
+            )
         )
-        c_has_obs = any(pt['discharge_cms'] is not None for pt in c_obs)
         catchments_status[cid] = {
             'catchment_id': cid,
             'issue_date': issue_date_str,
             'expected_state_date': expected_state_date,
             'saved_state': c_state,
-            'is_state_from_previous_day': c_prev,
+            'is_state_from_previous_day': bool(
+                c_state.get('exists')
+                and c_state.get('state_date') == expected_state_date
+            ),
             'is_state_valid_for_hotstart': c_valid_hs,
             'has_realtime_data': c_has_data,
             'has_observed_streamflow': c_has_obs,
             'can_fetch_hotstart': c_valid_hs,
             'can_run_hotstart': bool(c_valid_hs and c_has_data),
-            'can_run_coldstart': bool(c_has_data),
+            'can_run_coldstart': c_has_data,
         }
     return catchments_status
 
 
-def _resolve_status_issue_date(
+def _resolve_status_issue_date(  # noqa: PLR0913
     username: str | None,
     primary_id: str,
     requested_issue_date: str | None,
     *,
     probe_ecmwf: bool,
+    stores: Mapping[str, Path],
+    primary_obs: Sequence[dict[str, Any]],
 ) -> tuple[pd.Timestamp, str]:
     """Resolve ``(t0, issue_date_source)`` for status payloads."""
     if (
@@ -3095,20 +2722,101 @@ def _resolve_status_issue_date(
         username=username,
         catchment_id=primary_id,
         probe_ecmwf=probe_ecmwf,
+        stores=stores,
     )
     if found is not None:
         return found, 'forecast_store'
-
-    obs_pts = load_realtime_streamflow_series(
-        username=username, catchment_id=primary_id, max_points=None
-    )
-    if obs_pts:
+    if primary_obs:
         return (
-            pd.Timestamp(obs_pts[-1]['date']).floor('D').tz_localize(None)
-            + pd.Timedelta(days=1),
+            _floor_naive_utc(primary_obs[-1]['date']) + pd.Timedelta(days=1),
             'observed_streamflow',
         )
-    return pd.Timestamp.now('UTC').floor('D').tz_localize(None), 'today'
+    return _floor_naive_utc(pd.Timestamp.now('UTC')), 'today'
+
+
+def _summarize_selected_readiness(
+    eval_ids: Sequence[str],
+    catchments_status: Mapping[str, Mapping[str, Any]],
+    expected_state_date: str,
+) -> dict[str, Any]:
+    """Summarize cold-start and hot-start readiness across ``eval_ids``."""
+    missing_or_stale: list[dict[str, Any]] = []
+    for cid in eval_ids:
+        cs = catchments_status.get(cid, {})
+        if cs.get('is_state_valid_for_hotstart'):
+            continue
+        st = cs.get('saved_state', {})
+        st_date = st.get('state_date')
+        reason = (
+            f'No saved state file (requires state <= {expected_state_date})'
+            if not st.get('exists') or not st_date
+            else (
+                f'Saved state is from {st_date}, outside valid hindcast '
+                f'window ending {expected_state_date}'
+            )
+        )
+        missing_or_stale.append(
+            {
+                'catchment_id': cid,
+                'state_exists': bool(st.get('exists')),
+                'state_date': st_date,
+                'expected_state_date': expected_state_date,
+                'reason': reason,
+            }
+        )
+    all_valid = bool(eval_ids and not missing_or_stale)
+    all_prev = bool(
+        eval_ids
+        and all(
+            catchments_status.get(c, {}).get('is_state_from_previous_day')
+            for c in eval_ids
+        )
+    )
+    all_data = bool(
+        eval_ids
+        and all(
+            catchments_status.get(c, {}).get('has_realtime_data')
+            for c in eval_ids
+        )
+    )
+    if not all_valid:
+        bad = '; '.join(
+            f'{i["catchment_id"]} ({i["state_date"] or "no state"})'
+            for i in missing_or_stale
+        )
+        hs_msg = (
+            'Hot-Start requires a saved state within the hindcast window up to '
+            f'{expected_state_date}. Unavailable for: {bad}. '
+            'Run Cold-Start first.'
+        )
+    elif not all_data:
+        hs_msg = (
+            f'Saved state ({expected_state_date}) is valid, but real-time '
+            'forcing data has not been fetched for all selected catchments yet.'
+        )
+    else:
+        hs_msg = (
+            f'Hot-Start ready for {len(eval_ids)} catchment(s) '
+            f'(target state date {expected_state_date}).'
+        )
+    cs_msg = (
+        f'Cold-Start ready for {len(eval_ids)} selected catchment(s).'
+        if all_data
+        else (
+            'Fetch real-time data for the selected catchment(s) before '
+            'running the model.'
+        )
+    )
+    return {
+        'missing_or_stale_state_catchments': missing_or_stale,
+        'all_selected_have_previous_day_state': all_prev,
+        'all_selected_have_realtime_data': all_data,
+        'can_fetch_hotstart': all_valid,
+        'can_run_hotstart': bool(all_valid and all_data),
+        'can_run_coldstart': all_data,
+        'hotstart_status_message': hs_msg,
+        'coldstart_status_message': cs_msg,
+    }
 
 
 def get_realtime_status(  # noqa: PLR0913
@@ -3128,30 +2836,34 @@ def get_realtime_status(  # noqa: PLR0913
         if catchment_id
         else (selected_ids[0] if selected_ids else '')
     )
+    stores = _discover_zarr_stores(username)
+    primary_all_obs = load_realtime_streamflow_series(
+        username=username, catchment_id=primary_id, max_points=None
+    )
+    primary_has_obs = any(
+        pt['discharge_cms'] is not None for pt in primary_all_obs
+    )
 
     t0, issue_date_source = _resolve_status_issue_date(
         username=username,
         primary_id=primary_id,
         requested_issue_date=requested_issue_date,
         probe_ecmwf=probe_ecmwf,
+        stores=stores,
+        primary_obs=primary_all_obs,
     )
-    expected_state_ts = t0 - pd.Timedelta(days=1)
-    expected_state_date = _format_date_str(expected_state_ts)
-    issue_date_str = _format_date_str(t0)
+    expected_state_date = format_date_str(t0 - pd.Timedelta(days=1))
+    issue_date_str = format_date_str(t0)
 
     state_info = inspect_saved_state(
         username=username, catchment_id=primary_id, model_id=model_id
     )
-    is_state_from_previous_day = bool(
-        state_info.get('exists')
-        and state_info.get('state_date') == expected_state_date
-    )
-
     streams = extract_multi_stream_precipitation_series(
         username=username,
         catchment_id=primary_id,
         issue_date=t0,
         lookback_days=int(lookback_days),
+        stores=stores,
     )
     has_realtime_data = bool(
         streams['nowcast_products'] or streams['forecast_products']
@@ -3162,144 +2874,55 @@ def get_realtime_status(  # noqa: PLR0913
         selected_ids=selected_ids,
         t0=t0,
         model_id=model_id,
+        stores=stores,
+        primary_id=primary_id,
+        primary_state=state_info,
+        primary_has_obs=primary_has_obs,
     )
     if primary_id in catchments_status:
-        catchments_status[primary_id]['has_realtime_data'] = has_realtime_data
-        catchments_status[primary_id]['can_run_coldstart'] = has_realtime_data
-        catchments_status[primary_id]['can_run_hotstart'] = bool(
-            catchments_status[primary_id]['is_state_valid_for_hotstart']
-            and has_realtime_data
+        p_cs = catchments_status[primary_id]
+        p_cs['has_realtime_data'] = has_realtime_data
+        p_cs['can_run_coldstart'] = has_realtime_data
+        p_cs['can_run_hotstart'] = bool(
+            p_cs['is_state_valid_for_hotstart'] and has_realtime_data
         )
 
     eval_ids = selected_ids or ([primary_id] if primary_id else [])
-    missing_or_stale: list[dict[str, Any]] = []
-    for cid in eval_ids:
-        cs = catchments_status.get(cid, {})
-        st = cs.get('saved_state', {})
-        if not cs.get('is_state_valid_for_hotstart'):
-            st_date = st.get('state_date')
-            reason = (
-                f'No saved state file (requires state <= {expected_state_date})'
-                if not st.get('exists') or not st_date
-                else (
-                    f'Saved state is from {st_date}, outside valid hindcast '
-                    f'window ending {expected_state_date}'
-                )
-            )
-            missing_or_stale.append(
-                {
-                    'catchment_id': cid,
-                    'state_exists': bool(st.get('exists')),
-                    'state_date': st_date,
-                    'expected_state_date': expected_state_date,
-                    'reason': reason,
-                }
-            )
-
-    all_selected_have_valid_state = bool(
-        eval_ids and len(missing_or_stale) == 0
-    )
-    all_selected_have_previous_day_state = bool(
-        eval_ids
-        and all(
-            catchments_status.get(cid, {}).get(
-                'is_state_from_previous_day', False
-            )
-            for cid in eval_ids
-        )
-    )
-    all_selected_have_realtime_data = bool(
-        eval_ids
-        and all(
-            catchments_status.get(cid, {}).get('has_realtime_data', False)
-            for cid in eval_ids
-        )
-    )
-    can_run_hotstart = bool(
-        all_selected_have_valid_state and all_selected_have_realtime_data
-    )
-    can_run_coldstart = bool(all_selected_have_realtime_data)
-
-    if not all_selected_have_valid_state:
-        bad_summary = '; '.join(
-            f'{item["catchment_id"]} ({item["state_date"] or "no state"})'
-            for item in missing_or_stale
-        )
-        hotstart_msg = (
-            'Hot-Start requires a saved state within the hindcast window up to '
-            f'{expected_state_date}. Unavailable for: {bad_summary}. '
-            'Run Cold-Start first.'
-        )
-    elif not all_selected_have_realtime_data:
-        hotstart_msg = (
-            f'Saved state ({expected_state_date}) is valid, but real-time '
-            'forcing data has not been fetched for all selected catchments yet.'
-        )
-    else:
-        hotstart_msg = (
-            f'Hot-Start ready for {len(eval_ids)} catchment(s) '
-            f'(target state date {expected_state_date}).'
-        )
-
-    coldstart_msg = (
-        f'Cold-Start ready for {len(eval_ids)} selected catchment(s).'
-        if can_run_coldstart
-        else (
-            'Fetch real-time data for the selected catchment(s) before '
-            'running the model.'
-        )
+    readiness = _summarize_selected_readiness(
+        eval_ids, catchments_status, expected_state_date
     )
 
-    observed_streamflow = load_realtime_streamflow_series(
-        username=username,
-        catchment_id=primary_id,
-        start_date=(
-            t0 - pd.Timedelta(days=int(lookback_days))
-            if has_realtime_data
-            else None
-        ),
-        end_date=(
+    if has_realtime_data:
+        obs_start = format_date_str(t0 - pd.Timedelta(days=int(lookback_days)))
+        obs_end = format_date_str(
             t0
             + pd.Timedelta(
                 days=_DEFAULT_LEAD_TIME_DAYS
                 + _OBSERVED_STREAMFLOW_FORECAST_PAD_DAYS
             )
-            if has_realtime_data
-            else None
-        ),
-        max_points=None if not has_realtime_data else _MAX_SHORT_UPLOAD_POINTS,
-    )
-    all_obs_for_coverage = (
-        observed_streamflow
-        if not has_realtime_data
-        else load_realtime_streamflow_series(
-            username=username, catchment_id=primary_id, max_points=None
         )
-    )
-    has_observed_streamflow = any(
-        pt['discharge_cms'] is not None for pt in all_obs_for_coverage
-    )
-    return_periods = load_basin_return_periods(
-        username=username, catchment_id=primary_id
-    )
-    fetch_progress = get_realtime_fetch_progress(
-        username=username,
-        catchment_id=primary_id,
-        catchment_ids=eval_ids,
+        observed_streamflow = [
+            pt for pt in primary_all_obs if obs_start <= pt['date'] <= obs_end
+        ]
+    else:
+        observed_streamflow = primary_all_obs
+
+    fetch_progress = _get_fetch_progress(
+        username, primary_id, eval_ids, stores=stores
     )
     run_progress = get_realtime_run_progress(
-        username=username,
-        catchment_id=primary_id,
-        catchment_ids=eval_ids,
+        username=username, catchment_id=primary_id, catchment_ids=eval_ids
     )
-    cached_forecasts_by_id: dict[str, dict[str, Any]] = {}
-    for cid in catchments_status:
-        cf = load_cached_daily_forecast(
-            username=username, catchment_id=cid, model_id=model_id
+    cached_by_id = {
+        cid: cf
+        for cid in catchments_status
+        if (
+            cf := load_cached_daily_forecast(
+                username=username, catchment_id=cid, model_id=model_id
+            )
         )
-        if cf is not None:
-            cached_forecasts_by_id[cid] = cf
-    cached_forecast = cached_forecasts_by_id.get(primary_id)
+        is not None
+    }
 
     return {
         'status': 'success',
@@ -3308,27 +2931,21 @@ def get_realtime_status(  # noqa: PLR0913
         'catchment_id': primary_id,
         'selected_catchment_ids': eval_ids,
         'catchments_status': catchments_status,
-        'missing_or_stale_state_catchments': missing_or_stale,
-        'all_selected_have_previous_day_state': (
-            all_selected_have_previous_day_state
-        ),
-        'all_selected_have_realtime_data': all_selected_have_realtime_data,
-        'can_fetch_hotstart': all_selected_have_valid_state,
+        **readiness,
         'model_id': model_id,
         'available_models': list_forecast_models(username),
         'issue_date': issue_date_str,
         'issue_date_source': issue_date_source,
         'expected_state_date': expected_state_date,
         'saved_state': state_info,
-        'is_state_from_previous_day': is_state_from_previous_day,
-        'can_run_hotstart': can_run_hotstart,
-        'can_run_coldstart': can_run_coldstart,
+        'is_state_from_previous_day': bool(
+            state_info.get('exists')
+            and state_info.get('state_date') == expected_state_date
+        ),
         'has_realtime_data': has_realtime_data,
-        'has_observed_streamflow': has_observed_streamflow,
+        'has_observed_streamflow': primary_has_obs,
         'observed_streamflow': observed_streamflow,
-        'return_periods': return_periods,
-        'hotstart_status_message': hotstart_msg,
-        'coldstart_status_message': coldstart_msg,
+        'return_periods': load_basin_return_periods(username, primary_id),
         'nowcast_dates': streams['nowcast_dates'],
         'nowcast_products': streams['nowcast_products'],
         'forecast_products': streams['forecast_products'],
@@ -3336,23 +2953,51 @@ def get_realtime_status(  # noqa: PLR0913
         'fetch_progress': fetch_progress,
         'run_progress': run_progress,
         'products_disk_status': fetch_progress.get('products_disk_status', {}),
-        'cached_forecast': cached_forecast,
-        'cached_forecasts_by_id': cached_forecasts_by_id,
+        'cached_forecast': cached_by_id.get(primary_id),
+        'cached_forecasts_by_id': cached_by_id,
         'forecast_cache_ttl_seconds': _DAILY_FORECAST_TTL_SECONDS,
     }
 
 
-def _validate_hotstart_fetch_states(
+def _normalize_run_mode(mode: str) -> str:
+    """Normalize ``mode`` into ``'coldstart'`` or ``'hotstart'``."""
+    norm = mode.lower().strip().replace('-', '').replace('_', '')
+    if norm not in ('coldstart', 'hotstart'):
+        raise ValueError(
+            f"Invalid mode {mode!r}; expected 'coldstart' or 'hotstart'."
+        )
+    return norm
+
+
+def _require_target_ids(
+    catchment_id: str | None,
+    catchment_ids: Sequence[str] | None,
+    *,
+    action: str,
+) -> tuple[list[str], str]:
+    """Return ``(target_ids, primary_id)`` or raise if none are selected."""
+    target_ids = _normalize_catchment_id_list(catchment_id, catchment_ids)
+    if not target_ids:
+        raise ValueError(
+            f'At least one catchment_id must be selected to {action}.'
+        )
+    primary_id = str(catchment_id).strip() if catchment_id else target_ids[0]
+    return target_ids, primary_id
+
+
+def _validate_hotstart_states(  # noqa: PLR0913
     username: str | None,
-    target_ids: list[str],
-    t0_check: pd.Timestamp,
+    target_ids: Sequence[str],
+    t0: pd.Timestamp,
     model_id: str,
-    spinup_days: int,
+    max_spinup_days: int,
+    *,
+    action: str,
 ) -> int:
-    """Validate Hot-Start states before fetching and return lookback days."""
-    expected_state_ts = t0_check - pd.Timedelta(days=1)
-    expected_state_date = _format_date_str(expected_state_ts)
-    issue_date_str = _format_date_str(t0_check)
+    """Validate Hot-Start states for ``target_ids`` and return lookback days."""
+    expected_state_ts = t0 - pd.Timedelta(days=1)
+    expected_state_date = format_date_str(expected_state_ts)
+    issue_date_str = format_date_str(t0)
     hotstart_lookback = 1
 
     for cid in target_ids:
@@ -3361,22 +3006,23 @@ def _validate_hotstart_fetch_states(
         )
         if not st_info.get('exists'):
             raise ValueError(
-                'Cannot fetch in Hot-Start mode: no saved LSTM state file '
+                f'Cannot {action} in Hot-Start mode: no saved LSTM state file '
                 f"exists for catchment '{cid}'. Hot-Start requires a saved "
                 f'state up to {expected_state_date}. Please run Cold-Start '
                 'first.'
             )
         st_date_str = st_info.get('state_date')
-        if not _is_state_date_valid_for_hotstart(
-            st_date_str, expected_state_ts, spinup_days
+        st_ts = _parse_iso_calendar_date(st_date_str)
+        if st_ts is None or not _is_state_date_valid_for_hotstart(
+            st_date_str, expected_state_ts, max_spinup_days
         ):
             raise ValueError(
-                'Cannot fetch in Hot-Start mode: saved LSTM state for '
+                f'Cannot {action} in Hot-Start mode: saved LSTM state for '
                 f"catchment '{cid}' is stamped '{st_date_str}', which is "
                 'outside the valid hindcast window ending '
-                f"'{expected_state_date}' for issue date '{issue_date_str}'."
+                f"'{expected_state_date}' for issue date '{issue_date_str}'. "
+                'Please run Cold-Start first.'
             )
-        st_ts = pd.Timestamp(st_date_str).floor('D').tz_localize(None)
         delta_days = int((expected_state_ts - st_ts).days)
         hotstart_lookback = max(hotstart_lookback, delta_days + 1)
 
@@ -3402,20 +3048,19 @@ def _resolve_product_enums(
     return selected_enums
 
 
-def _invalidate_zarr_caches() -> None:
-    """Clear in-memory Zarr metadata and window caches after store writes."""
+def _invalidate_zarr_caches(user_key: str | None = None) -> None:
+    """Clear Zarr metadata/window caches and matching user's DA sessions."""
     with _ZARR_CACHE_LOCK:
         _ZARR_META_CACHE.clear()
         _ZARR_WINDOW_CACHE.clear()
-    with _DA_SESSION_LOCK:
-        _DA_SESSIONS_BY_KEY.clear()
+    _prune_da_sessions(user_key)
 
 
 def _normalize_user_key(username: str | None) -> str:
     """Return canonical lowercase profile username key."""
-    pm = profile_manager.get_profile_manager()
-    raw = (username or pm.active_username or 'guest').strip().lower()
-    return raw or 'guest'
+    return normalize_user_key(
+        username or profile_manager.get_profile_manager().active_username
+    )
 
 
 def _is_product_store_current(
@@ -3440,19 +3085,20 @@ def _inspect_products_disk_readiness(
     username: str | None,
     catchment_id: str | None = None,
     catchment_ids: Sequence[str] | None = None,
+    *,
+    stores: Mapping[str, Path] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Inspect per-product Zarr store existence and basin coverage on disk."""
-    stores = _discover_zarr_stores(username)
+    store_map = (
+        stores if stores is not None else _discover_zarr_stores(username)
+    )
     eval_ids = _normalize_catchment_id_list(catchment_id, catchment_ids)
-    all_prods = list(_ALL_REALTIME_PRODUCTS)
-    for k in stores:
-        if k not in all_prods:
-            all_prods.append(k)
+    all_prods = list(dict.fromkeys((*_ALL_REALTIME_PRODUCTS, *store_map)))
 
     metas_by_prod = {
         prod_name: _get_cached_store_meta(store_path)
         for prod_name in all_prods
-        if (store_path := stores.get(prod_name)) is not None
+        if (store_path := store_map.get(prod_name)) is not None
         and not is_link_or_junction(store_path)
         and is_zarr_dir(store_path)
     }
@@ -3465,7 +3111,7 @@ def _inspect_products_disk_readiness(
 
     readiness: dict[str, dict[str, Any]] = {}
     for prod_name in all_prods:
-        store_path = stores.get(prod_name)
+        store_path = store_map.get(prod_name)
         meta = metas_by_prod.get(prod_name)
         valid_store = meta is not None and store_path is not None
         last_date = meta.get('last_date') if meta is not None else None
@@ -3479,24 +3125,53 @@ def _inspect_products_disk_readiness(
             )
         else:
             has_basins = basins_count > 0
-        is_current = (
-            _is_product_store_current(meta, last_date, ref_last_date)
-            if (valid_store and meta is not None)
-            else False
-        )
-        stale_on_disk = bool(
-            has_basins and last_date is not None and not is_current
+        is_current = bool(
+            valid_store
+            and meta is not None
+            and _is_product_store_current(meta, last_date, ref_last_date)
         )
         readiness[prod_name] = {
             'product': prod_name,
-            'store_exists': bool(valid_store),
+            'store_exists': valid_store,
             'ready_on_disk': bool(has_basins and is_current),
-            'stale_on_disk': stale_on_disk,
+            'stale_on_disk': bool(
+                has_basins and last_date is not None and not is_current
+            ),
             'last_date': last_date,
             'basins_count': basins_count,
             'zarr_path': str(store_path) if valid_store else None,
         }
     return readiness
+
+
+_MIN_RATE_ELAPSED_S = 0.05
+
+
+def _compute_rate_eta(
+    current: int,
+    total: int,
+    start_t: float,
+    *,
+    zero_eta_when_done: bool = False,
+) -> dict[str, float | None]:
+    """Compute rounded ``elapsed_seconds``, ``rate``, and ``eta_seconds``."""
+    elapsed = max(0.0, time.time() - start_t)
+    rate = (
+        current / elapsed
+        if elapsed > _MIN_RATE_ELAPSED_S and current > 0
+        else None
+    )
+    if rate and total > current:
+        eta: float | None = max(0.0, (total - current) / rate)
+    elif zero_eta_when_done and total > 0 and current >= total:
+        eta = 0.0
+    else:
+        eta = None
+    return {
+        'elapsed_seconds': round(elapsed, 2),
+        'rate': round(rate, 3) if rate is not None else None,
+        'eta_seconds': round(eta, 1) if eta is not None else None,
+    }
 
 
 class _TrackedTqdm(_ORIG_TQDM_CLASS):  # type: ignore[misc]
@@ -3518,18 +3193,6 @@ class _TrackedTqdm(_ORIG_TQDM_CLASS):  # type: ignore[misc]
             return
         total_val = int(self.total) if getattr(self, 'total', None) else 0
         start_t = float(getattr(self, 'start_t', time.time()))
-        elapsed = max(0.0, time.time() - start_t)
-        rate = (
-            current_val / elapsed
-            if elapsed > 0.05 and current_val > 0  # noqa: PLR2004
-            else None
-        )
-        if rate and rate > 0 and total_val > current_val:
-            eta: float | None = max(0.0, (total_val - current_val) / rate)
-        elif total_val > 0 and current_val >= total_val:
-            eta = 0.0
-        else:
-            eta = None
         handler(
             {
                 'event': event,
@@ -3538,10 +3201,10 @@ class _TrackedTqdm(_ORIG_TQDM_CLASS):  # type: ignore[misc]
                 'total': total_val,
                 'unit': str(getattr(self, 'unit', 'day') or 'day'),
                 'desc': str(getattr(self, 'desc', '') or ''),
-                'elapsed_seconds': round(elapsed, 2),
-                'rate': round(rate, 3) if rate is not None else None,
-                'eta_seconds': round(eta, 1) if eta is not None else None,
                 'bar_id': id(self),
+                **_compute_rate_eta(
+                    current_val, total_val, start_t, zero_eta_when_done=True
+                ),
             }
         )
 
@@ -3633,17 +3296,6 @@ class _DaskFetchProgressCallback(DaskCallback):
             + len(state.get('waiting', ()))
             + len(state.get('running', ()))
         )
-        elapsed = max(0.0, time.time() - self._start_t)
-        rate = (
-            done / elapsed
-            if elapsed > 0.05 and done > 0  # noqa: PLR2004
-            else None
-        )
-        eta = (
-            max(0.0, (total - done) / rate)
-            if rate and rate > 0 and total > done
-            else None
-        )
         if total > 0:
             self._handler(
                 {
@@ -3652,11 +3304,36 @@ class _DaskFetchProgressCallback(DaskCallback):
                     'current': done,
                     'total': total,
                     'unit': 'chunks',
-                    'elapsed_seconds': round(elapsed, 2),
-                    'rate': round(rate, 3) if rate is not None else None,
-                    'eta_seconds': round(eta, 1) if eta is not None else None,
+                    **_compute_rate_eta(done, total, self._start_t),
                 }
             )
+
+
+def _make_fetch_state(user_key: str, **overrides: Any) -> dict[str, Any]:  # noqa: ANN401
+    """Construct a fetch progress state dict with canonical default keys."""
+    state: dict[str, Any] = {
+        'status': 'idle',
+        'active': False,
+        'username': user_key,
+        'mode': None,
+        'catchment_id': None,
+        'catchment_ids': [],
+        'reference_date': None,
+        'started_at': None,
+        'updated_at': None,
+        'elapsed_seconds': 0.0,
+        'current_product': None,
+        'completed_products_count': 0,
+        'completed_products': [],
+        'total_products_count': 0,
+        'overall_percent': 0.0,
+        'message': None,
+        'error': None,
+        'products_order': [],
+        'products': {},
+    }
+    state.update(overrides)
+    return state
 
 
 def _init_user_fetch_progress(
@@ -3669,9 +3346,8 @@ def _init_user_fetch_progress(
     """Initialize and register the in-memory fetch progress state for a user."""
     now = time.time()
     est_days = int(spinup_days) + 1 if norm_mode == 'coldstart' else 7
-    products_map: dict[str, dict[str, Any]] = {}
-    for idx, prod_name in enumerate(requested_products):
-        products_map[prod_name] = {
+    products_map = {
+        prod_name: {
             'product': prod_name,
             'index': idx,
             'status': 'queued',
@@ -3693,38 +3369,33 @@ def _init_user_fetch_progress(
             '_bar_last': 0,
             '_has_tqdm': False,
         }
-    state: dict[str, Any] = {
-        'active': True,
-        'status': 'running',
-        'username': user_key,
-        'mode': norm_mode,
-        'catchment_id': target_ids[0] if target_ids else None,
-        'catchment_ids': list(target_ids),
-        'reference_date': None,
-        'started_at': now,
-        'updated_at': now,
-        'elapsed_seconds': 0.0,
-        'current_product': (
-            requested_products[0] if requested_products else None
-        ),
-        'completed_products_count': 0,
-        'completed_products': [],
-        'total_products_count': len(requested_products),
-        'overall_percent': 0.0,
-        'message': (
-            f'Preparing to fetch {", ".join(requested_products)}...'
-            if requested_products
-            else 'Preparing real-time fetch...'
-        ),
-        'error': None,
-        'products_order': list(requested_products),
-        'products': products_map,
+        for idx, prod_name in enumerate(requested_products)
     }
-    with _FETCH_PROGRESS_LOCK:
-        _lru_set(
-            _FETCH_PROGRESS_BY_USER, user_key, state, _MAX_USER_STATE_ENTRIES
-        )
-    return state
+    msg = (
+        f'Preparing to fetch {", ".join(requested_products)}...'
+        if requested_products
+        else 'Preparing real-time fetch...'
+    )
+    return _FETCH_PROGRESS.set(
+        user_key,
+        _make_fetch_state(
+            user_key,
+            active=True,
+            status='running',
+            mode=norm_mode,
+            catchment_id=target_ids[0] if target_ids else None,
+            catchment_ids=list(target_ids),
+            started_at=now,
+            updated_at=now,
+            current_product=(
+                requested_products[0] if requested_products else None
+            ),
+            total_products_count=len(requested_products),
+            message=msg,
+            products_order=list(requested_products),
+            products=products_map,
+        ),
+    )
 
 
 def _recompute_overall_fetch_progress(state: dict[str, Any]) -> None:
@@ -3811,7 +3482,7 @@ def _apply_product_lifecycle_event(
                 'ready_on_disk': True,
             }
         )
-        _invalidate_zarr_caches()
+        _invalidate_zarr_caches(state.get('username'))
         state['message'] = f'Completed {prod_name} Zarr store.'
 
 
@@ -3892,10 +3563,8 @@ def _apply_step_progress_event(
 def _handle_fetch_progress_event(user_key: str, ev: dict[str, Any]) -> None:
     """Process a single progress event from ``RealtimeForcingFetcher``."""
     event_type = str(ev.get('event') or '')
-    with _FETCH_PROGRESS_LOCK:
-        state = _FETCH_PROGRESS_BY_USER.get(user_key)
-        if state is None:
-            return
+
+    def _apply(state: dict[str, Any]) -> None:
         if event_type in (
             'init',
             'product_start',
@@ -3912,21 +3581,68 @@ def _handle_fetch_progress_event(user_key: str, ev: dict[str, Any]) -> None:
         ):
             _apply_step_progress_event(state, ev, event_type)
         elif event_type == 'complete':
-            state['active'] = False
-            state['status'] = 'completed'
-            state['current_product'] = None
+            state.update(
+                active=False,
+                status='completed',
+                current_product=None,
+                message=(
+                    f'Completed fetching {len(state.get("products_order", []))}'
+                    ' product(s).'
+                ),
+            )
             for p_entry in state['products'].values():
                 if p_entry.get('status') != 'error':
-                    p_entry['status'] = 'completed'
-                    p_entry['stage'] = 'completed'
-                    p_entry['percent'] = 100.0
-                    p_entry['ready_on_disk'] = True
-            _invalidate_zarr_caches()
-            state['message'] = (
-                f'Completed fetching {len(state.get("products_order", []))} '
-                'product(s).'
-            )
+                    p_entry.update(
+                        status='completed',
+                        stage='completed',
+                        percent=100.0,
+                        ready_on_disk=True,
+                    )
+            _invalidate_zarr_caches(user_key)
         _recompute_overall_fetch_progress(state)
+
+    _FETCH_PROGRESS.update(user_key, _apply)
+
+
+def _get_fetch_progress(
+    username: str | None,
+    catchment_id: str | None = None,
+    catchment_ids: Sequence[str] | None = None,
+    *,
+    stores: Mapping[str, Path] | None = None,
+) -> dict[str, Any]:
+    user_key = _normalize_user_key(username)
+    disk_status = _inspect_products_disk_readiness(
+        user_key, catchment_id, catchment_ids, stores=stores
+    )
+
+    def _idle() -> dict[str, Any]:
+        ready = [
+            p for p, info in disk_status.items() if info.get('ready_on_disk')
+        ]
+        return _make_fetch_state(
+            user_key,
+            catchment_id=catchment_id,
+            catchment_ids=_normalize_catchment_id_list(
+                catchment_id, catchment_ids
+            ),
+            completed_products_count=len(ready),
+            completed_products=ready,
+        )
+
+    snapshot = _FETCH_PROGRESS.snapshot(user_key, _idle, elapsed_decimals=1)
+    snapshot['products'] = {
+        prod_name: {
+            **{k: v for k, v in p_info.items() if not str(k).startswith('_')},
+            'ready_on_disk': bool(
+                p_info.get('ready_on_disk')
+                or disk_status.get(prod_name, {}).get('ready_on_disk', False)
+            ),
+        }
+        for prod_name, p_info in snapshot.get('products', {}).items()
+    }
+    snapshot['products_disk_status'] = disk_status
+    return snapshot
 
 
 def get_realtime_fetch_progress(
@@ -3935,182 +3651,78 @@ def get_realtime_fetch_progress(
     catchment_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Return live per-product download progress and disk readiness."""
-    user_key = _normalize_user_key(username)
-    disk_status = _inspect_products_disk_readiness(
-        username=user_key,
-        catchment_id=catchment_id,
-        catchment_ids=catchment_ids,
+    return _get_fetch_progress(username, catchment_id, catchment_ids)
+
+
+def _cancel_pending_fetch_products(
+    state: dict[str, Any],
+    *,
+    mark_requested: bool = False,
+    recompute: bool = False,
+) -> None:
+    """Mark a fetch state and its in-flight/queued products as cancelled."""
+    state.update(
+        active=False,
+        status='cancelled',
+        message='Download stopped by user.',
     )
-    with _FETCH_PROGRESS_LOCK:
-        raw_state = _FETCH_PROGRESS_BY_USER.get(user_key)
-        snapshot = copy.deepcopy(raw_state) if raw_state is not None else None
-
-    if snapshot is None:
-        ready_prods = [
-            p for p, info in disk_status.items() if info.get('ready_on_disk')
-        ]
-        return {
-            'status': 'idle',
-            'active': False,
-            'username': user_key,
-            'mode': None,
-            'catchment_id': catchment_id,
-            'catchment_ids': _normalize_catchment_id_list(
-                catchment_id, catchment_ids
-            ),
-            'reference_date': None,
-            'started_at': None,
-            'updated_at': None,
-            'elapsed_seconds': 0.0,
-            'current_product': None,
-            'completed_products_count': len(ready_prods),
-            'completed_products': ready_prods,
-            'total_products_count': 0,
-            'overall_percent': 0.0,
-            'message': None,
-            'error': None,
-            'products_order': [],
-            'products': {},
-            'products_disk_status': disk_status,
-        }
-
-    if snapshot.get('active') and snapshot.get('started_at'):
-        snapshot['elapsed_seconds'] = round(
-            max(0.0, time.time() - float(snapshot['started_at'])), 1
-        )
-    cleaned_products: dict[str, dict[str, Any]] = {}
-    for prod_name, p_info in snapshot.get('products', {}).items():
-        pub = {k: v for k, v in p_info.items() if not str(k).startswith('_')}
-        disk_ready = bool(
-            disk_status.get(prod_name, {}).get('ready_on_disk', False)
-        )
-        pub['ready_on_disk'] = bool(pub.get('ready_on_disk') or disk_ready)
-        cleaned_products[prod_name] = pub
-    snapshot['products'] = cleaned_products
-    snapshot['products_disk_status'] = disk_status
-    return snapshot
+    if mark_requested:
+        state['cancel_requested'] = True
+        state['current_product'] = None
+    for p_entry in state.get('products', {}).values():
+        if p_entry.get('status') in ('downloading', 'writing_zarr', 'queued'):
+            p_entry.update(
+                status='cancelled', stage='cancelled', eta_seconds=0.0
+            )
+    if recompute:
+        _recompute_overall_fetch_progress(state)
 
 
-def cancel_realtime_fetch(
-    username: str | None = None,
-) -> dict[str, Any]:
+def cancel_realtime_fetch(username: str | None = None) -> dict[str, Any]:
     """Request immediate cancellation of any active real-time forcing fetch."""
     user_key = _normalize_user_key(username)
-    with _FETCH_PROGRESS_LOCK:
-        cancel_ev = _FETCH_CANCEL_EVENTS.get(user_key)
-        if cancel_ev is None:
-            cancel_ev = threading.Event()
-            _lru_set(
-                _FETCH_CANCEL_EVENTS,
-                user_key,
-                cancel_ev,
-                _MAX_USER_STATE_ENTRIES,
-            )
-        cancel_ev.set()
-
-        state = _FETCH_PROGRESS_BY_USER.get(user_key)
-        was_active = bool(state and state.get('active'))
-        if state is None:
-            state = {
-                'status': 'cancelled',
-                'active': False,
-                'cancel_requested': True,
-                'username': user_key,
-                'mode': None,
-                'catchment_id': None,
-                'catchment_ids': [],
-                'reference_date': None,
-                'started_at': None,
-                'updated_at': time.time(),
-                'elapsed_seconds': 0.0,
-                'current_product': None,
-                'completed_products_count': 0,
-                'completed_products': [],
-                'total_products_count': 0,
-                'overall_percent': 0.0,
-                'message': 'Download stopped by user.',
-                'error': None,
-                'products_order': [],
-                'products': {},
-            }
-            _lru_set(
-                _FETCH_PROGRESS_BY_USER,
-                user_key,
-                state,
-                _MAX_USER_STATE_ENTRIES,
-            )
-        else:
-            state['active'] = False
-            state['status'] = 'cancelled'
-            state['cancel_requested'] = True
-            state['current_product'] = None
-            state['message'] = 'Download stopped by user.'
-            for p_entry in state.get('products', {}).values():
-                if p_entry.get('status') in (
-                    'downloading',
-                    'writing_zarr',
-                    'queued',
-                ):
-                    p_entry['status'] = 'cancelled'
-                    p_entry['stage'] = 'cancelled'
-                    p_entry['eta_seconds'] = 0.0
-            _recompute_overall_fetch_progress(state)
-
-    prog_snapshot = get_realtime_fetch_progress(username=user_key)
+    was_active = _FETCH_PROGRESS.cancel(
+        user_key,
+        create_event_if_missing=True,
+        on_missing=lambda: _make_fetch_state(
+            user_key,
+            status='cancelled',
+            cancel_requested=True,
+            updated_at=time.time(),
+            message='Download stopped by user.',
+        ),
+        on_state=lambda st: _cancel_pending_fetch_products(
+            st, mark_requested=True, recompute=True
+        ),
+    )
     return {
         'status': 'cancelled',
         'cancelled': True,
         'was_active': was_active,
         'username': user_key,
         'message': 'Download stopped by user.',
-        'progress': prog_snapshot,
+        'progress': get_realtime_fetch_progress(username=user_key),
     }
 
 
-def _record_completed_fetch_summary(
-    user_key: str,
-    target_ids: Sequence[str],
+def _build_fetch_summary(
     summary: mm_realtime.RealtimeFetchResult,
-) -> None:
-    """Attach completed ``fetch_summary`` metadata to user progress state."""
-    ref_ts = pd.Timestamp(summary.reference_date).floor('D').tz_localize(None)
-    with _FETCH_PROGRESS_LOCK:
-        done_state = _FETCH_PROGRESS_BY_USER.get(user_key)
-        if done_state is not None:
-            done_state['reference_date'] = _format_date_str(ref_ts)
-            done_state['fetch_summary'] = {
-                'mode': summary.mode,
-                'reference_date': _format_date_str(ref_ts),
-                'catchment_ids': list(target_ids),
-                'basin_count': len(target_ids),
-                'elapsed_seconds': round(float(summary.elapsed_seconds), 2),
-                'products_written': {
-                    str(k): str(v) for k, v in summary.stores.items()
-                },
-                'windows': {
-                    str(k): [_format_date_str(w[0]), _format_date_str(w[1])]
-                    for k, w in summary.product_windows.items()
-                },
-            }
-
-
-def _mark_user_fetch_cancelled(user_key: str) -> None:
-    """Update user fetch progress state when a download is cancelled."""
-    with _FETCH_PROGRESS_LOCK:
-        c_state = _FETCH_PROGRESS_BY_USER.get(user_key)
-        if c_state is not None:
-            c_state['active'] = False
-            c_state['status'] = 'cancelled'
-            c_state['message'] = 'Download stopped by user.'
-            for p_entry in c_state.get('products', {}).values():
-                if p_entry.get('status') in (
-                    'downloading',
-                    'writing_zarr',
-                    'queued',
-                ):
-                    p_entry['status'] = 'cancelled'
-                    p_entry['stage'] = 'cancelled'
-                    p_entry['eta_seconds'] = 0.0
+    target_ids: Sequence[str],
+) -> tuple[str, dict[str, Any]]:
+    """Return ``(reference_date_str, fetch_summary_dict)`` for ``summary``."""
+    ref_str = format_date_str(_floor_naive_utc(summary.reference_date))
+    return ref_str, {
+        'mode': summary.mode,
+        'reference_date': ref_str,
+        'catchment_ids': list(target_ids),
+        'basin_count': len(target_ids),
+        'elapsed_seconds': round(float(summary.elapsed_seconds), 2),
+        'products_written': {str(k): str(v) for k, v in summary.stores.items()},
+        'windows': {
+            str(k): [format_date_str(w[0]), format_date_str(w[1])]
+            for k, w in summary.product_windows.items()
+        },
+    }
 
 
 def _execute_tracked_multimet_fetch(  # noqa: PLR0913
@@ -4132,11 +3744,7 @@ def _execute_tracked_multimet_fetch(  # noqa: PLR0913
         if resolved_enums
         else list(mm_realtime.DEFAULT_REALTIME_PRODUCTS)
     )
-    cancel_ev = threading.Event()
-    with _FETCH_PROGRESS_LOCK:
-        _lru_set(
-            _FETCH_CANCEL_EVENTS, user_key, cancel_ev, _MAX_USER_STATE_ENTRIES
-        )
+    cancel_ev = _FETCH_PROGRESS.new_cancel_event(user_key)
     _init_user_fetch_progress(
         user_key=user_key,
         target_ids=target_ids,
@@ -4149,6 +3757,17 @@ def _execute_tracked_multimet_fetch(  # noqa: PLR0913
         if cancel_ev.is_set():
             raise RealtimeFetchCancelledError('Download stopped by user.')
         _handle_fetch_progress_event(user_key, ev)
+
+    def _mark_error(state: dict[str, Any], err_text: str) -> None:
+        state.update(
+            active=False,
+            status='error',
+            error=err_text,
+            message=f'Fetch failed: {err_text}',
+        )
+        cur_p = state.get('current_product')
+        if cur_p and cur_p in state.get('products', {}):
+            state['products'][cur_p].update(status='error', stage='error')
 
     _FETCH_THREAD_LOCAL.progress_handler = _on_progress
     try:
@@ -4164,29 +3783,24 @@ def _execute_tracked_multimet_fetch(  # noqa: PLR0913
                 overwrite=bool(overwrite),
                 progress_callback=_on_progress,
             )
-        _record_completed_fetch_summary(user_key, target_ids, summary)
+        ref_str, payload = _build_fetch_summary(summary, target_ids)
+        _FETCH_PROGRESS.update(
+            user_key,
+            lambda st: st.update(reference_date=ref_str, fetch_summary=payload),
+        )
         _on_progress({'event': 'complete'})
     except RealtimeFetchCancelledError:
-        _mark_user_fetch_cancelled(user_key)
+        _FETCH_PROGRESS.update(user_key, _cancel_pending_fetch_products)
         raise
     except Exception as exc:
-        with _FETCH_PROGRESS_LOCK:
-            err_state = _FETCH_PROGRESS_BY_USER.get(user_key)
-            if err_state is not None:
-                err_state['active'] = False
-                err_state['status'] = 'error'
-                err_state['error'] = str(exc)
-                err_state['message'] = f'Fetch failed: {exc}'
-                cur_p = err_state.get('current_product')
-                if cur_p and cur_p in err_state.get('products', {}):
-                    err_state['products'][cur_p]['status'] = 'error'
-                    err_state['products'][cur_p]['stage'] = 'error'
+        err_text = str(exc)
+        _FETCH_PROGRESS.update(user_key, lambda st: _mark_error(st, err_text))
         raise
     else:
         return summary
     finally:
         _FETCH_THREAD_LOCAL.progress_handler = None
-        _invalidate_zarr_caches()
+        _invalidate_zarr_caches(user_key)
 
 
 def _write_catchment_fetch_geojsons(
@@ -4201,17 +3815,17 @@ def _write_catchment_fetch_geojsons(
     resolved_dir.mkdir(parents=True, exist_ok=True)
     safe_single_paths: list[Path] = []
     for cid, feat in zip(target_ids, target_feats, strict=True):
-        safe_cid = _sanitize_catchment_filename_token(cid)
+        safe_cid = sanitize_filename_token(cid)
         single_path = assert_no_symlink_components(
             resolved_dir / f'{safe_cid}.geojson', label='catchment GeoJSON'
         )
         if not single_path.is_relative_to(resolved_dir):
             raise ValueError(f'Unsafe catchment_id path: {cid!r}')
-        with atomic_write_path(single_path) as tmp_geo:
-            tmp_geo.write_text(
-                json.dumps({'type': 'FeatureCollection', 'features': [feat]}),
-                encoding='utf-8',
-            )
+        atomic_write_json(
+            single_path,
+            {'type': 'FeatureCollection', 'features': [feat]},
+            indent=None,
+        )
         safe_single_paths.append(single_path)
 
     if len(target_ids) == 1:
@@ -4245,19 +3859,10 @@ def fetch_realtime_forcing_for_catchment(  # noqa: PLR0913
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Fetch real-time multimet forcings for the selected catchment(s)."""
-    norm_mode = mode.lower().strip().replace('-', '').replace('_', '')
-    if norm_mode not in ('coldstart', 'hotstart'):
-        raise ValueError(
-            f"Invalid mode {mode!r}; expected 'coldstart' or 'hotstart'."
-        )
-
-    target_ids = _normalize_catchment_id_list(catchment_id, catchment_ids)
-    if not target_ids:
-        raise ValueError(
-            'At least one catchment_id must be selected to fetch real-time '
-            'data.'
-        )
-    primary_id = str(catchment_id).strip() if catchment_id else target_ids[0]
+    norm_mode = _normalize_run_mode(mode)
+    target_ids, primary_id = _require_target_ids(
+        catchment_id, catchment_ids, action='fetch real-time data'
+    )
 
     pm = profile_manager.get_profile_manager()
     ws_by_id = {
@@ -4296,18 +3901,17 @@ def fetch_realtime_forcing_for_catchment(  # noqa: PLR0913
             requested_issue_date=norm_ref_date,
             probe_ecmwf=False,
         )
-        hotstart_lookback = _validate_hotstart_fetch_states(
-            username=username,
-            target_ids=target_ids,
-            t0_check=t0_check,
-            model_id=model_id,
-            spinup_days=int(spinup_days),
+        hotstart_lookback = _validate_hotstart_states(
+            username,
+            target_ids,
+            t0_check,
+            model_id,
+            int(spinup_days),
+            action='fetch',
         )
 
     catchment_geojson_path, batch_temp_path = _write_catchment_fetch_geojsons(
-        pm.get_catchment_shapes_dir(username),
-        target_ids,
-        target_feats,
+        pm.get_catchment_shapes_dir(username), target_ids, target_feats
     )
     output_dir = pm.get_realtime_dynamics_dir(username)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -4337,35 +3941,26 @@ def fetch_realtime_forcing_for_catchment(  # noqa: PLR0913
             model_id=model_id,
             catchment_ids=target_ids,
         )
-        status_payload['status'] = 'cancelled'
-        status_payload['cancelled'] = True
-        status_payload['message'] = 'Download stopped by user.'
+        status_payload.update(
+            status='cancelled',
+            cancelled=True,
+            message='Download stopped by user.',
+        )
         return status_payload
     finally:
         if batch_temp_path is not None:
             with contextlib.suppress(OSError):
                 batch_temp_path.unlink(missing_ok=True)
 
-    ref_ts = pd.Timestamp(summary.reference_date).floor('D').tz_localize(None)
+    ref_str, fetch_summary = _build_fetch_summary(summary, target_ids)
     status_payload = get_realtime_status(
         username=username,
         catchment_id=primary_id,
-        requested_issue_date=_format_date_str(ref_ts),
+        requested_issue_date=ref_str,
         model_id=model_id,
         catchment_ids=target_ids,
     )
-    status_payload['fetch_summary'] = {
-        'mode': summary.mode,
-        'reference_date': _format_date_str(ref_ts),
-        'catchment_ids': target_ids,
-        'basin_count': len(target_ids),
-        'elapsed_seconds': round(float(summary.elapsed_seconds), 2),
-        'products_written': {str(k): str(v) for k, v in summary.stores.items()},
-        'windows': {
-            str(k): [_format_date_str(w[0]), _format_date_str(w[1])]
-            for k, w in summary.product_windows.items()
-        },
-    }
+    status_payload['fetch_summary'] = fetch_summary
     return status_payload
 
 
@@ -4409,7 +4004,7 @@ def _load_forecast_model_bundle(
     with _MODEL_CACHE_LOCK:
         cached = _MODEL_CACHE.get(cache_key)
         if cached is not None:
-            _lru_set(_MODEL_CACHE, cache_key, cached, _MAX_MODEL_CACHE_ENTRIES)
+            lru_set(_MODEL_CACHE, cache_key, cached, _MAX_MODEL_CACHE_ENTRIES)
             return cached
 
     config_path = assert_no_symlink_components(
@@ -4454,77 +4049,25 @@ def _load_forecast_model_bundle(
         'cfg': cfg,
         'model': model,
         'scaler': scaler,
-        'head': model.head,
         'lock': threading.RLock(),
         'checkpoint_path': str(ckpt_path),
-        'flatten_feature_list': flatten_feature_list,
-        'product_name_from_feature': product_name_from_feature,
-        'load_caravan_attributes': load_caravan_attributes,
     }
     with _MODEL_CACHE_LOCK:
         existing = _MODEL_CACHE.get(cache_key)
         if existing is not None:
-            _lru_set(
-                _MODEL_CACHE, cache_key, existing, _MAX_MODEL_CACHE_ENTRIES
-            )
+            lru_set(_MODEL_CACHE, cache_key, existing, _MAX_MODEL_CACHE_ENTRIES)
             return existing
-        _lru_set(_MODEL_CACHE, cache_key, bundle, _MAX_MODEL_CACHE_ENTRIES)
+        lru_set(_MODEL_CACHE, cache_key, bundle, _MAX_MODEL_CACHE_ENTRIES)
         return bundle
 
 
 def _to_attr_dataframe(res: object) -> pd.DataFrame | None:
     """Convert ``load_caravan_attributes`` output to a ``pandas.DataFrame``."""
-    if res is None:
-        return None
     if isinstance(res, pd.DataFrame):
         return res
     if isinstance(res, xr.Dataset):
         return res.to_dataframe()
     return None
-
-
-def _read_profile_csv_attributes(
-    csv_dirs: Sequence[Path],
-    catchment_id: str,
-) -> pd.Series | None:
-    """Search flat CSV files in ``csv_dirs`` for ``catchment_id`` attributes."""
-    merged: dict[str, Any] = {}
-    for csv_dir in csv_dirs:
-        if not csv_dir.is_dir() or is_link_or_junction(csv_dir):
-            continue
-        for csv_path in sorted(csv_dir.glob('*.csv')):
-            if (
-                is_link_or_junction(csv_path)
-                or not csv_path.is_file()
-                or csv_path.stat().st_size == 0
-            ):
-                continue
-            try:
-                resolved_csv = assert_no_symlink_components(
-                    csv_path, label='attributes CSV'
-                )
-                df_csv = pd.read_csv(
-                    io.StringIO(_read_text_nofollow(resolved_csv))
-                )
-            except (OSError, ValueError, pd.errors.ParserError):
-                continue
-            id_col = next(
-                (
-                    c
-                    for c in ('gauge_id', 'basin', 'catchment_id', 'id')
-                    if c in df_csv.columns
-                ),
-                None,
-            )
-            if id_col is None:
-                continue
-            matches = df_csv[df_csv[id_col].astype(str) == catchment_id]
-            if not matches.empty:
-                row = matches.iloc[-1]
-                for col in df_csv.columns:
-                    if col != id_col and pd.notna(row[col]):
-                        merged[col] = row[col]
-    return pd.Series(merged) if merged else None
 
 
 def _lookup_row_in_df(
@@ -4537,33 +4080,6 @@ def _lookup_row_in_df(
     return loc_res.iloc[-1] if isinstance(loc_res, pd.DataFrame) else loc_res
 
 
-_AREA_LOOKUP_KEYS: tuple[str, ...] = (
-    'area_km2',
-    'area',
-    'basin_area',
-    'SUB_AREA',
-    'sub_area',
-)
-
-
-def _resolve_basin_area_km2(
-    username: str | None,
-    catchment_id: str,
-    row: pd.Series,
-) -> float:
-    """Resolve positive finite drainage area (``km^2``) for ``catchment_id``."""
-    pm = profile_manager.get_profile_manager()
-    for feat in pm.load_watersheds(username):
-        props = feat.get('properties', {})
-        cid = props.get('catchment_id') or feat.get('id')
-        if cid == catchment_id and isinstance(props, dict):
-            if any(props.get(k) is not None for k in _AREA_LOOKUP_KEYS):
-                return validate_positive_area_km2(props, basin_id=catchment_id)
-            break
-
-    return validate_positive_area_km2(row.to_dict(), basin_id=catchment_id)
-
-
 def _extract_local_static_values(
     row: pd.Series,
     local_attr_features: Sequence[str],
@@ -4571,9 +4087,8 @@ def _extract_local_static_values(
     """Extract optional local static values from ``row`` (NaN if missing)."""
     local_vals: dict[str, float] = {}
     for feat in local_attr_features:
-        raw_v = row.get(feat, np.nan)
         try:
-            fval = float(raw_v)
+            fval = float(row.get(feat, np.nan))
         except (TypeError, ValueError):
             fval = float('nan')
         local_vals[feat] = fval if math.isfinite(fval) else float('nan')
@@ -4584,23 +4099,16 @@ def _load_static_attributes_for_basin(
     username: str | None,
     catchment_id: str,
     attr_features: list[str],
-    load_caravan_attributes_fn: Callable[..., Any],
     *,
     local_attr_features: Sequence[str] = (),
 ) -> tuple[np.ndarray, float, dict[str, float]]:
-    """Load global and optional local static attributes for ``catchment_id``.
-
-    Raises:
-        KeyError: If the catchment or any required global attribute is missing.
-        ValueError: If any required global attribute is non-finite or a
-            positive finite ``area_km2`` cannot be found.
-    """
+    """Load global and optional local static attributes for ``catchment_id``."""
     pm = profile_manager.get_profile_manager()
     row: pd.Series | None = None
 
     statics_zarr = pm.get_statics_zarr_path(username)
     if not is_link_or_junction(statics_zarr) and is_zarr_dir(statics_zarr):
-        loaded_attrs = load_caravan_attributes_fn(
+        loaded_attrs = load_caravan_attributes(
             data_dir=pm.get_statics_dir(username)
         )
         try:
@@ -4612,18 +4120,16 @@ def _load_static_attributes_for_basin(
             if callable(close_fn):
                 close_fn()
 
-    csv_row = _read_profile_csv_attributes(
+    csv_attrs = read_profile_static_csv_attributes(
         [
             pm.get_caravan_attributes_dir(username),
             pm.get_attributes_dir(username),
         ],
         catchment_id,
     )
-    if row is None:
-        row = csv_row
-    elif csv_row is not None:
-        merged = row.to_dict()
-        merged.update({k: v for k, v in csv_row.items() if pd.notna(v)})
+    if csv_attrs:
+        merged = row.to_dict() if row is not None else {}
+        merged.update(csv_attrs)
         row = pd.Series(merged)
 
     if row is None:
@@ -4639,7 +4145,9 @@ def _load_static_attributes_for_basin(
             f'attributes: {missing_cols}'
         )
 
-    area_km2 = _resolve_basin_area_km2(username, catchment_id, row)
+    area_km2 = resolve_basin_area_km2(
+        username, catchment_id, fallback_attrs=row.to_dict(), pm=pm
+    )
     vals = np.array([float(row[f]) for f in attr_features], dtype=np.float32)
     non_finite_cols = [
         f
@@ -4651,21 +4159,22 @@ def _load_static_attributes_for_basin(
             f"Catchment '{catchment_id}' has non-finite required static "
             f'attributes: {non_finite_cols}'
         )
-
-    local_vals = _extract_local_static_values(row, local_attr_features)
-    return vals, area_km2, local_vals
+    return (
+        vals,
+        area_km2,
+        _extract_local_static_values(row, local_attr_features),
+    )
 
 
 def _resolve_var_in_ds(ds: xr.Dataset | None, feat: str) -> str | None:
     """Find matching variable name in ``ds`` without cross-model fallback."""
     if ds is None:
         return None
-    candidates = [
+    for cand in (
         feat,
         feat.replace('_precipitation', '_precip'),
         feat.replace('_precip', '_precipitation'),
-    ]
-    for cand in candidates:
+    ):
         if cand in ds.data_vars:
             return cand
     return None
@@ -4675,17 +4184,9 @@ def _scale_feature_array(
     scaler: Scaler, feat_name: str, arr: np.ndarray
 ) -> np.ndarray:
     """Scale ``arr`` using ``scaler.scaler[feat_name]``."""
-    scaler_ds = scaler.scaler
-    var_key = _resolve_var_in_ds(scaler_ds, feat_name)
-    if var_key is None:
-        raise KeyError(f"Feature '{feat_name}' is missing from scaler dataset.")
-    center = float(scaler_ds[var_key].sel(parameter='center').to_numpy())
-    scale = float(scaler_ds[var_key].sel(parameter='scale').to_numpy())
-    if not math.isfinite(center) or not math.isfinite(scale) or scale <= 0.0:
-        raise ValueError(
-            f"Invalid scaler parameters for feature '{feat_name}': "
-            f'center={center}, scale={scale}.'
-        )
+    center, scale = _get_scaler_params(
+        scaler, feat_name, allow_alias=True, kind='feature'
+    )
     return ((arr - center) / scale).astype(np.float32)
 
 
@@ -4801,7 +4302,7 @@ def _apply_date_overrides(
         return
     for idx, d in enumerate(dates):
         ov = _lookup_feature_override(
-            prod, var_kind, _format_date_str(d), overrides
+            prod, var_kind, format_date_str(d), overrides
         )
         if ov is not None:
             arr[idx] = ov
@@ -4964,13 +4465,11 @@ def _assemble_inference_tensors(
     """Build scaled PyTorch inputs for ``MeanEmbeddingForecastLSTM``."""
     cfg = bundle['cfg']
     scaler: Scaler = bundle['scaler']
-    flatten_fn = bundle['flatten_feature_list']
-    prod_from_feat = bundle['product_name_from_feature']
 
     seq_len = int(cfg.seq_length or _DEFAULT_SPINUP_DAYS)
     lead_time = int(cfg.lead_time or _DEFAULT_LEAD_TIME_DAYS)
 
-    t0 = pd.Timestamp(issue_date).floor('D').tz_localize(None)
+    t0 = _floor_naive_utc(issue_date)
     hindcast_dates = pd.date_range(
         t0 - pd.Timedelta(days=seq_len), t0 - pd.Timedelta(days=1), freq='D'
     )
@@ -4984,9 +4483,9 @@ def _assemble_inference_tensors(
     fc_groups = (
         group_features_list(cfg.forecast_inputs) if cfg.forecast_inputs else {}
     )
-    attr_features = flatten_fn(cfg.static_attributes)
+    attr_features = flatten_feature_list(cfg.static_attributes)
     local_attr_features = (
-        flatten_fn(cfg.local_static_attributes)
+        flatten_feature_list(cfg.local_static_attributes)
         if getattr(cfg, 'local_static_attributes', None)
         else []
     )
@@ -5008,17 +4507,24 @@ def _assemble_inference_tensors(
         overrides=overrides,
     )
     model_x_d_hindcast = _build_grouped_dynamic_tensors(
-        hc_groups, open_datasets, prod_from_feat, tctx, include_forecast=False
+        hc_groups,
+        open_datasets,
+        product_name_from_feature,
+        tctx,
+        include_forecast=False,
     )
     model_x_d_forecast = _build_grouped_dynamic_tensors(
-        fc_groups, open_datasets, prod_from_feat, tctx, include_forecast=True
+        fc_groups,
+        open_datasets,
+        product_name_from_feature,
+        tctx,
+        include_forecast=True,
     )
 
     attr_vals, area_km2, local_attr_vals = _load_static_attributes_for_basin(
         username,
         catchment_id,
         attr_features,
-        bundle['load_caravan_attributes'],
         local_attr_features=local_attr_features,
     )
     scaled_attrs = np.array(
@@ -5032,12 +4538,10 @@ def _assemble_inference_tensors(
         ],
         dtype=np.float32,
     )
-    model_x_s = torch.from_numpy(scaled_attrs.reshape(1, -1)).to(torch.float32)
-
     model_input: dict[str, Any] = {
         'x_d_hindcast': model_x_d_hindcast,
         'x_d_forecast': model_x_d_forecast,
-        'x_s': model_x_s,
+        'x_s': torch.from_numpy(scaled_attrs.reshape(1, -1)).to(torch.float32),
     }
     if local_attr_features:
         model_input['x_s_local'] = _scale_local_static_tensors(
@@ -5045,14 +4549,6 @@ def _assemble_inference_tensors(
         )
 
     return model_input, hindcast_dates, forecast_dates, area_km2
-
-
-def _to_3d_state_tensor(arr: np.ndarray) -> torch.Tensor:
-    """Convert a saved numpy LSTM state array to a 3D float32 tensor."""
-    t = torch.from_numpy(arr).to(dtype=torch.float32)
-    while t.ndim < _NDIM_3D:
-        t = t.unsqueeze(0)
-    return t
 
 
 def _save_lstm_state_if_finite(  # noqa: PLR0913
@@ -5094,78 +4590,6 @@ def _save_lstm_state_if_finite(  # noqa: PLR0913
     )
 
 
-def _execute_coldstart_forward_and_save(
-    model: MeanEmbeddingForecastLSTM,
-    model_input: dict[str, Any],
-    state_path: Path,
-    expected_state_date: str,
-    *,
-    is_what_if: bool,
-) -> dict[str, torch.Tensor]:
-    """Run Cold-Start forward + state save in a single LSTM pass."""
-    full_seq_len = int(model.cfg.seq_length or _DEFAULT_SPINUP_DAYS)
-    orig_seq_length = model.seq_length
-    try:
-        model.seq_length = full_seq_len
-        model.__dict__.pop('_preloaded_state', None)
-        if is_what_if:
-            return model(model_input)
-
-        forward_data = ForwardData.from_forward_data(
-            model_input, model.config_data
-        )
-        static_emb = model._calc_static_embedding(forward_data)  # noqa: SLF001
-        hc_emb, fc_emb = model._calc_mean_embeddings(  # noqa: SLF001
-            forward_data, static_emb
-        )
-        hc_missing = model._missing_steps(hc_emb)  # noqa: SLF001
-        fc_missing = hc_missing | model._missing_steps(fc_emb)  # noqa: SLF001
-
-        hc_hind_out, (h_hind, c_hind) = model._calc_lstm(  # noqa: SLF001
-            lstm=model.hindcast_lstm,
-            masked_mean_embeddings=hc_emb[:, :full_seq_len, :],
-            static_embedding=static_emb,
-            return_state=True,
-        )
-        fc_hind_out, (h_fore, c_fore) = model._calc_lstm(  # noqa: SLF001
-            lstm=model.forecast_lstm,
-            masked_mean_embeddings=fc_emb[:, :full_seq_len, :],
-            static_embedding=static_emb,
-            other_inputs=hc_hind_out,
-            return_state=True,
-        )
-        hc_lead_out = model._calc_lstm(  # noqa: SLF001
-            lstm=model.hindcast_lstm,
-            masked_mean_embeddings=hc_emb[:, full_seq_len:, :],
-            static_embedding=static_emb,
-            initial_state=(h_hind, c_hind),
-        )
-        fc_lead_out = model._calc_lstm(  # noqa: SLF001
-            lstm=model.forecast_lstm,
-            masked_mean_embeddings=fc_emb[:, full_seq_len:, :],
-            static_embedding=static_emb,
-            other_inputs=hc_lead_out,
-            initial_state=(h_fore, c_fore),
-        )
-        forecast_state = torch.cat([fc_hind_out, fc_lead_out], dim=1)
-        pred_dict = {
-            key: value.masked_fill(fc_missing, float('nan'))
-            for key, value in model._calc_head(forecast_state).items()  # noqa: SLF001
-        }
-        _save_lstm_state_if_finite(
-            state_path=state_path,
-            state_date=expected_state_date,
-            static_emb=static_emb,
-            hc_point=model.point_prediction(pred_dict)[:, :full_seq_len],
-            states=(h_hind, c_hind, h_fore, c_fore),
-            context_label='saved state write',
-        )
-        return pred_dict
-    finally:
-        model.seq_length = orig_seq_length
-        model.__dict__.pop('_preloaded_state', None)
-
-
 def _load_saved_state_arrays(
     state_path: Path,
 ) -> tuple[str, dict[str, np.ndarray]]:
@@ -5201,115 +4625,119 @@ def _load_saved_state_arrays(
     }
 
 
-def _advance_and_save_hotstart_state(  # noqa: PLR0913
-    *,
-    model: MeanEmbeddingForecastLSTM,
-    pred_dict: dict[str, torch.Tensor],
-    state_arrays: Mapping[str, np.ndarray],
-    delta_days: int,
-    state_path: Path,
-    expected_state_ts: pd.Timestamp,
-) -> None:
-    """Advance saved LSTM state across ``delta_days`` and persist atomically."""
-    h_hind_init = (
-        _to_3d_state_tensor(state_arrays['h_hindcast']),
-        _to_3d_state_tensor(state_arrays['c_hindcast']),
-    )
-    h_fore_init = (
-        _to_3d_state_tensor(state_arrays['h_forecast']),
-        _to_3d_state_tensor(state_arrays['c_forecast']),
-    )
-    static_rep = (
-        pred_dict['static_embedding'].unsqueeze(1).repeat(1, delta_days, 1)
-    )
-    hind_in = torch.cat(
-        [pred_dict['hindcast_embedding'][:, :delta_days, :], static_rep],
-        dim=-1,
-    ).nan_to_num(nan=0.0)
-    hind_step_out, (h_hind_new, c_hind_new) = model.hindcast_lstm(
-        input=hind_in, hx=h_hind_init
-    )
-    fore_in = torch.cat(
-        [
-            pred_dict['forecast_embedding'][:, :delta_days, :],
-            hind_step_out,
-            static_rep,
-        ],
-        dim=-1,
-    ).nan_to_num(nan=0.0)
-    _, (h_fore_new, c_fore_new) = model.forecast_lstm(
-        input=fore_in, hx=h_fore_init
-    )
-    _save_lstm_state_if_finite(
-        state_path=state_path,
-        state_date=_format_date_str(expected_state_ts),
-        static_emb=pred_dict['static_embedding'],
-        hc_point=model.point_prediction(pred_dict)[:, :delta_days],
-        states=(h_hind_new, c_hind_new, h_fore_new, c_fore_new),
-        context_label='Hot-Start state advance',
-    )
-
-
-def _execute_hotstart_forward_and_advance(
+def _execute_model_forward_and_save_state(  # noqa: PLR0913
     model: MeanEmbeddingForecastLSTM,
     model_input: dict[str, Any],
     state_path: Path,
     expected_state_ts: pd.Timestamp,
     *,
+    norm_mode: str,
     is_what_if: bool,
 ) -> dict[str, torch.Tensor]:
-    """Run Hot-Start inference and advance state if ``state_date < t0 - 1``."""
+    """Run Cold-Start or Hot-Start forward + state save in one LSTM pass."""
     full_seq_len = int(model.cfg.seq_length or _DEFAULT_SPINUP_DAYS)
     lead_time = int(model.cfg.lead_time or _DEFAULT_LEAD_TIME_DAYS)
+    expected_state_date = format_date_str(expected_state_ts)
 
-    state_date_str, state_arrays = _load_saved_state_arrays(state_path)
-    state_ts = pd.Timestamp(state_date_str).floor('D').tz_localize(None)
-    delta_days = int((expected_state_ts - state_ts).days)
-    if delta_days < 0 or delta_days > full_seq_len:
-        raise ValueError(
-            f"Saved state date '{state_date_str}' cannot be used for target "
-            f"state date '{_format_date_str(expected_state_ts)}' "
-            f'(delta_days={delta_days}, seq_length={full_seq_len}).'
+    preloaded_state: dict[str, np.ndarray] | None = None
+    if norm_mode == 'hotstart':
+        state_date_str, state_arrays = _load_saved_state_arrays(state_path)
+        state_ts = _parse_iso_calendar_date(state_date_str)
+        if state_ts is None:
+            raise ValueError(
+                f'Saved state file {state_path} has invalid or missing state '
+                f'date {state_date_str!r}; expected YYYY-MM-DD.'
+            )
+        delta_days = int((expected_state_ts - state_ts).days)
+        if delta_days < 0 or delta_days > full_seq_len:
+            raise ValueError(
+                f"Saved state date '{state_date_str}' cannot be used for "
+                f"target state date '{expected_state_date}' "
+                f'(delta_days={delta_days}, seq_length={full_seq_len}).'
+            )
+        preloaded_state = model._validate_lstm_hot_start_state(  # noqa: SLF001
+            state_arrays, state_path
         )
+        hind_steps = delta_days
+        tail_steps = delta_days + lead_time
+        fwd_input: dict[str, Any] = {
+            key: {
+                feat: tensor[:, -tail_steps:, :]
+                for feat, tensor in model_input[key].items()
+            }
+            for key in ('x_d_hindcast', 'x_d_forecast')
+        }
+        fwd_input['x_s'] = model_input['x_s']
+        if 'x_s_local' in model_input:
+            fwd_input['x_s_local'] = model_input['x_s_local']
+        context_label = 'Hot-Start state advance'
+    else:
+        hind_steps = full_seq_len
+        fwd_input = model_input
+        context_label = 'saved state write'
 
     orig_seq_length = model.seq_length
     try:
-        with tempfile.TemporaryDirectory() as tmp_state_dir:
-            canonical_state_path = Path(tmp_state_dir) / 'state.npz'
-            np.savez(canonical_state_path, **state_arrays)
-            model.load_state_from_disk(canonical_state_path)
-        preloaded = model.__dict__.get('_preloaded_state')
-        if isinstance(preloaded, dict):
-            for k, arr in state_arrays.items():
-                preloaded.setdefault(k, arr)
+        model.seq_length = hind_steps
+        if preloaded_state is not None:
+            model.__dict__['_preloaded_state'] = preloaded_state
+        else:
+            model.__dict__.pop('_preloaded_state', None)
+        if is_what_if or hind_steps == 0:
+            return model(fwd_input)
 
-        model.seq_length = delta_days
-        tail_steps = delta_days + lead_time
-        hot_input: dict[str, Any] = {
-            'x_d_hindcast': {
-                k: v[:, -tail_steps:, :]
-                for k, v in model_input['x_d_hindcast'].items()
-            },
-            'x_d_forecast': {
-                k: v[:, -tail_steps:, :]
-                for k, v in model_input['x_d_forecast'].items()
-            },
-            'x_s': model_input['x_s'],
+        forward_data = ForwardData.from_forward_data(
+            fwd_input, model.config_data
+        )
+        static_emb = model._calc_static_embedding(forward_data)  # noqa: SLF001
+        hc_emb, fc_emb = model._calc_mean_embeddings(  # noqa: SLF001
+            forward_data, static_emb
+        )
+        h_hind_init, h_fore_init = model._decode_preloaded_lstm_states(  # noqa: SLF001
+            device=static_emb.device, dtype=static_emb.dtype
+        )
+        fc_missing = model._missing_steps(hc_emb) | model._missing_steps(fc_emb)  # noqa: SLF001
+        hc_hind_out, (h_hind, c_hind) = model._calc_lstm(  # noqa: SLF001
+            lstm=model.hindcast_lstm,
+            masked_mean_embeddings=hc_emb[:, :hind_steps, :],
+            static_embedding=static_emb,
+            initial_state=h_hind_init,
+            return_state=True,
+        )
+        fc_hind_out, (h_fore, c_fore) = model._calc_lstm(  # noqa: SLF001
+            lstm=model.forecast_lstm,
+            masked_mean_embeddings=fc_emb[:, :hind_steps, :],
+            static_embedding=static_emb,
+            other_inputs=hc_hind_out,
+            initial_state=h_fore_init,
+            return_state=True,
+        )
+        hc_lead_out = model._calc_lstm(  # noqa: SLF001
+            lstm=model.hindcast_lstm,
+            masked_mean_embeddings=hc_emb[:, hind_steps:, :],
+            static_embedding=static_emb,
+            initial_state=(h_hind, c_hind),
+        )
+        fc_lead_out = model._calc_lstm(  # noqa: SLF001
+            lstm=model.forecast_lstm,
+            masked_mean_embeddings=fc_emb[:, hind_steps:, :],
+            static_embedding=static_emb,
+            other_inputs=hc_lead_out,
+            initial_state=(h_fore, c_fore),
+        )
+        forecast_state = torch.cat([fc_hind_out, fc_lead_out], dim=1)
+        pred_dict = {
+            key: value.masked_fill(fc_missing, float('nan'))
+            for key, value in model._calc_head(forecast_state).items()  # noqa: SLF001
         }
-        if 'x_s_local' in model_input:
-            hot_input['x_s_local'] = model_input['x_s_local']
-
-        need_advance = delta_days > 0 and not is_what_if
-        pred_dict = model(hot_input, return_embeddings=need_advance)
-        if need_advance:
-            _advance_and_save_hotstart_state(
-                model=model,
-                pred_dict=pred_dict,
-                state_arrays=state_arrays,
-                delta_days=delta_days,
-                state_path=state_path,
-                expected_state_ts=expected_state_ts,
-            )
+        _save_lstm_state_if_finite(
+            state_path=state_path,
+            state_date=expected_state_date,
+            static_emb=static_emb,
+            hc_point=model.point_prediction(pred_dict)[:, :hind_steps],
+            states=(h_hind, c_hind, h_fore, c_fore),
+            context_label=context_label,
+        )
         return pred_dict
     finally:
         model.seq_length = orig_seq_length
@@ -5402,6 +4830,26 @@ def _compute_cmal_quantiles(
         return out.masked_fill(invalid_step, float('nan'))
 
 
+def _unscale_and_clip(
+    tensor: torch.Tensor,
+    y_scale: float,
+    y_center: float,
+    *,
+    clip_zero: bool,
+    squeeze_last: bool = True,
+) -> np.ndarray:
+    """Invert scaling on ``tensor`` (batch=1) and optionally clip to >= 0."""
+    arr = (tensor.detach() * y_scale + y_center).squeeze(0)
+    if squeeze_last:
+        arr = arr.squeeze(-1)
+    raw = arr.cpu().numpy()
+    return (
+        np.where(np.isnan(raw), np.nan, np.maximum(0.0, raw))
+        if clip_zero
+        else raw
+    )
+
+
 def _unscale_predictions(
     pred_dict: dict[str, torch.Tensor],
     bundle: dict[str, Any],
@@ -5411,26 +4859,10 @@ def _unscale_predictions(
     """Unscale model predictions to ``mm/day`` and ``m^3/s`` (CMS)."""
     cfg = bundle['cfg']
     model = bundle['model']
-    scaler: Scaler = bundle['scaler']
     target_var = cfg.target_variables[0]
-
-    scaler_ds = scaler.scaler
-    if target_var not in scaler_ds.data_vars:
-        raise KeyError(
-            f"Target variable '{target_var}' is missing from scaler dataset."
-        )
-    y_center = float(scaler_ds[target_var].sel(parameter='center').to_numpy())
-    y_scale = float(scaler_ds[target_var].sel(parameter='scale').to_numpy())
-    if (
-        not math.isfinite(y_center)
-        or not math.isfinite(y_scale)
-        or y_scale <= 0.0
-    ):
-        raise ValueError(
-            f"Invalid scaler parameters for target '{target_var}': "
-            f'center={y_center}, scale={y_scale}.'
-        )
-
+    y_center, y_scale = _get_scaler_params(
+        bundle['scaler'], target_var, kind='target variable'
+    )
     cms_factor = float(area_km2) * _CMS_PER_MM_DAY_KM2
     head_name = str(getattr(cfg, 'head', '') or '').strip().lower()
     neg_handling = (
@@ -5439,7 +4871,6 @@ def _unscale_predictions(
     clip_targets = tuple(getattr(cfg, 'clip_targets_to_zero', ()) or ())
     should_clip_zero = neg_handling == 'clip' or target_var in clip_targets
 
-    prob_quantiles_cms: dict[str, np.ndarray] = {}
     if head_name in ('cmal', 'cmal_deterministic') and {
         'mu',
         'b',
@@ -5454,18 +4885,16 @@ def _unscale_predictions(
         mu, b, tau, pi = (
             pred_dict[k][:, :, :n_dist] for k in ('mu', 'b', 'tau', 'pi')
         )
-        q_scaled = _compute_cmal_quantiles(mu, b, tau, pi)
-        q_unscaled = q_scaled.squeeze(0).cpu().numpy() * y_scale + y_center
-        q_mm_all = (
-            np.where(np.isnan(q_unscaled), np.nan, np.maximum(0.0, q_unscaled))
-            if should_clip_zero
-            else q_unscaled
+        q_mm_all = _unscale_and_clip(
+            _compute_cmal_quantiles(mu, b, tau, pi),
+            y_scale,
+            y_center,
+            clip_zero=should_clip_zero,
+            squeeze_last=False,
         )
         prob_quantiles_cms = {
-            'q05': (q_mm_all[:, 0] * cms_factor)[-lead_time:],
-            'q25': (q_mm_all[:, 1] * cms_factor)[-lead_time:],
-            'q75': (q_mm_all[:, 3] * cms_factor)[-lead_time:],
-            'q95': (q_mm_all[:, 4] * cms_factor)[-lead_time:],
+            name: (q_mm_all[:, col] * cms_factor)[-lead_time:]
+            for name, col in (('q05', 0), ('q25', 1), ('q75', 3), ('q95', 4))
         }
         raw_red = getattr(cfg, 'tester_sample_reduction', 'mean')
         red_val = (
@@ -5477,43 +4906,32 @@ def _unscale_predictions(
             .strip()
             .lower()
         )
-        if red_val == 'median':
-            mm_per_day = q_mm_all[:, 2]
-        else:
-            y_hat_scaled = model.point_prediction(pred_dict)
-            raw_mm = (
-                (y_hat_scaled * y_scale + y_center)
-                .squeeze(0)
-                .squeeze(-1)
-                .cpu()
-                .numpy()
+        mm_per_day = (
+            q_mm_all[:, 2]
+            if red_val == 'median'
+            else _unscale_and_clip(
+                model.point_prediction(pred_dict),
+                y_scale,
+                y_center,
+                clip_zero=should_clip_zero,
             )
-            mm_per_day = (
-                np.where(np.isnan(raw_mm), np.nan, np.maximum(0.0, raw_mm))
-                if should_clip_zero
-                else raw_mm
-            )
+        )
         return mm_per_day, mm_per_day * cms_factor, prob_quantiles_cms
 
-    y_hat_scaled = model.point_prediction(pred_dict)
-    unscaled_y = y_hat_scaled * y_scale + y_center
-    raw_mm = unscaled_y.squeeze(0).squeeze(-1).cpu().numpy()
-    mm_per_day = np.where(np.isnan(raw_mm), np.nan, np.maximum(0.0, raw_mm))
-    q_cms = mm_per_day * cms_factor
-
-    for q_key in ('q05', 'q25', 'q75', 'q95'):
-        if q_key in pred_dict and isinstance(pred_dict[q_key], torch.Tensor):
-            q_raw = (
-                (pred_dict[q_key] * y_scale + y_center)
-                .squeeze(0)
-                .squeeze(-1)
-                .cpu()
-                .numpy()
+    mm_per_day = _unscale_and_clip(
+        model.point_prediction(pred_dict), y_scale, y_center, clip_zero=True
+    )
+    prob_quantiles_cms = {
+        q_key: (
+            _unscale_and_clip(
+                pred_dict[q_key], y_scale, y_center, clip_zero=True
             )
-            q_mm = np.where(np.isnan(q_raw), np.nan, np.maximum(0.0, q_raw))
-            prob_quantiles_cms[q_key] = (q_mm * cms_factor)[-lead_time:]
-
-    return mm_per_day, q_cms, prob_quantiles_cms
+            * cms_factor
+        )[-lead_time:]
+        for q_key in ('q05', 'q25', 'q75', 'q95')
+        if q_key in pred_dict and isinstance(pred_dict[q_key], torch.Tensor)
+    }
+    return mm_per_day, mm_per_day * cms_factor, prob_quantiles_cms
 
 
 def _format_forecast_and_hindcast_series(
@@ -5534,58 +4952,44 @@ def _format_forecast_and_hindcast_series(
     peak_q: float | None = None
     peak_date: str | None = None
     for idx, d in enumerate(forecast_dates):
-        q_val = _clean_float(fc_cms[idx])
-        mm_val = _clean_float(fc_mm[idx])
-        d_str = _format_date_str(d)
+        q_val = clean_float(fc_cms[idx])
+        d_str = format_date_str(d)
         if q_val is not None and (peak_q is None or q_val >= peak_q):
             peak_q = q_val
             peak_date = d_str
-
-        def _get_quantile(q_name: str, step_idx: int) -> float | None:
-            if q_name not in prob_quantiles_cms:
-                return None
-            val = _clean_float(prob_quantiles_cms[q_name][step_idx])
-            return round(val, 3) if val is not None else None
-
         forecast_series.append(
             {
                 'lead_time_days': idx + 1,
                 'date': d_str,
-                'discharge_cms': round(q_val, 3) if q_val is not None else None,
-                'discharge_mm_day': (
-                    round(mm_val, 4) if mm_val is not None else None
-                ),
-                'q05_cms': _get_quantile('q05', idx),
-                'q25_cms': _get_quantile('q25', idx),
-                'q75_cms': _get_quantile('q75', idx),
-                'q95_cms': _get_quantile('q95', idx),
+                'discharge_cms': clean_float(fc_cms[idx], decimals=3),
+                'discharge_mm_day': clean_float(fc_mm[idx], decimals=4),
+                **{
+                    f'{q}_cms': (
+                        clean_float(prob_quantiles_cms[q][idx], decimals=3)
+                        if q in prob_quantiles_cms
+                        else None
+                    )
+                    for q in ('q05', 'q25', 'q75', 'q95')
+                },
             }
         )
 
     hindcast_series: list[dict[str, Any]] = []
     if len(q_cms) > lead_time:
-        hc_cms = q_cms[:-lead_time]
-        hc_mm = mm_per_day[:-lead_time]
-        tail_len = min(_HINDCAST_TAIL_DAYS, len(hc_cms))
-        for d, q_v, m_v in zip(
-            hindcast_dates[-tail_len:],
-            hc_cms[-tail_len:],
-            hc_mm[-tail_len:],
-            strict=False,
-        ):
-            q_clean = _clean_float(q_v)
-            m_clean = _clean_float(m_v)
-            hindcast_series.append(
-                {
-                    'date': _format_date_str(d),
-                    'discharge_cms': (
-                        round(q_clean, 3) if q_clean is not None else None
-                    ),
-                    'discharge_mm_day': (
-                        round(m_clean, 4) if m_clean is not None else None
-                    ),
-                }
+        tail_len = min(_HINDCAST_TAIL_DAYS, len(q_cms) - lead_time)
+        hindcast_series = [
+            {
+                'date': format_date_str(d),
+                'discharge_cms': clean_float(q_v, decimals=3),
+                'discharge_mm_day': clean_float(m_v, decimals=4),
+            }
+            for d, q_v, m_v in zip(
+                hindcast_dates[-tail_len:],
+                q_cms[:-lead_time][-tail_len:],
+                mm_per_day[:-lead_time][-tail_len:],
+                strict=False,
             )
+        ]
     return forecast_series, hindcast_series, peak_q, peak_date
 
 
@@ -5610,9 +5014,9 @@ def _run_forecast_model_single(
     """Run ``MeanEmbeddingForecastLSTM`` for a single catchment."""
     norm_mode = bundle['active_mode']
     model_id = bundle['active_model_id']
-    issue_date_str = _format_date_str(t0)
+    issue_date_str = format_date_str(t0)
     expected_state_ts = t0 - pd.Timedelta(days=1)
-    expected_state_date = _format_date_str(expected_state_ts)
+    expected_state_date = format_date_str(expected_state_ts)
     state_path = get_state_file_path(
         username=username, catchment_id=catchment_id, model_id=model_id
     )
@@ -5632,23 +5036,14 @@ def _run_forecast_model_single(
     )
 
     with bundle['lock'], torch.no_grad():
-        if norm_mode == 'coldstart':
-            pred_dict = _execute_coldstart_forward_and_save(
-                model=model,
-                model_input=model_input,
-                state_path=state_path,
-                expected_state_date=expected_state_date,
-                is_what_if=overrides.is_what_if,
-            )
-        else:
-            pred_dict = _execute_hotstart_forward_and_advance(
-                model=model,
-                model_input=model_input,
-                state_path=state_path,
-                expected_state_ts=expected_state_ts,
-                is_what_if=overrides.is_what_if,
-            )
-
+        pred_dict = _execute_model_forward_and_save_state(
+            model,
+            model_input,
+            state_path,
+            expected_state_ts,
+            norm_mode=norm_mode,
+            is_what_if=overrides.is_what_if,
+        )
         mm_per_day, q_cms, prob_quantiles_cms = _unscale_predictions(
             pred_dict=pred_dict,
             bundle=bundle,
@@ -5671,12 +5066,12 @@ def _run_forecast_model_single(
     window_start = (
         hindcast_series[0]['date']
         if hindcast_series
-        else _format_date_str(t0 - pd.Timedelta(days=_HINDCAST_TAIL_DAYS))
+        else format_date_str(t0 - pd.Timedelta(days=_HINDCAST_TAIL_DAYS))
     )
     window_end = (
         forecast_series[-1]['date']
         if forecast_series
-        else _format_date_str(t0 + pd.Timedelta(days=lead_time - 1))
+        else format_date_str(t0 + pd.Timedelta(days=lead_time - 1))
     )
     observed_streamflow = load_realtime_streamflow_series(
         username=username,
@@ -5721,6 +5116,36 @@ def _run_forecast_model_single(
     return result_payload
 
 
+def _make_run_state(user_key: str, **overrides: Any) -> dict[str, Any]:  # noqa: ANN401
+    """Construct a model-run progress state dict with canonical defaults."""
+    state: dict[str, Any] = {
+        'status': 'idle',
+        'active': False,
+        'username': user_key,
+        'mode': None,
+        'is_what_if': False,
+        'model_id': _DEFAULT_MODEL_ID,
+        'issue_date': None,
+        'catchment_id': None,
+        'catchment_ids': [],
+        'basins_order': [],
+        'started_at': None,
+        'updated_at': None,
+        'elapsed_seconds': 0.0,
+        'current_basin': None,
+        'current_basin_index': 0,
+        'completed_basins_count': 0,
+        'completed_basins': [],
+        'total_basins_count': 0,
+        'overall_percent': 0.0,
+        'message': None,
+        'error': None,
+        'basins': {},
+    }
+    state.update(overrides)
+    return state
+
+
 def _init_user_run_progress(  # noqa: PLR0913
     user_key: str,
     target_ids: list[str],
@@ -5732,9 +5157,8 @@ def _init_user_run_progress(  # noqa: PLR0913
 ) -> dict[str, Any]:
     """Initialize per-basin model inference progress for a user."""
     now = time.time()
-    basins_map: dict[str, dict[str, Any]] = {}
-    for idx, cid in enumerate(target_ids):
-        basins_map[cid] = {
+    basins_map = {
+        cid: {
             'catchment_id': cid,
             'index': idx,
             'status': 'queued',
@@ -5744,45 +5168,40 @@ def _init_user_run_progress(  # noqa: PLR0913
             'peak_discharge_cms': None,
             'peak_date': None,
         }
+        for idx, cid in enumerate(target_ids)
+    }
     mode_label = 'Hot Start' if norm_mode == 'hotstart' else 'Cold Start'
     first_basin = target_ids[0] if target_ids else None
-    state: dict[str, Any] = {
-        'active': True,
-        'status': 'running',
-        'username': user_key,
-        'mode': norm_mode,
-        'is_what_if': bool(is_what_if),
-        'model_id': model_id,
-        'issue_date': issue_date_str,
-        'catchment_id': first_basin,
-        'catchment_ids': list(target_ids),
-        'basins_order': list(target_ids),
-        'started_at': now,
-        'updated_at': now,
-        'elapsed_seconds': 0.0,
-        'current_basin': first_basin,
-        'current_basin_index': 0,
-        'completed_basins_count': 0,
-        'completed_basins': [],
-        'total_basins_count': len(target_ids),
-        'overall_percent': 0.0,
-        'message': (
-            f'Running {mode_label} inference (1/{len(target_ids)}): '
-            f'{first_basin}...'
-            if first_basin
-            else f'Preparing {mode_label} inference...'
+    msg = (
+        f'Running {mode_label} inference (1/{len(target_ids)}): '
+        f'{first_basin}...'
+        if first_basin
+        else f'Preparing {mode_label} inference...'
+    )
+    return _RUN_PROGRESS.set(
+        user_key,
+        _make_run_state(
+            user_key,
+            active=True,
+            status='running',
+            mode=norm_mode,
+            is_what_if=bool(is_what_if),
+            model_id=model_id,
+            issue_date=issue_date_str,
+            catchment_id=first_basin,
+            catchment_ids=list(target_ids),
+            basins_order=list(target_ids),
+            started_at=now,
+            updated_at=now,
+            current_basin=first_basin,
+            total_basins_count=len(target_ids),
+            message=msg,
+            basins=basins_map,
         ),
-        'error': None,
-        'basins': basins_map,
-    }
-    with _RUN_PROGRESS_LOCK:
-        _lru_set(
-            _RUN_PROGRESS_BY_USER, user_key, state, _MAX_USER_STATE_ENTRIES
-        )
-    return state
+    )
 
 
-def _update_user_run_progress_step(  # noqa: C901, PLR0913, PLR0915
+def _update_user_run_progress_step(  # noqa: C901, PLR0913
     user_key: str,
     *,
     event: str,
@@ -5795,10 +5214,8 @@ def _update_user_run_progress_step(  # noqa: C901, PLR0913, PLR0915
 ) -> None:
     """Update per-basin model inference progress state in a thread-safe way."""
     now = time.time()
-    with _RUN_PROGRESS_LOCK:
-        state = _RUN_PROGRESS_BY_USER.get(user_key)
-        if state is None:
-            return
+
+    def _apply(state: dict[str, Any]) -> None:
         state['updated_at'] = now
         state['elapsed_seconds'] = round(
             max(0.0, now - float(state.get('started_at') or now)), 2
@@ -5811,68 +5228,76 @@ def _update_user_run_progress_step(  # noqa: C901, PLR0913, PLR0915
         order: list[str] = state.get('basins_order', [])
 
         if event == 'basin_start' and basin_id:
-            state['current_basin'] = basin_id
-            state['current_basin_index'] = basin_index
-            b_entry = basins_map.get(basin_id)
-            if b_entry is not None:
-                b_entry['status'] = 'running'
-                b_entry['percent'] = 50.0
-                b_entry['started_at'] = now
+            if (b_entry := basins_map.get(basin_id)) is not None:
+                b_entry.update(status='running', percent=50.0, started_at=now)
             done_cnt = int(state.get('completed_basins_count') or 0)
-            state['overall_percent'] = round(
-                min(99.0, 100.0 * (done_cnt + 0.25) / total), 1
-            )
-            state['message'] = (
-                f'Running {mode_label} ({basin_index + 1}/{total}): '
-                f'{basin_id}...'
+            state.update(
+                current_basin=basin_id,
+                current_basin_index=basin_index,
+                overall_percent=round(
+                    min(99.0, 100.0 * (done_cnt + 0.25) / total), 1
+                ),
+                message=(
+                    f'Running {mode_label} ({basin_index + 1}/{total}): '
+                    f'{basin_id}...'
+                ),
             )
         elif event == 'basin_complete' and basin_id:
-            b_entry = basins_map.get(basin_id)
-            if b_entry is not None:
-                b_entry['status'] = 'completed'
-                b_entry['percent'] = 100.0
-                b_entry['elapsed_seconds'] = round(basin_elapsed, 2)
-                b_entry['peak_discharge_cms'] = peak_discharge_cms
-                b_entry['peak_date'] = peak_date
+            if (b_entry := basins_map.get(basin_id)) is not None:
+                b_entry.update(
+                    status='completed',
+                    percent=100.0,
+                    elapsed_seconds=round(basin_elapsed, 2),
+                    peak_discharge_cms=peak_discharge_cms,
+                    peak_date=peak_date,
+                )
             completed = [
                 cid
                 for cid in order
                 if basins_map.get(cid, {}).get('status') == 'completed'
             ]
-            state['completed_basins'] = completed
-            state['completed_basins_count'] = len(completed)
-            state['overall_percent'] = round(
-                min(100.0, 100.0 * len(completed) / total), 1
-            )
-            state['message'] = (
-                f'Completed {len(completed)}/{total} basin(s) '
-                f'({basin_id} in {basin_elapsed:.2f}s)'
+            state.update(
+                completed_basins=completed,
+                completed_basins_count=len(completed),
+                overall_percent=round(
+                    min(100.0, 100.0 * len(completed) / total), 1
+                ),
+                message=(
+                    f'Completed {len(completed)}/{total} basin(s) '
+                    f'({basin_id} in {basin_elapsed:.2f}s)'
+                ),
             )
         elif event == 'complete':
             for cid in order:
                 b_entry = basins_map.get(cid)
                 if b_entry is not None and b_entry.get('status') != 'completed':
-                    b_entry['status'] = 'completed'
-                    b_entry['percent'] = 100.0
-            state['active'] = False
-            state['status'] = 'completed'
-            state['current_basin'] = None
-            state['completed_basins'] = list(order)
-            state['completed_basins_count'] = len(order)
-            state['overall_percent'] = 100.0
-            state['message'] = (
-                f'{mode_label} inference complete for {len(order)} '
-                f'basin{"s" if len(order) != 1 else ""} '
-                f'({state["elapsed_seconds"]:.2f}s)'
+                    b_entry.update(status='completed', percent=100.0)
+            state.update(
+                active=False,
+                status='completed',
+                current_basin=None,
+                completed_basins=list(order),
+                completed_basins_count=len(order),
+                overall_percent=100.0,
+                message=(
+                    f'{mode_label} inference complete for {len(order)} '
+                    f'basin{"s" if len(order) != 1 else ""} '
+                    f'({state["elapsed_seconds"]:.2f}s)'
+                ),
             )
         elif event == 'error':
-            state['active'] = False
-            state['status'] = 'error'
-            state['error'] = error or 'Model execution failed'
-            state['message'] = f'Model run failed: {state["error"]}'
+            err_msg = error or 'Model execution failed'
+            state.update(
+                active=False,
+                status='error',
+                error=err_msg,
+                message=f'Model run failed: {err_msg}',
+            )
             cur_b = state.get('current_basin')
             if cur_b and cur_b in basins_map:
                 basins_map[cur_b]['status'] = 'error'
+
+    _RUN_PROGRESS.update(user_key, _apply)
 
 
 def get_realtime_run_progress(
@@ -5882,50 +5307,25 @@ def get_realtime_run_progress(
 ) -> dict[str, Any]:
     """Return live per-basin model inference progress for a user."""
     user_key = _normalize_user_key(username)
-    with _RUN_PROGRESS_LOCK:
-        raw_state = _RUN_PROGRESS_BY_USER.get(user_key)
-        snapshot = copy.deepcopy(raw_state) if raw_state is not None else None
 
-    if snapshot is None:
+    def _idle() -> dict[str, Any]:
         eval_ids = _normalize_catchment_id_list(catchment_id, catchment_ids)
-        return {
-            'status': 'idle',
-            'active': False,
-            'username': user_key,
-            'mode': None,
-            'is_what_if': False,
-            'model_id': _DEFAULT_MODEL_ID,
-            'issue_date': None,
-            'catchment_id': catchment_id,
-            'catchment_ids': eval_ids,
-            'basins_order': eval_ids,
-            'started_at': None,
-            'updated_at': None,
-            'elapsed_seconds': 0.0,
-            'current_basin': None,
-            'current_basin_index': 0,
-            'completed_basins_count': 0,
-            'completed_basins': [],
-            'total_basins_count': len(eval_ids),
-            'overall_percent': 0.0,
-            'message': None,
-            'error': None,
-            'basins': {},
-        }
-
-    if snapshot.get('active') and snapshot.get('started_at'):
-        now = time.time()
-        snapshot['elapsed_seconds'] = round(
-            max(0.0, now - float(snapshot['started_at'])), 2
+        return _make_run_state(
+            user_key,
+            catchment_id=catchment_id,
+            catchment_ids=eval_ids,
+            basins_order=eval_ids,
+            total_basins_count=len(eval_ids),
         )
+
+    snapshot = _RUN_PROGRESS.snapshot(user_key, _idle, elapsed_decimals=2)
+    if snapshot.get('active') and snapshot.get('started_at'):
         cur_b = snapshot.get('current_basin')
-        basins_map = snapshot.get('basins', {})
-        if cur_b and cur_b in basins_map:
-            b_start = basins_map[cur_b].get('started_at')
-            if b_start:
-                basins_map[cur_b]['elapsed_seconds'] = round(
-                    max(0.0, now - float(b_start)), 2
-                )
+        b_entry = snapshot.get('basins', {}).get(cur_b) if cur_b else None
+        if b_entry and b_entry.get('started_at'):
+            b_entry['elapsed_seconds'] = round(
+                max(0.0, time.time() - float(b_entry['started_at'])), 2
+            )
     return snapshot
 
 
@@ -5944,67 +5344,36 @@ def run_forecast_model(  # noqa: PLR0913
     is_what_if: bool = False,
 ) -> dict[str, Any]:
     """Execute Cold-Start or Hot-Start inference on the forecast LSTM."""
-    norm_mode = mode.lower().strip().replace('-', '').replace('_', '')
-    if norm_mode not in ('coldstart', 'hotstart'):
-        raise ValueError(
-            f"Invalid mode {mode!r}; expected 'coldstart' or 'hotstart'."
-        )
-
-    target_ids = _normalize_catchment_id_list(catchment_id, catchment_ids)
-    if not target_ids:
-        raise ValueError(
-            'At least one catchment_id must be selected to run the forecast '
-            'model.'
-        )
-    primary_id = str(catchment_id).strip() if catchment_id else target_ids[0]
-
+    norm_mode = _normalize_run_mode(mode)
+    target_ids, primary_id = _require_target_ids(
+        catchment_id, catchment_ids, action='run the forecast model'
+    )
     t0 = resolve_issue_date(
         username=username,
         catchment_id=primary_id,
         requested_issue_date=requested_issue_date,
         probe_ecmwf=False,
     )
-    issue_date_str = _format_date_str(t0)
-    expected_state_ts = t0 - pd.Timedelta(days=1)
-    expected_state_date = _format_date_str(expected_state_ts)
+    issue_date_str = format_date_str(t0)
 
     effective_model_id = _resolve_effective_model_id(model_id, model_run_dir)
     bundle = {
         **_load_forecast_model_bundle(
-            run_dir=model_run_dir,
-            model_id=model_id,
-            username=username,
+            run_dir=model_run_dir, model_id=model_id, username=username
         ),
         'active_mode': norm_mode,
         'active_model_id': effective_model_id,
     }
     full_seq_len = int(bundle['cfg'].seq_length or _DEFAULT_SPINUP_DAYS)
-
     if norm_mode == 'hotstart':
-        for cid in target_ids:
-            state_info = inspect_saved_state(
-                username=username,
-                catchment_id=cid,
-                model_id=effective_model_id,
-            )
-            if not state_info.get('exists'):
-                raise ValueError(
-                    'Cannot run model in Hot-Start mode: no saved LSTM state '
-                    f"file exists for catchment '{cid}'. Please run Cold-Start "
-                    'first to initialize the basin state for '
-                    f'{expected_state_date}.'
-                )
-            st_date = state_info.get('state_date')
-            if not _is_state_date_valid_for_hotstart(
-                st_date, expected_state_ts, full_seq_len
-            ):
-                raise ValueError(
-                    'Cannot run model in Hot-Start mode: saved LSTM state for '
-                    f"catchment '{cid}' is stamped '{st_date}', which is "
-                    'outside the valid hindcast window ending '
-                    f"'{expected_state_date}' for forecast issue date "
-                    f"'{issue_date_str}'. Please run Cold-Start first."
-                )
+        _validate_hotstart_states(
+            username,
+            target_ids,
+            t0,
+            effective_model_id,
+            full_seq_len,
+            action='run model',
+        )
 
     overrides = _unpack_override_payloads(
         precip_overrides,
@@ -6012,7 +5381,6 @@ def run_forecast_model(  # noqa: PLR0913
         product_overrides,
         is_what_if=is_what_if,
     )
-
     user_key = _normalize_user_key(username)
     _init_user_run_progress(
         user_key=user_key,
@@ -6027,18 +5395,11 @@ def run_forecast_model(  # noqa: PLR0913
     try:
         for idx, cid in enumerate(target_ids):
             _update_user_run_progress_step(
-                user_key,
-                event='basin_start',
-                basin_id=cid,
-                basin_index=idx,
+                user_key, event='basin_start', basin_id=cid, basin_index=idx
             )
             t_basin_start = time.time()
             single_res = _run_forecast_model_single(
-                username=username,
-                catchment_id=cid,
-                t0=t0,
-                bundle=bundle,
-                overrides=overrides,
+                username, cid, t0, bundle, overrides
             )
             basin_elapsed = max(0.0, time.time() - t_basin_start)
             single_res['elapsed_seconds'] = round(basin_elapsed, 2)
@@ -6057,7 +5418,6 @@ def run_forecast_model(  # noqa: PLR0913
         _update_user_run_progress_step(user_key, event='error', error=str(exc))
         raise
 
-    primary_res = results_by_id[primary_id]
     updated_status = get_realtime_status(
         username=username,
         catchment_id=primary_id,
@@ -6065,21 +5425,17 @@ def run_forecast_model(  # noqa: PLR0913
         model_id=effective_model_id,
         catchment_ids=target_ids,
     )
-    run_progress = get_realtime_run_progress(
-        username=username,
-        catchment_id=primary_id,
-        catchment_ids=target_ids,
-    )
-
     return {
-        **primary_res,
+        **results_by_id[primary_id],
         'batch': len(target_ids) > 1,
         'basin_count': len(target_ids),
         'catchment_ids': target_ids,
         'results_by_id': results_by_id,
         'saved_state': updated_status['saved_state'],
         'post_run_status': updated_status,
-        'run_progress': run_progress,
+        'run_progress': get_realtime_run_progress(
+            username=username, catchment_id=primary_id, catchment_ids=target_ids
+        ),
     }
 
 
@@ -6096,12 +5452,11 @@ def inspect_realtime_stores_for_basin(  # noqa: PLR0913
     """Server endpoint wrapper for ``GET /api/forecast/status``."""
     del query_upstream_if_empty
     return get_realtime_status(
-        username=username,
-        catchment_id=str(basin_id),
-        requested_issue_date=requested_issue_date,
-        model_id=model_id or _DEFAULT_MODEL_ID,
-        lookback_days=int(nowcast_lookback_days or _DEFAULT_LOOKBACK_DAYS),
-        probe_ecmwf=False,
+        username,
+        str(basin_id),
+        requested_issue_date,
+        model_id or _DEFAULT_MODEL_ID,
+        int(nowcast_lookback_days or _DEFAULT_LOOKBACK_DAYS),
         catchment_ids=basin_ids,
     )
 
@@ -6119,13 +5474,12 @@ def fetch_realtime_for_basin(  # noqa: PLR0913
     model_id: str = _DEFAULT_MODEL_ID,
 ) -> dict[str, Any]:
     """Server endpoint wrapper for ``POST /api/forecast/fetch-realtime``."""
-    spinup = int(lookback_days) if lookback_days else _DEFAULT_SPINUP_DAYS
     return fetch_realtime_forcing_for_catchment(
-        username=username,
-        catchment_id=str(basin_id) if basin_id else None,
-        mode=mode,
-        reference_date=reference_date,
-        spinup_days=spinup,
+        username,
+        str(basin_id) if basin_id else None,
+        mode,
+        reference_date,
+        int(lookback_days) if lookback_days else _DEFAULT_SPINUP_DAYS,
         products=products,
         catchment_ids=basin_ids,
         model_id=model_id or _DEFAULT_MODEL_ID,
@@ -6149,11 +5503,11 @@ def run_hydrological_model_for_basin(  # noqa: PLR0913
 ) -> dict[str, Any]:
     """Server endpoint wrapper for ``POST /api/forecast/run-model``."""
     return run_forecast_model(
-        username=username,
-        catchment_id=str(basin_id) if basin_id else None,
-        mode=mode,
-        requested_issue_date=requested_issue_date,
-        precip_overrides=precip_overrides,
+        username,
+        str(basin_id) if basin_id else None,
+        mode,
+        requested_issue_date,
+        precip_overrides,
         model_id=model_id or _DEFAULT_MODEL_ID,
         model_run_dir=Path(model_run_dir) if model_run_dir else None,
         catchment_ids=basin_ids,
@@ -6170,23 +5524,6 @@ _MAX_NUDGING_WINDOW_DAYS = 14
 _MIN_POSITIVE_DISCHARGE_CMS = 1e-6
 
 
-def _require_finite_float(val: object, *, name: str) -> float:
-    """Convert ``val`` to a finite float or raise ``ValueError``."""
-    if isinstance(val, bool):
-        raise ValueError(  # noqa: TRY004
-            f'{name} must be a finite number, got {val!r}.'
-        )
-    try:
-        fval = float(val)  # type: ignore[arg-type]
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f'{name} must be a finite number, got {val!r}.'
-        ) from exc
-    if not math.isfinite(fval):
-        raise ValueError(f'{name} must be a finite number, got {val!r}.')
-    return fval
-
-
 def _derive_mm_per_cms_ratio(
     hc_list: Sequence[dict[str, Any]],
     fc_list: Sequence[dict[str, Any]],
@@ -6197,8 +5534,8 @@ def _derive_mm_per_cms_ratio(
     if area_km2 is not None and math.isfinite(area_km2) and area_km2 > 0.0:
         return 1.0 / (float(area_km2) * _CMS_PER_MM_DAY_KM2)
     for pt in (*hc_list, *fc_list):
-        q_val = _clean_float(pt.get('discharge_cms'))
-        mm_val = _clean_float(pt.get('discharge_mm_day'))
+        q_val = clean_float(pt.get('discharge_cms'))
+        mm_val = clean_float(pt.get('discharge_mm_day'))
         if (
             q_val is not None
             and q_val > _MIN_POSITIVE_DISCHARGE_CMS
@@ -6209,7 +5546,51 @@ def _derive_mm_per_cms_ratio(
     return None
 
 
-def compute_nudging_postprocessing(  # noqa: C901, PLR0912, PLR0913, PLR0915
+def _apply_nudging_to_forecast(
+    fc_list: Sequence[dict[str, Any]],
+    nudged_by_date: Mapping[str, tuple[float, float]],
+    mm_per_cms: float | None,
+) -> tuple[list[dict[str, Any]], float | None, str | None]:
+    """Shift forecast discharge, mm/day, and quantiles using nudged values."""
+    nudged_forecast: list[dict[str, Any]] = []
+    peak_q: float | None = None
+    peak_date: str | None = None
+    for pt in fc_list:
+        item = dict(pt)
+        d_str = (
+            _normalize_iso_date_str(item.get('date'))
+            or str(item.get('date') or '').strip()
+        )
+        base_q = clean_float(item.get('discharge_cms'))
+        if d_str in nudged_by_date and base_q is not None:
+            new_q, delta_r = nudged_by_date[d_str]
+            item['discharge_cms'] = new_q
+            if 'discharge_mm_day' in item:
+                base_mm = clean_float(item.get('discharge_mm_day'))
+                ratio = (
+                    base_mm / base_q
+                    if (
+                        base_mm is not None
+                        and base_q > _MIN_POSITIVE_DISCHARGE_CMS
+                    )
+                    else mm_per_cms
+                )
+                item['discharge_mm_day'] = (
+                    round(max(0.0, new_q * ratio), 4)
+                    if ratio is not None
+                    else (0.0 if new_q == 0.0 else None)
+                )
+            for q_key in ('q05_cms', 'q25_cms', 'q75_cms', 'q95_cms'):
+                if (q_orig := clean_float(item.get(q_key))) is not None:
+                    item[q_key] = round(max(0.0, q_orig + delta_r), 3)
+        q_cur = clean_float(item.get('discharge_cms'))
+        if q_cur is not None and (peak_q is None or q_cur >= peak_q):
+            peak_q, peak_date = q_cur, d_str
+        nudged_forecast.append(item)
+    return nudged_forecast, peak_q, peak_date
+
+
+def compute_nudging_postprocessing(  # noqa: PLR0913
     forecast_series: Sequence[dict[str, Any]],
     hindcast_series: Sequence[dict[str, Any]] | None = None,
     observed_series: Sequence[dict[str, Any]] | None = None,
@@ -6220,194 +5601,104 @@ def compute_nudging_postprocessing(  # noqa: C901, PLR0912, PLR0913, PLR0915
     window_days: int = _DEFAULT_NUDGING_WINDOW_DAYS,
     area_km2: float | None = None,
 ) -> dict[str, Any]:
-    """Apply AR(1) residual-persistence nudging post-processing.
-
-    Computes the residual error ``e = Q_obs - Q_base`` at the latest valid
-    causal observation date ``t_anchor < issue_date`` (optionally averaged over
-    a ``window_days`` lookback window ending at ``t_anchor``) and updates
-    subsequent discharge steps ``k = (d - t_anchor).days >= 0`` via::
-
-        Q_pp(d) = max(0.0, Q_base(d) + alpha * (rho ** k) * e)
-
-    Observations on or after ``issue_date`` are strictly excluded to prevent
-    future streamflow leakage into forecast lead steps.
-    """
-    rho_val = _require_finite_float(rho, name='rho')
-    alpha_val = _require_finite_float(alpha, name='alpha')
-    win_val = _require_finite_float(
+    """Apply AR(1) residual-persistence nudging post-processing."""
+    rho_c = float(np.clip(require_finite_float(rho, name='rho'), 0.0, 1.0))
+    alpha_c = float(
+        np.clip(require_finite_float(alpha, name='alpha'), 0.0, 1.0)
+    )
+    win_f = require_finite_float(
         window_days if window_days is not None else 1, name='window_days'
     )
-    rho_clamped = float(np.clip(rho_val, 0.0, 1.0))
-    alpha_clamped = float(np.clip(alpha_val, 0.0, 1.0))
-    win_clamped = int(np.clip(round(win_val), 1, _MAX_NUDGING_WINDOW_DAYS))
+    win_c = int(np.clip(round(win_f), 1, _MAX_NUDGING_WINDOW_DAYS))
 
     hc_list = list(hindcast_series or [])
     fc_list = list(forecast_series or [])
-    obs_list = list(observed_series or [])
-    mm_per_cms = _derive_mm_per_cms_ratio(hc_list, fc_list, area_km2=area_km2)
+    obs_by_date = _index_series_by_date(
+        observed_series or (), non_negative=True
+    )
+    base_by_date = _index_series_by_date((*hc_list, *fc_list))
+    norm_issue = _resolve_nudging_issue_date(
+        None, '', issue_date, fc_list, fallback_to_store=False
+    )
 
-    base_by_date: dict[str, float] = {}
-    for pt in hc_list:
-        d_str = _normalize_iso_date_str(pt.get('date'))
-        q_val = _clean_float(pt.get('discharge_cms'))
-        if d_str and q_val is not None:
-            base_by_date[d_str] = q_val
-    fc_dates: list[str] = []
-    for pt in fc_list:
-        d_str = _normalize_iso_date_str(pt.get('date'))
-        if d_str:
-            fc_dates.append(d_str)
-        q_val = _clean_float(pt.get('discharge_cms'))
-        if d_str and q_val is not None:
-            base_by_date[d_str] = q_val
-
-    obs_by_date: dict[str, float] = {}
-    for pt in obs_list:
-        d_str = _normalize_iso_date_str(pt.get('date'))
-        q_val = _clean_float(pt.get('discharge_cms'))
-        if d_str and q_val is not None and q_val >= 0.0:
-            obs_by_date[d_str] = q_val
-
-    norm_issue: str | None = None
-    if issue_date is not None:
-        raw_issue = str(issue_date).strip()
-        if raw_issue and raw_issue.lower() != 'latest':
-            norm_issue = _normalize_iso_date_str(raw_issue)
-            if norm_issue is None:
-                raise ValueError(
-                    f'Invalid issue_date {issue_date!r}; expected YYYY-MM-DD.'
-                )
-    if norm_issue is None and fc_dates:
-        norm_issue = min(fc_dates)
-
-    overlap_dates = sorted(d for d in obs_by_date if d in base_by_date)
-    if norm_issue is not None:
-        overlap_dates = [d for d in overlap_dates if d < norm_issue]
-
+    result: dict[str, Any] = {
+        'status': 'success',
+        'method': 'nudging',
+        'applied': False,
+        'rho': round(rho_c, 4),
+        'alpha': round(alpha_c, 4),
+        'window_days': win_c,
+        'window_dates': [],
+        'anchor_date': None,
+        'residual_cms': 0.0,
+        'obs_at_anchor_cms': None,
+        'base_at_anchor_cms': None,
+        'half_life_days': None,
+        'nudged_series': [],
+        'forecast': [dict(pt) for pt in fc_list],
+        'peak_discharge_cms': None,
+        'peak_date': None,
+    }
+    overlap_dates = sorted(
+        d
+        for d in obs_by_date
+        if d in base_by_date and (norm_issue is None or d < norm_issue)
+    )
     if not overlap_dates:
-        return {
-            'status': 'success',
-            'method': 'nudging',
-            'applied': False,
-            'rho': round(rho_clamped, 4),
-            'alpha': round(alpha_clamped, 4),
-            'window_days': win_clamped,
-            'anchor_date': None,
-            'residual_cms': 0.0,
-            'obs_at_anchor_cms': None,
-            'base_at_anchor_cms': None,
-            'half_life_days': None,
-            'nudged_series': [],
-            'forecast': [dict(pt) for pt in fc_list],
-            'peak_discharge_cms': None,
-            'peak_date': None,
-        }
+        return result
 
+    mm_per_cms = _derive_mm_per_cms_ratio(hc_list, fc_list, area_km2=area_km2)
     anchor_date = overlap_dates[-1]
     anchor_ts = pd.Timestamp(anchor_date)
-    win_start_str = _format_date_str(
-        anchor_ts - pd.Timedelta(days=win_clamped - 1)
-    )
+    win_start_str = format_date_str(anchor_ts - pd.Timedelta(days=win_c - 1))
     window_dates = [
         d for d in overlap_dates if win_start_str <= d <= anchor_date
     ] or [anchor_date]
-
-    residuals = [obs_by_date[d] - base_by_date[d] for d in window_dates]
-    residual_cms = float(np.mean(residuals))
-    obs_at_anchor = obs_by_date[anchor_date]
-    base_at_anchor = base_by_date[anchor_date]
-
-    if 0.0 < rho_clamped < 1.0:
-        half_life: float | None = round(
-            float(-np.log(2.0) / np.log(rho_clamped)), 2
-        )
-    else:
-        half_life = None
-
-    all_ordered_dates = sorted(base_by_date.keys())
+    residual_cms = float(
+        np.mean([obs_by_date[d] - base_by_date[d] for d in window_dates])
+    )
     nudged_series: list[dict[str, Any]] = []
-    nudged_by_date: dict[str, float] = {}
-    delta_by_date: dict[str, float] = {}
-
-    for d_str in all_ordered_dates:
-        if d_str < anchor_date:
-            continue
+    nudged_by_date: dict[str, tuple[float, float]] = {}
+    for d_str in sorted(d for d in base_by_date if d >= anchor_date):
         step_k = max(0, int((pd.Timestamp(d_str) - anchor_ts).days))
-        weight_k = alpha_clamped * (rho_clamped**step_k)
+        weight_k = alpha_c * (rho_c**step_k)
         delta_q = weight_k * residual_cms
         base_q = base_by_date[d_str]
-        nudged_q = max(0.0, base_q + delta_q)
-        nudged_by_date[d_str] = round(nudged_q, 3)
-        delta_by_date[d_str] = round(delta_q, 3)
+        nudged_q = round(max(0.0, base_q + delta_q), 3)
+        delta_r = round(delta_q, 3)
+        nudged_by_date[d_str] = (nudged_q, delta_r)
         nudged_series.append(
             {
                 'date': d_str,
                 'step_from_anchor': step_k,
-                'discharge_cms': round(nudged_q, 3),
+                'discharge_cms': nudged_q,
                 'baseline_cms': round(base_q, 3),
-                'delta_cms': round(delta_q, 3),
+                'delta_cms': delta_r,
                 'weight': round(weight_k, 4),
             }
         )
 
-    nudged_forecast: list[dict[str, Any]] = []
-    peak_q: float | None = None
-    peak_date: str | None = None
-    for pt in fc_list:
-        item = dict(pt)
-        d_str = (
-            _normalize_iso_date_str(item.get('date'))
-            or str(item.get('date') or '').strip()
-        )
-        base_q = _clean_float(item.get('discharge_cms'))
-        if d_str in nudged_by_date and base_q is not None:
-            new_q = nudged_by_date[d_str]
-            delta_q = delta_by_date[d_str]
-            item['discharge_cms'] = new_q
-            if 'discharge_mm_day' in item:
-                base_mm = _clean_float(item.get('discharge_mm_day'))
-                ratio = (
-                    base_mm / base_q
-                    if (
-                        base_mm is not None
-                        and base_q > _MIN_POSITIVE_DISCHARGE_CMS
-                    )
-                    else mm_per_cms
-                )
-                if ratio is not None:
-                    item['discharge_mm_day'] = round(max(0.0, new_q * ratio), 4)
-                elif new_q == 0.0:
-                    item['discharge_mm_day'] = 0.0
-                else:
-                    item['discharge_mm_day'] = None
-            for q_key in ('q05_cms', 'q25_cms', 'q75_cms', 'q95_cms'):
-                q_orig = _clean_float(item.get(q_key))
-                if q_orig is not None:
-                    item[q_key] = round(max(0.0, q_orig + delta_q), 3)
-        q_cur = _clean_float(item.get('discharge_cms'))
-        if q_cur is not None and (peak_q is None or q_cur >= peak_q):
-            peak_q = q_cur
-            peak_date = d_str
-        nudged_forecast.append(item)
-
-    return {
-        'status': 'success',
-        'method': 'nudging',
-        'applied': True,
-        'rho': round(rho_clamped, 4),
-        'alpha': round(alpha_clamped, 4),
-        'window_days': win_clamped,
-        'anchor_date': anchor_date,
-        'window_dates': window_dates,
-        'residual_cms': round(residual_cms, 3),
-        'obs_at_anchor_cms': round(obs_at_anchor, 3),
-        'base_at_anchor_cms': round(base_at_anchor, 3),
-        'half_life_days': half_life,
-        'nudged_series': nudged_series,
-        'forecast': nudged_forecast,
-        'peak_discharge_cms': round(peak_q, 3) if peak_q is not None else None,
-        'peak_date': peak_date,
-    }
+    nudged_forecast, peak_q, peak_date = _apply_nudging_to_forecast(
+        fc_list, nudged_by_date, mm_per_cms
+    )
+    result.update(
+        applied=True,
+        anchor_date=anchor_date,
+        window_dates=window_dates,
+        residual_cms=round(residual_cms, 3),
+        obs_at_anchor_cms=round(obs_by_date[anchor_date], 3),
+        base_at_anchor_cms=round(base_by_date[anchor_date], 3),
+        half_life_days=(
+            round(float(-np.log(2.0) / np.log(rho_c)), 2)
+            if 0.0 < rho_c < 1.0
+            else None
+        ),
+        nudged_series=nudged_series,
+        forecast=nudged_forecast,
+        peak_discharge_cms=round(peak_q, 3) if peak_q is not None else None,
+        peak_date=peak_date,
+    )
+    return result
 
 
 _DEFAULT_VARIATIONAL_WINDOW_DAYS = 14
@@ -6430,57 +5721,86 @@ _DYNAMIC_ASSIMILATION_COMPONENTS = (
 )
 
 
+def _make_da_state(user_key: str, **overrides: Any) -> dict[str, Any]:  # noqa: ANN401
+    """Construct a variational DA progress state dict with default keys."""
+    state: dict[str, Any] = {
+        'status': 'idle',
+        'active': False,
+        'username': user_key,
+        'catchment_id': None,
+        'model_id': _DEFAULT_MODEL_ID,
+        'issue_date': None,
+        'started_at': None,
+        'updated_at': None,
+        'elapsed_seconds': 0.0,
+        'base_step': 0,
+        'current_step': 0,
+        'target_step': 0,
+        'steps_completed': 0,
+        'total_steps': 0,
+        'overall_percent': 0.0,
+        'total_loss': None,
+        'obs_loss': None,
+        'reg_loss': None,
+        'window_rmse_cms': None,
+        'prior_window_rmse_cms': None,
+        'message': None,
+        'error': None,
+        'stop_reason': None,
+    }
+    state.update(overrides)
+    return state
+
+
+def _da_start_message(base_step: int, total_steps: int) -> str:
+    return (
+        f'Starting Variational DA backprop '
+        f'(Step {base_step} → {base_step + total_steps})...'
+        if total_steps > 0
+        else 'Evaluating Step 0 (Prior)...'
+    )
+
+
 def _init_user_da_progress(  # noqa: PLR0913
     user_key: str,
     catchment_id: str,
     model_id: str,
     issue_date_str: str,
     *,
-    base_step: int,
-    total_steps: int,
-    prior_rmse: float | None,
+    base_step: int = 0,
+    total_steps: int = 0,
+    prior_rmse: float | None = None,
     message: str | None = None,
 ) -> dict[str, Any]:
     """Initialize live per-iteration variational DA progress for user."""
     now = time.time()
-    target_step = base_step + total_steps
-    if message is None:
-        message = (
-            f'Starting Variational DA backprop '
-            f'(Step {base_step} → {target_step})...'
-            if total_steps > 0
-            else 'Evaluating Step 0 (Prior)...'
-        )
-    state: dict[str, Any] = {
-        'active': True,
-        'status': 'running',
-        'username': user_key,
-        'catchment_id': catchment_id,
-        'model_id': model_id,
-        'issue_date': issue_date_str,
-        'started_at': now,
-        'updated_at': now,
-        'elapsed_seconds': 0.0,
-        'base_step': base_step,
-        'current_step': base_step,
-        'target_step': target_step,
-        'steps_completed': 0,
-        'total_steps': total_steps,
-        'overall_percent': 0.0,
-        'total_loss': None,
-        'obs_loss': None,
-        'reg_loss': None,
-        'window_rmse_cms': prior_rmse,
-        'prior_window_rmse_cms': prior_rmse,
-        'message': message,
-        'error': None,
-    }
-    with _DA_PROGRESS_LOCK:
-        _lru_set(_DA_PROGRESS_BY_USER, user_key, state, _MAX_USER_STATE_ENTRIES)
-    return state
+    return _DA_PROGRESS.set(
+        user_key,
+        _make_da_state(
+            user_key,
+            active=True,
+            status='running',
+            catchment_id=catchment_id,
+            model_id=model_id,
+            issue_date=issue_date_str,
+            started_at=now,
+            updated_at=now,
+            base_step=base_step,
+            current_step=base_step,
+            target_step=base_step + total_steps,
+            total_steps=total_steps,
+            window_rmse_cms=prior_rmse,
+            prior_window_rmse_cms=prior_rmse,
+            message=(
+                _da_start_message(base_step, total_steps)
+                if message is None
+                else message
+            ),
+        ),
+    )
 
 
-def _update_user_da_progress(  # noqa: C901, PLR0912, PLR0913
+def _update_user_da_progress(  # noqa: PLR0913
     user_key: str,
     *,
     event: str,
@@ -6495,94 +5815,86 @@ def _update_user_da_progress(  # noqa: C901, PLR0912, PLR0913
 ) -> None:
     """Update live variational DA progress state in a thread-safe way."""
     now = time.time()
-    with _DA_PROGRESS_LOCK:
-        state = _DA_PROGRESS_BY_USER.get(user_key)
-        if state is None:
-            return
+
+    def _apply(state: dict[str, Any]) -> None:
         state['updated_at'] = now
         state['elapsed_seconds'] = round(
             max(0.0, now - float(state.get('started_at') or now)), 2
         )
-        tot = max(1, int(state.get('total_steps') or 1))
-        if current_step is not None:
-            state['current_step'] = int(current_step)
-        if steps_completed is not None:
-            state['steps_completed'] = int(steps_completed)
-        if total_loss is not None:
-            state['total_loss'] = round(float(total_loss), 6)
-        if obs_loss is not None:
-            state['obs_loss'] = round(float(obs_loss), 6)
-        if reg_loss is not None:
-            state['reg_loss'] = round(float(reg_loss), 6)
-        if window_rmse_cms is not None:
-            state['window_rmse_cms'] = round(float(window_rmse_cms), 3)
+        for key, val, prec in (
+            ('current_step', current_step, None),
+            ('steps_completed', steps_completed, None),
+            ('total_loss', total_loss, 6),
+            ('obs_loss', obs_loss, 6),
+            ('reg_loss', reg_loss, 6),
+            ('window_rmse_cms', window_rmse_cms, 3),
+        ):
+            if val is not None:
+                state[key] = (
+                    int(val) if prec is None else round(float(val), prec)
+                )
         if stop_reason is not None:
             state['stop_reason'] = stop_reason
 
+        tot = max(1, int(state.get('total_steps') or 1))
         done = int(state.get('steps_completed') or 0)
         cur_s = int(state.get('current_step') or 0)
         tgt_s = int(state.get('target_step') or tot)
+        rmse = state.get('window_rmse_cms')
+        rmse_txt = f' · RMSE {rmse:.1f} m³/s' if rmse is not None else ''
         if event == 'step':
-            state['overall_percent'] = round(
-                min(99.5, 100.0 * done / tot),
-                1,
-            )
-            loss_txt = (
-                f' · Loss {state["total_loss"]:.4f}'
-                if state.get('total_loss') is not None
-                else ''
-            )
-            rmse_txt = (
-                f' · RMSE {state["window_rmse_cms"]:.1f} m³/s'
-                if state.get('window_rmse_cms') is not None
-                else ''
-            )
+            loss_v = state.get('total_loss')
+            loss_txt = f' · Loss {loss_v:.4f}' if loss_v is not None else ''
+            state['overall_percent'] = round(min(99.5, 100.0 * done / tot), 1)
             state['message'] = (
                 f'Step {cur_s}/{tgt_s} ({done}/{tot}){loss_txt}{rmse_txt}'
             )
         elif event == 'complete':
-            state['active'] = False
-            state['status'] = 'completed'
-            state['overall_percent'] = 100.0
-            rmse_txt = (
-                f' · RMSE {state["window_rmse_cms"]:.1f} m³/s'
-                if state.get('window_rmse_cms') is not None
-                else ''
-            )
             stop_txt = (
                 f' · stopped early: {stop_reason.replace("_", " ")}'
                 if stop_reason
                 else ''
             )
-            state['message'] = (
-                f'Completed Step {cur_s}{rmse_txt} '
-                f'({state["elapsed_seconds"]:.2f}s){stop_txt}'
+            state.update(
+                active=False,
+                status='completed',
+                overall_percent=100.0,
+                message=(
+                    f'Completed Step {cur_s}{rmse_txt} '
+                    f'({state["elapsed_seconds"]:.2f}s){stop_txt}'
+                ),
             )
         elif event == 'cancelled':
-            state['active'] = False
-            state['status'] = 'cancelled'
-            state['message'] = f'Stopped at Step {cur_s} by user.'
+            state.update(
+                active=False,
+                status='cancelled',
+                message=f'Stopped at Step {cur_s} by user.',
+            )
         elif event == 'skipped':
-            state['active'] = False
-            state['status'] = 'skipped'
-            state['message'] = (
-                'No gauge observation overlaps the model hindcast; '
-                'prior returned unchanged.'
+            state.update(
+                active=False,
+                status='skipped',
+                message=(
+                    'No gauge observation overlaps the model hindcast; '
+                    'prior returned unchanged.'
+                ),
             )
         elif event == 'error':
-            state['active'] = False
-            state['status'] = 'error'
-            state['error'] = error or 'Variational DA failed'
-            state['message'] = f'Variational DA failed: {state["error"]}'
+            err_msg = error or 'Variational DA failed'
+            state.update(
+                active=False,
+                status='error',
+                error=err_msg,
+                message=f'Variational DA failed: {err_msg}',
+            )
+
+    _DA_PROGRESS.update(user_key, _apply)
 
 
 def _fail_active_da_progress(username: str | None, *, error: str) -> None:
     """Mark the user's variational DA progress as failed if a run is active."""
     user_key = _normalize_user_key(username)
-    with _DA_PROGRESS_LOCK:
-        state = _DA_PROGRESS_BY_USER.get(user_key)
-        is_active = bool(state is not None and state.get('active'))
-    if is_active:
+    if _DA_PROGRESS.is_active(user_key):
         _update_user_da_progress(user_key, event='error', error=error)
 
 
@@ -6592,41 +5904,11 @@ def get_variational_assimilation_progress(
 ) -> dict[str, Any]:
     """Return live per-iteration variational DA progress for ``username``."""
     user_key = _normalize_user_key(username)
-    with _DA_PROGRESS_LOCK:
-        raw_state = _DA_PROGRESS_BY_USER.get(user_key)
-        snapshot = copy.deepcopy(raw_state) if raw_state is not None else None
-    if snapshot is None:
-        return {
-            'status': 'idle',
-            'active': False,
-            'username': user_key,
-            'catchment_id': catchment_id,
-            'model_id': _DEFAULT_MODEL_ID,
-            'issue_date': None,
-            'started_at': None,
-            'updated_at': None,
-            'elapsed_seconds': 0.0,
-            'base_step': 0,
-            'current_step': 0,
-            'target_step': 0,
-            'steps_completed': 0,
-            'total_steps': 0,
-            'overall_percent': 0.0,
-            'total_loss': None,
-            'obs_loss': None,
-            'reg_loss': None,
-            'window_rmse_cms': None,
-            'prior_window_rmse_cms': None,
-            'message': None,
-            'error': None,
-            'stop_reason': None,
-        }
-    if snapshot.get('active') and snapshot.get('started_at'):
-        snapshot['elapsed_seconds'] = round(
-            max(0.0, time.time() - float(snapshot['started_at'])),
-            2,
-        )
-    return snapshot
+    return _DA_PROGRESS.snapshot(
+        user_key,
+        lambda: _make_da_state(user_key, catchment_id=catchment_id),
+        elapsed_decimals=2,
+    )
 
 
 def cancel_variational_assimilation(
@@ -6634,26 +5916,69 @@ def cancel_variational_assimilation(
 ) -> dict[str, Any]:
     """Cooperatively stop an active variational DA optimization loop."""
     user_key = _normalize_user_key(username)
-    was_active = False
-    with _DA_PROGRESS_LOCK:
-        ev = _DA_CANCEL_EVENTS.get(user_key)
-        if ev is not None:
-            ev.set()
-        state = _DA_PROGRESS_BY_USER.get(user_key)
-        if state is not None and state.get('active'):
-            was_active = True
-            state['active'] = False
-            state['status'] = 'cancelled'
-            state['updated_at'] = time.time()
-            state['message'] = (
-                f'Stopped at Step {state.get("current_step", 0)} by user.'
-            )
+    was_active = _DA_PROGRESS.cancel(
+        user_key,
+        active_only=True,
+        on_state=lambda st: st.update(
+            active=False,
+            status='cancelled',
+            updated_at=time.time(),
+            message=f'Stopped at Step {st.get("current_step", 0)} by user.',
+        ),
+    )
     return {
         'status': 'cancelled',
         'username': user_key,
         'was_active': was_active,
         'progress': get_variational_assimilation_progress(user_key),
     }
+
+
+def _clone_embs(
+    embs: Mapping[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Return detached float32 clones of an embedding dictionary."""
+    return {k: v.detach().float().clone() for k, v in embs.items()}
+
+
+def _extract_full_embs(
+    output: Mapping[str, torch.Tensor], seq_len: int
+) -> dict[str, torch.Tensor]:
+    """Extract detached float32 hindcast embeddings from ``model`` output."""
+    return {
+        c_name: (
+            output[c_name]
+            if c_name == 'static_embedding'
+            else output[c_name][:, :seq_len]
+        )
+        .detach()
+        .float()
+        .clone()
+        for c_name in _ALL_ASSIMILATION_COMPONENTS
+    }
+
+
+def _slice_window_emb(
+    tensor: torch.Tensor, c_name: str, win_start: int, win_end: int
+) -> torch.Tensor:
+    """Slice dynamic embedding to ``[win_start, win_end)`` or return static."""
+    return (
+        tensor if c_name == 'static_embedding' else tensor[:, win_start:win_end]
+    )
+
+
+def _compute_window_rmse(
+    obs: np.ndarray, pred: np.ndarray, win_start: int, win_end: int
+) -> tuple[float | None, int]:
+    """Return ``(rounded_rmse_cms, n_valid)`` over ``[win_start, win_end)``."""
+    w_obs = obs[win_start:win_end]
+    w_pred = pred[win_start:win_end]
+    valid = np.isfinite(w_obs) & np.isfinite(w_pred)
+    n_valid = int(np.sum(valid))
+    if n_valid == 0:
+        return None, 0
+    rmse = float(np.sqrt(np.mean((w_pred[valid] - w_obs[valid]) ** 2)))
+    return round(rmse, 3), n_valid
 
 
 @dataclasses.dataclass(frozen=True)
@@ -6822,9 +6147,9 @@ def _build_assimilated_series_points(  # noqa: PLR0913, PLR0917
     tail_start_idx = max(0, min(win_start_idx, seq_len - _HINDCAST_TAIL_DAYS))
     series: list[dict[str, Any]] = []
     for idx in range(tail_start_idx, seq_len + lead_time):
-        d_str = _format_date_str(all_dates_ts[idx])
-        a_q = _clean_float(step_q_cms[idx])
-        b_q = _clean_float(prior_q_cms[idx])
+        d_str = format_date_str(all_dates_ts[idx])
+        a_q = clean_float(step_q_cms[idx])
+        b_q = clean_float(prior_q_cms[idx])
         if a_q is None or b_q is None:
             continue
         series.append(
@@ -6840,69 +6165,70 @@ def _build_assimilated_series_points(  # noqa: PLR0913, PLR0917
     return series
 
 
-def _normalize_assimilation_components(  # noqa: C901, PLR0912
+_ASSIMILATION_COMPONENT_ALIASES: Mapping[str, tuple[str, ...]] = (
+    MappingProxyType(
+        {
+            'all': _ALL_ASSIMILATION_COMPONENTS,
+            'embedded_all': _ALL_ASSIMILATION_COMPONENTS,
+            'dynamic': _DYNAMIC_ASSIMILATION_COMPONENTS,
+            'embedded_both_dynamic': _DYNAMIC_ASSIMILATION_COMPONENTS,
+            'static': ('static_embedding',),
+            'static_only': ('static_embedding',),
+            'static_embedding': ('static_embedding',),
+            'hindcast_embedding': ('hindcast_embedding',),
+            'forecast_embedding': ('forecast_embedding',),
+            'static_hindcast': ('static_embedding', 'hindcast_embedding'),
+            'embedded_both': ('static_embedding', 'hindcast_embedding'),
+        }
+    )
+)
+
+
+def _validate_assimilation_component(name: object) -> str:
+    c_name = str(name).strip()
+    if c_name not in _ALL_ASSIMILATION_COMPONENTS:
+        raise ValueError(
+            f'Unsupported assimilation component {c_name!r}; '
+            f'supported: {list(_ALL_ASSIMILATION_COMPONENTS)}.'
+        )
+    return c_name
+
+
+def _normalize_assimilation_components(
     raw_components: Any,  # noqa: ANN401
 ) -> list[str] | dict[str, dict[str, float]]:
     """Normalize user-specified latent embedding component selection."""
-    if raw_components is None:
-        return list(_ALL_ASSIMILATION_COMPONENTS)
     if isinstance(raw_components, str):
         key = raw_components.strip().lower().replace('-', '_')
-        alias_map: dict[str, list[str]] = {
-            'all': list(_ALL_ASSIMILATION_COMPONENTS),
-            'embedded_all': list(_ALL_ASSIMILATION_COMPONENTS),
-            'dynamic': ['hindcast_embedding', 'forecast_embedding'],
-            'embedded_both_dynamic': [
-                'hindcast_embedding',
-                'forecast_embedding',
-            ],
-            'static': ['static_embedding'],
-            'static_only': ['static_embedding'],
-            'static_embedding': ['static_embedding'],
-            'hindcast_embedding': ['hindcast_embedding'],
-            'forecast_embedding': ['forecast_embedding'],
-            'static_hindcast': ['static_embedding', 'hindcast_embedding'],
-            'embedded_both': ['static_embedding', 'hindcast_embedding'],
-        }
-        if key in alias_map:
-            return alias_map[key]
+        if key in _ASSIMILATION_COMPONENT_ALIASES:
+            return list(_ASSIMILATION_COMPONENT_ALIASES[key])
         raw_components = [
             c.strip() for c in raw_components.split(',') if c.strip()
         ]
 
     if isinstance(raw_components, dict):
-        cleaned_dict: dict[str, dict[str, float]] = {}
+        cleaned: dict[str, dict[str, float]] = {}
         for name, spec in raw_components.items():
-            c_name = str(name).strip()
-            if c_name not in _ALL_ASSIMILATION_COMPONENTS:
-                raise ValueError(
-                    f'Unsupported assimilation component {c_name!r}; '
-                    f'supported: {list(_ALL_ASSIMILATION_COMPONENTS)}.'
-                )
+            c_name = _validate_assimilation_component(name)
             sub: dict[str, float] = {}
             if isinstance(spec, dict):
-                rw = _clean_float(spec.get('regularization_weight'))
-                lr = _clean_float(spec.get('initial_learning_rate'))
+                rw = clean_float(spec.get('regularization_weight'))
+                lr = clean_float(spec.get('initial_learning_rate'))
                 if rw is not None and rw >= 0.0:
                     sub['regularization_weight'] = float(rw)
                 if lr is not None and lr > 0.0:
                     sub['initial_learning_rate'] = float(lr)
-            cleaned_dict[c_name] = sub
-        return cleaned_dict or list(_ALL_ASSIMILATION_COMPONENTS)
+            cleaned[c_name] = sub
+        return cleaned or list(_ALL_ASSIMILATION_COMPONENTS)
 
     if isinstance(raw_components, (list, tuple, set)):
-        names: list[str] = []
-        for item in raw_components:
-            c_name = str(item).strip()
-            if not c_name:
-                continue
-            if c_name not in _ALL_ASSIMILATION_COMPONENTS:
-                raise ValueError(
-                    f'Unsupported assimilation component {c_name!r}; '
-                    f'supported: {list(_ALL_ASSIMILATION_COMPONENTS)}.'
-                )
-            if c_name not in names:
-                names.append(c_name)
+        names = list(
+            dict.fromkeys(
+                _validate_assimilation_component(item)
+                for item in raw_components
+                if str(item).strip()
+            )
+        )
         return names or list(_ALL_ASSIMILATION_COMPONENTS)
 
     return list(_ALL_ASSIMILATION_COMPONENTS)
@@ -6999,17 +6325,9 @@ def _build_da_step_entry(
             forecast_dates=ctx.forecast_dates,
         )
     )
-    win_obs = ctx.y_cms_arr[ctx.win_start_idx : ctx.win_end_idx]
-    win_step = step_q_cms[ctx.win_start_idx : ctx.win_end_idx]
-    valid_win = np.isfinite(win_obs) & np.isfinite(win_step)
-    if bool(np.any(valid_win)):
-        diff = win_step[valid_win] - win_obs[valid_win]
-        step_rmse: float | None = round(
-            float(np.sqrt(np.mean(diff**2))),
-            3,
-        )
-    else:
-        step_rmse = None
+    step_rmse, _ = _compute_window_rmse(
+        ctx.y_cms_arr, step_q_cms, ctx.win_start_idx, ctx.win_end_idx
+    )
 
     step_shifts = _compute_component_shifts(
         ctx.prior_full_embeddings,
@@ -7029,22 +6347,12 @@ def _build_da_step_entry(
     )
     entry = {
         'step': int(step_num),
-        'total_loss': (
-            round(float(total_loss_val), 6)
-            if np.isfinite(total_loss_val)
-            else None
-        ),
-        'obs_loss': (
-            round(float(obs_loss_val), 6) if np.isfinite(obs_loss_val) else None
-        ),
-        'reg_loss': (
-            round(float(reg_loss_val), 6) if np.isfinite(reg_loss_val) else None
-        ),
+        'total_loss': clean_float(total_loss_val, decimals=6),
+        'obs_loss': clean_float(obs_loss_val, decimals=6),
+        'reg_loss': clean_float(reg_loss_val, decimals=6),
         'window_rmse_cms': step_rmse,
         'component_shifts': step_shifts,
-        'peak_discharge_cms': (
-            round(step_peak_q, 3) if step_peak_q is not None else None
-        ),
+        'peak_discharge_cms': clean_float(step_peak_q, decimals=3),
         'peak_date': step_peak_date,
         'learning_rate': round(float(ctx.params.initial_learning_rate), 5),
         'regularization_weight': round(
@@ -7078,23 +6386,23 @@ def _validate_variational_params(  # noqa: PLR0913
     from_step: int | None,
 ) -> VariationalDAParams:
     """Validate and clamp all variational DA hyperparameters."""
-    win_f = _require_finite_float(
+    win_f = require_finite_float(
         _DEFAULT_VARIATIONAL_WINDOW_DAYS
         if window_days is None
         else window_days,
         name='window_days',
     )
-    reg_f = _require_finite_float(
+    reg_f = require_finite_float(
         regularization_weight, name='regularization_weight'
     )
-    lr_f = _require_finite_float(
+    lr_f = require_finite_float(
         initial_learning_rate, name='initial_learning_rate'
     )
-    epochs_f = _require_finite_float(epochs, name='epochs')
+    epochs_f = require_finite_float(epochs, name='epochs')
 
     clip_val: float | None = None
     if clip_gradient_norm is not None:
-        clip_f = _require_finite_float(
+        clip_f = require_finite_float(
             clip_gradient_norm, name='clip_gradient_norm'
         )
         if clip_f > 0.0:
@@ -7102,7 +6410,7 @@ def _validate_variational_params(  # noqa: PLR0913
 
     tol_val: float | None = None
     if early_stopping_tolerance is not None:
-        tol_f = _require_finite_float(
+        tol_f = require_finite_float(
             early_stopping_tolerance, name='early_stopping_tolerance'
         )
         if tol_f > 0.0:
@@ -7141,6 +6449,16 @@ def _validate_variational_params(  # noqa: PLR0913
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class _PriorForecastSummary:
+    """Baseline prior hindcast/forecast summary for variational DA."""
+
+    hindcast_tail: list[dict[str, Any]]
+    forecast: list[dict[str, Any]]
+    peak_q: float | None
+    peak_date: str | None
+
+
 def _build_variational_result(  # noqa: PLR0913
     *,
     applied: bool,
@@ -7149,30 +6467,15 @@ def _build_variational_result(  # noqa: PLR0913
     issue_date_str: str,
     params: VariationalDAParams,
     window_end_date: str,
-    prior_hc_series: list[dict[str, Any]],
-    prior_fc_series: list[dict[str, Any]],
-    prior_peak_q: float | None,
-    prior_peak_date: str | None,
-    effective_window: int | None = None,
-    window_start_date: str | None = None,
-    anchor_date: str | None = None,
-    base_step: int = 0,
-    current_step: int = 0,
-    steps_ran: int = 0,
-    cancelled: bool = False,
-    stop_reason: str | None = None,
-    n_valid_obs: int = 0,
-    prior_rmse: float | None = None,
+    prior: _PriorForecastSummary,
     history_list: list[dict[str, Any]] | None = None,
-    elapsed_sec: float = 0.0,
+    **meta: Any,  # noqa: ANN401
 ) -> dict[str, Any]:
     """Build the standardized variational DA response payload."""
     comp_names = list(params.component_names)
     history = history_list or []
-    latest = history[-1] if history else None
-    prior_peak_rounded = (
-        round(prior_peak_q, 3) if prior_peak_q is not None else None
-    )
+    latest = history[-1] if history else {}
+    prior_peak = round(prior.peak_q, 3) if prior.peak_q is not None else None
     return {
         'status': 'success',
         'method': 'variational',
@@ -7182,108 +6485,93 @@ def _build_variational_result(  # noqa: PLR0913
         'model_id': model_id,
         'issue_date': issue_date_str,
         'window_days': params.window_days,
-        'effective_window_days': (
-            params.window_days if effective_window is None else effective_window
+        'effective_window_days': meta.get(
+            'effective_window', params.window_days
         ),
-        'window_start_date': window_start_date,
+        'window_start_date': meta.get('window_start_date'),
         'window_end_date': window_end_date,
-        'anchor_date': anchor_date,
+        'anchor_date': meta.get('anchor_date'),
         'regularization_weight': round(params.regularization_weight, 4),
         'initial_learning_rate': round(params.initial_learning_rate, 5),
         'epochs': params.epochs,
-        'base_step': base_step,
-        'current_step': current_step,
-        'steps_ran': steps_ran,
-        'cancelled': cancelled,
-        'stop_reason': stop_reason,
+        'base_step': meta.get('base_step', 0),
+        'current_step': meta.get('current_step', 0),
+        'steps_ran': meta.get('steps_ran', 0),
+        'cancelled': meta.get('cancelled', False),
+        'stop_reason': meta.get('stop_reason'),
         'loss': params.loss,
         'assimilation_components': comp_names,
-        'component_shifts': (
-            latest['component_shifts']
-            if latest is not None
-            else dict.fromkeys(comp_names, 0.0)
+        'component_shifts': latest.get(
+            'component_shifts', dict.fromkeys(comp_names, 0.0)
         ),
-        'n_valid_obs': n_valid_obs,
-        'prior_window_rmse_cms': prior_rmse,
-        'assimilated_window_rmse_cms': (
-            latest['window_rmse_cms'] if latest is not None else None
-        ),
-        'total_loss': latest['total_loss'] if latest is not None else None,
-        'obs_loss': latest['obs_loss'] if latest is not None else None,
-        'reg_loss': latest['reg_loss'] if latest is not None else None,
+        'n_valid_obs': meta.get('n_valid_obs', 0),
+        'prior_window_rmse_cms': meta.get('prior_rmse'),
+        'assimilated_window_rmse_cms': latest.get('window_rmse_cms'),
+        'total_loss': latest.get('total_loss'),
+        'obs_loss': latest.get('obs_loss'),
+        'reg_loss': latest.get('reg_loss'),
         'epoch_history': history,
-        'hindcast_tail': (
-            latest['hindcast_tail'] if latest is not None else prior_hc_series
-        ),
-        'forecast': (
-            latest['forecast'] if latest is not None else prior_fc_series
-        ),
-        'baseline_hindcast_tail': prior_hc_series,
-        'baseline_forecast': prior_fc_series,
-        'nudged_series': (
-            latest['assimilated_series'] if latest is not None else []
-        ),
-        'assimilated_series': (
-            latest['assimilated_series'] if latest is not None else []
-        ),
+        'hindcast_tail': latest.get('hindcast_tail', prior.hindcast_tail),
+        'forecast': latest.get('forecast', prior.forecast),
+        'baseline_hindcast_tail': prior.hindcast_tail,
+        'baseline_forecast': prior.forecast,
+        'nudged_series': latest.get('assimilated_series', []),
+        'assimilated_series': latest.get('assimilated_series', []),
         'peak_discharge_cms': (
-            latest['peak_discharge_cms']
-            if latest is not None
-            else prior_peak_rounded
+            latest['peak_discharge_cms'] if latest else prior_peak
         ),
-        'peak_date': (
-            latest['peak_date'] if latest is not None else prior_peak_date
-        ),
-        'baseline_peak_discharge_cms': prior_peak_rounded,
-        'elapsed_sec': round(elapsed_sec, 3),
+        'peak_date': latest['peak_date'] if latest else prior.peak_date,
+        'baseline_peak_discharge_cms': prior_peak,
+        'elapsed_sec': round(float(meta.get('elapsed_sec', 0.0)), 3),
     }
 
 
-def _prepare_variational_loss_and_batch(  # noqa: PLR0913
-    *,
-    cfg: Config,
-    scaler: Scaler,
-    model_input: dict[str, Any],
-    y_cms_arr: np.ndarray,
-    area_km2: float,
-    seq_len: int,
-    lead_time: int,
+@dataclasses.dataclass(frozen=True)
+class _VariationalInputs:
+    """Prepared model inputs and metadata for one variational DA invocation."""
+
+    user_key: str
+    cid_str: str
+    model_id: str
+    issue_date_str: str
+    session_key: tuple[str, str, str, str]
+    bundle: dict[str, Any]
+    model_input: dict[str, Any]
+    hindcast_dates: pd.DatetimeIndex
+    forecast_dates: pd.DatetimeIndex
+    y_cms_arr: np.ndarray
+    area_km2: float
+    seq_len: int
+    lead_time: int
+    params: VariationalDAParams
+
+
+def _build_variational_step_context(
+    inp: _VariationalInputs,
+    prior_dict: Mapping[str, torch.Tensor],
+    prior_q_cms: np.ndarray,
     win_start_idx: int,
-    win_end_idx: int,
     effective_window: int,
-    params: VariationalDAParams,
-) -> tuple[
-    dict[str, Any],
-    AssimilationConfig,
-    Any,
-    dict[str, torch.Tensor],
-    dict[str, float],
-    bool,
-]:
-    """Scale causal observations and construct variational DA loss objects."""
-    target_var = cfg.target_variables[0]
-    scaler_ds = scaler.scaler
-    y_center = float(scaler_ds[target_var].sel(parameter='center').to_numpy())
-    y_scale = float(scaler_ds[target_var].sel(parameter='scale').to_numpy())
-    cms_factor = float(area_km2) * _CMS_PER_MM_DAY_KM2
-    y_scaled_arr = (((y_cms_arr / cms_factor) - y_center) / y_scale).astype(
+) -> _VariationalStepContext:
+    """Scale causal observations and construct ``_VariationalStepContext``."""
+    cfg: Config = inp.bundle['cfg']
+    params = inp.params
+    y_center, y_scale = _get_scaler_params(
+        inp.bundle['scaler'], cfg.target_variables[0], kind='target'
+    )
+    cms_factor = float(inp.area_km2) * _CMS_PER_MM_DAY_KM2
+    y_scaled_arr = (((inp.y_cms_arr / cms_factor) - y_center) / y_scale).astype(
         np.float32
     )
-
     batch_for_da: dict[str, Any] = {
-        'x_d_hindcast': model_input['x_d_hindcast'],
-        'x_d_forecast': model_input['x_d_forecast'],
-        'x_s': model_input['x_s'],
+        **inp.model_input,
         'y': torch.from_numpy(
-            y_scaled_arr.reshape(1, seq_len + lead_time, 1)
+            y_scaled_arr.reshape(1, inp.seq_len + inp.lead_time, 1)
         ).to(torch.float32),
     }
-    if 'x_s_local' in model_input:
-        batch_for_da['x_s_local'] = model_input['x_s_local']
-
     if params.loss == 'NSE':
-        valid_scaled = y_scaled_arr[:seq_len][
-            np.isfinite(y_scaled_arr[:seq_len])
+        valid_scaled = y_scaled_arr[: inp.seq_len][
+            np.isfinite(y_scaled_arr[: inp.seq_len])
         ]
         std_val = (
             float(np.std(valid_scaled)) if len(valid_scaled) >= 2 else 1.0  # noqa: PLR2004
@@ -7309,32 +6597,49 @@ def _prepare_variational_loss_and_batch(  # noqa: PLR0913
             params.early_stopping_tolerance
         )
 
-    parent_dict = dict(cfg.as_dict())
-    parent_dict['seq_length'] = int(seq_len + lead_time)
-    parent_dict['lead_time'] = int(lead_time)
+    parent_dict = {
+        **cfg.as_dict(),
+        'seq_length': int(inp.seq_len + inp.lead_time),
+        'lead_time': int(inp.lead_time),
+    }
     assim_cfg = AssimilationConfig(da_block, parent_cfg=parent_dict)
-
     loss_obj = get_loss_obj(assim_cfg, per_sequence=True)
     loss_obj.set_regularization_terms(get_regularization_obj(assim_cfg))
-    fits_head_outputs = params.loss == 'CMAL'
     loss_data: dict[str, torch.Tensor] = {
-        'y': batch_for_da['y'][:, win_start_idx:win_end_idx],
+        'y': batch_for_da['y'][:, win_start_idx : inp.seq_len]
     }
     if 'per_basin_target_stds' in batch_for_da:
         loss_data['per_basin_target_stds'] = batch_for_da[
             'per_basin_target_stds'
         ]
-    weights_map = {
-        name: float(spec['regularization_weight'])
-        for name, spec in assim_cfg.assimilation_components.items()
-    }
-    return (
-        batch_for_da,
-        assim_cfg,
-        loss_obj,
-        loss_data,
-        weights_map,
-        fits_head_outputs,
+    prior_full = _extract_full_embs(prior_dict, inp.seq_len)
+    return _VariationalStepContext(
+        model=inp.bundle['model'],
+        bundle=inp.bundle,
+        batch_for_da=batch_for_da,
+        assim_cfg=assim_cfg,
+        loss_obj=loss_obj,
+        loss_data=loss_data,
+        weights_map={
+            name: float(spec['regularization_weight'])
+            for name, spec in assim_cfg.assimilation_components.items()
+        },
+        fits_head_outputs=params.loss == 'CMAL',
+        prior_full_embeddings=prior_full,
+        prior_window_refs={
+            c: _slice_window_emb(prior_full[c], c, win_start_idx, inp.seq_len)
+            for c in params.component_names
+        },
+        prior_q_cms=prior_q_cms,
+        y_cms_arr=inp.y_cms_arr,
+        area_km2=inp.area_km2,
+        hindcast_dates=inp.hindcast_dates,
+        forecast_dates=inp.forecast_dates,
+        win_start_idx=win_start_idx,
+        win_end_idx=inp.seq_len,
+        seq_len=inp.seq_len,
+        lead_time=inp.lead_time,
+        params=params,
     )
 
 
@@ -7385,10 +6690,7 @@ def _init_or_resume_variational_session(
                 'Variational DA session (available steps: 0..'
                 f'{max(step_embs_map)}).'
             )
-        cur_full_embeddings = {
-            k: v.detach().float().clone()
-            for k, v in step_embs_map[target_from].items()
-        }
+        cur_full_embeddings = _clone_embs(step_embs_map[target_from])
         history_list = [
             h for h in history_list if int(h.get('step', 0)) <= target_from
         ]
@@ -7410,10 +6712,7 @@ def _init_or_resume_variational_session(
             step_edits_map,
         )
 
-    cur_full_embeddings = {
-        k: v.detach().float().clone()
-        for k, v in ctx.prior_full_embeddings.items()
-    }
+    cur_full_embeddings = _clone_embs(ctx.prior_full_embeddings)
     with torch.no_grad():
         _, prior_tot_l, prior_obs_l, prior_reg_l = _eval_da_loss_tensors(
             ctx, prior_dict, ctx.prior_window_refs
@@ -7425,18 +6724,12 @@ def _init_or_resume_variational_session(
         ctx.prior_full_embeddings,
         (prior_tot_l, prior_obs_l, prior_reg_l),
     )
-    step_embs_map = {
-        0: {
-            k: v.detach().float().clone()
-            for k, v in ctx.prior_full_embeddings.items()
-        }
-    }
     empty_edits = _empty_variational_edit_state(ctx.seq_len)
     return (
         0,
         cur_full_embeddings,
         [step0_entry],
-        step_embs_map,
+        {0: _clone_embs(ctx.prior_full_embeddings)},
         empty_edits,
         {0: empty_edits},
     )
@@ -7466,21 +6759,16 @@ def _run_variational_optimization_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
         return cur_full_embeddings, cur_step, steps_ran, cancelled, stop_reason
 
     active_window_tensors: dict[str, torch.Tensor] = {
-        c_name: (
-            cur_full_embeddings[c_name]
-            .detach()
-            .float()
-            .clone()
-            .requires_grad_(requires_grad=True)
-            if c_name == 'static_embedding'
-            else cur_full_embeddings[c_name][
-                :, ctx.win_start_idx : ctx.win_end_idx
-            ]
-            .detach()
-            .float()
-            .clone()
-            .requires_grad_(requires_grad=True)
+        c_name: _slice_window_emb(
+            cur_full_embeddings[c_name],
+            c_name,
+            ctx.win_start_idx,
+            ctx.win_end_idx,
         )
+        .detach()
+        .float()
+        .clone()
+        .requires_grad_(requires_grad=True)
         for c_name in comp_names
     }
     param_groups: list[dict[str, Any]] = []
@@ -7506,10 +6794,7 @@ def _run_variational_optimization_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     cancelled = True
                     break
 
-                last_finite_win = {
-                    k: v.detach().clone()
-                    for k, v in active_window_tensors.items()
-                }
+                last_finite_win = _clone_embs(active_window_tensors)
                 optimizer.zero_grad()
 
                 fwd_overrides, fwd_slice = _build_observed_overrides(
@@ -7568,10 +6853,7 @@ def _run_variational_optimization_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     break
 
                 with torch.no_grad():
-                    detached_active = {
-                        k: v.detach().clone()
-                        for k, v in active_window_tensors.items()
-                    }
+                    detached_active = _clone_embs(active_window_tensors)
                     eval_overrides, eval_slice = _build_observed_overrides(
                         ctx,
                         cur_full_embeddings,
@@ -7584,17 +6866,9 @@ def _run_variational_optimization_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                         assimilation_slice=eval_slice,
                         return_embeddings=True,
                     )
-                    cur_full_embeddings = {
-                        c_name: (
-                            post_dict[c_name].detach().float().clone()
-                            if c_name == 'static_embedding'
-                            else post_dict[c_name][:, : ctx.seq_len]
-                            .detach()
-                            .float()
-                            .clone()
-                        )
-                        for c_name in _ALL_ASSIMILATION_COMPONENTS
-                    }
+                    cur_full_embeddings = _extract_full_embs(
+                        post_dict, ctx.seq_len
+                    )
                     _, step_tot_l, step_obs_l, step_reg_l = (
                         _eval_da_loss_tensors(ctx, post_dict, detached_active)
                     )
@@ -7609,10 +6883,7 @@ def _run_variational_optimization_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     (step_tot_l, step_obs_l, step_reg_l),
                 )
                 history_list.append(step_entry)
-                step_embs_map[cur_step] = {
-                    k: v.detach().float().clone()
-                    for k, v in cur_full_embeddings.items()
-                }
+                step_embs_map[cur_step] = _clone_embs(cur_full_embeddings)
                 step_edits_map[cur_step] = merged_edits
                 _update_user_da_progress(
                     user_key,
@@ -7631,7 +6902,197 @@ def _run_variational_optimization_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
     return cur_full_embeddings, cur_step, steps_ran, cancelled, stop_reason
 
 
-def run_variational_assimilation_for_basin(  # noqa: PLR0913, PLR0915
+def _check_variational_stop_reason(
+    inp: _VariationalInputs,
+    stop_reason: str | None,
+    steps_ran: int,
+    base_step: int,
+    cur_step: int,
+) -> None:
+    """Raise on immediate non-finite failure; warn if stopped mid-run."""
+    if stop_reason is None or stop_reason == 'converged':
+        return
+    reason_txt = stop_reason.replace('_', ' ')
+    if steps_ran == 0:
+        msg = (
+            f'Variational DA for {inp.cid_str} produced a {reason_txt} at the '
+            f'first backprop step (Step {base_step + 1}); no latent update '
+            'could be applied. Reduce the learning rate or the assimilation '
+            'window.'
+        )
+        _update_user_da_progress(inp.user_key, event='error', error=msg)
+        raise RuntimeError(msg)
+    logger.warning(
+        'Variational DA for %s stopped after %d of %d steps at Step %d '
+        'because of a %s; returning the last finite state.',
+        inp.cid_str,
+        steps_ran,
+        inp.params.epochs,
+        cur_step,
+        reason_txt,
+    )
+
+
+def _execute_variational_locked(
+    inp: _VariationalInputs, cancel_ev: threading.Event
+) -> dict[str, Any]:
+    """Run prior evaluation, variational optimization, and session commit."""
+    model: MeanEmbeddingForecastLSTM = inp.bundle['model']
+    with inp.bundle['lock']:
+        orig_seq_length = model.seq_length
+        try:
+            model.seq_length = inp.seq_len
+            model.__dict__.pop('_preloaded_state', None)
+            with torch.no_grad():
+                prior_dict = model(inp.model_input, return_embeddings=True)
+                prior_mm, prior_q_cms, prior_q = _unscale_predictions(
+                    prior_dict, inp.bundle, inp.area_km2, inp.lead_time
+                )
+            p_fc, p_hc, p_peak, p_peak_d = _format_forecast_and_hindcast_series(
+                prior_mm,
+                prior_q_cms,
+                prior_q,
+                inp.hindcast_dates,
+                inp.forecast_dates,
+            )
+            prior = _PriorForecastSummary(p_hc, p_fc, p_peak, p_peak_d)
+            finite_hc_idx = np.where(np.isfinite(inp.y_cms_arr[: inp.seq_len]))[
+                0
+            ]
+            if len(finite_hc_idx) == 0:
+                _update_user_da_progress(inp.user_key, event='skipped')
+                return _build_variational_result(
+                    applied=False,
+                    cid_str=inp.cid_str,
+                    model_id=inp.model_id,
+                    issue_date_str=inp.issue_date_str,
+                    params=inp.params,
+                    window_end_date=format_date_str(inp.hindcast_dates[-1]),
+                    prior=prior,
+                )
+
+            last_obs_idx = int(finite_hc_idx[-1])
+            effective_window = int(
+                np.clip(
+                    inp.params.window_days
+                    + max(0, inp.seq_len - 1 - last_obs_idx),
+                    1,
+                    max(1, inp.seq_len),
+                )
+            )
+            win_start_idx = inp.seq_len - effective_window
+            step_ctx = _build_variational_step_context(
+                inp, prior_dict, prior_q_cms, win_start_idx, effective_window
+            )
+            (
+                base_step,
+                cur_embs,
+                history_list,
+                step_embs_map,
+                prior_edits,
+                step_edits_map,
+            ) = _init_or_resume_variational_session(
+                session_key=inp.session_key,
+                cid_str=inp.cid_str,
+                issue_date_str=inp.issue_date_str,
+                prior_dict=prior_dict,
+                ctx=step_ctx,
+            )
+            prior_rmse, n_valid_obs = _compute_window_rmse(
+                inp.y_cms_arr, prior_q_cms, win_start_idx, inp.seq_len
+            )
+            _DA_PROGRESS.update(
+                inp.user_key,
+                lambda st: st.update(
+                    base_step=base_step,
+                    current_step=base_step,
+                    target_step=base_step + inp.params.epochs,
+                    total_steps=inp.params.epochs,
+                    window_rmse_cms=prior_rmse,
+                    prior_window_rmse_cms=prior_rmse,
+                    **(
+                        {
+                            'message': _da_start_message(
+                                base_step, inp.params.epochs
+                            )
+                        }
+                        if st.get('active')
+                        else {}
+                    ),
+                ),
+            )
+            t_start = time.perf_counter()
+            cur_embs, cur_step, steps_ran, cancelled, stop_reason = (
+                _run_variational_optimization_loop(
+                    user_key=inp.user_key,
+                    base_step=base_step,
+                    cur_full_embeddings=cur_embs,
+                    history_list=history_list,
+                    step_embs_map=step_embs_map,
+                    prior_edits=prior_edits,
+                    step_edits_map=step_edits_map,
+                    cancel_ev=cancel_ev,
+                    ctx=step_ctx,
+                )
+            )
+        finally:
+            model.seq_length = orig_seq_length
+            model.__dict__.pop('_preloaded_state', None)
+
+    _check_variational_stop_reason(
+        inp, stop_reason, steps_ran, base_step, cur_step
+    )
+    latest = history_list[-1]
+    eff_stop = 'cancelled' if cancelled else stop_reason
+    _update_user_da_progress(
+        inp.user_key,
+        event='cancelled' if cancelled else 'complete',
+        current_step=cur_step,
+        steps_completed=steps_ran,
+        total_loss=latest.get('total_loss'),
+        obs_loss=latest.get('obs_loss'),
+        reg_loss=latest.get('reg_loss'),
+        window_rmse_cms=latest.get('window_rmse_cms'),
+        stop_reason=eff_stop,
+    )
+    with _DA_SESSION_LOCK:
+        lru_set(
+            _DA_SESSIONS_BY_KEY,
+            inp.session_key,
+            {
+                'current_step': cur_step,
+                'current_embeddings': _clone_embs(cur_embs),
+                'step_embeddings': step_embs_map,
+                'step_edits': step_edits_map,
+                'history': history_list,
+                'updated_at': time.time(),
+            },
+            _MAX_DA_SESSIONS,
+        )
+    return _build_variational_result(
+        applied=True,
+        cid_str=inp.cid_str,
+        model_id=inp.model_id,
+        issue_date_str=inp.issue_date_str,
+        params=inp.params,
+        window_end_date=format_date_str(inp.hindcast_dates[inp.seq_len - 1]),
+        prior=prior,
+        history_list=history_list,
+        effective_window=effective_window,
+        window_start_date=format_date_str(inp.hindcast_dates[win_start_idx]),
+        anchor_date=format_date_str(inp.hindcast_dates[last_obs_idx]),
+        base_step=base_step,
+        current_step=cur_step,
+        steps_ran=steps_ran,
+        cancelled=cancelled,
+        stop_reason=eff_stop,
+        n_valid_obs=n_valid_obs,
+        prior_rmse=prior_rmse,
+        elapsed_sec=time.perf_counter() - t_start,
+    )
+
+
+def run_variational_assimilation_for_basin(  # noqa: PLR0913
     username: str | None,
     catchment_id: str,
     *,
@@ -7654,390 +7115,107 @@ def run_variational_assimilation_for_basin(  # noqa: PLR0913, PLR0915
     temp_overrides: dict[str, float] | None = None,
     product_overrides: dict[str, dict[str, dict[str, float]]] | None = None,
 ) -> dict[str, Any]:
-    """Run iterative variational latent-embedding DA with step-by-step history.
-
-    Optimizes the selected latent embeddings of ``MeanEmbeddingForecastLSTM``
-    (``static_embedding``, ``hindcast_embedding``, ``forecast_embedding``)
-    over a causal observation window strictly preceding ``issue_date`` while
-    keeping all neural network weights frozen. Supports continuing from the
-    current or any previously inspected step with updated learning parameters,
-    live progress polling, and per-iteration visual inspection
-    (``epoch_history``).
-
-    Raises:
-        ValueError: If ``continue_session`` is requested without a server-side
-            session for this basin and issue date, ``from_step`` is not a
-            step of that session, or numeric parameters are non-finite.
-        RuntimeError: If the loss, gradient, or update is not finite at the
-            first requested step, so that no latent update can be applied.
-    """
+    """Run iterative variational latent-embedding DA with step history."""
     cid_str = str(catchment_id or '').strip()
     if not cid_str:
         raise ValueError('catchment_id is required for data assimilation.')
     user_key = _normalize_user_key(username)
     effective_model_id = _resolve_effective_model_id(model_id, model_run_dir)
-
-    t0 = resolve_issue_date(
-        username=username,
-        catchment_id=cid_str,
-        requested_issue_date=issue_date,
-        probe_ecmwf=False,
-    )
-    issue_date_str = _format_date_str(t0)
-    session_key = (user_key, cid_str, effective_model_id, issue_date_str)
-    if reset:
-        with _DA_SESSION_LOCK:
-            _DA_SESSIONS_BY_KEY.pop(session_key, None)
-
-    epochs_preview = int(
-        np.clip(
-            round(_require_finite_float(epochs, name='epochs')),
-            0,
-            _MAX_VARIATIONAL_EPOCHS,
-        )
-    )
-    cancel_ev = threading.Event()
-    with _DA_PROGRESS_LOCK:
-        _lru_set(
-            _DA_CANCEL_EVENTS, user_key, cancel_ev, _MAX_USER_STATE_ENTRIES
-        )
-    _init_user_da_progress(
-        user_key=user_key,
-        catchment_id=cid_str,
-        model_id=effective_model_id,
-        issue_date_str=issue_date_str,
-        base_step=0,
-        total_steps=epochs_preview,
-        prior_rmse=None,
-        message='Preparing model inputs for Variational DA...',
-    )
-
-    bundle = {
-        **_load_forecast_model_bundle(
-            run_dir=model_run_dir,
-            model_id=model_id,
-            username=username,
-        ),
-        'active_mode': 'coldstart',
-        'active_model_id': effective_model_id,
-    }
-    cfg: Config = bundle['cfg']
-    model: MeanEmbeddingForecastLSTM = bundle['model']
-    scaler: Scaler = bundle['scaler']
-    seq_len = int(cfg.seq_length or _DEFAULT_SPINUP_DAYS)
-    lead_time = int(cfg.lead_time or _DEFAULT_LEAD_TIME_DAYS)
-
-    params = _validate_variational_params(
-        seq_len=seq_len,
-        head_name=str(cfg.head or '').strip().lower(),
-        window_days=window_days,
-        regularization_weight=regularization_weight,
-        initial_learning_rate=initial_learning_rate,
-        epochs=epochs,
-        loss=loss,
-        assimilation_components=assimilation_components,
-        clip_gradient_norm=clip_gradient_norm,
-        early_stopping_tolerance=early_stopping_tolerance,
-        continue_session=continue_session,
-        reset=reset,
-        from_step=from_step,
-    )
-
     overrides = _unpack_override_payloads(
-        precip_overrides,
-        temp_overrides,
-        product_overrides,
-        is_what_if=False,
-    )
-    model_input, hindcast_dates, forecast_dates, area_km2 = (
-        _assemble_inference_tensors(
-            username=username,
-            catchment_id=cid_str,
-            issue_date=t0,
-            bundle=bundle,
-            overrides=overrides,
-        )
+        precip_overrides, temp_overrides, product_overrides, is_what_if=False
     )
 
-    obs_list = (
-        list(observed_series)
-        if observed_series is not None
-        else load_realtime_streamflow_series(username, cid_str, max_points=None)
-    )
-    obs_by_date: dict[str, float] = {}
-    for pt in obs_list:
-        d_str = str(pt.get('date') or '').strip()
-        q_val = _clean_float(pt.get('discharge_cms'))
-        if d_str and q_val is not None and q_val >= 0.0:
-            obs_by_date[d_str] = q_val
-
-    # Strictly causal: populate only hindcast dates [t0 - seq_len, t0 - 1].
-    y_cms_arr = np.full(seq_len + lead_time, np.nan, dtype=np.float32)
-    for idx, d_ts in enumerate(hindcast_dates):
-        d_str = _format_date_str(d_ts)
-        if d_str in obs_by_date:
-            y_cms_arr[idx] = obs_by_date[d_str]
-
-    with bundle['lock']:
-        orig_seq_length = model.seq_length
+    with _user_da_lock(user_key):
         try:
-            model.seq_length = seq_len
-            model.__dict__.pop('_preloaded_state', None)
-            with torch.no_grad():
-                prior_dict = model(model_input, return_embeddings=True)
-                prior_mm, prior_q_cms, prior_quantiles = _unscale_predictions(
-                    pred_dict=prior_dict,
-                    bundle=bundle,
-                    area_km2=area_km2,
-                    lead_time=lead_time,
-                )
-
-            prior_fc_series, prior_hc_series, prior_peak_q, prior_peak_date = (
-                _format_forecast_and_hindcast_series(
-                    mm_per_day=prior_mm,
-                    q_cms=prior_q_cms,
-                    prob_quantiles_cms=prior_quantiles,
-                    hindcast_dates=hindcast_dates,
-                    forecast_dates=forecast_dates,
+            t0 = resolve_issue_date(
+                username=username,
+                catchment_id=cid_str,
+                requested_issue_date=issue_date,
+                probe_ecmwf=False,
+            )
+            issue_date_str = format_date_str(t0)
+            session_key = (
+                user_key,
+                cid_str,
+                effective_model_id,
+                issue_date_str,
+            )
+            if reset:
+                with _DA_SESSION_LOCK:
+                    _DA_SESSIONS_BY_KEY.pop(session_key, None)
+            cancel_ev = _DA_PROGRESS.new_cancel_event(user_key)
+            _init_user_da_progress(
+                user_key,
+                cid_str,
+                effective_model_id,
+                issue_date_str,
+                message='Preparing model inputs for Variational DA...',
+            )
+            bundle = {
+                **_load_forecast_model_bundle(
+                    run_dir=model_run_dir, model_id=model_id, username=username
+                ),
+                'active_mode': 'coldstart',
+                'active_model_id': effective_model_id,
+            }
+            cfg: Config = bundle['cfg']
+            seq_len = int(cfg.seq_length or _DEFAULT_SPINUP_DAYS)
+            lead_time = int(cfg.lead_time or _DEFAULT_LEAD_TIME_DAYS)
+            params = _validate_variational_params(
+                seq_len=seq_len,
+                head_name=str(cfg.head or '').strip().lower(),
+                window_days=window_days,
+                regularization_weight=regularization_weight,
+                initial_learning_rate=initial_learning_rate,
+                epochs=epochs,
+                loss=loss,
+                assimilation_components=assimilation_components,
+                clip_gradient_norm=clip_gradient_norm,
+                early_stopping_tolerance=early_stopping_tolerance,
+                continue_session=continue_session,
+                reset=reset,
+                from_step=from_step,
+            )
+            model_input, hindcast_dates, forecast_dates, area_km2 = (
+                _assemble_inference_tensors(
+                    username, cid_str, t0, bundle, overrides
                 )
             )
-
-            finite_hc_idx = np.where(np.isfinite(y_cms_arr[:seq_len]))[0]
-            if len(finite_hc_idx) == 0:
-                _update_user_da_progress(user_key, event='skipped')
-                return _build_variational_result(
-                    applied=False,
+            obs_src = (
+                observed_series
+                if observed_series is not None
+                else load_realtime_streamflow_series(
+                    username, cid_str, max_points=None
+                )
+            )
+            obs_by_date = _index_series_by_date(obs_src, non_negative=True)
+            # Strictly causal: populate only [t0 - seq_len, t0 - 1].
+            y_cms_arr = np.full(seq_len + lead_time, np.nan, dtype=np.float32)
+            for idx, d_ts in enumerate(hindcast_dates):
+                if (d_str := format_date_str(d_ts)) in obs_by_date:
+                    y_cms_arr[idx] = obs_by_date[d_str]
+            return _execute_variational_locked(
+                _VariationalInputs(
+                    user_key=user_key,
                     cid_str=cid_str,
                     model_id=effective_model_id,
                     issue_date_str=issue_date_str,
+                    session_key=session_key,
+                    bundle=bundle,
+                    model_input=model_input,
+                    hindcast_dates=hindcast_dates,
+                    forecast_dates=forecast_dates,
+                    y_cms_arr=y_cms_arr,
+                    area_km2=area_km2,
+                    seq_len=seq_len,
+                    lead_time=lead_time,
                     params=params,
-                    window_end_date=_format_date_str(hindcast_dates[-1]),
-                    prior_hc_series=prior_hc_series,
-                    prior_fc_series=prior_fc_series,
-                    prior_peak_q=prior_peak_q,
-                    prior_peak_date=prior_peak_date,
-                )
-
-            last_obs_idx = int(finite_hc_idx[-1])
-            lag_steps = max(0, (seq_len - 1) - last_obs_idx)
-            effective_window = int(
-                np.clip(params.window_days + lag_steps, 1, max(1, seq_len))
+                ),
+                cancel_ev,
             )
-            win_start_idx = seq_len - effective_window
-            win_end_idx = seq_len
-
-            (
-                batch_for_da,
-                assim_cfg,
-                loss_obj,
-                loss_data,
-                weights_map,
-                fits_head_outputs,
-            ) = _prepare_variational_loss_and_batch(
-                cfg=cfg,
-                scaler=scaler,
-                model_input=model_input,
-                y_cms_arr=y_cms_arr,
-                area_km2=area_km2,
-                seq_len=seq_len,
-                lead_time=lead_time,
-                win_start_idx=win_start_idx,
-                win_end_idx=win_end_idx,
-                effective_window=effective_window,
-                params=params,
-            )
-
-            prior_full_embeddings: dict[str, torch.Tensor] = {
-                c_name: (
-                    prior_dict[c_name].detach().float().clone()
-                    if c_name == 'static_embedding'
-                    else prior_dict[c_name][:, :seq_len]
-                    .detach()
-                    .float()
-                    .clone()
-                )
-                for c_name in _ALL_ASSIMILATION_COMPONENTS
-            }
-            prior_window_refs: dict[str, torch.Tensor] = {
-                c_name: (
-                    prior_full_embeddings[c_name]
-                    if c_name == 'static_embedding'
-                    else prior_full_embeddings[c_name][
-                        :, win_start_idx:win_end_idx
-                    ]
-                )
-                for c_name in params.component_names
-            }
-            step_ctx = _VariationalStepContext(
-                model=model,
-                bundle=bundle,
-                batch_for_da=batch_for_da,
-                assim_cfg=assim_cfg,
-                loss_obj=loss_obj,
-                loss_data=loss_data,
-                weights_map=weights_map,
-                fits_head_outputs=fits_head_outputs,
-                prior_full_embeddings=prior_full_embeddings,
-                prior_window_refs=prior_window_refs,
-                prior_q_cms=prior_q_cms,
-                y_cms_arr=y_cms_arr,
-                area_km2=area_km2,
-                hindcast_dates=hindcast_dates,
-                forecast_dates=forecast_dates,
-                win_start_idx=win_start_idx,
-                win_end_idx=win_end_idx,
-                seq_len=seq_len,
-                lead_time=lead_time,
-                params=params,
-            )
-
-            (
-                base_step,
-                cur_full_embeddings,
-                history_list,
-                step_embs_map,
-                prior_edits,
-                step_edits_map,
-            ) = _init_or_resume_variational_session(
-                session_key=session_key,
-                cid_str=cid_str,
-                issue_date_str=issue_date_str,
-                prior_dict=prior_dict,
-                ctx=step_ctx,
-            )
-
-            win_obs = y_cms_arr[win_start_idx:win_end_idx]
-            win_prior = prior_q_cms[win_start_idx:win_end_idx]
-            valid_prior_win = np.isfinite(win_obs) & np.isfinite(win_prior)
-            n_valid_obs = int(np.sum(valid_prior_win))
-            prior_rmse: float | None = (
-                round(
-                    float(
-                        np.sqrt(
-                            np.mean(
-                                (
-                                    win_prior[valid_prior_win]
-                                    - win_obs[valid_prior_win]
-                                )
-                                ** 2
-                            )
-                        )
-                    ),
-                    3,
-                )
-                if n_valid_obs > 0
-                else None
-            )
-
-            _init_user_da_progress(
-                user_key=user_key,
-                catchment_id=cid_str,
-                model_id=effective_model_id,
-                issue_date_str=issue_date_str,
-                base_step=base_step,
-                total_steps=params.epochs,
-                prior_rmse=prior_rmse,
-            )
-
-            t_start = time.perf_counter()
-            (
-                cur_full_embeddings,
-                cur_step,
-                steps_ran,
-                cancelled,
-                stop_reason,
-            ) = _run_variational_optimization_loop(
-                user_key=user_key,
-                base_step=base_step,
-                cur_full_embeddings=cur_full_embeddings,
-                history_list=history_list,
-                step_embs_map=step_embs_map,
-                prior_edits=prior_edits,
-                step_edits_map=step_edits_map,
-                cancel_ev=cancel_ev,
-                ctx=step_ctx,
-            )
-        finally:
-            model.seq_length = orig_seq_length
-            model.__dict__.pop('_preloaded_state', None)
-
-    if stop_reason is not None and stop_reason != 'converged':
-        if steps_ran == 0:
-            msg = (
-                f'Variational DA for {cid_str} produced a '
-                f'{stop_reason.replace("_", " ")} at the first backprop step '
-                f'(Step {base_step + 1}); no latent update could be applied. '
-                'Reduce the learning rate or the assimilation window.'
-            )
-            _update_user_da_progress(user_key, event='error', error=msg)
-            raise RuntimeError(msg)
-        logger.warning(
-            'Variational DA for %s stopped after %d of %d steps at Step %d '
-            'because of a %s; returning the last finite state.',
-            cid_str,
-            steps_ran,
-            params.epochs,
-            cur_step,
-            stop_reason.replace('_', ' '),
-        )
-
-    elapsed_sec = time.perf_counter() - t_start
-    latest_entry = history_list[-1]
-    effective_stop_reason = 'cancelled' if cancelled else stop_reason
-    _update_user_da_progress(
-        user_key,
-        event='cancelled' if cancelled else 'complete',
-        current_step=cur_step,
-        steps_completed=steps_ran,
-        total_loss=latest_entry.get('total_loss'),
-        obs_loss=latest_entry.get('obs_loss'),
-        reg_loss=latest_entry.get('reg_loss'),
-        window_rmse_cms=latest_entry.get('window_rmse_cms'),
-        stop_reason=effective_stop_reason,
-    )
-
-    with _DA_SESSION_LOCK:
-        _lru_set(
-            _DA_SESSIONS_BY_KEY,
-            session_key,
-            {
-                'current_step': cur_step,
-                'current_embeddings': {
-                    k: v.detach().float().clone()
-                    for k, v in cur_full_embeddings.items()
-                },
-                'step_embeddings': step_embs_map,
-                'step_edits': step_edits_map,
-                'history': history_list,
-                'updated_at': time.time(),
-            },
-            _MAX_DA_SESSIONS,
-        )
-
-    return _build_variational_result(
-        applied=True,
-        cid_str=cid_str,
-        model_id=effective_model_id,
-        issue_date_str=issue_date_str,
-        params=params,
-        effective_window=effective_window,
-        window_start_date=_format_date_str(hindcast_dates[win_start_idx]),
-        window_end_date=_format_date_str(hindcast_dates[win_end_idx - 1]),
-        anchor_date=_format_date_str(hindcast_dates[last_obs_idx]),
-        prior_hc_series=prior_hc_series,
-        prior_fc_series=prior_fc_series,
-        prior_peak_q=prior_peak_q,
-        prior_peak_date=prior_peak_date,
-        base_step=base_step,
-        current_step=cur_step,
-        steps_ran=steps_ran,
-        cancelled=cancelled,
-        stop_reason=effective_stop_reason,
-        n_valid_obs=n_valid_obs,
-        prior_rmse=prior_rmse,
-        history_list=history_list,
-        elapsed_sec=elapsed_sec,
-    )
+        except Exception as exc:
+            _fail_active_da_progress(user_key, error=str(exc))
+            raise
 
 
 def _resolve_nudging_baseline_series(  # noqa: PLR0913
@@ -8054,41 +7232,41 @@ def _resolve_nudging_baseline_series(  # noqa: PLR0913
     list[dict[str, Any]],
     str | None,
     float | None,
+    float | None,
 ]:
-    """Return baseline forecast/hindcast series, using cache or run fallback."""
+    """Return baseline series, issue date, peak discharge, and area_km2."""
     fc_in = list(forecast_series or [])
     hc_in = list(hindcast_series or [])
     eff_issue = issue_date
-    base_peak: float | None = None
+    if forecast_series is not None:
+        return fc_in, hc_in, eff_issue, None, None
+
     effective_model_id = _resolve_effective_model_id(model_id, model_run_dir)
-    if forecast_series is None and not fc_in:
-        cached_fc = load_cached_daily_forecast(
-            username, catchment_id, effective_model_id
-        )
-        if cached_fc and cached_fc.get('forecast'):
-            fc_in = list(cached_fc.get('forecast') or [])
-            hc_in = list(cached_fc.get('hindcast_tail') or [])
-            base_peak = _clean_float(cached_fc.get('peak_discharge_cms'))
-            if not eff_issue or str(eff_issue).strip().lower() == 'latest':
-                eff_issue = cached_fc.get('issue_date')
-        else:
-            try:
-                base_run = run_forecast_model(
-                    username=username,
-                    catchment_id=catchment_id,
-                    mode='coldstart',
-                    requested_issue_date=issue_date,
-                    model_id=model_id,
-                    model_run_dir=model_run_dir,
-                )
-                fc_in = list(base_run.get('forecast') or [])
-                hc_in = list(base_run.get('hindcast_tail') or [])
-                base_peak = _clean_float(base_run.get('peak_discharge_cms'))
-                if not eff_issue or str(eff_issue).strip().lower() == 'latest':
-                    eff_issue = base_run.get('issue_date')
-            except (ValueError, FileNotFoundError, KeyError):
-                pass
-    return fc_in, hc_in, eff_issue, base_peak
+    source = load_cached_daily_forecast(
+        username, catchment_id, effective_model_id
+    )
+    if not (source and source.get('forecast')):
+        source = None
+        with contextlib.suppress(ValueError, FileNotFoundError, KeyError):
+            source = run_forecast_model(
+                username=username,
+                catchment_id=catchment_id,
+                mode='coldstart',
+                requested_issue_date=issue_date,
+                model_id=model_id,
+                model_run_dir=model_run_dir,
+            )
+    if not source:
+        return fc_in, hc_in, eff_issue, None, None
+    if not eff_issue or str(eff_issue).strip().lower() == 'latest':
+        eff_issue = source.get('issue_date')
+    return (
+        list(source.get('forecast') or []),
+        list(source.get('hindcast_tail') or []),
+        eff_issue,
+        clean_float(source.get('peak_discharge_cms')),
+        clean_float(source.get('area_km2')),
+    )
 
 
 def _resolve_nudging_issue_date(
@@ -8096,6 +7274,8 @@ def _resolve_nudging_issue_date(
     catchment_id: str,
     eff_issue: str | None,
     fc_in: Sequence[dict[str, Any]],
+    *,
+    fallback_to_store: bool = True,
 ) -> str | None:
     """Resolve explicit, timestamped, ``'latest'``, or ``None`` issue date."""
     raw_eff = str(eff_issue or '').strip()
@@ -8114,10 +7294,10 @@ def _resolve_nudging_issue_date(
         ),
         default=None,
     )
-    if inferred is not None:
+    if inferred is not None or not fallback_to_store or not catchment_id:
         return inferred
     with contextlib.suppress(ValueError):
-        return _format_date_str(
+        return format_date_str(
             resolve_issue_date(
                 username=username,
                 catchment_id=catchment_id,
@@ -8126,6 +7306,27 @@ def _resolve_nudging_issue_date(
             )
         )
     return None
+
+
+def _lookup_optional_basin_area_km2(
+    username: str | None, catchment_id: str
+) -> float | None:
+    pm = profile_manager.get_profile_manager()
+    return resolve_basin_area_km2(
+        username,
+        catchment_id,
+        fallback_loader=lambda: read_profile_static_csv_attributes(
+            [
+                pm.get_caravan_attributes_dir(username),
+                pm.get_attributes_dir(username),
+            ],
+            catchment_id,
+            numeric_only=True,
+        ),
+        allow_missing=True,
+        include_extended_keys=True,
+        pm=pm,
+    )
 
 
 def run_data_assimilation_for_basin(  # noqa: PLR0913
@@ -8170,17 +7371,24 @@ def run_data_assimilation_for_basin(  # noqa: PLR0913
                 username, cid_str, max_points=None
             )
         )
-        fc_in, hc_in, eff_issue, base_peak = _resolve_nudging_baseline_series(
-            username=username,
-            catchment_id=cid_str,
-            forecast_series=forecast_series,
-            hindcast_series=hindcast_series,
-            issue_date=issue_date,
-            model_id=model_id,
-            model_run_dir=model_run_dir,
+        fc_in, hc_in, eff_issue, base_peak, base_area = (
+            _resolve_nudging_baseline_series(
+                username=username,
+                catchment_id=cid_str,
+                forecast_series=forecast_series,
+                hindcast_series=hindcast_series,
+                issue_date=issue_date,
+                model_id=model_id,
+                model_run_dir=model_run_dir,
+            )
         )
         eff_issue = _resolve_nudging_issue_date(
             username, cid_str, eff_issue, fc_in
+        )
+        area_km2 = (
+            base_area
+            if base_area is not None
+            else _lookup_optional_basin_area_km2(username, cid_str)
         )
         res = compute_nudging_postprocessing(
             forecast_series=fc_in,
@@ -8190,13 +7398,16 @@ def run_data_assimilation_for_basin(  # noqa: PLR0913
             rho=rho,
             alpha=alpha,
             window_days=window_days,
+            area_km2=area_km2,
         )
-        res['catchment_id'] = cid_str
-        res['basin_id'] = cid_str
-        res['issue_date'] = eff_issue
-        res['baseline_forecast'] = fc_in
-        res['baseline_hindcast_tail'] = hc_in
-        res['baseline_peak_discharge_cms'] = base_peak
+        res.update(
+            catchment_id=cid_str,
+            basin_id=cid_str,
+            issue_date=eff_issue,
+            baseline_forecast=fc_in,
+            baseline_hindcast_tail=hc_in,
+            baseline_peak_discharge_cms=base_peak,
+        )
         return res
 
     if norm_method in (
@@ -8206,39 +7417,32 @@ def run_data_assimilation_for_basin(  # noqa: PLR0913
         '4dvar',
         '4d_var',
     ):
-        try:
-            return run_variational_assimilation_for_basin(
-                username=username,
-                catchment_id=cid_str,
-                issue_date=issue_date,
-                window_days=(
-                    _DEFAULT_VARIATIONAL_WINDOW_DAYS
-                    if window_days is None
-                    else window_days
-                ),
-                regularization_weight=regularization_weight,
-                initial_learning_rate=initial_learning_rate,
-                epochs=epochs,
-                loss=loss,
-                assimilation_components=assimilation_components,
-                clip_gradient_norm=clip_gradient_norm,
-                early_stopping_tolerance=early_stopping_tolerance,
-                continue_session=continue_session,
-                reset=reset,
-                from_step=from_step,
-                observed_series=observed_series,
-                model_id=model_id,
-                model_run_dir=model_run_dir,
-                precip_overrides=precip_overrides,
-                temp_overrides=temp_overrides,
-                product_overrides=product_overrides,
-            )
-        except Exception as exc:
-            # Setup failures (missing stores, invalid session, ...) happen
-            # after the live progress state was registered; close it out so
-            # the progress poller never reports a dead run as active.
-            _fail_active_da_progress(username, error=str(exc))
-            raise
+        return run_variational_assimilation_for_basin(
+            username=username,
+            catchment_id=cid_str,
+            issue_date=issue_date,
+            window_days=(
+                _DEFAULT_VARIATIONAL_WINDOW_DAYS
+                if window_days is None
+                else window_days
+            ),
+            regularization_weight=regularization_weight,
+            initial_learning_rate=initial_learning_rate,
+            epochs=epochs,
+            loss=loss,
+            assimilation_components=assimilation_components,
+            clip_gradient_norm=clip_gradient_norm,
+            early_stopping_tolerance=early_stopping_tolerance,
+            continue_session=continue_session,
+            reset=reset,
+            from_step=from_step,
+            observed_series=observed_series,
+            model_id=model_id,
+            model_run_dir=model_run_dir,
+            precip_overrides=precip_overrides,
+            temp_overrides=temp_overrides,
+            product_overrides=product_overrides,
+        )
 
     raise ValueError(
         f'Unsupported data assimilation method {method!r}; expected '

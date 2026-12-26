@@ -1365,6 +1365,274 @@ class FineTuneServiceUnitTests(unittest.TestCase):
         finally:
             shutil.rmtree(rt_dyn_dir, ignore_errors=True)
 
+    def test_select_scaler_source_prefers_base_for_epoch0(self) -> None:
+        """prefer_base=True picks base_run_dir scaler even with local keys."""
+        pm = profile_manager.get_profile_manager()
+        root = pm.get_profile_dir(TEST_USER) / 'scaler_pref_test'
+        base_dir = root / 'base'
+        sess_dir = root / 'sess'
+        for path, val in (
+            (base_dir / 'scaler.zarr', 1.0),
+            (sess_dir / 'run' / 'scaler.zarr', 99.0),
+        ):
+            ds = xr.Dataset(
+                {
+                    'local_precipitation': (
+                        ('p',),
+                        np.array([val], np.float32),
+                    ),
+                    'local_temperature': (('p',), np.array([val], np.float32)),
+                },
+                coords={'p': ['center']},
+            )
+            atomic_write_zarr_v2(
+                ds, path, chunk_spec={}, coerce_string_coords=True
+            )
+        ep0_src = finetune_service._select_scaler_source_for_save(  # noqa: SLF001
+            base_dir, sess_dir, has_local_weights=True, prefer_base=True
+        )
+        ep1_src = finetune_service._select_scaler_source_for_save(  # noqa: SLF001
+            base_dir, sess_dir, has_local_weights=True, prefer_base=False
+        )
+        assert ep0_src == (base_dir / 'scaler.zarr').resolve()
+        assert ep1_src == (sess_dir / 'run' / 'scaler.zarr').resolve()
+
+    def test_symlink_and_corrupt_json_and_attr_dir_guards(self) -> None:
+        """Corrupt/symlinked JSON and symlinked attr dirs are rejected."""
+        _seed_hermetic_user_model(TEST_USER)
+        pm = profile_manager.get_profile_manager()
+        data_root = finetune_service._basin_data_root(TEST_USER, TEST_BASIN)  # noqa: SLF001
+        sess_dir = finetune_service._session_root(  # noqa: SLF001
+            TEST_USER, TEST_BASIN, SYNTH_MODEL_ID
+        )
+        data_root.mkdir(parents=True, exist_ok=True)
+        sess_dir.mkdir(parents=True, exist_ok=True)
+
+        # Corrupt upload_meta.json and session_state.json do not crash status.
+        (data_root / 'upload_meta.json').write_text('{bad', encoding='utf-8')
+        (sess_dir / 'session_state.json').write_text('{bad', encoding='utf-8')
+        ws = finetune_service.get_finetune_workspace_status(
+            TEST_USER, TEST_BASIN, SYNTH_MODEL_ID
+        )
+        assert ws['upload_meta'] == {}
+        assert ws['session']['current_epoch'] == 0
+
+        # Epoch-0 save tolerates corrupt session_state.json.
+        saved = finetune_service.save_finetune_checkpoint_to_inventory(
+            TEST_USER, TEST_BASIN, SYNTH_MODEL_ID, 0, 'Corrupt State Save'
+        )
+        assert saved['status'] == 'saved'
+
+        with tempfile.TemporaryDirectory() as ext_tmp:
+            ext_root = Path(ext_tmp)
+            secret_json = ext_root / 'secret.json'
+            secret_json.write_text('{"leaked": "yes"}', encoding='utf-8')
+            meta_link = data_root / 'upload_meta.json'
+            meta_link.unlink()
+            make_symlink(meta_link, secret_json)
+            assert finetune_service._read_json_dict(meta_link) == {}  # noqa: SLF001
+            with pytest.raises(ValueError, match='symlink'):
+                finetune_service._atomic_write_json(meta_link, {'ok': 1})  # noqa: SLF001
+            assert json.loads(secret_json.read_text(encoding='utf-8')) == {
+                'leaked': 'yes'
+            }
+            meta_link.unlink()
+
+            # Symlinked attributes directory is skipped directly by service,
+            # and ProfileManager also blocks symlinked caravan_csv subdir.
+            ext_attrs = ext_root / 'ext_attrs'
+            ext_attrs.mkdir()
+            (ext_attrs / 'a.csv').write_text(
+                f'gauge_id,secret_attr\n{TEST_BASIN},123.0\n', encoding='utf-8'
+            )
+            linked_attrs = ext_root / 'linked_attrs'
+            make_symlink(linked_attrs, ext_attrs)
+            with mock.patch.object(
+                pm, 'get_caravan_attributes_dir', return_value=linked_attrs
+            ):
+                loaded_attrs = (
+                    finetune_service._load_profile_static_attributes_for_basin(  # noqa: SLF001
+                        TEST_USER, TEST_BASIN
+                    )
+                )
+            assert 'secret_attr' not in loaded_attrs
+
+    def test_evaluate_dataset_predictions_weights_loss_by_batch_size(
+        self,
+    ) -> None:
+        """Mean evaluation loss weights each batch by its sample count."""
+
+        class _FakeModel(torch.nn.Module):
+            def pre_model_hook(
+                self, batch: dict[str, object], *, is_train: bool
+            ) -> dict[str, object]:
+                _ = is_train
+                return batch
+
+            def forward(self, batch: dict[str, object]) -> dict[str, object]:
+                return batch
+
+            def point_prediction(
+                self, output: dict[str, object]
+            ) -> torch.Tensor:
+                pred = output['pred']
+                assert isinstance(pred, torch.Tensor)
+                return pred
+
+        dates = pd.date_range('2022-01-01', periods=4, freq='D')
+        b1_dates = np.array([[dates[0]], [dates[1]], [dates[2]]])
+        b2_dates = np.array([[dates[3]]])
+        fake_batches = [
+            {'pred': torch.ones((3, 1, 1)), 'loss': 1.0, 'date': b1_dates},
+            {'pred': torch.ones((1, 1, 1)), 'loss': 5.0, 'date': b2_dates},
+        ]
+        scaler = mock.MagicMock()
+        scaler.scaler = xr.Dataset(
+            {'streamflow': (('parameter',), np.array([0.0, 1.0]))},
+            coords={'parameter': ['center', 'scale']},
+        )
+        ds = mock.MagicMock()
+        ds.lead_time = 1
+        ctx = finetune_service._EpochEvalContext(  # noqa: SLF001
+            model=_FakeModel(),
+            train_eval_ds=ds,
+            val_ds=ds,
+            loss_obj=lambda out, _xs: (torch.tensor(out['loss']), None),  # type: ignore[arg-type]
+            scaler=scaler,
+            common_dates=dates,
+            obs_series=np.ones(4, dtype=np.float32),
+            train_mask=np.array([True, True, False, False]),
+            val_mask=np.array([False, False, True, True]),
+            lead_time=1,
+            unfrozen_parts=[],
+        )
+        with mock.patch.object(
+            finetune_service, '_make_loader', return_value=fake_batches
+        ):
+            mean_loss, _, _ = finetune_service._evaluate_dataset_predictions(  # noqa: SLF001
+                ctx, ds
+            )
+        # (3 * 1.0 + 1 * 5.0) / 4 == 2.0 (unweighted would be 3.0).
+        assert mean_loss == pytest.approx(2.0)
+
+    def test_nondict_list_inputs_and_handoff_lstm_compatibility(self) -> None:
+        """List configs group compound prefixes & Handoff omits local key."""
+        pm = profile_manager.get_profile_manager()
+        root = pm.get_profile_dir(TEST_USER) / 'list_cfg_test'
+        root.mkdir(parents=True, exist_ok=True)
+        base_cfg = Config(
+            {
+                'experiment_name': 'handoff_test',
+                'run_dir': str(root),
+                'base_run_dir': str(root),
+                'dataset': 'multimet',
+                'model': 'handoff_forecast_lstm',
+                'head': 'regression',
+                'loss': 'MSE',
+                'optimizer': 'Adam',
+                'initial_learning_rate': 1e-3,
+                'learning_rate_strategy': 'ConstantLR',
+                'batch_size': 8,
+                'epochs': 1,
+                'hidden_size': 8,
+                'seq_length': 14,
+                'forecast_overlap': 7,
+                'lead_time': 3,
+                'predict_last_n': 3,
+                'hindcast_inputs': ['era5_land_total_precipitation_sum'],
+                'forecast_inputs': ['era5_land_total_precipitation_sum'],
+                'static_attributes': ['area'],
+                'target_variables': ['streamflow'],
+                'statics_embedding': {'type': 'fc', 'hiddens': [8]},
+                'hindcast_embedding': {'type': 'fc', 'hiddens': [8]},
+                'forecast_embedding': {'type': 'fc', 'hiddens': [8]},
+                'state_handoff_network': {
+                    'type': 'fc',
+                    'hiddens': [8],
+                    'activation': 'tanh',
+                    'dropout': 0.0,
+                },
+                'output_activation': 'linear',
+                'output_dropout': 0.0,
+                'initial_forget_bias': 3,
+                'device': 'cpu',
+                'compile': False,
+            },
+            dev_mode=True,
+        )
+        partition: dict[str, object] = {
+            'effective_seq_length': 10,
+            'train_start_date': '2022-01-01',
+            'train_end_date': '2022-01-20',
+            'validation_start_date': '2022-01-23',
+            'validation_end_date': '2022-02-10',
+        }
+        ft_cfg = finetune_service._build_finetune_config(  # noqa: SLF001
+            base_cfg,
+            base_run_dir=root,
+            run_dir=root / 'run',
+            zarr_root=root / 'zarr',
+            global_dyn_dir=root / 'global',
+            attr_path=root / 'attr.zarr',
+            partition=partition,
+            lead_time=3,
+            lr_val=1e-3,
+            loss_val='MSE',
+            lr_strat_val='ConstantLR',
+            bs_val=8,
+            include_local_forcing=False,
+        )
+        assert list(ft_cfg.hindcast_inputs) == ['era5_land']
+        assert list(ft_cfg.forecast_inputs) == ['era5_land']
+
+        # HandoffForecastLSTM has no shared_embeddings_fc (grp_mod is None).
+        dummy_ds = xr.Dataset(
+            {
+                'era5_land_total_precipitation_sum': (
+                    ('sample',),
+                    np.array([1.0, 2.0], dtype=np.float32),
+                ),
+                'area': (('sample',), np.array([10.0, 20.0], dtype=np.float32)),
+                'streamflow': (
+                    ('sample',),
+                    np.array([0.5, 1.5], dtype=np.float32),
+                ),
+            }
+        )
+        scaler = Scaler(
+            scaler_dir=root,
+            calculate_scaler=True,
+            custom_normalization={},
+            dataset=dummy_ds,
+        )
+        assert scaler.scaler is not None
+        atomic_write_zarr_v2(
+            scaler.scaler.compute().astype(np.float32),
+            root / 'scaler.zarr',
+            chunk_spec={},
+            coerce_string_coords=True,
+        )
+        base_cfg.dump_config(folder=root)
+        model = get_model(base_cfg)
+        torch.save(model.state_dict(), root / 'model_epoch001.pt')
+        spec = finetune_service._build_finetune_modules_spec(  # noqa: SLF001
+            ['shared_embeddings_fc.local_forcing'], model
+        )
+        assert spec == {'forecast_head': True}
+
+        info = finetune_service._inspect_model_from_run_dir(  # noqa: SLF001
+            'handoff_test',
+            'Handoff',
+            root,
+            extra_local_products={
+                'local_forcing': ['local_precipitation', 'local_temperature']
+            },
+        )
+        assert info['base_hindcast_products'] == ['era5_land']
+        assert finetune_service._default_finetune_modules_for_model(info) == [  # noqa: SLF001
+            'forecast_head'
+        ]
+
 
 @pytest.mark.integration
 class FineTuneWorkflowIntegrationTests(unittest.TestCase):
@@ -1993,6 +2261,156 @@ class FineTuneWorkflowIntegrationTests(unittest.TestCase):
         assert acct_summary['totals']['user_models_count'] == 2
 
         self._assert_same_slug_and_rollback()
+
+    def test_stale_reset_unlinks_state_and_omitted_resume_preserves_session(
+        self,
+    ) -> None:
+        """Stale reset removes session_state.json; omitted opts resume."""
+        pm = profile_manager.get_profile_manager()
+        era5_zarr = pm.get_dynamics_dir(self._USER) / 'ERA5' / 'timeseries.zarr'
+        dates = pd.date_range('2021-01-01', periods=DEFAULT_TEST_DAYS, freq='D')
+        era5_p = np.full(
+            (1, len(dates), EXPECTED_LEAD_TIME), 3.0, dtype=np.float32
+        )
+        era5_t = np.full(
+            (1, len(dates), EXPECTED_LEAD_TIME), 14.0, dtype=np.float32
+        )
+        atomic_write_zarr_v2(
+            xr.Dataset(
+                {
+                    'era5_precip': (('basin', 'date', 'lead_time'), era5_p),
+                    'era5_total_precipitation': (
+                        ('basin', 'date', 'lead_time'),
+                        era5_p,
+                    ),
+                    'era5_temperature_2m': (
+                        ('basin', 'date', 'lead_time'),
+                        era5_t,
+                    ),
+                },
+                coords={
+                    'basin': np.array([TEST_BASIN], dtype=object),
+                    'date': dates,
+                    'lead_time': np.arange(1, EXPECTED_LEAD_TIME + 1),
+                },
+            ),
+            era5_zarr,
+            chunk_spec={
+                'basin': 1,
+                'date': len(dates),
+                'lead_time': EXPECTED_LEAD_TIME,
+            },
+        )
+        _upload_all_test_csvs(
+            self._USER, TEST_BASIN, num_days=DEFAULT_TEST_DAYS
+        )
+
+        # Start with non-default split_ratio=0.85 and forcing_mode=global_only.
+        step1 = finetune_service.run_finetune_epochs(
+            self._USER,
+            TEST_BASIN,
+            SYNTH_MODEL_ID,
+            epochs=1,
+            split_ratio=0.85,
+            forcing_mode='global_only',
+        )
+        assert step1['session']['current_epoch'] == 1
+        assert step1['session']['forcing_mode'] == 'global_only'
+        split_date_1 = step1['partition']['split_date']
+
+        # Resume omitting split_ratio and forcing_mode -> must NOT wipe!
+        step2 = finetune_service.run_finetune_epochs(
+            self._USER, TEST_BASIN, SYNTH_MODEL_ID, epochs=1
+        )
+        assert step2['session']['current_epoch'] == EXPECTED_STEP1_EPOCH
+        assert step2['session']['forcing_mode'] == 'global_only'
+        assert step2['partition']['split_date'] == split_date_1
+
+        # Changing split_ratio then failing before epoch 1 must unlink state.
+        sess_dir = finetune_service._session_root(  # noqa: SLF001
+            self._USER, TEST_BASIN, SYNTH_MODEL_ID
+        )
+        state_path = sess_dir / 'session_state.json'
+        assert state_path.is_file()
+        with (
+            mock.patch.object(
+                finetune_service,
+                'check_current_job_cancelled',
+                side_effect=JobCancelledError('cancel after stale wipe'),
+            ),
+            pytest.raises(JobCancelledError),
+        ):
+            finetune_service.run_finetune_epochs(
+                self._USER,
+                TEST_BASIN,
+                SYNTH_MODEL_ID,
+                epochs=1,
+                split_ratio=0.5,
+            )
+        assert not state_path.exists()
+        assert not (sess_dir / 'run' / 'model_epoch001.pt').exists()
+
+        # Corrupt session_state.json and baseline cache are tolerated on run.
+        state_path.write_text('{bad', encoding='utf-8')
+        (sess_dir / 'baseline_eval_cache.json').write_text(
+            '{bad', encoding='utf-8'
+        )
+        recovered = finetune_service.run_finetune_epochs(
+            self._USER, TEST_BASIN, SYNTH_MODEL_ID, epochs=1
+        )
+        assert recovered['session']['current_epoch'] == 1
+
+    def test_epoch0_export_of_finetuned_base_uses_base_scaler(self) -> None:
+        """Exporting epoch 0 of a fine-tuned model keeps base scaler.zarr."""
+        _upload_all_test_csvs(
+            self._USER, TEST_BASIN, num_days=DEFAULT_TEST_DAYS
+        )
+        finetune_service.run_finetune_epochs(
+            self._USER, TEST_BASIN, SYNTH_MODEL_ID, epochs=1
+        )
+        saved_base = finetune_service.save_finetune_checkpoint_to_inventory(
+            self._USER, TEST_BASIN, SYNTH_MODEL_ID, 1, 'Finetuned Base'
+        )
+        base_id = str(saved_base['saved_model_id'])
+        pm = profile_manager.get_profile_manager()
+        base_scaler_path = (
+            pm.get_user_model_dir('finetuned_base', self._USER) / 'scaler.zarr'
+        )
+        with xr.open_zarr(base_scaler_path, decode_timedelta=False) as ds_base:
+            base_center = float(
+                ds_base['local_precipitation'].sel(parameter='center').values
+            )
+
+        # Shift precip and overwrite session scaler with a sentinel value so
+        # picking sess_dir/run/scaler.zarr would diverge from base_center.
+        finetune_service.run_finetune_epochs(
+            self._USER, TEST_BASIN, base_id, epochs=1
+        )
+        sess_scaler_path = (
+            finetune_service._session_root(self._USER, TEST_BASIN, base_id)  # noqa: SLF001
+            / 'run'
+            / 'scaler.zarr'
+        )
+        with xr.open_zarr(sess_scaler_path, decode_timedelta=False) as ds_sess:
+            modified = ds_sess.load().copy(deep=True)
+        modified['local_precipitation'].loc[{'parameter': 'center'}] = 999.0
+        atomic_write_zarr_v2(
+            modified, sess_scaler_path, chunk_spec={}, coerce_string_coords=True
+        )
+
+        # Export epoch 0 -> must pair base_run_dir's scaler, not 999.0.
+        finetune_service.save_finetune_checkpoint_to_inventory(
+            self._USER, TEST_BASIN, base_id, 0, 'Finetuned Base Ep0'
+        )
+        ep0_scaler_path = (
+            pm.get_user_model_dir('finetuned_base_ep0', self._USER)
+            / 'scaler.zarr'
+        )
+        with xr.open_zarr(ep0_scaler_path, decode_timedelta=False) as ds_ep0:
+            ep0_center = float(
+                ds_ep0['local_precipitation'].sel(parameter='center').values
+            )
+        assert ep0_center == pytest.approx(base_center, abs=1e-6)
 
 
 @pytest.mark.integration

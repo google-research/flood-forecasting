@@ -33,6 +33,7 @@ from unittest import mock
 import pytest
 
 from frontend import jobs as jobs_mod
+from frontend import profile_manager as pm_mod
 from frontend import server as server_mod
 from frontend.server import OpenHydroNetHandler
 from frontend.tests.conftest import make_symlink
@@ -766,6 +767,110 @@ class ServerSecurityTest(unittest.TestCase):
         finally:
             gate.set()
             jobs_mod.reset_job_manager(wait=True, cancel_futures=True)
+
+    def test_job_errors_sanitized_without_mutating_job_manager(self) -> None:
+        """Verify GET /api/jobs* redacts host paths while keeping raw store."""
+        raw_err = 'Failed opening /tmp/secret/data.zarr and /home/alice/x.csv'
+        raw_job: dict[str, Any] = {
+            'job_id': 'job_leak_1',
+            'status': 'failed',
+            'error': raw_err,
+        }
+        fake_mgr = mock.Mock()
+        fake_mgr.get_job.return_value = raw_job
+        fake_mgr.list_jobs.return_value = [raw_job]
+
+        with mock.patch.object(
+            server_mod, 'get_job_manager', return_value=fake_mgr
+        ):
+            st_one, _, body_one = self._raw_request(
+                'GET', '/api/jobs/job_leak_1'
+            )
+            st_all, _, body_all = self._raw_request('GET', '/api/jobs')
+
+        assert st_one == 200
+        assert st_all == 200
+        one = json.loads(body_one.decode('utf-8'))
+        listed = json.loads(body_all.decode('utf-8'))['jobs'][0]
+        for rec in (one, listed):
+            assert '/tmp/secret' not in rec['error']  # noqa: S108
+            assert '/home/alice' not in rec['error']
+            assert '<path>' in rec['error']
+        assert raw_job['error'] == raw_err
+
+    def test_readonly_gets_do_not_create_profile_dirs(self) -> None:
+        """Verify read-only GETs never mkdir dirs for unknown usernames."""
+        profiles_root = pm_mod.get_profile_manager().profiles_dir
+        ghost = 'ghost_probe_user'
+        cases = (
+            (f'/api/watersheds?username={ghost}', 200),
+            (f'/api/archives?username={ghost}', 200),
+            (f'/api/attributes/extracted?username={ghost}', 200),
+            (f'/api/attributes/csv?username={ghost}', 404),
+            (f'/api/account/summary?username={ghost}', 404),
+            (f'/api/profile/current?username={ghost}', 404),
+        )
+        for path, expected_status in cases:
+            st, _, raw = self._raw_request('GET', path)
+            assert st == expected_status, (path, st, raw)
+            assert not (profiles_root / ghost).exists(), path
+
+        for path, expected_status in (
+            ('/api/watersheds', 200),
+            ('/api/account/summary', 404),
+        ):
+            st, _, _ = self._raw_request(
+                'GET', path, headers={'X-User-Profile': 'ghost_hdr_user'}
+            )
+            assert st == expected_status, path
+        assert not (profiles_root / 'ghost_hdr_user').exists()
+
+    def test_archives_exclude_zarr_v3_internal_metadata_json(self) -> None:
+        """Verify GET /api/archives skips zarr.json inside *.zarr subtrees."""
+        pm = pm_mod.get_profile_manager()
+        p_dir = pm.get_profile_dir('zarrv3_user')
+        z_dir = p_dir / 'statics' / 'attributes.zarr'
+        (z_dir / 'ele_mt_sav').mkdir(parents=True, exist_ok=True)
+        (z_dir / 'zarr.json').write_text('{"zarr_format": 3}', encoding='utf-8')
+        (z_dir / 'ele_mt_sav' / 'zarr.json').write_text(
+            '{"zarr_format": 3}', encoding='utf-8'
+        )
+        (p_dir / 'attributes' / 'caravan_hydroatlas_attributes.csv').write_text(
+            'gauge_id,ele_mt_sav\nb1,100\n', encoding='utf-8'
+        )
+        st, _, raw = self._raw_request(
+            'GET', '/api/archives?username=zarrv3_user'
+        )
+        assert st == 200
+        names = [a['name'] for a in json.loads(raw.decode('utf-8'))['archives']]
+        assert 'zarr.json' not in names
+        assert 'caravan_hydroatlas_attributes.csv' in names
+
+    def test_bad_json_types_rejected_with_400(self) -> None:
+        """Verify non-str profile fields and non-list catchment_ids -> 400."""
+        for route in ('/api/profile/create', '/api/profile/login'):
+            for field in ('email', 'display_name'):
+                for bad_val in (123, ['a'], {'k': 'v'}, True):
+                    st, _, _ = self._json_post(
+                        route, {'username': 'badtype_user', field: bad_val}
+                    )
+                    assert st == 400, (route, field, bad_val)
+        assert not (
+            pm_mod.get_profile_manager().profiles_dir / 'badtype_user'
+        ).exists()
+
+        for route in (
+            '/api/weather/historical',
+            '/api/weather/forecast',
+            '/api/attributes/extract',
+        ):
+            for bad_ids in ('basin_1', '', 123, {'a': 1}, True):
+                st, _, _ = self._json_post(route, {'catchment_ids': bad_ids})
+                assert st == 400, (route, bad_ids)
+
+        for route in ('/api/weather/historical', '/api/attributes/extract'):
+            st, _, _ = self._json_post(route, {'basin_ids': 'basin_1'})
+            assert st == 400, route
 
 
 if __name__ == '__main__':
