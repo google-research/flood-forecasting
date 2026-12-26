@@ -612,24 +612,18 @@ def build_aligned_timeline(  # noqa: PLR0913
     requested = set(normalize_requested_models(models))
     fh_rec_key, fh_unit, fh_axis = floodhub_value_spec(fh_fc, fh_is_q=fh_is_q)
 
-    def _active(name: str, fc: Mapping[str, Any] | None) -> bool:
-        return name in requested and bool(fc) and fc.get('available', True)
+    def _extract(
+        name: str,
+        fc: Mapping[str, Any] | None,
+        fields: Mapping[str, str],
+    ) -> tuple[dict[str, dict[str, float]], set[str]]:
+        if name in requested and fc is not None and fc.get('available', True):
+            return _extract_series_map(fc.get('data'), fields)
+        return {k: {} for k in fields}, set()
 
-    fh_s, fh_ts = (
-        _extract_series_map(fh_fc.get('data'), {'central': fh_rec_key})
-        if _active('floodhub', fh_fc) and fh_fc is not None
-        else ({'central': {}}, set())
-    )
-    gl_s, gl_ts = (
-        _extract_series_map(gl_fc.get('data'), _GLOFAS_SERIES_FIELDS)
-        if _active('glofas', gl_fc) and gl_fc is not None
-        else ({}, set())
-    )
-    gg_s, gg_ts = (
-        _extract_series_map(gg_fc.get('data'), _GEOGLOWS_SERIES_FIELDS)
-        if _active('geoglows', gg_fc) and gg_fc is not None
-        else ({}, set())
-    )
+    fh_s, fh_ts = _extract('floodhub', fh_fc, {'central': fh_rec_key})
+    gl_s, gl_ts = _extract('glofas', gl_fc, _GLOFAS_SERIES_FIELDS)
+    gg_s, gg_ts = _extract('geoglows', gg_fc, _GEOGLOWS_SERIES_FIELDS)
 
     dates = sorted(fh_ts | gl_ts | gg_ts)
     series: dict[str, Any] = {}
@@ -647,25 +641,28 @@ def build_aligned_timeline(  # noqa: PLR0913
             'axis': fh_axis,
             'cadence': _infer_cadence_label(tuple(fh_ts)),
         }
-    if gl_ts:
-        gl_al = {k: align_daily_series(c, dates) for k, c in gl_s.items()}
-        series['glofas'] = {
-            'central': gl_al[_GLOFAS_REF_TO_KEY[gl_ref]],
-            'reference': gl_ref,
-            **gl_al,
-            'members': _align_ensemble_members(gl_fc, dates, provider='glofas'),
-            'cadence': _infer_cadence_label(tuple(gl_ts)),
-        }
-    if gg_ts:
-        gg_al = {k: align_daily_series(c, dates) for k, c in gg_s.items()}
-        series['geoglows'] = {
-            'central': gg_al['median'],
-            **gg_al,
-            'members': _align_ensemble_members(
-                gg_fc, dates, provider='geoglows'
-            ),
-            'cadence': _infer_cadence_label(tuple(gg_ts)),
-        }
+    for name, fc, s_map, ts_set, central_key, extra in (
+        (
+            'glofas',
+            gl_fc,
+            gl_s,
+            gl_ts,
+            _GLOFAS_REF_TO_KEY[gl_ref],
+            {'reference': gl_ref},
+        ),
+        ('geoglows', gg_fc, gg_s, gg_ts, 'median', {}),
+    ):
+        if ts_set:
+            aligned = {
+                k: align_daily_series(c, dates) for k, c in s_map.items()
+            }
+            series[name] = {
+                'central': aligned[central_key],
+                **extra,
+                **aligned,
+                'members': _align_ensemble_members(fc, dates, provider=name),
+                'cadence': _infer_cadence_label(tuple(ts_set)),
+            }
 
     only_fh = set(series) == {'floodhub'} or (
         not series and requested == {'floodhub'} and fh_fc is not None

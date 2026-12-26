@@ -28,32 +28,25 @@ from __future__ import annotations
 import atexit
 import contextlib
 import logging
-import math
 import os
-import re
 import threading
 from dataclasses import dataclass, field
-from numbers import Real
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import frontend.config as _frontend_config
-from frontend._safety import (
-    assert_no_symlink_components,
-    open_nofollow_regular_fd,
-)
 from frontend.maas_viewer import MaaSViewer
 from openhydronet.maas.config import (
-    MAX_LAT,
-    MAX_LON,
-    MIN_LAT,
-    MIN_LON,
     MaaSConfig,
     validate_api_key,
+    validate_lat_lon,
+    validate_positive_int,
 )
 from openhydronet.maas.fetcher import MaaSDataFetcher, SQLiteCache
+from openhydronet.maas.floodhub import validate_gauge_id
 from openhydronet.maas.glofas import DEFAULT_GLOFAS_REFERENCE
 from openhydronet.maas.networks import as_linkno
+from openhydronet.utils.safety import read_nofollow_regular_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -64,7 +57,6 @@ _MAX_API_KEY_FILE_BYTES: int = 4096
 _FLOODHUB_RAW_FORECAST_CACHE_MAX_AGE_S: float = 1800.0
 _MISSING_KEY_REASON: str = 'FLOODHUB_API_KEY is not configured'
 _UNRESOLVED_GEOGLOWS_REASON: str = 'No GEOGLOWS reach resolved for location'
-_GAUGE_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,128}$')
 
 
 @dataclass
@@ -82,83 +74,25 @@ class _EngineState:
 _STATE = _EngineState()
 
 
-def _validate_lat_lon(lat: object, lon: object) -> tuple[float, float]:
-    """Validate finite WGS84 `(lat, lon)` coordinates, rejecting booleans."""
-    if isinstance(lat, bool) or isinstance(lon, bool):
-        raise TypeError('`lat` and `lon` must be finite numbers, not bool.')
-    if not isinstance(lat, Real) or not isinstance(lon, Real):
-        raise TypeError('`lat` and `lon` must be finite real numbers.')
-    flat, flon = float(lat), float(lon)
-    if not (math.isfinite(flat) and math.isfinite(flon)):
-        raise ValueError(f'`lat` and `lon` must be finite: ({lat!r}, {lon!r}).')
-    if not (MIN_LAT <= flat <= MAX_LAT):
-        raise ValueError(
-            f'`lat` must be in [{MIN_LAT}, {MAX_LAT}], got {flat}.'
-        )
-    if not (MIN_LON <= flon <= MAX_LON):
-        raise ValueError(
-            f'`lon` must be in [{MIN_LON}, {MAX_LON}], got {flon}.'
-        )
-    return flat, flon
-
-
 def _validate_positive_int(value: object, *, label: str) -> int:
     """Validate that `value` is a strictly positive integer (not a bool)."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f'`{label}` must be a positive integer.')
-    if value < 1:
-        raise ValueError(f'`{label}` must be >= 1, got {value}.')
-    return value
-
-
-def _validate_gauge_id(gauge_id: str) -> str:
-    """Validate a FloodHub `gauge_id` against cache-key and path injection."""
-    if not isinstance(gauge_id, str):
-        raise TypeError(
-            '`gauge_id` must be a non-empty string, '
-            f'got {type(gauge_id).__name__}.'
-        )
-    cleaned = gauge_id.strip()
-    if (
-        not cleaned
-        or cleaned in ('.', '..')
-        or '..' in cleaned
-        or not _GAUGE_ID_RE.fullmatch(cleaned)
-    ):
-        raise ValueError(
-            f'Invalid FloodHub `gauge_id` {gauge_id!r}; expected 1-128 '
-            'characters matching [A-Za-z0-9_.:-] without "." or "..".'
-        )
-    return cleaned
+    return validate_positive_int(value, label=label)
 
 
 def _read_key_file_bytes(key_file: Path) -> bytes | None:
     """Read up to `_MAX_API_KEY_FILE_BYTES` from a non-symlink regular file."""
-    fd = -1
     try:
-        assert_no_symlink_components(key_file, label='FLOODHUB_API_KEY_FILE')
-        fd = open_nofollow_regular_fd(key_file)
-        handle = os.fdopen(fd, 'rb')
-        fd = -1
-        with handle:
-            raw = handle.read(_MAX_API_KEY_FILE_BYTES + 1)
-    except FileNotFoundError:
-        return None
+        return read_nofollow_regular_bytes(
+            key_file,
+            max_bytes=_MAX_API_KEY_FILE_BYTES,
+            missing_ok=True,
+            label='FLOODHUB_API_KEY_FILE',
+        )
     except (OSError, ValueError) as exc:
         logger.warning('Ignoring unreadable key file %s: %s', key_file, exc)
         return None
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-    if len(raw) > _MAX_API_KEY_FILE_BYTES:
-        logger.warning(
-            'Ignoring oversized key file (> %d bytes): %s',
-            _MAX_API_KEY_FILE_BYTES,
-            key_file,
-        )
-        return None
-    return raw
 
 
 def _read_floodhub_key_file(key_file: Path) -> str:
@@ -327,7 +261,7 @@ def fetch_floodhub_forecast(gauge_id: str) -> dict[str, Any]:
         TypeError: If `gauge_id` is not a string.
         ValueError: If `gauge_id` is empty or fails safety validation.
     """
-    cleaned_gid = _validate_gauge_id(gauge_id)
+    cleaned_gid = validate_gauge_id(gauge_id)
     fetcher = get_maas_fetcher()
     if not fetcher.config.floodhub_api_key.strip():
         return {
@@ -376,7 +310,7 @@ def fetch_glofas_forecast(
     Returns:
         Normalized GloFAS forecast dictionary.
     """
-    flat, flon = _validate_lat_lon(lat, lon)
+    flat, flon = validate_lat_lon(lat, lon)
     days = _validate_positive_int(forecast_days, label='forecast_days')
     return get_maas_fetcher().glofas.fetch_forecast(
         flat, flon, forecast_days=days
@@ -413,7 +347,7 @@ def fetch_geoglows_river_id(lat: float, lon: float) -> int | None:
     Returns:
         Nine-digit GEOGLOWS v2 reach ID, or `None` if unresolved.
     """
-    flat, flon = _validate_lat_lon(lat, lon)
+    flat, flon = validate_lat_lon(lat, lon)
     return get_maas_fetcher().geoglows.fetch_river_id(flat, flon)
 
 
@@ -432,7 +366,7 @@ def fetch_geoglows_forecast(
     Returns:
         Normalized GEOGLOWS forecast dictionary.
     """
-    flat, flon = _validate_lat_lon(lat, lon)
+    flat, flon = validate_lat_lon(lat, lon)
     fetcher = get_maas_fetcher()
     rid = as_linkno(river_id)
     if rid is None:

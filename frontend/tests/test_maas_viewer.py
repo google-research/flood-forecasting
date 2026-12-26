@@ -1051,12 +1051,12 @@ class TestMaaSViewerLifecycleAndWatersheds:
         """Reject bool/np.bool_/NaN/Inf/out-of-range coords upfront."""
         cfg = _make_config(tmp_path)
         with MaaSViewer(cfg) as viewer:
-            with pytest.raises(exc_type, match=r'Coordinates|Latitude|Long'):
+            with pytest.raises(exc_type, match=r'lat|lon'):
                 viewer.render_forecast_view(
                     bad_lat,  # type: ignore[arg-type]
                     bad_lon,  # type: ignore[arg-type]
                 )
-            with pytest.raises(exc_type, match=r'Coordinates|Latitude|Long'):
+            with pytest.raises(exc_type, match=r'lat|lon'):
                 viewer.render_watershed_polygon(
                     bad_lat,  # type: ignore[arg-type]
                     bad_lon,  # type: ignore[arg-type]
@@ -1079,13 +1079,17 @@ class TestMaaSViewerLifecycleAndWatersheds:
                     _TEST_LON,
                     geofabric=['glofas_cell'],  # type: ignore[arg-type]
                 )
-            for bad_gid in ('../etc/passwd', 'bad id!', 'a' * 129):
+            for bad_gid in ('.', '..', '../etc/passwd', 'bad id!', 'a' * 129):
                 with pytest.raises(ValueError, match='gauge_id'):
                     viewer.render_watershed_polygon(
                         _TEST_LAT,
                         _TEST_LON,
                         fabric='hydroatlas_full',
                         gauge_id=bad_gid,
+                    )
+                with pytest.raises(ValueError, match='gauge_id'):
+                    viewer.render_forecast_view(
+                        _TEST_LAT, _TEST_LON, gauge_id=bad_gid
                     )
 
     def test_watershed_glofas_cell(self, tmp_path: Path) -> None:

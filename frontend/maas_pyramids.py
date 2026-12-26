@@ -21,6 +21,7 @@ while delegating core snapping and provider APIs to `openhydronet.maas`.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
@@ -36,18 +37,17 @@ import pyogrio
 import shapely
 import xarray as xr
 
-from frontend._safety import (
-    assert_no_symlink_components,
-    is_link_or_junction,
-    open_nofollow_regular_fd,
-    validate_safe_directory,
+from frontend._geo_utils import (
+    bbox_overlap_mask,
+    is_strict_int,
+    normalize_bboxes,
+    validate_zoom,
 )
 from openhydronet.maas.config import (
     GLOFAS_NLAT,
     GLOFAS_NLON,
     GLOFAS_RES_DEG,
     MAX_LAT,
-    MAX_LON,
     MIN_LAT,
     MIN_LON,
     PROVIDERS,
@@ -55,15 +55,23 @@ from openhydronet.maas.config import (
     parse_finite_float,
 )
 from openhydronet.maas.networks import (
-    as_linkno,
+    deduplicate_floodhub_by_hybas,
     glofas_cell_center,
-    is_geoglows_river_id,
+    index_of_sorted,
+    resolve_cross_network_reaches,
 )
 from openhydronet.utils.file_paths import atomic_write_path
 from openhydronet.utils.locks import NETCDF_LOCK
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    is_link_or_junction,
+    open_nofollow_regular_fd,
+    validate_regular_file,
+    validate_safe_directory,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
     from typing import BinaryIO
 
@@ -198,7 +206,6 @@ _BASE_MIN_AREA_KM2: float = 100.0
 _COARSE_DOWN_AREA_KM2: float = 5000.0
 _FINE_KEEP_AREA_KM2: float = 500.0
 _MIN_POLYLINE_VERTICES: int = 2
-_MAX_ZOOM: int = 22
 _MAX_PYRAMID_LEVELS: int = 32
 _KM_PER_DEG: float = 111.2
 _HALF_CIRCLE_DEG: float = 180.0
@@ -216,14 +223,14 @@ _REQUIRED_LUT_KEYS: frozenset[str] = frozenset(
 _REQUIRED_GEOGLOWS_ATTR_KEYS: frozenset[str] = frozenset(
     {'linkno', 'area_km2', 'ds_linkno'}
 )
-_MODEL_CANONICAL_SUBDIR: Mapping[str, str] = MappingProxyType(
+MODEL_CANONICAL_SUBDIR: Mapping[str, str] = MappingProxyType(
     {
         'glofas': 'glofas_v4',
         'geoglows': 'geoglows_v2',
         'floodhub': 'floodhub',
     }
 )
-_CORRUPT_ARCHIVE_ERRORS = (
+CORRUPT_ARCHIVE_ERRORS = (
     OSError,
     ValueError,
     EOFError,
@@ -245,11 +252,12 @@ def clear_pyramid_load_cache() -> None:
         _PYRAMID_LOAD_CACHE.clear()
 
 
-def validate_model(model: object) -> str:
+def validate_model(model: object, *, label: str = 'MaaS model') -> str:
     """Validate that `model` is a canonical MaaS provider name.
 
     Args:
         model: Candidate model identifier.
+        label: Context label for error messages.
 
     Returns:
         Canonical provider string (`'floodhub'`, `'glofas'`, or `'geoglows'`).
@@ -259,127 +267,16 @@ def validate_model(model: object) -> str:
     """
     if not isinstance(model, str) or model not in PROVIDERS:
         raise ValueError(
-            f'Unknown MaaS model {model!r}; expected one of {PROVIDERS}.'
+            f'Unknown {label} {model!r}; expected one of {PROVIDERS}.'
         )
     return model
 
 
-def validate_zoom(zoom: object) -> int:
-    """Validate that `zoom` is a strict integer in `[0, 22]`.
-
-    Args:
-        zoom: Candidate slippy-map zoom level.
-
-    Returns:
-        Validated integer zoom level.
-
-    Raises:
-        ValueError: If `zoom` is not a strict `int` in `[0, 22]`.
-    """
-    if (
-        isinstance(zoom, (bool, np.bool_))
-        or not isinstance(zoom, int)
-        or not (0 <= zoom <= _MAX_ZOOM)
-    ):
-        raise ValueError(
-            f'zoom must be an int in [0, {_MAX_ZOOM}]; got {zoom!r}.'
-        )
-    return zoom
-
-
-def normalize_bboxes(
-    min_lon: float,
-    min_lat: float,
-    max_lon: float,
-    max_lat: float,
-) -> tuple[tuple[float, float, float, float], ...]:
-    """Validate bbox and split across ±180° for antimeridian/unwrapped spans.
-
-    Args:
-        min_lon: Western bounding-box longitude in degrees.
-        min_lat: Southern bounding-box latitude in degrees (`[-90, 90]`).
-        max_lon: Eastern bounding-box longitude in degrees.
-        max_lat: Northern bounding-box latitude in degrees (`[-90, 90]`).
-
-    Returns:
-        One or two normalized `(min_lon, min_lat, max_lon, max_lat)` tuples.
-
-    Raises:
-        ValueError: If coordinates are bools, non-finite, or out of range.
-    """
-    coords = (min_lon, min_lat, max_lon, max_lat)
-    if any(isinstance(v, (bool, np.bool_)) for v in coords):
-        raise ValueError('Bounding box coordinates must be numeric, not bool.')
-    try:
-        lon0, lat0, lon1, lat1 = (float(v) for v in coords)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f'Invalid bounding box: {coords!r}.') from exc
-    if not all(math.isfinite(v) for v in (lon0, lat0, lon1, lat1)):
-        raise ValueError(f'Bounding box must be finite; got {coords!r}.')
-    if lat0 < MIN_LAT or lat1 > MAX_LAT or lat0 > lat1:
-        raise ValueError(
-            f'Invalid latitude bounds [{lat0}, {lat1}]; expected [-90, 90].'
-        )
-    if lon0 > lon1:
-        if MIN_LON <= lon0 <= MAX_LON and MIN_LON <= lon1 <= MAX_LON:
-            return (
-                (lon0, lat0, MAX_LON, lat1),
-                (MIN_LON, lat0, lon1, lat1),
-            )
-        raise ValueError(f'Invalid longitude bounds [{lon0}, {lon1}].')
-    if (lon1 - lon0) >= _FULL_CIRCLE_DEG:
-        return ((MIN_LON, lat0, MAX_LON, lat1),)
-
-    w_min = ((lon0 + MAX_LON) % _FULL_CIRCLE_DEG) - MAX_LON
-    w_max = ((lon1 + MAX_LON) % _FULL_CIRCLE_DEG) - MAX_LON
-    if w_max == MIN_LON and lon1 > lon0:
-        w_max = MAX_LON
-    if w_min > w_max:
-        return (
-            (w_min, lat0, MAX_LON, lat1),
-            (MIN_LON, lat0, w_max, lat1),
-        )
-    return ((w_min, lat0, w_max, lat1),)
-
-
-def bbox_overlap_mask(
-    boxes_arr: np.ndarray,
-    sub_bboxes: Sequence[tuple[float, float, float, float]],
-) -> np.ndarray:
-    """Return boolean mask of `(N, 4)` bboxes overlapping any box in query."""
-    in_view = np.zeros(len(boxes_arr), dtype=bool)
-    for x0, y0, x1, y1 in sub_bboxes:
-        in_view |= (
-            (boxes_arr[:, 2] >= x0)
-            & (boxes_arr[:, 0] <= x1)
-            & (boxes_arr[:, 3] >= y0)
-            & (boxes_arr[:, 1] <= y1)
-        )
-    return in_view
-
-
-def validate_regular_file(path: Path, *, label: str) -> Path:
-    """Validate no symlink components and verify `path` is a regular file.
-
-    Args:
-        path: Local file path to check.
-        label: Context label for error messages.
-
-    Returns:
-        Resolved `Path` after verifying it is a non-symlink regular file.
-
-    Raises:
-        FileNotFoundError: If `path` does not exist.
-        ValueError: If `path` traverses a symlink or is a FIFO/non-regular file.
-    """
-    resolved = assert_no_symlink_components(path, label=label)
-    fd = -1
-    try:
-        fd = open_nofollow_regular_fd(resolved)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    return resolved
+def _validate_nonneg_int(value: object, *, label: str) -> int:
+    """Validate that `value` is a strict non-negative integer."""
+    if not is_strict_int(value) or value < 0:  # type: ignore[operator]
+        raise ValueError(f'{label} must be a non-negative int; got {value!r}.')
+    return int(value)  # type: ignore[arg-type]
 
 
 def lod_for_zoom(
@@ -418,35 +315,6 @@ def pyramid_signature(table: Sequence[tuple[Any, ...]]) -> str:
     return f'v{CACHE_VERSION}:' + ';'.join(
         f'{r[1]}/{r[2]}' for r in table if r[2] is not None
     )
-
-
-def index_of_sorted(
-    sorted_arr: np.ndarray,
-    values: np.ndarray,
-) -> np.ndarray:
-    """Return index of each key in ascending `sorted_arr`, or `-1`.
-
-    Args:
-        sorted_arr: 1-D NumPy array sorted in non-decreasing order.
-        values: 1-D NumPy array of lookup values.
-
-    Returns:
-        1-D `int64` array of matching indices in `sorted_arr`, with `-1` where
-        a key is absent.
-    """
-    n_sorted = len(sorted_arr)
-    if n_sorted == 0 or len(values) == 0:
-        return np.full(len(values), -1, dtype=np.int64)
-    pos = np.minimum(np.searchsorted(sorted_arr, values), n_sorted - 1)
-    return np.where(sorted_arr[pos] == values, pos, -1).astype(np.int64)
-
-
-def _normalize_lon(lon: float) -> float:
-    """Wrap a finite longitude into `[-180.0, 180.0]`."""
-    if MIN_LON <= lon <= MAX_LON:
-        return lon
-    wrapped = ((lon + _HALF_CIRCLE_DEG) % _FULL_CIRCLE_DEG) - _HALF_CIRCLE_DEG
-    return MAX_LON if wrapped == MIN_LON and lon > 0.0 else wrapped
 
 
 def glofas_cell_polygon(
@@ -770,7 +638,7 @@ def _load_npz_from_stream[T](
     """Load an `.npz` stream with `allow_pickle=False` and corrupt recovery."""
     try:
         loaded = np.load(fh, allow_pickle=False)
-    except _CORRUPT_ARCHIVE_ERRORS as exc:
+    except CORRUPT_ARCHIVE_ERRORS as exc:
         logger.warning('Failed to read %s %s: %s', label, path, exc)
         return None
     if not isinstance(loaded, np.lib.npyio.NpzFile):
@@ -782,9 +650,22 @@ def _load_npz_from_stream[T](
     try:
         with loaded as z:
             return extractor(z)
-    except _CORRUPT_ARCHIVE_ERRORS as exc:
+    except CORRUPT_ARCHIVE_ERRORS as exc:
         logger.warning('Corrupt %s %s: %s', label, path, exc)
         return None
+
+
+@contextlib.contextmanager
+def _open_nofollow_fd_with_stamp(
+    resolved: Path,
+) -> Iterator[tuple[int, tuple[int, int, int]]]:
+    """Open `resolved` without following symlinks and yield `(fd, stamp)`."""
+    fd = open_nofollow_regular_fd(resolved)
+    try:
+        st = os.fstat(fd)
+        yield fd, (st.st_mtime_ns, st.st_size, st.st_ino)
+    finally:
+        os.close(fd)
 
 
 def _load_npz_safe[T](
@@ -796,22 +677,18 @@ def _load_npz_safe[T](
 ) -> T | None:
     """Open `path` without following symlinks/FIFOs and extract `.npz` data."""
     resolved = assert_no_symlink_components(path, label=label)
-    fd = -1
     try:
-        fd = open_nofollow_regular_fd(resolved)
+        with (
+            _open_nofollow_fd_with_stamp(resolved) as (fd, _),
+            os.fdopen(fd, 'rb', closefd=False) as fh,
+        ):
+            return _load_npz_from_stream(
+                fh, path=resolved, label=label, extractor=extractor
+            )
     except FileNotFoundError:
         if missing_ok:
             return None
         raise
-    try:
-        with os.fdopen(fd, 'rb') as fh:
-            fd = -1
-            return _load_npz_from_stream(
-                fh, path=resolved, label=label, extractor=extractor
-            )
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
 
 def load_floodhub_lut_arrays(
@@ -892,37 +769,29 @@ def load_network_pyramid(
     """
     resolved = assert_no_symlink_components(path, label='pyramid path')
     cache_key = str(resolved)
-    fd = -1
     try:
-        fd = open_nofollow_regular_fd(resolved)
+        with _open_nofollow_fd_with_stamp(resolved) as (fd, stamp):
+            with _PYRAMID_CACHE_LOCK:
+                cached = _PYRAMID_LOAD_CACHE.get(cache_key)
+                if (
+                    cached is not None
+                    and cached[0] == stamp
+                    and cached[1] == signature
+                ):
+                    return cached[2]
+            with os.fdopen(fd, 'rb', closefd=False) as fh:
+                out = _load_npz_from_stream(
+                    fh,
+                    path=resolved,
+                    label='pyramid archive',
+                    extractor=lambda z: _extract_pyramid_levels(
+                        z, resolved, signature
+                    ),
+                )
     except FileNotFoundError:
         with _PYRAMID_CACHE_LOCK:
             _PYRAMID_LOAD_CACHE.pop(cache_key, None)
         return None
-
-    try:
-        st = os.fstat(fd)
-        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
-        with _PYRAMID_CACHE_LOCK:
-            cached = _PYRAMID_LOAD_CACHE.get(cache_key)
-            if (
-                cached is not None
-                and cached[0] == stamp
-                and cached[1] == signature
-            ):
-                return cached[2]
-
-        def _extract(z: np.lib.npyio.NpzFile) -> dict[str, Any] | None:
-            return _extract_pyramid_levels(z, resolved, signature)
-
-        with os.fdopen(fd, 'rb') as fh:
-            fd = -1
-            out = _load_npz_from_stream(
-                fh, path=resolved, label='pyramid archive', extractor=_extract
-            )
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
     if out is None:
         with _PYRAMID_CACHE_LOCK:
@@ -933,53 +802,60 @@ def load_network_pyramid(
     return out
 
 
+def _validate_axis(  # noqa: PLR0913
+    arr: np.ndarray,
+    *,
+    name: str,
+    expected_size: int,
+    expected_first: float,
+    increasing: bool,
+    path: Path,
+) -> None:
+    """Validate a 1-D finite, strictly monotonic GloFAS coordinate axis."""
+    if (
+        arr.ndim != 1
+        or arr.size != expected_size
+        or not np.all(np.isfinite(arr))
+    ):
+        raise ValueError(
+            f'Invalid GloFAS {name} coordinates in {path}: shape={arr.shape}'
+        )
+    monotonic = np.diff(arr) > 0 if increasing else np.diff(arr) < 0
+    if arr.size > 1 and not bool(np.all(monotonic)):
+        order = 'increasing' if increasing else 'decreasing'
+        raise ValueError(
+            f'GloFAS {name} coordinates in {path} must be strictly {order}.'
+        )
+    if abs(float(arr[0]) - expected_first) > _COORD0_TOL:
+        raise ValueError(
+            f'Unexpected GloFAS first {name} {float(arr[0])} '
+            f'(expected {expected_first}).'
+        )
+
+
 def _validate_glofas_coords(
     lat_arr: np.ndarray,
     lon_arr: np.ndarray | None,
     up_path: Path,
 ) -> None:
     """Validate non-empty, finite, monotonic GloFAS raster coordinates."""
-    if (
-        lat_arr.ndim != 1
-        or lat_arr.size != GLOFAS_NLAT
-        or not np.all(np.isfinite(lat_arr))
-    ):
-        raise ValueError(
-            f'Invalid GloFAS latitude coordinates in {up_path}: '
-            f'shape={lat_arr.shape}'
-        )
-    if lat_arr.size > 1 and not bool(np.all(np.diff(lat_arr) < 0)):
-        raise ValueError(
-            f'GloFAS latitude coordinates in {up_path} must be strictly '
-            'decreasing.'
-        )
-    expected_lat0 = MAX_LAT - GLOFAS_RES_DEG / 2.0
-    if abs(float(lat_arr[0]) - expected_lat0) > _COORD0_TOL:
-        raise ValueError(
-            f'Unexpected GloFAS first latitude {float(lat_arr[0])} '
-            f'(expected {expected_lat0}).'
-        )
+    _validate_axis(
+        lat_arr,
+        name='latitude',
+        expected_size=GLOFAS_NLAT,
+        expected_first=MAX_LAT - GLOFAS_RES_DEG / 2.0,
+        increasing=False,
+        path=up_path,
+    )
     if lon_arr is not None:
-        if (
-            lon_arr.ndim != 1
-            or lon_arr.size != GLOFAS_NLON
-            or not np.all(np.isfinite(lon_arr))
-        ):
-            raise ValueError(
-                f'Invalid GloFAS longitude coordinates in {up_path}: '
-                f'shape={lon_arr.shape}'
-            )
-        if lon_arr.size > 1 and not bool(np.all(np.diff(lon_arr) > 0)):
-            raise ValueError(
-                f'GloFAS longitude coordinates in {up_path} must be strictly '
-                'increasing.'
-            )
-        expected_lon0 = MIN_LON + GLOFAS_RES_DEG / 2.0
-        if abs(float(lon_arr[0]) - expected_lon0) > _COORD0_TOL:
-            raise ValueError(
-                f'Unexpected GloFAS first longitude {float(lon_arr[0])} '
-                f'(expected {expected_lon0}).'
-            )
+        _validate_axis(
+            lon_arr,
+            name='longitude',
+            expected_size=GLOFAS_NLON,
+            expected_first=MIN_LON + GLOFAS_RES_DEG / 2.0,
+            increasing=True,
+            path=up_path,
+        )
 
 
 def _read_glofas_rasters(glofas_dir: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -1012,16 +888,12 @@ def _read_glofas_rasters(glofas_dir: Path) -> tuple[np.ndarray, np.ndarray]:
             ldd_lon = ds['lon'].to_numpy() if 'lon' in ds else None
 
     expected_shape = (GLOFAS_NLAT, GLOFAS_NLON)
-    if up.shape != expected_shape:
-        raise ValueError(
-            f'Unexpected GloFAS upstream area grid {up.shape}; '
-            f'expected {expected_shape}.'
-        )
-    if ldd.shape != expected_shape:
-        raise ValueError(
-            f'Unexpected GloFAS LDD grid {ldd.shape}; '
-            f'expected {expected_shape}.'
-        )
+    for label, arr in (('upstream area', up), ('LDD', ldd)):
+        if arr.shape != expected_shape:
+            raise ValueError(
+                f'Unexpected GloFAS {label} grid {arr.shape}; '
+                f'expected {expected_shape}.'
+            )
     _validate_glofas_coords(lat_arr, lon_arr, up_path)
     if ldd_lat is not None:
         _validate_glofas_coords(ldd_lat, ldd_lon, ldd_path)
@@ -1729,15 +1601,7 @@ def extract_level_features(  # noqa: PLR0913
     Raises:
         ValueError: If `max_features` is negative or not an integer.
     """
-    if (
-        isinstance(max_features, (bool, np.bool_))
-        or not isinstance(max_features, int)
-        or max_features < 0
-    ):
-        raise ValueError(
-            f'max_features must be a non-negative int; got {max_features!r}.'
-        )
-    if max_features == 0:
+    if _validate_nonneg_int(max_features, label='max_features') == 0:
         return []
 
     idx, starts, lengths = _select_level_indices(
@@ -1759,24 +1623,15 @@ def extract_level_features(  # noqa: PLR0913
     amax_list = np.round(level['amax'][idx].astype(np.float64), 1).tolist()
     amin_list = np.round(level['amin'][idx].astype(np.float64), 1).tolist()
 
-    has_fc_arr = level.get('has_forecast')
-    is_floodhub = has_fc_arr is not None
-    rids = (
-        level['river_id'][idx].tolist()
-        if level.get('river_id') is not None
-        else None
-    )
-    fcs = has_fc_arr[idx].tolist() if is_floodhub else None
-    hbs = (
-        level['hybas_l12'][idx].tolist()
-        if (is_floodhub and level.get('hybas_l12') is not None)
-        else None
-    )
-    ords = (
-        level['stream_order'][idx].tolist()
-        if (is_floodhub and level.get('stream_order') is not None)
-        else None
-    )
+    def _opt_col(key: str) -> list[Any] | None:
+        arr = level.get(key)
+        return arr[idx].tolist() if arr is not None else None
+
+    fcs = _opt_col('has_forecast')
+    is_floodhub = fcs is not None
+    rids = _opt_col('river_id')
+    hbs = _opt_col('hybas_l12') if is_floodhub else None
+    ords = _opt_col('stream_order') if is_floodhub else None
 
     feats: list[dict[str, Any]] = []
     for k in range(len(idx)):
@@ -1815,22 +1670,6 @@ def extract_level_features(  # noqa: PLR0913
             }
         )
     return feats
-
-
-def _deduplicate_floodhub_by_hybas(
-    net: Mapping[str, Any],
-    idx: np.ndarray,
-) -> np.ndarray:
-    """Keep the reach with maximum `reach_area` per unique `reach_hybas_l12`."""
-    if idx.size <= 1:
-        return idx
-    raw = net['reach_area'][idx].astype(np.float64)
-    key = np.where(np.isfinite(raw), raw, -np.inf)
-    order = np.lexsort((key, net['reach_hybas_l12'][idx]))
-    sorted_idx = idx[order]
-    sorted_hbs = net['reach_hybas_l12'][sorted_idx]
-    keep = np.concatenate([sorted_hbs[1:] != sorted_hbs[:-1], [True]])
-    return sorted_idx[keep]
 
 
 def _cap_by_area(
@@ -1872,7 +1711,7 @@ def _filter_lat_sorted_reaches(  # noqa: PLR0913, PLR0917
     return i0 + np.flatnonzero(mask)
 
 
-def _floodhub_prediction_points(  # noqa: PLR0913, PLR0917
+def _extract_lat_sorted_points(  # noqa: PLR0913, PLR0917
     net: Mapping[str, Any],
     min_lon: float,
     min_lat: float,
@@ -1881,10 +1720,14 @@ def _floodhub_prediction_points(  # noqa: PLR0913, PLR0917
     min_area_km2: float,
     max_points: int,
     *,
+    required_key: str,
+    props_fn: Callable[[int], dict[str, Any]],
+    extra_mask_fn: Callable[[int, int], np.ndarray] | None = None,
+    deduplicate: bool = False,
     sub_bboxes: Sequence[tuple[float, float, float, float]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract deduplicated FloodHub forecast reach points in a bbox."""
-    if 'reach_lat' not in net or 'reach_hybas_l12' not in net:
+    """Extract capped points from latitude-sorted `reach_*` arrays."""
+    if 'reach_lat' not in net or required_key not in net:
         return []
     hit = _filter_lat_sorted_reaches(
         net,
@@ -1893,29 +1736,37 @@ def _floodhub_prediction_points(  # noqa: PLR0913, PLR0917
         max_lon,
         max_lat,
         min_area_km2,
-        extra_mask_fn=lambda i0, i1: net['reach_hybas_l12'][i0:i1] > 0,
+        extra_mask_fn=extra_mask_fn,
         sub_bboxes=sub_bboxes,
     )
     if not hit.size:
         return []
-    hit = _deduplicate_floodhub_by_hybas(net, hit)
+    if deduplicate:
+        hit = deduplicate_floodhub_by_hybas(net, hit)
     hit = _cap_by_area(hit, net['reach_area'][hit], max_points)
-    hrids = net.get('reach_hyriv_id')
     return [
         {
             'lat': round(float(net['reach_lat'][i]), 4),
             'lon': round(float(net['reach_lon'][i]), 4),
-            'gauge_id': f'hybas_{int(net["reach_hybas_l12"][i])}',
-            'river_id': (
-                f'HYRIV_{int(hrids[i])}'
-                if hrids is not None and int(hrids[i]) > 0
-                else None
-            ),
+            **props_fn(i),
             'upstream_area_km2': round(float(net['reach_area'][i]), 1),
             'has_forecast': True,
         }
         for i in hit.tolist()
     ]
+
+
+def _floodhub_point_props(net: Mapping[str, Any], idx: int) -> dict[str, Any]:
+    """Build FloodHub-specific identifier properties for reach `idx`."""
+    hrids = net.get('reach_hyriv_id')
+    return {
+        'gauge_id': f'hybas_{int(net["reach_hybas_l12"][idx])}',
+        'river_id': (
+            f'HYRIV_{int(hrids[idx])}'
+            if hrids is not None and int(hrids[idx]) > 0
+            else None
+        ),
+    }
 
 
 def _glofas_prediction_points(  # noqa: PLR0913, PLR0917
@@ -1971,55 +1822,6 @@ def _glofas_prediction_points(  # noqa: PLR0913, PLR0917
     ]
 
 
-def _geoglows_prediction_points(  # noqa: PLR0913, PLR0917
-    net: Mapping[str, Any],
-    min_lon: float,
-    min_lat: float,
-    max_lon: float,
-    max_lat: float,
-    min_area_km2: float,
-    max_points: int,
-    *,
-    sub_bboxes: Sequence[tuple[float, float, float, float]] | None = None,
-) -> list[dict[str, Any]]:
-    """Extract GEOGLOWS TDX-Hydro reach prediction points in a bbox."""
-    if 'reach_lat' not in net or 'reach_linkno' not in net:
-        return []
-    hit = _filter_lat_sorted_reaches(
-        net,
-        min_lon,
-        min_lat,
-        max_lon,
-        max_lat,
-        min_area_km2,
-        sub_bboxes=sub_bboxes,
-    )
-    if not hit.size:
-        return []
-    hit = _cap_by_area(hit, net['reach_area'][hit], max_points)
-    return [
-        {
-            'lat': round(float(net['reach_lat'][i]), 4),
-            'lon': round(float(net['reach_lon'][i]), 4),
-            'river_id': int(net['reach_linkno'][i]),
-            'upstream_area_km2': round(float(net['reach_area'][i]), 1),
-            'has_forecast': True,
-        }
-        for i in hit.tolist()
-    ]
-
-
-_PREDICTION_POINT_EXTRACTORS: Mapping[
-    str, Callable[..., list[dict[str, Any]]]
-] = MappingProxyType(
-    {
-        'floodhub': _floodhub_prediction_points,
-        'glofas': _glofas_prediction_points,
-        'geoglows': _geoglows_prediction_points,
-    }
-)
-
-
 def extract_prediction_points(  # noqa: PLR0913, PLR0917
     model: str,
     net: Mapping[str, Any] | None,
@@ -2053,57 +1855,29 @@ def extract_prediction_points(  # noqa: PLR0913, PLR0917
             an integer.
     """
     validate_model(model)
-    if (
-        isinstance(max_points, (bool, np.bool_))
-        or not isinstance(max_points, int)
-        or max_points < 0
-    ):
-        raise ValueError(
-            f'max_points must be a non-negative int; got {max_points!r}.'
-        )
+    _validate_nonneg_int(max_points, label='max_points')
     if net is None or max_points == 0:
         return []
-    extractor = _PREDICTION_POINT_EXTRACTORS[model]
-    return extractor(
+    bbox_args = (min_lon, min_lat, max_lon, max_lat, min_area_km2, max_points)
+    if model == 'glofas':
+        return _glofas_prediction_points(net, *bbox_args, sub_bboxes=sub_bboxes)
+    if model == 'floodhub':
+        return _extract_lat_sorted_points(
+            net,
+            *bbox_args,
+            required_key='reach_hybas_l12',
+            extra_mask_fn=lambda i0, i1: net['reach_hybas_l12'][i0:i1] > 0,
+            deduplicate=True,
+            props_fn=lambda i: _floodhub_point_props(net, i),
+            sub_bboxes=sub_bboxes,
+        )
+    return _extract_lat_sorted_points(
         net,
-        min_lon,
-        min_lat,
-        max_lon,
-        max_lat,
-        min_area_km2,
-        max_points,
+        *bbox_args,
+        required_key='reach_linkno',
+        props_fn=lambda i: {'river_id': int(net['reach_linkno'][i])},
         sub_bboxes=sub_bboxes,
     )
-
-
-def _anchor_or_snap(  # noqa: PLR0913, PLR0917
-    anchor: dict[str, Any] | None,
-    snap_fn: Callable[..., dict[str, Any] | None] | None,
-    lat: float,
-    lon: float,
-    area: float,
-    rng: tuple[float, float] | None,
-    **snap_kwargs: float,
-) -> tuple[dict[str, Any] | None, bool]:
-    """Return `(resolved_reach, snapped_flag)` preferring direct anchor."""
-    if anchor is not None and (rng is None or rng[0] >= rng[1]):
-        return anchor, False
-    if snap_fn is not None:
-        snapped = snap_fn(lat, lon, area, area_range=rng, **snap_kwargs)
-        if snapped is not None:
-            return snapped, True
-    return anchor, False
-
-
-def _update_target_area(
-    out: dict[str, Any],
-    resolved: Mapping[str, Any] | None,
-) -> bool:
-    """Update `out['target_area_km2']` if `resolved` carries a valid area."""
-    if resolved is not None and resolved.get('upstream_area_km2') is not None:
-        out['target_area_km2'] = resolved['upstream_area_km2']
-        return True
-    return False
 
 
 def resolve_cross_network_click(  # noqa: PLR0913, PLR0917
@@ -2120,137 +1894,55 @@ def resolve_cross_network_click(  # noqa: PLR0913, PLR0917
 ) -> dict[str, Any] | None:
     """Map a click on one river network to every model's forecast element.
 
-    Args:
-        lat: Click latitude in degrees (`[-90, 90]`).
-        lon: Click longitude in degrees (wrapped into `[-180, 180]`).
-        upstream_area_km2: Clicked reach upstream area in km² (`> 0`).
-        snap_glofas_fn: Callable snapping to a GloFAS cell.
-        snap_geoglows_fn: Callable snapping to a GEOGLOWS reach.
-        area_min_km2: Optional minimum area of a merged polyline chain.
-        network: Source model name (`'floodhub'`, `'glofas'`, `'geoglows'`).
-        river_id: Optional reach identifier (`LINKNO` or `HYRIV_*`).
-        snap_floodhub_fn: Optional callable snapping to a FloodHub reach.
-        gauge_id: Optional FloodHub gauge identifier (`hybas_*`).
-
-    Returns:
-        Dictionary containing `'network'`, `'target_area_km2'`, `'floodhub'`,
-        `'glofas'`, and `'geoglows'`, or `None` if coordinates or area are
-        invalid.
+    Delegates to `openhydronet.maas.networks.resolve_cross_network_reaches`,
+    rejecting out-of-range latitudes instead of clamping and populating
+    `river_id` on direct FloodHub anchor entries for UI compatibility.
     """
     flat = parse_finite_float(lat)
-    flon = parse_finite_float(lon)
-    area = parse_finite_float(upstream_area_km2)
-    if (
-        flat is None
-        or flon is None
-        or not (MIN_LAT <= flat <= MAX_LAT)
-        or area is None
-        or area <= 0.0
-    ):
+    if flat is None or not (MIN_LAT <= flat <= MAX_LAT):
         return None
-
-    norm_lon = _normalize_lon(flon)
     norm_net = (
         network.strip().lower() or None if isinstance(network, str) else None
     )
-    clean_gid = gauge_id.strip() if isinstance(gauge_id, str) else ''
     amin = (
         parse_finite_float(area_min_km2)
         if area_min_km2 not in (None, '')
         else None
     )
-    rng = (amin, area) if amin is not None and 0.0 < amin <= area else None
-    base_coord = {
-        'lat': round(flat, 4),
-        'lon': round(norm_lon, 4),
-        'upstream_area_km2': round(area, 1),
-        'offset_km': 0.0,
-    }
-    out: dict[str, Any] = {
-        'network': norm_net,
-        'target_area_km2': area,
-        'floodhub': None,
-        'glofas': None,
-        'geoglows': None,
-    }
+    fh_snapped = False
 
-    if norm_net == 'geoglows':
-        linkno = as_linkno(river_id)
-        anchor = (
-            {'river_id': linkno, **base_coord} if linkno is not None else None
-        )
-        out['geoglows'], _ = _anchor_or_snap(
-            anchor, snap_geoglows_fn, flat, norm_lon, area, rng
-        )
-        _update_target_area(out, out['geoglows'])
-        out['glofas'] = snap_glofas_fn(
-            flat, norm_lon, out['target_area_km2'], radius_cells=4
-        )
-        if snap_floodhub_fn is not None:
-            out['floodhub'] = snap_floodhub_fn(
-                flat, norm_lon, out['target_area_km2'], radius_deg=0.25
-            )
-        return out
+    def _wrapped_fh(
+        *args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
+    ) -> dict[str, Any] | None:
+        nonlocal fh_snapped
+        if snap_floodhub_fn is None:
+            return None
+        hit = snap_floodhub_fn(*args, **kwargs)
+        fh_snapped = hit is not None
+        return hit
 
-    if norm_net == 'glofas':
-        gl = snap_glofas_fn(
-            flat, norm_lon, area, area_range=rng, radius_cells=3
-        )
-        out['glofas'] = gl
-        _update_target_area(out, gl)
-        gl_lat = parse_finite_float(gl.get('lat')) if gl else None
-        gl_lon = parse_finite_float(gl.get('lon')) if gl else None
-        snap_lat = (
-            gl_lat
-            if gl_lat is not None and MIN_LAT <= gl_lat <= MAX_LAT
-            else flat
-        )
-        snap_lon = _normalize_lon(gl_lon) if gl_lon is not None else norm_lon
-        out['geoglows'] = snap_geoglows_fn(
-            snap_lat, snap_lon, out['target_area_km2'], radius_deg=0.20
-        )
-        if snap_floodhub_fn is not None:
-            out['floodhub'] = snap_floodhub_fn(
-                snap_lat, snap_lon, out['target_area_km2'], radius_deg=0.25
-            )
-        return out
-
-    raw_fh = (
-        str(river_id).strip()
-        if river_id and not is_geoglows_river_id(river_id)
-        else ''
-    )
-    fh_reach_id = raw_fh or None
-    fh_anchor = (
-        {
-            'gauge_id': clean_gid,
-            'reach_id': fh_reach_id,
-            'river_id': fh_reach_id,
-            **base_coord,
-        }
-        if clean_gid
-        else None
-    )
-    fh, snapped_fh = _anchor_or_snap(
-        fh_anchor,
-        snap_floodhub_fn,
+    resolved = resolve_cross_network_reaches(
         flat,
-        norm_lon,
-        area,
-        rng,
-        radius_deg=0.20,
+        lon,
+        upstream_area_km2,
+        network=norm_net,
+        river_id=river_id,
+        gauge_id=gauge_id,
+        area_min_km2=amin,
+        snap_glofas_fn=snap_glofas_fn,
+        snap_geoglows_fn=snap_geoglows_fn,
+        snap_floodhub_fn=_wrapped_fh if snap_floodhub_fn is not None else None,
     )
-    out['floodhub'] = fh
-    refined = snapped_fh and _update_target_area(out, fh)
-    snap_rng = None if refined else rng
-    target_a = out['target_area_km2']
-    out['glofas'] = snap_glofas_fn(
-        flat, norm_lon, target_a, area_range=snap_rng, radius_cells=4
-    )
-    out['geoglows'] = snap_geoglows_fn(
-        flat, norm_lon, target_a, area_range=snap_rng, radius_deg=0.20
-    )
-    return out
+    fh = resolved.get('floodhub') if resolved is not None else None
+    if (
+        isinstance(fh, dict)
+        and not fh_snapped
+        and 'reach_id' in fh
+        and 'river_id' not in fh
+    ):
+        fh['river_id'] = fh['reach_id']
+    return resolved
 
 
 def find_hydrorivers_shp(search_dirs: Sequence[Path]) -> Path | None:
@@ -2313,12 +2005,21 @@ def _save_model_pyramid(
     """Persist one built pyramid into its canonical subdirectory."""
     dest = (
         out_root
-        / _MODEL_CANONICAL_SUBDIR[model]
+        / MODEL_CANONICAL_SUBDIR[model]
         / f'{model}_network_v{CACHE_VERSION}.npz'
     )
     extra = {k: v for k, v in net.items() if k != 'levels'}
     save_network_pyramid(dest, net['levels'], pyramid_signature(table), **extra)
     return [len(lvl['offsets']) - 1 for lvl in net['levels']]
+
+
+def _build_floodhub_from_root(root: Path) -> dict[str, Any]:
+    """Locate HydroRIVERS sources under `root` (or parent) and build pyramid."""
+    search_dirs = (root, root.parent)
+    shp_path = find_hydrorivers_shp(search_dirs)
+    if shp_path is None:
+        raise FileNotFoundError(f'Missing HydroRIVERS_v10.shp under {root}')
+    return build_floodhub_pyramid(shp_path, find_floodhub_lut(search_dirs))
 
 
 def build_all_pyramids(
@@ -2355,39 +2056,32 @@ def build_all_pyramids(
         raise FileNotFoundError(
             f'river_networks_dir does not exist: {resolved_src}'
         )
-    resolved_out = (
-        validate_safe_directory(output_dir, label='output_dir')
-        if output_dir is not None
-        else validate_safe_directory(resolved_src, label='river_networks_dir')
+    resolved_out = validate_safe_directory(
+        resolved_src if output_dir is None else output_dir,
+        label='river_networks_dir' if output_dir is None else 'output_dir',
     )
-    normalized_models = normalize_requested_models(models)
-
-    out_counts: dict[str, list[int]] = {}
-    if 'glofas' in normalized_models:
-        out_counts['glofas'] = _save_model_pyramid(
-            'glofas',
-            build_glofas_pyramid(resolved_src / 'glofas_v4'),
+    specs: dict[
+        str, tuple[Callable[[], dict[str, Any]], Sequence[tuple[Any, ...]]]
+    ] = {
+        'glofas': (
+            lambda: build_glofas_pyramid(
+                resolved_src / MODEL_CANONICAL_SUBDIR['glofas']
+            ),
             GLOFAS_LOD,
-            resolved_out,
-        )
-    if 'geoglows' in normalized_models:
-        out_counts['geoglows'] = _save_model_pyramid(
-            'geoglows',
-            build_geoglows_pyramid(resolved_src / 'geoglows_v2'),
+        ),
+        'geoglows': (
+            lambda: build_geoglows_pyramid(
+                resolved_src / MODEL_CANONICAL_SUBDIR['geoglows']
+            ),
             GEOGLOWS_LOD,
-            resolved_out,
-        )
-    if 'floodhub' in normalized_models:
-        search_dirs = (resolved_src, resolved_src.parent)
-        shp_path = find_hydrorivers_shp(search_dirs)
-        if shp_path is None:
-            raise FileNotFoundError(
-                f'Missing HydroRIVERS_v10.shp under {resolved_src}'
-            )
-        fh_net = build_floodhub_pyramid(
-            shp_path, find_floodhub_lut(search_dirs)
-        )
-        out_counts['floodhub'] = _save_model_pyramid(
-            'floodhub', fh_net, FLOODHUB_PYRAMID_LOD, resolved_out
-        )
-    return out_counts
+        ),
+        'floodhub': (
+            lambda: _build_floodhub_from_root(resolved_src),
+            FLOODHUB_PYRAMID_LOD,
+        ),
+    }
+    return {
+        model: _save_model_pyramid(model, build_fn(), table, resolved_out)
+        for model in normalize_requested_models(models)
+        for build_fn, table in (specs[model],)
+    }

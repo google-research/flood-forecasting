@@ -30,41 +30,43 @@ import io
 import json
 import logging
 import math
-import os
 import re
 import threading
 import time
-import zipfile
-import zlib
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import numpy as np
 import requests
 
 import frontend.config as _frontend_config
-from frontend._safety import (
-    assert_no_symlink_components,
-    open_nofollow_regular_fd,
-    validate_public_https_url,
-    validate_safe_directory,
-)
 from frontend.config import FLOODHUB_BASE_URL, GLOFAS_OWS_URL
 from frontend.config import (
     GEOGLOWS_ARCGIS_LIVEFEEDS_URL as ARCGIS_GAUGES_QUERY_URL,
 )
 from frontend.maas_engine import load_default_floodhub_key
+from frontend.maas_pyramids import (
+    CORRUPT_ARCHIVE_ERRORS,
+    MODEL_CANONICAL_SUBDIR,
+    validate_model,
+)
 from openhydronet.maas.config import (
+    GLOFAS_RES_DEG,
+    MIN_LON,
     PROVIDERS,
     parse_finite_float,
     parse_int,
+    parse_iso_utc,
 )
-from openhydronet.maas.floodhub import parse_floodhub_forecast_response
+from openhydronet.maas.floodhub import (
+    parse_floodhub_forecast_response,
+    validate_gauge_id,
+)
 from openhydronet.maas.geoglows import lookup_cached_geoglows_return_periods
 from openhydronet.utils.file_paths import atomic_write_path
 from openhydronet.utils.http import (
@@ -75,6 +77,16 @@ from openhydronet.utils.http import (
     read_bounded_json,
     sanitize_secret_text,
 )
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    is_link_or_junction,
+    read_nofollow_regular_bytes,
+    validate_public_https_url,
+    validate_safe_directory,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -99,9 +111,9 @@ _BG_MAX_WORKERS: int = 4
 _GLOFAS_OWS_HEIGHT: int = 2700
 _GLOFAS_OWS_WIDTH: int = 7200
 _GLOFAS_OWS_TILE_WIDTH: int = _GLOFAS_OWS_WIDTH // 2
-_GLOFAS_OWS_TOP_LAT: float = 75.0
-_GLOFAS_OWS_LEFT_LON: float = -180.0
-_GLOFAS_OWS_RES_DEG: float = 0.05
+GLOFAS_OWS_TOP_LAT: float = 75.0
+GLOFAS_OWS_LEFT_LON: float = MIN_LON
+GLOFAS_OWS_RES_DEG: float = GLOFAS_RES_DEG
 _GLOFAS_OWS_WMS_LAYER: str = 'sumAL41EGE'
 _GLOFAS_OWS_RGBA_CHANNELS: int = 4
 
@@ -165,10 +177,18 @@ _RANK_MIN_STYLING_SCORE: Mapping[int, float] = MappingProxyType(
     }
 )
 
-_GAUGE_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,128}$')
 _SECRET_QUERY_RE = re.compile(
     r'([?&](?:api_?key|key|token|access_token)=)([^&\s\'"#]+)',
     re.IGNORECASE,
+)
+_DEADLINE_TIMEOUT_MSG: str = 'HTTP response read deadline exceeded.'
+_WORKER_ERRORS = (
+    requests.RequestException,
+    TimeoutError,
+    ValueError,
+    TypeError,
+    RuntimeError,
+    OSError,
 )
 _GLOFAS_OWS_URL = GLOFAS_OWS_URL
 _ARCGIS_GEOGLOWS_URL = ARCGIS_GAUGES_QUERY_URL
@@ -226,22 +246,15 @@ def _glofas_ows_cache_path() -> Path:
 
 def _validate_live_model(model: str) -> str:
     """Validate that `model` is a supported MaaS live-status provider."""
-    if not isinstance(model, str) or model not in PROVIDERS:
-        raise ValueError(
-            f'Unknown live-status model {model!r}; expected one of {PROVIDERS}.'
-        )
-    return model
+    return validate_model(model, label='live-status model')
 
 
 def _is_valid_gauge_id(gauge_id: str) -> bool:
     """Return True if `gauge_id` is safe against path and query injection."""
-    return (
-        isinstance(gauge_id, str)
-        and bool(gauge_id)
-        and gauge_id not in ('.', '..')
-        and '..' not in gauge_id
-        and bool(_GAUGE_ID_RE.fullmatch(gauge_id))
-    )
+    try:
+        return validate_gauge_id(gauge_id) == gauge_id
+    except (TypeError, ValueError):
+        return False
 
 
 def _scrub_log_text(text: str, secret: str = '') -> str:
@@ -266,49 +279,6 @@ def _reject_json_constant(token: str) -> NoReturn:
     raise ValueError(f'Non-standard JSON constant {token!r} is not allowed.')
 
 
-class _DeadlineResponse:
-    """Response proxy enforcing a monotonic wall-clock read deadline."""
-
-    def __init__(self, resp: Any, deadline: float) -> None:  # noqa: ANN401
-        self._resp = resp
-        self._deadline = deadline
-
-    @property
-    def headers(self) -> Any:  # noqa: ANN401
-        return getattr(self._resp, 'headers', {})
-
-    @property
-    def content(self) -> Any:  # noqa: ANN401
-        if time.monotonic() > self._deadline:
-            raise TimeoutError('HTTP response read deadline exceeded.')
-        return getattr(self._resp, 'content', None)
-
-    def iter_content(self, chunk_size: int = 65536) -> Any:  # noqa: ANN401
-        iter_fn = getattr(self._resp, 'iter_content', None)
-        if not callable(iter_fn):
-            return None
-        raw_iter = iter_fn(chunk_size=chunk_size)
-        if (
-            not isinstance(raw_iter, Iterable)
-            or isinstance(raw_iter, (bytes, bytearray, memoryview, str))
-            or callable(raw_iter)
-        ):
-            return raw_iter
-
-        def _guarded() -> Iterator[Any]:
-            for chunk in raw_iter:
-                if time.monotonic() > self._deadline:
-                    raise TimeoutError('HTTP response read deadline exceeded.')
-                yield chunk
-
-        return _guarded()
-
-    def json(self) -> Any:  # noqa: ANN401
-        if time.monotonic() > self._deadline:
-            raise TimeoutError('HTTP response read deadline exceeded.')
-        return self._resp.json()
-
-
 def _check_http_response(resp: requests.Response, label: str) -> None:
     """Reject redirects and non-2xx HTTP statuses."""
     status = getattr(resp, 'status_code', None)
@@ -329,21 +299,10 @@ def _read_bounded_json_with_deadline(
 ) -> Any:  # noqa: ANN401
     """Read bounded JSON while enforcing a monotonic wall-clock deadline."""
     return read_bounded_json(
-        _DeadlineResponse(resp, deadline),  # type: ignore[arg-type]
+        resp,
         max_bytes=max_bytes,
-    )
-
-
-def _read_bounded_bytes_with_deadline(
-    resp: requests.Response,
-    *,
-    deadline: float,
-    max_bytes: int = _MAX_OWS_PNG_BYTES,
-) -> bytes:
-    """Read bounded bytes while enforcing a monotonic wall-clock deadline."""
-    return read_bounded_bytes(
-        _DeadlineResponse(resp, deadline),  # type: ignore[arg-type]
-        max_bytes=max_bytes,
+        deadline=deadline,
+        timeout_msg=_DEADLINE_TIMEOUT_MSG,
     )
 
 
@@ -354,22 +313,7 @@ def _read_local_file_bounded(
     label: str,
 ) -> bytes:
     """Read a regular, non-symlink local file up to `max_bytes` bytes."""
-    assert_no_symlink_components(path, label=label)
-    fd = -1
-    try:
-        fd = open_nofollow_regular_fd(path)
-        handle = os.fdopen(fd, 'rb')
-        fd = -1
-        with handle:
-            raw = handle.read(max_bytes + 1)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(raw) > max_bytes:
-        raise ValueError(
-            f'{label} exceeds maximum size ({max_bytes} bytes): {path}'
-        )
-    return raw
+    return read_nofollow_regular_bytes(path, max_bytes=max_bytes, label=label)
 
 
 def _log_future_exception(future: concurrent.futures.Future[Any]) -> None:
@@ -414,6 +358,21 @@ def shutdown_live_status_executor(*, wait: bool = False) -> None:
 atexit.register(shutdown_live_status_executor)
 
 
+def _prune_timed_dict[K, V](
+    table: dict[K, V],
+    *,
+    is_expired: Callable[[V], bool],
+    sort_key: Callable[[V], float],
+) -> None:
+    """Evict expired entries and trim `table` to the per-provider cap."""
+    for k in [k for k, v in table.items() if is_expired(v)]:
+        del table[k]
+    if len(table) > _MAX_CACHE_ENTRIES_PER_PROVIDER:
+        excess = len(table) - _MAX_CACHE_ENTRIES_PER_PROVIDER
+        for k in sorted(table, key=lambda key: sort_key(table[key]))[:excess]:
+            del table[k]
+
+
 def _prune_provider_cache_locked(
     model: str,
     cutoff: float,
@@ -422,28 +381,21 @@ def _prune_provider_cache_locked(
     """Evict expired entries and cap cache size for `model`."""
     if model not in _STATE.live_status:
         return
-    tbl = _STATE.live_status[model]
-    for k in [
-        k
-        for k, v in tbl.items()
-        if (parse_finite_float(v.get('ts')) or 0.0) < cutoff
-    ]:
-        del tbl[k]
-    if len(tbl) > _MAX_CACHE_ENTRIES_PER_PROVIDER:
-        excess = len(tbl) - _MAX_CACHE_ENTRIES_PER_PROVIDER
-        for k in sorted(
-            tbl, key=lambda key: parse_finite_float(tbl[key].get('ts')) or 0.0
-        )[:excess]:
-            del tbl[k]
 
-    neg = _STATE.missing_until[model]
+    def _entry_ts(val: Mapping[str, Any]) -> float:
+        return parse_finite_float(val.get('ts')) or 0.0
+
+    _prune_timed_dict(
+        _STATE.live_status[model],
+        is_expired=lambda v: _entry_ts(v) < cutoff,
+        sort_key=_entry_ts,
+    )
     now_m = time.monotonic() if mono_now is None else mono_now
-    for k in [k for k, exp in neg.items() if exp <= now_m]:
-        del neg[k]
-    if len(neg) > _MAX_CACHE_ENTRIES_PER_PROVIDER:
-        excess_neg = len(neg) - _MAX_CACHE_ENTRIES_PER_PROVIDER
-        for k in sorted(neg, key=neg.__getitem__)[:excess_neg]:
-            del neg[k]
+    _prune_timed_dict(
+        _STATE.missing_until[model],
+        is_expired=lambda exp: exp <= now_m,
+        sort_key=lambda exp: exp,
+    )
 
 
 def _record_backoff(model: str, expected_gen: int) -> None:
@@ -511,15 +463,19 @@ def _rank_from_thresholds(  # noqa: PLR0913, PLR0917
     min_rank: int,
 ) -> int:
     """Compute canonical exceedance rank (0..4) from supplied thresholds."""
-    rank = 0
-    if t100 is not None and val >= t100:
-        rank = _RP_RANK_4
-    elif t20 is not None and val >= t20:
-        rank = _RP_RANK_3
-    elif t5 is not None and val >= t5:
-        rank = _RP_RANK_2
-    elif t2 is not None and val >= t2:
-        rank = _RP_RANK_1
+    rank = next(
+        (
+            r
+            for thresh, r in (
+                (t100, _RP_RANK_4),
+                (t20, _RP_RANK_3),
+                (t5, _RP_RANK_2),
+                (t2, _RP_RANK_1),
+            )
+            if thresh is not None and val >= thresh
+        ),
+        0,
+    )
     return max(rank, int(min_rank))
 
 
@@ -803,15 +759,7 @@ def _load_ows_disk_cache_locked(cutoff: float) -> None:
         parsed = _parse_ows_archive_bytes(raw_bytes, cutoff)
     except FileNotFoundError:
         return
-    except (
-        OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-        zipfile.BadZipFile,
-        zlib.error,
-        EOFError,
-    ) as exc:
+    except CORRUPT_ARCHIVE_ERRORS as exc:
         logger.warning(
             'Ignoring corrupt GloFAS OWS cache %s: %s', ows_path, exc
         )
@@ -834,18 +782,16 @@ def _ensure_disk_cache_loaded() -> None:
         _STATE.disk_loaded_dir = cache_dir
 
 
-def _generations_match(expected_gens: Mapping[str, int]) -> bool:
+def _generations_match_locked(expected_gens: Mapping[str, int]) -> bool:
     """Return True if all provider generations still match `expected_gens`."""
-    with _STATE.lock:
-        return all(
-            _STATE.generation[m] == gen for m, gen in expected_gens.items()
-        )
+    return all(_STATE.generation[m] == gen for m, gen in expected_gens.items())
 
 
 def _assert_generations_match(expected_gens: Mapping[str, int]) -> None:
     """Raise `_StaleCacheWriteError` if any provider generation changed."""
-    if not _generations_match(expected_gens):
-        raise _StaleCacheWriteError
+    with _STATE.lock:
+        if not _generations_match_locked(expected_gens):
+            raise _StaleCacheWriteError
 
 
 def _snapshot_live_cache_for_disk(
@@ -875,6 +821,45 @@ def _snapshot_live_cache_for_disk(
             _prune_provider_cache_locked(m, cutoff, mono_now)
             snapshot[m] = dict(_STATE.live_status[m])
         return snapshot, expected_gens
+
+
+def _atomic_save_if_fresh(  # noqa: PLR0913
+    path: Path,
+    *,
+    suffix: str,
+    dir_label: str,
+    label: str,
+    expected_gens: Mapping[str, int],
+    write_fn: Callable[[Path], Any],
+    throttle: bool = False,
+    update_last_save: bool = False,
+) -> bool:
+    """Atomically write `path` under `_STATE.disk_io_lock` if still fresh."""
+    with _STATE.disk_io_lock:
+        with _STATE.lock:
+            stale = not _generations_match_locked(expected_gens)
+            throttled = (
+                throttle
+                and time.monotonic() - _STATE.last_disk_save
+                < _DISK_SAVE_MIN_INTERVAL_S
+            )
+        if stale or throttled:
+            return False
+        try:
+            validate_safe_directory(path.parent, label=dir_label)
+            assert_no_symlink_components(path, label=label)
+            with atomic_write_path(path, suffix=suffix) as tmp_path:
+                write_fn(tmp_path)
+                _assert_generations_match(expected_gens)
+        except _StaleCacheWriteError:
+            return False
+        except (OSError, ValueError) as exc:
+            logger.warning('Failed to save %s %s: %s', label, path, exc)
+            return False
+        if update_last_save:
+            with _STATE.lock:
+                _STATE.last_disk_save = time.monotonic()
+        return True
 
 
 def _maybe_save_disk_cache(
@@ -909,37 +894,16 @@ def _maybe_save_disk_cache(
         )
         return
 
-    with _STATE.disk_io_lock:
-        with _STATE.lock:
-            stale = any(
-                _STATE.generation[m] != gen for m, gen in expected_gens.items()
-            )
-            throttled = (
-                not force
-                and time.monotonic() - _STATE.last_disk_save
-                < _DISK_SAVE_MIN_INTERVAL_S
-            )
-        if stale or throttled:
-            return
-        try:
-            validate_safe_directory(
-                disk_path.parent, label='live status cache directory'
-            )
-            assert_no_symlink_components(
-                disk_path, label='live status JSON cache'
-            )
-            with atomic_write_path(disk_path, suffix='.tmp.json') as tmp_path:
-                tmp_path.write_text(serialized, encoding='utf-8')
-                _assert_generations_match(expected_gens)
-        except _StaleCacheWriteError:
-            return
-        except (OSError, ValueError) as exc:
-            logger.warning(
-                'Failed to save live status JSON cache %s: %s', disk_path, exc
-            )
-            return
-        with _STATE.lock:
-            _STATE.last_disk_save = time.monotonic()
+    _atomic_save_if_fresh(
+        disk_path,
+        suffix='.tmp.json',
+        dir_label='live status cache directory',
+        label='live status JSON cache',
+        expected_gens=expected_gens,
+        write_fn=lambda tmp: tmp.write_text(serialized, encoding='utf-8'),
+        throttle=not force,
+        update_last_save=True,
+    )
 
 
 def _save_ows_disk_cache(
@@ -957,65 +921,46 @@ def _save_ows_disk_cache(
         if _STATE.generation['glofas'] != target_gen:
             return
 
-    ows_path = _glofas_ows_cache_path()
-    expected_gens = {'glofas': target_gen}
-    with _STATE.disk_io_lock:
-        if not _generations_match(expected_gens):
-            return
-        try:
-            validate_safe_directory(
-                ows_path.parent, label='GloFAS OWS cache directory'
-            )
-            assert_no_symlink_components(
-                ows_path, label='GloFAS OWS cache file'
-            )
-            with atomic_write_path(ows_path, suffix='.tmp.npz') as tmp_path:
-                np.savez_compressed(
-                    tmp_path,
-                    rank_grid=dilated,
-                    ts=np.asarray([now_ts], dtype=np.float64),
-                )
-                _assert_generations_match(expected_gens)
-        except _StaleCacheWriteError:
-            return
-        except (OSError, ValueError) as exc:
-            logger.warning(
-                'Failed to save GloFAS OWS cache %s: %s', ows_path, exc
-            )
+    _atomic_save_if_fresh(
+        _glofas_ows_cache_path(),
+        suffix='.tmp.npz',
+        dir_label='GloFAS OWS cache directory',
+        label='GloFAS OWS cache file',
+        expected_gens={'glofas': target_gen},
+        write_fn=lambda tmp: np.savez_compressed(
+            tmp,
+            rank_grid=dilated,
+            ts=np.asarray([now_ts], dtype=np.float64),
+        ),
+    )
 
 
 def _find_geoglows_rp_file() -> Path | None:
     """Locate a non-empty `geoglows_return_periods_v1.npz` across data dirs."""
     filename = 'geoglows_return_periods_v1.npz'
+    subdir = MODEL_CANONICAL_SUBDIR['geoglows']
     for base in dict.fromkeys(
         (
             Path(_frontend_config.RIVER_NETWORKS_DIR),
             Path(_frontend_config.CACHE_DIR),
         )
     ):
-        for cand in (base / 'geoglows_v2' / filename, base / filename):
+        for cand in (base / subdir / filename, base / filename):
+            if is_link_or_junction(cand):
+                logger.warning(
+                    'Skipping symlinked GEOGLOWS RP archive %s', cand
+                )
+                continue
             try:
-                if cand.is_file() and cand.stat().st_size > 0:
-                    assert_no_symlink_components(
-                        cand, label='GEOGLOWS return-period archive'
-                    )
+                resolved = assert_no_symlink_components(
+                    cand, label='GEOGLOWS return-period archive'
+                )
+                if resolved.is_file() and resolved.stat().st_size > 0:
                     return cand
             except (OSError, ValueError) as exc:
                 logger.warning(
                     'Skipping unreadable GEOGLOWS RP archive %s: %s', cand, exc
                 )
-    return None
-
-
-def _parse_point_utc(raw_time: object) -> datetime | None:
-    """Parse an ISO-8601 timestamp string into a UTC-aware `datetime`."""
-    if not isinstance(raw_time, str) or not raw_time:
-        return None
-    with contextlib.suppress(ValueError, OverflowError):
-        dt = datetime.fromisoformat(raw_time)
-        return (
-            dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
-        )
     return None
 
 
@@ -1032,7 +977,7 @@ def _select_current_forecast_value(
         val = parse_finite_float(pt.get(vkey))
         if val is None:
             continue
-        pt_dt = _parse_point_utc(pt.get('time'))
+        pt_dt = parse_iso_utc(pt.get('time'))
         if pt_dt is not None and pt_dt <= now:
             best_val = val
         elif best_val is None:
@@ -1157,18 +1102,46 @@ def _fetch_floodhub_chunk_entries(  # noqa: PLR0913
     return updates, missing
 
 
+@contextlib.contextmanager
+def _provider_batch_guard(
+    model: str,
+    generation: int | None,
+    in_flight_keys: Sequence[object],
+    *,
+    label: str,
+    secret: str = '',
+) -> Iterator[int]:
+    """Guard a provider batch worker with backoff & in-flight cleanup."""
+    with _STATE.lock:
+        expected_gen = (
+            _STATE.generation[model] if generation is None else generation
+        )
+    try:
+        yield expected_gen
+    except _WORKER_ERRORS as exc:
+        logger.warning(
+            '%s live status batch failed: %s',
+            label,
+            _scrub_log_text(str(exc), secret),
+        )
+        _record_backoff(model, expected_gen)
+    finally:
+        with _STATE.lock:
+            if _STATE.generation[model] == expected_gen:
+                for key in in_flight_keys:
+                    _STATE.in_flight[model].discard(str(key))
+
+
 def _fetch_floodhub_batch_worker(
     gids: Sequence[str],
     generation: int | None = None,
 ) -> None:
     """Fetch live FloodHub forecasts and thresholds for `hybas_...` gauges."""
-    with _STATE.lock:
-        expected_gen = (
-            _STATE.generation['floodhub'] if generation is None else generation
-        )
     valid_gids = [g for g in gids if _is_valid_gauge_id(g)]
     api_key = load_default_floodhub_key()
-    try:
+    with _provider_batch_guard(
+        'floodhub', generation, gids, label='FloodHub', secret=api_key
+    ) as expected_gen:
         if not api_key or not valid_gids:
             return
         base_url = validate_public_https_url(
@@ -1206,24 +1179,6 @@ def _fetch_floodhub_batch_worker(
             _maybe_save_disk_cache(
                 expected_model='floodhub', expected_gen=expected_gen
             )
-    except (
-        requests.RequestException,
-        TimeoutError,
-        ValueError,
-        TypeError,
-        RuntimeError,
-        OSError,
-    ) as exc:
-        logger.warning(
-            'FloodHub live status batch failed: %s',
-            _scrub_log_text(str(exc), api_key),
-        )
-        _record_backoff('floodhub', expected_gen)
-    finally:
-        with _STATE.lock:
-            if _STATE.generation['floodhub'] == expected_gen:
-                for gid in gids:
-                    _STATE.in_flight['floodhub'].discard(gid)
 
 
 def _geoglows_entry_from_attrs(
@@ -1233,38 +1188,28 @@ def _geoglows_entry_from_attrs(
     rp_path: Path | None,
 ) -> dict[str, Any]:
     """Build a GEOGLOWS live status entry aligned to 2/5/20/100-yr classes."""
-    if rp_val >= _RP_YEARS_100:
-        min_rank = _RP_RANK_4
-    elif rp_val >= _RP_YEARS_20:
-        min_rank = _RP_RANK_3
-    elif rp_val >= _RP_YEARS_5:
-        min_rank = _RP_RANK_2
-    elif rp_val >= _RP_YEARS_2:
-        min_rank = _RP_RANK_1
-    else:
-        min_rank = 0
-
-    q2, q5, q20, q100 = 0.0, 0.0, 0.0, 0.0
+    min_rank = _rank_from_thresholds(
+        rp_val, _RP_YEARS_2, _RP_YEARS_5, _RP_YEARS_20, _RP_YEARS_100, 0
+    )
+    q2 = q5 = q20 = q100 = 0.0
     if rp_path is not None:
         try:
             rp_info = lookup_cached_geoglows_return_periods(cid, rp_path)
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            zipfile.BadZipFile,
-            zlib.error,
-            EOFError,
-        ) as exc:
+        except CORRUPT_ARCHIVE_ERRORS as exc:
             logger.warning(
                 'Failed reading GEOGLOWS RPs from %s: %s', rp_path, exc
             )
             rp_info = None
         if rp_info is not None:
-            q2 = parse_finite_float(rp_info.get('return_period_2')) or 0.0
-            q5 = parse_finite_float(rp_info.get('return_period_5')) or 0.0
-            q20 = parse_finite_float(rp_info.get('return_period_20')) or 0.0
-            q100 = parse_finite_float(rp_info.get('return_period_100')) or 0.0
+            q2, q5, q20, q100 = (
+                parse_finite_float(rp_info.get(f'return_period_{yr}')) or 0.0
+                for yr in (
+                    _RP_YEARS_2,
+                    _RP_YEARS_5,
+                    _RP_YEARS_20,
+                    _RP_YEARS_100,
+                )
+            )
 
     entry = compute_live_flow_metrics(
         mf, q2, q5, q20, min_rank=min_rank, q100=q100
@@ -1387,11 +1332,9 @@ def _fetch_geoglows_batch_worker(
     generation: int | None = None,
 ) -> None:
     """Fetch live GEOGLOWS `meanflow` and `returnperiod` from ArcGIS."""
-    with _STATE.lock:
-        expected_gen = (
-            _STATE.generation['geoglows'] if generation is None else generation
-        )
-    try:
+    with _provider_batch_guard(
+        'geoglows', generation, rids, label='GEOGLOWS'
+    ) as expected_gen:
         url = validate_public_https_url(
             _ARCGIS_GEOGLOWS_URL, label='GEOGLOWS ArcGIS URL'
         )
@@ -1420,21 +1363,6 @@ def _fetch_geoglows_batch_worker(
             _maybe_save_disk_cache(
                 expected_model='geoglows', expected_gen=expected_gen
             )
-    except (
-        requests.RequestException,
-        TimeoutError,
-        ValueError,
-        TypeError,
-        RuntimeError,
-        OSError,
-    ) as exc:
-        logger.warning('GEOGLOWS live status batch failed: %s', exc)
-        _record_backoff('geoglows', expected_gen)
-    finally:
-        with _STATE.lock:
-            if _STATE.generation['geoglows'] == expected_gen:
-                for rid in rids:
-                    _STATE.in_flight['geoglows'].discard(str(rid))
 
 
 def _decode_glofas_ows_rank_grid(rgba_grid: np.ndarray) -> np.ndarray:
@@ -1538,8 +1466,11 @@ def _fetch_glofas_ows_tile(
             raise ValueError(
                 f'GloFAS OWS returned unexpected content-type {content_type!r}.'
             )
-        raw_bytes = _read_bounded_bytes_with_deadline(
-            resp, max_bytes=_MAX_OWS_PNG_BYTES, deadline=deadline
+        raw_bytes = read_bounded_bytes(
+            resp,
+            max_bytes=_MAX_OWS_PNG_BYTES,
+            deadline=deadline,
+            timeout_msg=_DEADLINE_TIMEOUT_MSG,
         )
     finally:
         close_response(resp)
@@ -1670,12 +1601,8 @@ def sample_glofas_ows_polyline(coords: Sequence[Any], grid: np.ndarray) -> int:
             lat = parse_finite_float(pt[1])
             if lon is None or lat is None:
                 continue
-            r_idx = math.floor(
-                (_GLOFAS_OWS_TOP_LAT - lat) / _GLOFAS_OWS_RES_DEG
-            )
-            c_idx = math.floor(
-                (lon - _GLOFAS_OWS_LEFT_LON) / _GLOFAS_OWS_RES_DEG
-            )
+            r_idx = math.floor((GLOFAS_OWS_TOP_LAT - lat) / GLOFAS_OWS_RES_DEG)
+            c_idx = math.floor((lon - GLOFAS_OWS_LEFT_LON) / GLOFAS_OWS_RES_DEG)
             if 0 <= r_idx < h_rows and 0 <= c_idx < w_cols:
                 max_rank = max(max_rank, int(grid[r_idx, c_idx]))
     return max_rank
@@ -1712,76 +1639,34 @@ def _apply_live_entry(
         props['return_period_exceeded'] = entry['return_period_exceeded']
 
 
-def _enrich_floodhub_feature(  # noqa: PLR0913
+def _enrich_keyed_feature_locked[K](  # noqa: PLR0913
+    model: str,
     props: dict[str, Any],
+    cache_key: str,
+    queue_key: K,
     area: float,
     *,
     cutoff: float,
     mono_now: float,
-    has_key: bool,
-    in_backoff: bool,
-    missing_fh: dict[str, float],
+    can_fetch: bool,
+    missing: dict[K, float],
 ) -> tuple[bool, bool]:
-    """Enrich a FloodHub feature in-place."""
-    if not props.get('has_forecast'):
-        return False, False
-    gid = str(props.get('gauge_id') or '').strip()
-    if not gid:
-        return False, False
-
-    entry = _STATE.live_status['floodhub'].get(gid)
+    """Enrich a FloodHub or GEOGLOWS feature in-place from cache or queue."""
+    entry = _STATE.live_status[model].get(cache_key)
     entry_ts = (
         parse_finite_float(entry.get('ts')) if entry is not None else None
     )
     if entry is not None and entry_ts is not None and entry_ts >= cutoff:
         _apply_live_entry(props, entry)
         return True, False
-
-    if not has_key or in_backoff:
-        return False, False
-
-    if (
-        gid.startswith('hybas_')
-        and _is_valid_gauge_id(gid)
-        and mono_now >= _STATE.missing_until['floodhub'].get(gid, 0.0)
+    if not can_fetch or mono_now < _STATE.missing_until[model].get(
+        cache_key, 0.0
     ):
-        if gid not in _STATE.in_flight['floodhub'] and area > missing_fh.get(
-            gid, -1.0
-        ):
-            missing_fh[gid] = area
-        return False, True
-    return False, False
-
-
-def _enrich_geoglows_feature(  # noqa: PLR0913
-    props: dict[str, Any],
-    area: float,
-    *,
-    cutoff: float,
-    mono_now: float,
-    in_backoff: bool,
-    missing_gg: dict[int, float],
-) -> tuple[bool, bool]:
-    """Enrich a GEOGLOWS feature in-place."""
-    rid = parse_int(props.get('river_id'))
-    if rid is None or rid <= 0:
         return False, False
-    key = str(rid)
-    entry = _STATE.live_status['geoglows'].get(key)
-    entry_ts = (
-        parse_finite_float(entry.get('ts')) if entry is not None else None
-    )
-    if entry is not None and entry_ts is not None and entry_ts >= cutoff:
-        _apply_live_entry(props, entry)
-        return True, False
-
-    if in_backoff or mono_now < _STATE.missing_until['geoglows'].get(key, 0.0):
-        return False, False
-
-    if key not in _STATE.in_flight['geoglows'] and area > missing_gg.get(
-        rid, -1.0
+    if cache_key not in _STATE.in_flight[model] and area > missing.get(
+        queue_key, -1.0
     ):
-        missing_gg[rid] = area
+        missing[queue_key] = area
     return False, True
 
 
@@ -1831,27 +1716,64 @@ def _enrich_single_feature_locked(  # noqa: PLR0913
         return False, False
     area = parse_finite_float(props.get('upstream_area_km2')) or 0.0
     if model == 'floodhub':
-        return _enrich_floodhub_feature(
+        gid = str(props.get('gauge_id') or '').strip()
+        if not props.get('has_forecast') or not gid:
+            return False, False
+        return _enrich_keyed_feature_locked(
+            'floodhub',
             props,
+            gid,
+            gid,
             area,
             cutoff=cutoff,
             mono_now=mono_now,
-            has_key=has_fh_key,
-            in_backoff=in_backoff,
-            missing_fh=missing_fh,
+            can_fetch=(
+                has_fh_key
+                and not in_backoff
+                and gid.startswith('hybas_')
+                and _is_valid_gauge_id(gid)
+            ),
+            missing=missing_fh,
         )
     if model == 'geoglows':
-        return _enrich_geoglows_feature(
+        rid = parse_int(props.get('river_id'))
+        if rid is None or rid <= 0:
+            return False, False
+        return _enrich_keyed_feature_locked(
+            'geoglows',
             props,
+            str(rid),
+            rid,
             area,
             cutoff=cutoff,
             mono_now=mono_now,
-            in_backoff=in_backoff,
-            missing_gg=missing_gg,
+            can_fetch=not in_backoff,
+            missing=missing_gg,
         )
     return _enrich_glofas_feature(
         feat, props, ows_grid=ows_grid, in_backoff=in_backoff
     )
+
+
+def _submit_top_area_batch_locked[K](
+    model: str,
+    missing: Mapping[K, float],
+    *,
+    max_in_flight: int,
+    max_submit: int,
+    worker: Callable[[list[K], int], None],
+) -> None:
+    """Queue up to `max_submit` highest-area uncached keys for `model`."""
+    if not missing or len(_STATE.in_flight[model]) >= max_in_flight:
+        return
+    batch = [
+        key
+        for key, _ in sorted(
+            missing.items(), key=lambda kv: kv[1], reverse=True
+        )[:max_submit]
+    ]
+    _STATE.in_flight[model].update(str(k) for k in batch)
+    _submit_worker_locked(worker, batch, _STATE.generation[model])
 
 
 def _dispatch_background_fetches_locked(
@@ -1862,39 +1784,21 @@ def _dispatch_background_fetches_locked(
     need_ows_grid: bool,
 ) -> None:
     """Submit asynchronous batch fetch workers for uncached viewport reaches."""
-    if (
-        model == 'floodhub'
-        and missing_fh
-        and len(_STATE.in_flight['floodhub']) < _MAX_FLOODHUB_IN_FLIGHT
-    ):
-        batch_fh = [
-            gid
-            for gid, _ in sorted(
-                missing_fh.items(), key=lambda kv: kv[1], reverse=True
-            )[:_MAX_FLOODHUB_BATCH_SUBMIT]
-        ]
-        _STATE.in_flight['floodhub'].update(batch_fh)
-        _submit_worker_locked(
-            _fetch_floodhub_batch_worker,
-            batch_fh,
-            _STATE.generation['floodhub'],
+    if model == 'floodhub':
+        _submit_top_area_batch_locked(
+            'floodhub',
+            missing_fh,
+            max_in_flight=_MAX_FLOODHUB_IN_FLIGHT,
+            max_submit=_MAX_FLOODHUB_BATCH_SUBMIT,
+            worker=_fetch_floodhub_batch_worker,
         )
-    elif (
-        model == 'geoglows'
-        and missing_gg
-        and len(_STATE.in_flight['geoglows']) < _MAX_GEOGLOWS_IN_FLIGHT
-    ):
-        sorted_gg = [
-            rid
-            for rid, _ in sorted(
-                missing_gg.items(), key=lambda kv: kv[1], reverse=True
-            )[:_MAX_GEOGLOWS_BATCH_SUBMIT]
-        ]
-        _STATE.in_flight['geoglows'].update(str(rid) for rid in sorted_gg)
-        _submit_worker_locked(
-            _fetch_geoglows_batch_worker,
-            sorted_gg,
-            _STATE.generation['geoglows'],
+    elif model == 'geoglows':
+        _submit_top_area_batch_locked(
+            'geoglows',
+            missing_gg,
+            max_in_flight=_MAX_GEOGLOWS_IN_FLIGHT,
+            max_submit=_MAX_GEOGLOWS_BATCH_SUBMIT,
+            worker=_fetch_geoglows_batch_worker,
         )
     elif (
         model == 'glofas' and need_ows_grid and not _STATE.glofas_ows_in_flight
@@ -1984,6 +1888,9 @@ def enrich_network_features_live(
 
 
 __all__ = [
+    'GLOFAS_OWS_LEFT_LON',
+    'GLOFAS_OWS_RES_DEG',
+    'GLOFAS_OWS_TOP_LAT',
     'clear_live_status_cache',
     'compute_live_flow_metrics',
     'enrich_network_features_live',

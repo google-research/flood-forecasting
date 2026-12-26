@@ -19,21 +19,25 @@ from __future__ import annotations
 import argparse
 import copy
 import dataclasses
+import fnmatch
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from frontend._safety import (
-    assert_no_symlink_components,
-    validate_safe_directory,
-)
-from frontend.maas_pyramids import build_all_pyramids, validate_regular_file
+from frontend._common import atomic_write_text
+from frontend.maas_pyramids import build_all_pyramids
 from frontend.river_indexer import reach_to_ui_feature
 from openhydronet.maas.config import PROVIDERS, normalize_requested_models
 from openhydronet.multimet.catchment_delineation.hydrography import RiverNetwork
-from openhydronet.utils.file_paths import atomic_write_path
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    is_link_or_junction,
+    validate_regular_file,
+    validate_safe_directory,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -124,12 +128,11 @@ def _write_geojson_pyramids(
             simplify_tolerance_deg=tol,
         )
         filename = f'{prefix}_{suffix}.geojson'
-        dest = assert_no_symlink_components(
-            resolved_dir / filename, label='geojson pyramid path'
+        dest = atomic_write_text(
+            resolved_dir / filename,
+            json.dumps(payload, allow_nan=False),
+            suffix='.geojson',
         )
-        serialized = json.dumps(payload, allow_nan=False)
-        with atomic_write_path(dest, suffix='.geojson') as tmp_path:
-            tmp_path.write_text(serialized, encoding='utf-8')
         n_feats = len(payload['features'])
         counts[filename] = n_feats
         logger.info('Wrote %s (%d features)', dest, n_feats)
@@ -143,6 +146,26 @@ def _validate_existing_dir(path: Path, *, label: str) -> Path:
         raise FileNotFoundError(
             f'{label} does not exist or is not a directory: {resolved}'
         )
+    return resolved
+
+
+def _validate_merit_rivers_dir(path: Path) -> Path:
+    """Validate `merit_rivers_dir`, rejecting symlinked subdirs & shapefiles."""
+    resolved = _validate_existing_dir(path, label='merit_rivers_dir')
+    for root, dirs, files in os.walk(resolved, followlinks=False):
+        root_path = Path(root)
+        for dirname in sorted(dirs):
+            subdir = root_path / dirname
+            if is_link_or_junction(subdir):
+                raise ValueError(
+                    'merit_rivers_dir must not contain symlinked subdirectory: '
+                    f'{subdir}'
+                )
+        for fname in sorted(files):
+            if fnmatch.fnmatch(fname, 'riv_pfaf_*.shp'):
+                validate_regular_file(
+                    root_path / fname, label='MERIT-Basins shapefile'
+                )
     return resolved
 
 
@@ -200,7 +223,7 @@ def run_build(
         else None
     )
     resolved_merit = (
-        _validate_existing_dir(merit_rivers_dir, label='merit_rivers_dir')
+        _validate_merit_rivers_dir(merit_rivers_dir)
         if merit_rivers_dir is not None
         else None
     )
@@ -232,29 +255,33 @@ def run_build(
             )
 
     geojson_counts: dict[str, int] = {}
-    if resolved_hr is not None and geojson_out is not None:
-        net = RiverNetwork.from_hydrorivers(resolved_hr)
-        geojson_counts.update(
-            _write_geojson_pyramids(
-                net,
-                geojson_out,
-                prefix='global_rivers_fast',
-                z2_min_order=_HYDROATLAS_Z2_MIN_ORDER,
-                z4_min_order=_HYDROATLAS_Z4_MIN_ORDER,
-            )
-        )
-
-    if resolved_merit is not None and geojson_out is not None:
-        net = RiverNetwork.from_merit_basins(resolved_merit)
-        geojson_counts.update(
-            _write_geojson_pyramids(
-                net,
-                geojson_out,
-                prefix='merit_rivers_fast',
-                z2_min_order=_MERIT_Z2_MIN_ORDER,
-                z4_min_order=_MERIT_Z4_MIN_ORDER,
-            )
-        )
+    if geojson_out is not None:
+        for src, loader, prefix, z2_ord, z4_ord in (
+            (
+                resolved_hr,
+                RiverNetwork.from_hydrorivers,
+                'global_rivers_fast',
+                _HYDROATLAS_Z2_MIN_ORDER,
+                _HYDROATLAS_Z4_MIN_ORDER,
+            ),
+            (
+                resolved_merit,
+                RiverNetwork.from_merit_basins,
+                'merit_rivers_fast',
+                _MERIT_Z2_MIN_ORDER,
+                _MERIT_Z4_MIN_ORDER,
+            ),
+        ):
+            if src is not None:
+                geojson_counts.update(
+                    _write_geojson_pyramids(
+                        loader(src),
+                        geojson_out,
+                        prefix=prefix,
+                        z2_min_order=z2_ord,
+                        z4_min_order=z4_ord,
+                    )
+                )
 
     return {'maas': maas_counts, 'geojson': geojson_counts}
 

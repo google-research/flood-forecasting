@@ -22,12 +22,11 @@ loading to `openhydronet.maas.floodhub`.
 
 from __future__ import annotations
 
+import errno
 import logging
-import stat
+import os
 import threading
 import time
-import zipfile
-import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -36,8 +35,17 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 import frontend.config as _frontend_config
-from frontend._safety import assert_no_symlink_components
+from frontend._geo_utils import (
+    bbox_overlap_mask,
+    check_bbox_span,
+    is_strict_int,
+    normalize_bboxes,
+    validate_zoom,
+)
 from frontend.maas_live_status import (
+    GLOFAS_OWS_LEFT_LON,
+    GLOFAS_OWS_RES_DEG,
+    GLOFAS_OWS_TOP_LAT,
     clear_live_status_cache,
     enrich_network_features_live,
     get_active_flood_keys,
@@ -46,14 +54,15 @@ from frontend.maas_live_status import (
 )
 from frontend.maas_pyramids import (
     CACHE_VERSION,
+    CORRUPT_ARCHIVE_ERRORS,
     FLOODHUB_LOD,
     FLOODHUB_PYRAMID_LOD,
     GEOGLOWS_LOD,
     GLOFAS_LOD,
     MAX_EXTRACTED_FEATURES,
+    MODEL_CANONICAL_SUBDIR,
     MODELS,
     NETWORK_LABELS,
-    bbox_overlap_mask,
     build_floodhub_pyramid,
     build_geoglows_pyramid,
     build_glofas_pyramid,
@@ -62,17 +71,12 @@ from frontend.maas_pyramids import (
     extract_prediction_points,
     find_floodhub_lut,
     find_hydrorivers_shp,
-    index_of_sorted,
     load_floodhub_lut_arrays,
     load_network_pyramid,
     lod_for_zoom,
-    normalize_bboxes,
     pyramid_signature,
-    resolve_cross_network_click,
     save_network_pyramid,
     validate_model,
-    validate_regular_file,
-    validate_zoom,
 )
 from frontend.river_indexer import get_river_indexer
 from openhydronet.maas.config import (
@@ -85,15 +89,21 @@ from openhydronet.maas.config import (
 from openhydronet.maas.floodhub import load_or_build_floodhub_catalog
 from openhydronet.maas.networks import (
     clear_snap_index_cache,
+    index_of_sorted,
     load_geoglows_lookup,
     snap_floodhub_reach_from_network,
     snap_geoglows_reach_from_gpkg,
     snap_geoglows_reach_from_network,
     snap_glofas_cell_from_network,
 )
+from openhydronet.utils.safety import (
+    assert_no_symlink_components,
+    open_nofollow_regular_fd,
+    validate_regular_file,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -103,25 +113,9 @@ _PREDICTION_POINTS_MIN_ZOOM: int = 7
 _MAX_PROMOTED_HITS: int = 250
 _MIN_LINE_VERTICES: int = 2
 _GRID_NDIM: int = 2
-_CONTINENTAL_ZOOM: int = 4
-_HIGH_ZOOM_SPAN_GUARD_MIN_ZOOM: int = 8
-_MIN_HIGH_ZOOM_SPAN_DEG: float = 2.0
-_FULL_LON_SPAN_DEG: float = 360.0
 _REFRESH_COOLDOWN_S: float = 15.0
-_GLOFAS_OWS_TOP_LAT: float = 75.0
-_GLOFAS_OWS_LEFT_LON: float = -180.0
-_GLOFAS_OWS_RES_DEG: float = 0.05
 _INT32_MAX: int = int(np.iinfo(np.int32).max)
 _INT64_MAX: int = int(np.iinfo(np.int64).max)
-_CORRUPT_ARCHIVE_ERRORS = (
-    OSError,
-    ValueError,
-    EOFError,
-    KeyError,
-    TypeError,
-    zipfile.BadZipFile,
-    zlib.error,
-)
 
 _MODEL_SUBDIRS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
@@ -130,11 +124,13 @@ _MODEL_SUBDIRS: Mapping[str, tuple[str, ...]] = MappingProxyType(
         'floodhub': ('floodhub', 'glofas_v4', ''),
     }
 )
-_CANONICAL_SUBDIR: Mapping[str, str] = MappingProxyType(
+_SOURCE_FILES: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
-        'glofas': 'glofas_v4',
-        'geoglows': 'geoglows_v2',
-        'floodhub': 'floodhub',
+        'geoglows': (
+            'global_streams_simplified.gpkg',
+            'geoglows_attrs_v1.npz',
+        ),
+        'glofas': ('upArea_repaired.nc', 'ldd_repaired.nc'),
     }
 )
 _MODEL_LOD_TABLES: Mapping[str, tuple[tuple[int, float, float], ...]] = (
@@ -189,26 +185,6 @@ def _parse_bounded_uint(text: str, max_val: int) -> int | None:
     return val if val <= max_val else None
 
 
-def _check_high_zoom_bbox_span(
-    sub_bboxes: tuple[tuple[float, float, float, float], ...],
-    zoom: int,
-) -> None:
-    """Reject overly wide bounding boxes at high zoom levels (`zoom >= 8`)."""
-    if zoom < _HIGH_ZOOM_SPAN_GUARD_MIN_ZOOM:
-        return
-    max_span = max(
-        _MIN_HIGH_ZOOM_SPAN_DEG,
-        _FULL_LON_SPAN_DEG / float(1 << (zoom - _CONTINENTAL_ZOOM)),
-    )
-    lon_span = sum(b[2] - b[0] for b in sub_bboxes)
-    lat_span = sub_bboxes[0][3] - sub_bboxes[0][1]
-    if lon_span > max_span or lat_span > max_span:
-        raise ValueError(
-            f'Bounding box span ({lon_span:.2f}° x {lat_span:.2f}°) exceeds '
-            f'maximum {max_span:.2f}° allowed at zoom {zoom}.'
-        )
-
-
 def _search_roots() -> tuple[Path, ...]:
     """Return deduplicated `(RIVER_NETWORKS_DIR, CACHE_DIR)` search roots."""
     return tuple(
@@ -221,15 +197,32 @@ def _search_roots() -> tuple[Path, ...]:
     )
 
 
+def _extended_search_roots() -> tuple[Path, ...]:
+    """Return deduplicated search roots plus `CACHE_DIR.parent`."""
+    return tuple(
+        dict.fromkeys(
+            (*_search_roots(), Path(_frontend_config.CACHE_DIR).parent)
+        )
+    )
+
+
 def _file_stamp(path: Path) -> _FileStamp | None:
     """Return `(resolved_path_str, (mtime_ns, size, ino))`, or `None`."""
     resolved = assert_no_symlink_components(path, label='network file path')
     try:
-        st = resolved.stat()
-    except OSError:
+        fd = open_nofollow_regular_fd(resolved)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f'Refusing to open symlink: {resolved}') from exc
+        if exc.errno == errno.EISDIR:
+            raise ValueError(
+                f'Refusing to stamp non-regular file: {resolved}'
+            ) from exc
         return None
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f'Refusing to stamp non-regular file: {resolved}')
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
     return str(resolved), (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
@@ -249,7 +242,7 @@ def _writable_cache_path(model: str) -> Path:
     """Return writable `.npz` cache destination strictly under `CACHE_DIR`."""
     return (
         Path(_frontend_config.CACHE_DIR)
-        / _CANONICAL_SUBDIR[model]
+        / MODEL_CANONICAL_SUBDIR[model]
         / f'{model}_network_v{CACHE_VERSION}.npz'
     )
 
@@ -268,23 +261,17 @@ def _find_source_dir(
 
 def _find_hydrorivers_shp() -> Path | None:
     """Locate `HydroRIVERS_v10.shp` across configured data/cache directories."""
-    river_dir = Path(_frontend_config.RIVER_NETWORKS_DIR)
-    cache_dir = Path(_frontend_config.CACHE_DIR)
-    return find_hydrorivers_shp((river_dir, cache_dir, cache_dir.parent))
+    return find_hydrorivers_shp(_extended_search_roots())
 
 
 def _find_floodhub_lut_path() -> Path | None:
     """Locate `hydrorivers_floodhub_v1.npz` if present on disk."""
-    river_dir = Path(_frontend_config.RIVER_NETWORKS_DIR)
-    cache_dir = Path(_frontend_config.CACHE_DIR)
-    return find_floodhub_lut((river_dir, cache_dir, cache_dir.parent))
+    return find_floodhub_lut(_extended_search_roots())
 
 
 def _find_floodhub_catalog_dir() -> Path | None:
     """Locate the directory containing `floodhub_gauges_v1.npz`, if present."""
-    river_dir = Path(_frontend_config.RIVER_NETWORKS_DIR)
-    cache_dir = Path(_frontend_config.CACHE_DIR)
-    for base in dict.fromkeys((river_dir, cache_dir, cache_dir.parent)):
+    for base in _extended_search_roots():
         for sub in ('', 'floodhub'):
             cand_dir = (base / sub) if sub else base
             if (cand_dir / 'floodhub_gauges_v1.npz').is_file():
@@ -304,30 +291,26 @@ def reset_maas_network_caches() -> None:
 
 def _build_and_save_network(model: str, sig: str) -> dict[str, Any] | None:
     """Build `model`'s pyramid from raw sources and save under `CACHE_DIR`."""
-    save_path = _writable_cache_path(model)
-    if model == 'geoglows':
-        src_dir = _find_source_dir(
-            'geoglows',
-            ('global_streams_simplified.gpkg', 'geoglows_attrs_v1.npz'),
-        )
-        if src_dir is None:
-            return None
-        net = build_geoglows_pyramid(src_dir)
-    elif model == 'floodhub':
+    dir_builders: dict[str, Callable[[Path], dict[str, Any]]] = {
+        'geoglows': build_geoglows_pyramid,
+        'glofas': build_glofas_pyramid,
+    }
+    if model == 'floodhub':
         shp_path = _find_hydrorivers_shp()
-        if shp_path is None:
-            return None
-        net = build_floodhub_pyramid(shp_path, _find_floodhub_lut_path())
-    else:
-        src_dir = _find_source_dir(
-            'glofas', ('upArea_repaired.nc', 'ldd_repaired.nc')
+        net = (
+            build_floodhub_pyramid(shp_path, _find_floodhub_lut_path())
+            if shp_path is not None
+            else None
         )
-        if src_dir is None:
-            return None
-        net = build_glofas_pyramid(src_dir)
-
+    else:
+        src_dir = _find_source_dir(model, _SOURCE_FILES[model])
+        net = dir_builders[model](src_dir) if src_dir is not None else None
+    if net is None:
+        return None
     extra = {k: v for k, v in net.items() if k != 'levels'}
-    save_network_pyramid(save_path, net['levels'], sig, **extra)
+    save_network_pyramid(
+        _writable_cache_path(model), net['levels'], sig, **extra
+    )
     return net
 
 
@@ -392,7 +375,7 @@ def _build_hybas_severity_map(cat_dir: Path | None) -> dict[int, int]:
         cat = load_or_build_floodhub_catalog(
             resolved_cat.parent, build_if_missing=False
         )
-    except _CORRUPT_ARCHIVE_ERRORS as exc:
+    except CORRUPT_ARCHIVE_ERRORS as exc:
         logger.warning(
             'Skipping corrupt FloodHub catalog in %s: %s', cat_dir, exc
         )
@@ -606,12 +589,12 @@ def _find_glofas_ows_promoted_indices(
         finite = np.isfinite(lons) & np.isfinite(lats)
         r_f = np.where(
             finite,
-            np.floor((_GLOFAS_OWS_TOP_LAT - lats) / _GLOFAS_OWS_RES_DEG),
+            np.floor((GLOFAS_OWS_TOP_LAT - lats) / GLOFAS_OWS_RES_DEG),
             -1.0,
         )
         c_f = np.where(
             finite,
-            np.floor((lons - _GLOFAS_OWS_LEFT_LON) / _GLOFAS_OWS_RES_DEG),
+            np.floor((lons - GLOFAS_OWS_LEFT_LON) / GLOFAS_OWS_RES_DEG),
             -1.0,
         )
         r_i = r_f.astype(np.int64)
@@ -660,8 +643,8 @@ def _find_promoted_indices(  # noqa: PLR0913, PLR0917
         existing_rids: set[int] = set()
         for f in feats:
             raw_rid = (f.get('properties') or {}).get('river_id')
-            if isinstance(raw_rid, int) and not isinstance(raw_rid, bool):
-                existing_rids.add(raw_rid)
+            if is_strict_int(raw_rid):
+                existing_rids.add(int(raw_rid))  # type: ignore[arg-type]
             elif (
                 isinstance(raw_rid, str)
                 and (parsed := _parse_bounded_uint(raw_rid, _INT32_MAX))
@@ -845,7 +828,7 @@ def get_model_network(  # noqa: PLR0913, PLR0917
     validate_model(model)
     validate_zoom(zoom)
     sub_bboxes = normalize_bboxes(min_lon, min_lat, max_lon, max_lat)
-    _check_high_zoom_bbox_span(sub_bboxes, zoom)
+    check_bbox_span(sub_bboxes, zoom)
 
     net = _network(model)
     props: dict[str, Any] = {
@@ -880,10 +863,8 @@ def get_model_network(  # noqa: PLR0913, PLR0917
         props['truncated'] = True
         props['max_features'] = MAX_EXTRACTED_FEATURES
 
-    if (
-        not (refresh and _maybe_refresh_live_cache(model))
-        and zoom < _PROMOTE_MAX_ZOOM
-    ):
+    refreshed = refresh and _maybe_refresh_live_cache(model)
+    if not refreshed and zoom < _PROMOTE_MAX_ZOOM:
         active_keys = get_active_flood_keys(model)
         ows_grid = get_glofas_ows_grid() if model == 'glofas' else None
         if active_keys or ows_grid is not None:
@@ -989,10 +970,7 @@ def snap_geoglows_reach(
     )
     if snapped is not None:
         return snapped
-    src_dir = _find_source_dir(
-        'geoglows',
-        ('global_streams_simplified.gpkg', 'geoglows_attrs_v1.npz'),
-    )
+    src_dir = _find_source_dir('geoglows', _SOURCE_FILES['geoglows'])
     if src_dir is None:
         return None
     try:
@@ -1010,7 +988,7 @@ def snap_geoglows_reach(
         lookup = load_geoglows_lookup(
             attrs_path, min_area_km2=GEOGLOWS_MIN_AREA_KM2
         )
-    except _CORRUPT_ARCHIVE_ERRORS as exc:
+    except CORRUPT_ARCHIVE_ERRORS as exc:
         logger.warning(
             'Skipping corrupt GEOGLOWS attributes archive %s: %s',
             attrs_path,
@@ -1025,28 +1003,4 @@ def snap_geoglows_reach(
         target_area_km2=target_area_km2,
         area_range=area_range,
         radius_deg=radius_deg,
-    )
-
-
-def resolve_click(  # noqa: PLR0913, PLR0917
-    lat: float,
-    lon: float,
-    upstream_area_km2: float | str | None,
-    area_min_km2: float | str | None = None,
-    network: str | None = None,
-    river_id: int | str | None = None,
-    gauge_id: str | None = None,
-) -> dict[str, Any] | None:
-    """Map a click on one model's river line to all models on the same river."""
-    return resolve_cross_network_click(
-        lat,
-        lon,
-        upstream_area_km2,
-        snap_glofas_fn=snap_glofas_cell,
-        snap_geoglows_fn=snap_geoglows_reach,
-        area_min_km2=area_min_km2,
-        network=network,
-        river_id=river_id,
-        snap_floodhub_fn=snap_floodhub_reach,
-        gauge_id=gauge_id,
     )

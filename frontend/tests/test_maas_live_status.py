@@ -1483,6 +1483,32 @@ def test_geoglows_rp_flat_path_fd_cleanup_and_executor_cancel(
     )
     assert maas_live_status._find_geoglows_rp_file() == flat_rp  # noqa: SLF001
 
+    # Symlinked RP file and symlinked subdir are rejected before is_file/stat.
+    sym_rp = (
+        frontend_config.RIVER_NETWORKS_DIR / 'geoglows_return_periods_v1.npz'
+    )
+    make_symlink(sym_rp, flat_rp)
+    orig_is_file = Path.is_file
+    checked_paths: list[Path] = []
+
+    def spy_is_file(self: Path) -> bool:
+        checked_paths.append(self)
+        return orig_is_file(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, 'is_file', spy_is_file)
+        assert maas_live_status._find_geoglows_rp_file() == flat_rp  # noqa: SLF001
+    assert sym_rp not in checked_paths
+    sym_rp.unlink()
+
+    ext_dir = tmp_path / 'ext_gg'
+    ext_dir.mkdir()
+    (ext_dir / 'geoglows_return_periods_v1.npz').write_bytes(b'data')
+    sym_sub = frontend_config.RIVER_NETWORKS_DIR / 'geoglows_v2'
+    make_symlink(sym_sub, ext_dir)
+    assert maas_live_status._find_geoglows_rp_file() == flat_rp  # noqa: SLF001
+    sym_sub.unlink()
+
     # Raw fd is closed cleanly if os.fdopen fails in both modules.
     sample_file = tmp_path / 'sample.txt'
     sample_file.write_text('hello', encoding='utf-8')

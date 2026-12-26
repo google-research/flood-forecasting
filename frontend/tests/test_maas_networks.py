@@ -599,6 +599,25 @@ def test_build_river_pyramids_rejects_symlink_inputs_and_dest(
             z4_min_order=7,
         )
 
+    # Symlinked MERIT-Basins shapefile and symlinked subdir are rejected.
+    merit_dir = tmp_path / 'merit_sym_file'
+    merit_dir.mkdir()
+    make_symlink(merit_dir / 'riv_pfaf_74.shp', real_file)
+    with pytest.raises(ValueError, match='symlink'):
+        build_river_pyramids.run_build(
+            output_dir=cache_dir / 'out_merit_file',
+            merit_rivers_dir=merit_dir,
+        )
+
+    merit_sub_dir = tmp_path / 'merit_sym_sub'
+    merit_sub_dir.mkdir()
+    make_symlink(merit_sub_dir / 'pfaf_level_02', rn_dir)
+    with pytest.raises(ValueError, match='symlink'):
+        build_river_pyramids.run_build(
+            output_dir=cache_dir / 'out_merit_sub',
+            merit_rivers_dir=merit_sub_dir,
+        )
+
 
 @pytest.mark.unit
 def test_concurrent_load_and_reset_thread_safety(
@@ -859,6 +878,13 @@ def test_debounced_refresh_preserves_promotion_and_single_network_lookup(
         assert res2['features'][0]['properties']['promoted_flood'] is True
         assert net_spy.call_count == 2
 
+        # refresh=True still executes at zoom >= _PROMOTE_MAX_ZOOM.
+        now[0] += 20.0
+        mn.get_model_network(
+            'geoglows', 10.0, 20.0, 11.0, 21.0, zoom=10, refresh=True
+        )
+        assert clear_mock.call_count == 2
+
 
 @pytest.mark.unit
 def test_empty_levels_and_empty_floodhub_lut_fallback(
@@ -929,6 +955,9 @@ def test_file_stamp_and_fallback_paths_reject_symlinks(
     make_symlink(link_pyr, real_pyr)
     with pytest.raises(ValueError, match='symlink'):
         mn._file_stamp(link_pyr)  # noqa: SLF001
+    with pytest.raises(ValueError, match='non-regular'):
+        mn._file_stamp(rn_dir)  # noqa: SLF001
+    assert mn._file_stamp(tmp_path / 'missing.npz') is None  # noqa: SLF001
     with pytest.raises(ValueError, match='symlink'):
         mn.get_cached_network('glofas')
 

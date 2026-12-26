@@ -18,23 +18,15 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import math
-import re
 import sqlite3
-import stat
 import threading
 from collections.abc import Mapping, Sequence
-from numbers import Integral, Real
-from pathlib import Path
+from numbers import Integral
 from typing import Any, Self
 
 import numpy as np
 import requests
 
-from frontend._safety import (
-    assert_no_symlink_components,
-    is_link_or_junction,
-)
 from frontend.delineator import HydroDelineator, get_vector_delineator
 from frontend.maas_pyramids import (
     FH_SEVERITY_LABELS,
@@ -50,14 +42,11 @@ from frontend.maas_viewer.consensus import (
     spread_confidence,
 )
 from openhydronet.maas.config import (
-    MAX_LAT,
-    MAX_LON,
-    MIN_LAT,
-    MIN_LON,
     MaaSConfig,
     normalize_requested_models,
     parse_finite_float,
     parse_int,
+    validate_lat_lon,
 )
 from openhydronet.maas.fetcher import (
     MaaSDataFetcher,
@@ -65,103 +54,33 @@ from openhydronet.maas.fetcher import (
     daily_series,
     window_peak,
 )
-from openhydronet.maas.floodhub import FH_SEVERITY_RANK
+from openhydronet.maas.floodhub import FH_SEVERITY_RANK, validate_gauge_id
 from openhydronet.maas.glofas import (
     DEFAULT_GLOFAS_REFERENCE,
     describe_glofas_reference,
 )
 from openhydronet.maas.networks import as_linkno
 from openhydronet.maas.thresholds import thresholds_from_return_periods
+from openhydronet.utils.safety import assert_safe_sqlite_path
 
 logger = logging.getLogger(__name__)
 
 _WATERSHED_CACHE_TABLE: str = 'watershed_cache'
 _WATERSHED_CACHE_MAX_AGE_S: float = 30.0 * 86400.0
 _WATERSHED_CACHE_MAX_ENTRIES: int = 512
-_WATERSHED_CACHE_TIMEOUT_S: float = 5.0
-_WATERSHED_CACHE_BUSY_MS: int = int(_WATERSHED_CACHE_TIMEOUT_S * 1000)
-_WATERSHED_CACHE_PRUNE_SQL: str = (
-    'DELETE FROM "watershed_cache" WHERE cache_key IN ('
-    'SELECT cache_key FROM "watershed_cache" '
-    'ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?)'
-)
-_SQLITE_SIDECAR_SUFFIXES: tuple[str, ...] = ('-wal', '-shm', '-journal')
-_GAUGE_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,128}$')
 _FH_TH_KEYS: frozenset[str] = frozenset(
     {'warning_2yr', 'danger_5yr', 'extreme_20yr', 'extreme_100yr'}
 )
 
 
-def _validate_lat_lon(lat: object, lon: object) -> tuple[float, float]:
-    """Validate finite WGS84 `(lat, lon)` coordinates, rejecting booleans."""
-    if isinstance(lat, (bool, np.bool_)) or isinstance(lon, (bool, np.bool_)):
-        raise TypeError(
-            f'Coordinates ({lat!r}, {lon!r}) must be finite numbers, not bool.'
-        )
-    if not isinstance(lat, Real) or not isinstance(lon, Real):
-        raise TypeError(
-            f'Coordinates ({lat!r}, {lon!r}) must be finite real numbers.'
-        )
-    lat_f, lon_f = float(lat), float(lon)
-    if not (math.isfinite(lat_f) and math.isfinite(lon_f)):
+def _require_valid_area_km2(props: Mapping[str, Any], *, label: str) -> float:
+    """Return finite non-negative `area_km2` from delineation `props`."""
+    area_km2 = parse_finite_float(props.get('area_km2'))
+    if area_km2 is None or area_km2 < 0.0:
         raise ValueError(
-            f'Coordinates ({lat!r}, {lon!r}) must be finite numbers.'
+            f'{label} delineation result is missing finite area_km2.'
         )
-    if not (MIN_LAT <= lat_f <= MAX_LAT):
-        raise ValueError(
-            f'Latitude must be in [{MIN_LAT}, {MAX_LAT}], got {lat_f}.'
-        )
-    if not (MIN_LON <= lon_f <= MAX_LON):
-        raise ValueError(
-            f'Longitude must be in [{MIN_LON}, {MAX_LON}], got {lon_f}.'
-        )
-    return lat_f, lon_f
-
-
-def _validate_optional_gauge_id(gauge_id: str | None) -> str | None:
-    """Validate an optional FloodHub `gauge_id` against cache-key injection."""
-    if gauge_id is None:
-        return None
-    if not isinstance(gauge_id, str):
-        raise TypeError(
-            '`gauge_id` must be a string or None, '
-            f'got {type(gauge_id).__name__}.'
-        )
-    cleaned = gauge_id.strip()
-    if not cleaned:
-        return None
-    if '..' in cleaned or not _GAUGE_ID_RE.fullmatch(cleaned):
-        raise ValueError(
-            f'Invalid `gauge_id` {gauge_id!r}; expected 1-128 characters '
-            'matching [A-Za-z0-9_.:-] without "..".'
-        )
-    return cleaned
-
-
-def _validate_watershed_db_path(db_path: Path) -> None:
-    """Reject symlink/junction components and non-regular SQLite sidecars."""
-    assert_no_symlink_components(db_path, label='watershed cache DB')
-    for candidate in (
-        db_path,
-        *(Path(f'{db_path}{suffix}') for suffix in _SQLITE_SIDECAR_SUFFIXES),
-    ):
-        if is_link_or_junction(candidate):
-            raise ValueError(
-                'Refusing symlink or junction watershed cache path: '
-                f'{candidate}'
-            )
-        try:
-            st = candidate.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            raise ValueError(
-                f'Refusing symlinked watershed cache path: {candidate}'
-            )
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(
-                f'Refusing non-regular watershed cache path: {candidate}'
-            )
+    return area_km2
 
 
 def _validate_optional_river_id(river_id: object) -> int | None:
@@ -323,8 +242,10 @@ class MaaSViewer:
             raise TypeError('MaaSViewer requires a `MaaSConfig`.')
         self.config = config
         self._watershed_lock = threading.Lock()
-        cache_db_path = self.config.cache_dir / 'maas_watershed_cache.sqlite'
-        _validate_watershed_db_path(cache_db_path)
+        cache_db_path = assert_safe_sqlite_path(
+            self.config.cache_dir / 'maas_watershed_cache.sqlite',
+            label='watershed cache DB',
+        )
         self.watershed_cache = SQLiteCache(
             cache_db_path,
             table_name=_WATERSHED_CACHE_TABLE,
@@ -357,7 +278,9 @@ class MaaSViewer:
             return None
         with self._watershed_lock:
             if isinstance(self.watershed_cache, SQLiteCache):
-                _validate_watershed_db_path(self.watershed_cache.db_path)
+                assert_safe_sqlite_path(
+                    self.watershed_cache.db_path, label='watershed cache DB'
+                )
             try:
                 return self.watershed_cache.get(
                     cache_key, max_age_s=_WATERSHED_CACHE_MAX_AGE_S
@@ -375,41 +298,19 @@ class MaaSViewer:
         if not self.config.use_cache:
             return
         with self._watershed_lock:
-            is_sqlite = isinstance(self.watershed_cache, SQLiteCache)
-            if is_sqlite:
-                _validate_watershed_db_path(self.watershed_cache.db_path)
+            kwargs: dict[str, Any] = {}
+            if isinstance(self.watershed_cache, SQLiteCache):
+                assert_safe_sqlite_path(
+                    self.watershed_cache.db_path, label='watershed cache DB'
+                )
+                if self.watershed_cache.table_name == _WATERSHED_CACHE_TABLE:
+                    kwargs['max_entries'] = _WATERSHED_CACHE_MAX_ENTRIES
             try:
-                self.watershed_cache.put(cache_key, feature)
+                self.watershed_cache.put(cache_key, feature, **kwargs)
             except (sqlite3.Error, OSError) as exc:
                 logger.warning(
                     'Watershed cache write failed (%r): %s', cache_key, exc
                 )
-                return
-            if (
-                not is_sqlite
-                or self.watershed_cache.table_name != _WATERSHED_CACHE_TABLE
-            ):
-                return
-            db_path = self.watershed_cache.db_path
-            _validate_watershed_db_path(db_path)
-            if not db_path.exists():
-                return
-            try:
-                with contextlib.closing(
-                    sqlite3.connect(
-                        str(db_path), timeout=_WATERSHED_CACHE_TIMEOUT_S
-                    )
-                ) as conn:
-                    conn.execute(
-                        f'PRAGMA busy_timeout = {_WATERSHED_CACHE_BUSY_MS}'
-                    )
-                    conn.execute(
-                        _WATERSHED_CACHE_PRUNE_SQL,
-                        (_WATERSHED_CACHE_MAX_ENTRIES,),
-                    )
-                    conn.commit()
-            except sqlite3.Error as exc:
-                logger.warning('Watershed cache prune failed: %s', exc)
 
     def _finalize_watershed_feature(
         self,
@@ -551,8 +452,8 @@ class MaaSViewer:
             TypeError: On invalid coordinate, string ID, or model types.
             ValueError: On out-of-range coords, bad IDs, models, or reference.
         """
-        lat_f, lon_f = _validate_lat_lon(lat, lon)
-        clean_gid = _validate_optional_gauge_id(gauge_id)
+        lat_f, lon_f = validate_lat_lon(lat, lon)
+        clean_gid = validate_gauge_id(gauge_id, allow_none=True)
         clean_river_id = _validate_optional_river_id(river_id)
         clean_reach_id = _clean_optional_str(reach_id, label='reach_id')
         models = normalize_requested_models(requested_models)
@@ -699,11 +600,8 @@ class MaaSViewer:
         self, lat: float, lon: float, river_id: int | None
     ) -> dict[str, Any]:
         """Resolve a MERIT-Basins reach unit catchment polygon."""
-        clean_river_id = _validate_optional_river_id(river_id)
-        linkno = (
-            as_linkno(clean_river_id) if clean_river_id is not None else None
-        )
-        if clean_river_id is None:
+        linkno = as_linkno(river_id) if river_id is not None else None
+        if river_id is None:
             try:
                 linkno = as_linkno(
                     self.fetcher.geoglows.fetch_river_id(lat, lon)
@@ -738,11 +636,7 @@ class MaaSViewer:
             )
 
         props = res.get('properties') or {}
-        area_km2 = parse_finite_float(props.get('area_km2'))
-        if area_km2 is None or area_km2 < 0.0:
-            raise ValueError(
-                'MERIT-Basins delineation result is missing finite area_km2.'
-            )
+        area_km2 = _require_valid_area_km2(props, label='MERIT-Basins')
         comid = parse_int(props.get('outlet_unit_id'))
         cid_label = props.get('catchment_id') or (
             f'COMID {comid}' if comid is not None else 'Reach'
@@ -791,8 +685,8 @@ class MaaSViewer:
             ValueError: If coordinates, fabric, `gauge_id`, or `area_km2` fail
                 validation.
         """
-        lat_f, lon_f = _validate_lat_lon(lat, lon)
-        clean_gid = _validate_optional_gauge_id(gauge_id)
+        lat_f, lon_f = validate_lat_lon(lat, lon)
+        clean_gid = validate_gauge_id(gauge_id, allow_none=True)
         clean_river_id = _validate_optional_river_id(river_id)
         eff_fabric = _normalize_fabric(fabric, geofabric)
 
@@ -824,11 +718,7 @@ class MaaSViewer:
             lat_f, lon_f, mode=mode
         )
         props = res.get('properties') or {}
-        area_km2 = parse_finite_float(props.get('area_km2'))
-        if area_km2 is None or area_km2 < 0.0:
-            raise ValueError(
-                'HydroATLAS delineation result is missing finite area_km2.'
-            )
+        area_km2 = _require_valid_area_km2(props, label='HydroATLAS')
         r_attrs = props.get('reach_attributes') or {}
         hybas_id = (
             r_attrs.get('hydrobasins_unit')
