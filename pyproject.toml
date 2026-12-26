@@ -162,6 +162,7 @@ docstring-code-format = true
 [tool.pytest.ini_options]
 minversion = "7.0"
 testpaths = [
+    "benchmarks/tests",
     "openhydronet/maas/tests",
     "openhydronet/model/tests",
     "openhydronet/multimet/tests",

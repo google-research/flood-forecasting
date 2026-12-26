@@ -23,11 +23,11 @@ Configuration Files
 
    * - ``floodhub-settings-config.yml``
      - :mod:`~openhydronet.model.modelzoo.mean_embedding_forecast_lstm`
-     - Near-identical replication of the 2025 FloodHub generation (former operational model).
+     - Near-identical replication of the 2025 FloodHub generation (former operational model, superseded by a newer release).
 
    * - ``handoff-forecast-lstm-config.yml``
      - :mod:`~openhydronet.model.modelzoo.handoff_forecast_lstm`
-     - Configuration for the former production model and methodology described in the Nature (2024) paper.
+     - Configuration for the former (2024 generation) operational model described in the Nature (2024) paper.
 
    * - ``camels-multimet-mean-embedding-forecast-lstm-config.yml``
      - :mod:`~openhydronet.model.modelzoo.mean_embedding_forecast_lstm`
@@ -35,7 +35,7 @@ Configuration Files
 
    * - ``camels-multimet-mean-embedding-forecast-lstm-assimilation-config.yml``
      - :mod:`~openhydronet.model.modelzoo.mean_embedding_forecast_lstm`
-     - CAMELS-US benchmark configuration demonstrating evaluation-time gradient-based data assimilation (``assimilation_config``).
+     - CAMELS-US Mean-Embedding benchmark configuration extended with a commented ``assimilation_config`` block for evaluation-time gradient-based data assimilation.
 
    * - ``camels-multimet-handoff-forecast-lstm-config.yml``
      - :mod:`~openhydronet.model.modelzoo.handoff_forecast_lstm`
@@ -43,7 +43,7 @@ Configuration Files
 
    * - ``template_hot_start_config.yml``
      - :mod:`~openhydronet.model.modelzoo.handoff_forecast_lstm`
-     - Template configuration for hot-start inference (``seq_length: 0``, ``batch_size: 1``, ``hot_start_path`` / ``save_state``).
+     - Template configuration for hot-start inference (``seq_length: 0``, ``batch_size: 1``, ``hot_start_path`` / ``save_state`` / ``save_state_format``).
 
 
 Operational Models
@@ -52,7 +52,7 @@ Operational Models
 FloodHub 2025 (Mean Embeddings)
 -------------------------------
 
-The ``floodhub-settings-config.yml`` file defines the 2025 FloodHub generation settings (a former operational model). It utilizes the :mod:`~openhydronet.model.modelzoo.mean_embedding_forecast_lstm` model, which handles multiple meteorological products by averaging their latent representations.
+The ``floodhub-settings-config.yml`` file defines the 2025 FloodHub generation settings (a former operational model superseded by a newer release). It utilizes the :mod:`~openhydronet.model.modelzoo.mean_embedding_forecast_lstm` model, which handles multiple meteorological products by averaging their latent representations.
 
 FloodHub 2024 (State Handoff)
 -----------------------------
