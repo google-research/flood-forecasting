@@ -108,6 +108,12 @@ def test_format_archive_uri_hint_hosted_products(
         f'{_PUBLIC_PREFIX}gridded-data-archives/{name}/daily_surface.zarr'
     )
     assert expected in hint
+    if name == 'HRES':
+        assert 'staged pending ECMWF redistribution clearance' in hint
+        assert '0.25°' in hint
+        assert 'CC-BY-4.0' in hint
+        assert '--source open_data' in hint
+        assert '--source wb2' in hint
 
 
 @pytest.mark.unit

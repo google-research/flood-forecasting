@@ -43,6 +43,8 @@ PUBLIC_ARCHIVE_URI_HINTS: Final[MappingProxyType[str, str]] = MappingProxyType(
             f'{PUBLIC_BUCKET_ROOT}/gridded-data-archives/ERA5_LAND/'
             'daily_surface.zarr'
         ),
+        # Staged 0.1° archive pending ECMWF redistribution clearance; see
+        # format_archive_uri_hint() for the 0.25° CC-BY-4.0 alternatives.
         'HRES': (
             f'{PUBLIC_BUCKET_ROOT}/gridded-data-archives/HRES/'
             'daily_surface.zarr'
@@ -75,4 +77,10 @@ def format_archive_uri_hint(product_name: object) -> str:
     uri = PUBLIC_ARCHIVE_URI_HINTS.get(key)
     if not uri:
         return ''
+    if key == 'HRES':
+        return (
+            f' (e.g. {uri}; 0.1° archive is staged pending ECMWF '
+            'redistribution clearance; for the 0.25° CC-BY-4.0 alternative, '
+            'use --source open_data or --source wb2)'
+        )
     return f' (e.g. {uri})'
