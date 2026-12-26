@@ -453,6 +453,48 @@ class TestCatchmentBenchmarkModule:
             ('hydrorivers', parquet_file),
         ]
 
+    def test_get_cached_river_network_geoparquet_nested_and_symlink_safe(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Route .geoparquet & nested RiverATLAS dirs; ignore symlink dirs."""
+        geopq = tmp_path / 'RiverATLAS_v10.geoparquet'
+        geopq.write_bytes(b'')
+        nested_shp_dir = tmp_path / 'ra_dir'
+        (nested_shp_dir / 'RiverATLAS_v10_shp').mkdir(parents=True)
+        (
+            nested_shp_dir / 'RiverATLAS_v10_shp' / 'RiverATLAS_v10_eu.shp'
+        ).write_bytes(b'')
+        nested_gdb_dir = tmp_path / 'ra_gdb_dir'
+        (nested_gdb_dir / 'RiverATLAS_v10' / 'RiverATLAS_Data_v10.gdb').mkdir(
+            parents=True
+        )
+
+        merit_loop = tmp_path / 'merit_with_loop'
+        merit_loop.mkdir()
+        (merit_loop / 'loop').symlink_to(merit_loop, target_is_directory=True)
+        (merit_loop / 'ext_ra').symlink_to(
+            nested_shp_dir, target_is_directory=True
+        )
+        (merit_loop / 'riv_pfaf_71.shp').write_bytes(b'')
+
+        monkeypatch.setattr(
+            RiverNetwork, 'from_hydrorivers', lambda p: ('hydrorivers', Path(p))
+        )
+        monkeypatch.setattr(
+            RiverNetwork, 'from_merit_basins', lambda p: ('merit', Path(p))
+        )
+        cd_bench._get_cached_river_network.cache_clear()  # noqa: SLF001
+        try:
+            for hydro_path in (geopq, nested_shp_dir, nested_gdb_dir):
+                assert cd_bench._get_cached_river_network(  # noqa: SLF001
+                    str(hydro_path), 'merit_hydro_90m'
+                ) == ('hydrorivers', hydro_path)
+            assert cd_bench._get_cached_river_network(  # noqa: SLF001
+                str(merit_loop), 'merit_hydro_90m'
+            ) == ('merit', merit_loop)
+        finally:
+            cd_bench._get_cached_river_network.cache_clear()  # noqa: SLF001
+
     def test_gcs_precache_uses_dataset_cache_dir_merit_and_skips_missing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
