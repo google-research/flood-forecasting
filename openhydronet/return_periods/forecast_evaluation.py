@@ -128,32 +128,31 @@ def get_up_crossing_indices(
 
 def _check_events_in_window(
     event_indices: NDArray[np.intp],
-    ref_series: NDArray[np.float64],
-    ref_threshold: float,
+    ref_finite: NDArray[np.bool_],
+    ref_hits: NDArray[np.bool_],
     window: tuple[int, int],
     *,
     discard_non_finite: bool,
 ) -> NDArray[np.bool_]:
-    """Evaluate in ``O(N)`` whether each event matches ``ref_series``.
+    """Evaluate in ``O(N)`` whether each event matches ``ref_hits``.
 
-    Checks whether any finite entry in ``ref_series[idx - window_before :
-    idx + window_after + 1]`` is ``>= ref_threshold`` using prefix sums.
+    Checks whether any finite entry in ``[idx - window_before,
+    idx + window_after]`` satisfies ``ref_hits`` using prefix sums.
     """
-    if event_indices.size == 0 or ref_series.size == 0:
+    if event_indices.size == 0 or ref_finite.size == 0:
         return np.empty(0, dtype=bool)
 
     window_before, window_after = window
-    num_steps = len(ref_series)
+    num_steps = len(ref_finite)
     # Clamp window widths to num_steps so extreme integers (e.g. 2**63 - 1)
     # cannot overflow signed int64 index arithmetic.
     w_before = min(int(window_before), num_steps)
     w_after = min(int(window_after), num_steps)
-    finite = np.isfinite(ref_series)
-    exceed = finite & (ref_series >= ref_threshold)
+    exceed = ref_finite & ref_hits
 
     p_fin = np.empty(num_steps + 1, dtype=np.int64)
     p_fin[0] = 0
-    np.cumsum(finite, out=p_fin[1:])
+    np.cumsum(ref_finite, out=p_fin[1:])
 
     p_exc = np.empty(num_steps + 1, dtype=np.int64)
     p_exc[0] = 0
@@ -169,6 +168,34 @@ def _check_events_in_window(
     return (p_exc[hi[evaluable]] - p_exc[lo[evaluable]]) > 0
 
 
+def _filter_pre_onset_sim_events(
+    raw_sim_events: NDArray[np.intp],
+    obs_arr: NDArray[np.float64],
+    obs_thresh: float,
+    lead_day: int,
+) -> tuple[NDArray[np.intp], int]:
+    """Drop simulated crossings whose issue day is already flooding or NaN.
+
+    Returns ``(kept_events, n_active_flood_excluded)``. A crossing at ``t_sim``
+    is excluded from precision (neither hit nor false alarm) when
+    ``obs_arr[t_sim - lead_day] >= obs_thresh`` (already flooding at issue
+    time) or is non-finite (flood state unknown at issue time).
+    """
+    if raw_sim_events.size == 0:
+        return raw_sim_events, 0
+    issue_idx = raw_sim_events - lead_day
+    in_bounds = (issue_idx >= 0) & (issue_idx < len(obs_arr))
+    keep = np.ones(raw_sim_events.size, dtype=bool)
+    n_active = 0
+    if np.any(in_bounds):
+        issue_vals = obs_arr[issue_idx[in_bounds]]
+        finite_issue = np.isfinite(issue_vals)
+        active_issue = finite_issue & (issue_vals >= obs_thresh)
+        n_active = int(np.sum(active_issue))
+        keep[in_bounds] = finite_issue & (~active_issue)
+    return raw_sim_events[keep], n_active
+
+
 def compute_precision_recall_f1_single_rp(  # noqa: PLR0913 - flat explicit kwargs
     obs: ArrayLike,
     sim: ArrayLike,
@@ -177,23 +204,29 @@ def compute_precision_recall_f1_single_rp(  # noqa: PLR0913 - flat explicit kwar
     window_days: int = PRIMARY_WINDOW_DAYS,
     *,
     late_window_days: int | None = None,
+    lead_day: int | None = None,
 ) -> tuple[float, float, float, int, int]:
     """Compute precision, recall, F1, ``n_obs``, and ``n_sim`` for one RP.
 
-    Uses distribution-matched crossing-vs-exceedance matching (Nearing et al.,
-    2024): each observed up-crossing at ``t_obs`` matches if ``sim`` exceeds
-    ``sim_thresh`` within ``[t_obs - window_days, t_obs + late_days]``, and
-    each simulated up-crossing at ``t_sim`` matches if ``obs`` exceeds
-    ``obs_thresh`` within ``[t_sim - late_days, t_sim + window_days]``. Note
-    that this is an asymmetric crossing-vs-exceedance check (multiple crossings
-    near one sustained flood can each score as hits) rather than strict
-    one-to-one crossing pairing.
+    Uses distribution-matched evaluation: each observed up-crossing at
+    ``t_obs`` matches if ``sim`` exceeds ``sim_thresh`` within
+    ``[t_obs - window_days, t_obs + late_days]``. When ``lead_day`` is
+    supplied (strict causal onset mode, used when ``causal=True``), simulated
+    up-crossings whose forecast issue day ``t_sim - lead_day`` falls while
+    ``obs`` is already at or above ``obs_thresh`` (or non-finite) are excluded
+    from precision (neither hit nor false alarm — missed onsets are still
+    penalized in recall and F1), and remaining pre-onset crossings must match
+    an observed **onset** (up-crossing) within
+    ``[t_sim - late_days, t_sim + window_days]``. When ``lead_day is None``,
+    precision uses symmetric crossing-vs-exceedance matching (Nearing et al.,
+    2024).
 
     Non-finite or non-positive thresholds (``<= 0.0``, e.g. from zero-flow
     point mass on intermittent rivers) are treated as undefined and return
     ``(nan, nan, nan, 0, 0)``. When ``n_obs > 0``, ``n_sim == 0``, and
-    ``recall == 0.0`` with zero simulated crossings, ``f1 = 0.0``; if
-    ``recall > 0.0`` while ``precision`` is undefined (``NaN``), ``f1 = nan``.
+    ``recall == 0.0`` with zero ``NaN``-discarded simulated crossings,
+    ``f1 = 0.0``; if ``recall > 0.0`` or simulated crossings were dropped due
+    to missing observations, ``f1 = nan``.
 
     Args:
         obs: 1D array-like of observed daily streamflow.
@@ -205,14 +238,18 @@ def compute_precision_recall_f1_single_rp(  # noqa: PLR0913 - flat explicit kwar
         late_window_days: Optional late-forecast tolerance in days (``>= 0``)
             for causal evaluation (defaults to ``window_days`` for symmetric
             matching).
+        lead_day: Optional 1-based forecast lead day (``>= 1``). When set,
+            excludes simulated crossings issued during an already-active
+            observed flood and matches remaining crossings strictly against
+            observed up-crossing onsets.
 
     Returns:
         Tuple ``(precision, recall, f1, n_obs, n_sim)`` where ``n_obs`` and
         ``n_sim`` are the counts of evaluable observed and simulated events.
 
     Raises:
-        ValueError: If ``obs`` and ``sim`` do not have the same 1D length or
-            either window bound is negative.
+        ValueError: If ``obs`` and ``sim`` do not have the same 1D length,
+            either window bound is negative, or ``lead_day < 1``.
     """
     obs_arr = np.asarray(obs, dtype=np.float64)
     sim_arr = np.asarray(sim, dtype=np.float64)
@@ -227,6 +264,11 @@ def compute_precision_recall_f1_single_rp(  # noqa: PLR0913 - flat explicit kwar
         if late_window_days is None
         else _require_non_negative_int(late_window_days, 'late_window_days')
     )
+    resolved_lead: int | None = None
+    if lead_day is not None:
+        resolved_lead = _require_non_negative_int(lead_day, 'lead_day')
+        if resolved_lead < 1:
+            raise ValueError(f'lead_day must be >= 1; got {lead_day!r}.')
 
     if (
         not np.isfinite(obs_thresh)
@@ -238,22 +280,35 @@ def compute_precision_recall_f1_single_rp(  # noqa: PLR0913 - flat explicit kwar
 
     raw_obs_events = get_up_crossing_indices(obs_arr, obs_thresh)
     raw_sim_events = get_up_crossing_indices(sim_arr, sim_thresh)
+    n_active_excluded = 0
+    obs_finite = np.isfinite(obs_arr)
+    sim_finite = np.isfinite(sim_arr)
+    if resolved_lead is not None:
+        eval_sim_events, n_active_excluded = _filter_pre_onset_sim_events(
+            raw_sim_events, obs_arr, obs_thresh, resolved_lead
+        )
+        obs_hit_mask = np.zeros(len(obs_arr), dtype=bool)
+        obs_hit_mask[raw_obs_events] = True
+    else:
+        eval_sim_events = raw_sim_events
+        obs_hit_mask = obs_finite & (obs_arr >= obs_thresh)
     prec_hits = _check_events_in_window(
-        raw_sim_events,
-        obs_arr,
-        obs_thresh,
+        eval_sim_events,
+        obs_finite,
+        obs_hit_mask,
         window=(late_days, w_days),
         discard_non_finite=True,
     )
     rec_hits = _check_events_in_window(
         raw_obs_events,
-        sim_arr,
-        sim_thresh,
+        sim_finite,
+        sim_finite & (sim_arr >= sim_thresh),
         window=(w_days, late_days),
         discard_non_finite=False,
     )
     n_obs = len(rec_hits)
     n_sim = len(prec_hits)
+    n_nan_discarded = len(raw_sim_events) - n_active_excluded - n_sim
 
     precision = float(np.mean(prec_hits)) if n_sim > 0 else np.nan
     recall = float(np.mean(rec_hits)) if n_obs > 0 else np.nan
@@ -261,7 +316,7 @@ def compute_precision_recall_f1_single_rp(  # noqa: PLR0913 - flat explicit kwar
     if n_obs == 0:
         f1 = np.nan
     elif n_sim == 0:
-        f1 = 0.0 if (len(raw_sim_events) == 0 and recall == 0.0) else np.nan
+        f1 = 0.0 if (n_nan_discarded == 0 and recall == 0.0) else np.nan
     elif precision + recall > 0.0:
         f1 = 2.0 * precision * recall / (precision + recall)
     else:
@@ -394,6 +449,7 @@ def _score_rp_metrics(  # noqa: PLR0913 - flat explicit internal kwargs
     *,
     window_days: int,
     late_days: int,
+    lead_day: int | None = None,
     suffixes: tuple[str, ...],
     include_precision: bool = True,
     include_primary_counts: bool = False,
@@ -412,6 +468,7 @@ def _score_rp_metrics(  # noqa: PLR0913 - flat explicit internal kwargs
             sim_thresholds[rp],
             window_days=window_days,
             late_window_days=late_days,
+            lead_day=lead_day,
         )
         precs.append(prec)
         recs.append(rec)
@@ -638,6 +695,7 @@ def evaluate_forecast_return_periods(  # noqa: PLR0913 - flat explicit public kw
                     late_days=_causal_late_window(
                         window_days, lead_day, causal=causal
                     ),
+                    lead_day=lead_day if causal else None,
                     suffixes=('', lead_sfx)
                     if is_primary_lead0
                     else (lead_sfx,),
@@ -663,6 +721,7 @@ def evaluate_forecast_return_periods(  # noqa: PLR0913 - flat explicit public kw
                     late_days=_causal_late_window(
                         PRIMARY_WINDOW_DAYS, lead_day=1, causal=causal
                     ),
+                    lead_day=1 if causal else None,
                     suffixes=('_lp3',),
                     include_precision=False,
                     include_primary_counts=False,
