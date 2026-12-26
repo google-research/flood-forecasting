@@ -1969,3 +1969,89 @@ def test_maas_ndarray_sorted_utc_and_cache_clear(tmp_path: Path) -> None:
 
     assert mtime_cache.get_or_load(sample, _loader) == 'stale'
     assert mtime_cache.get_or_load(sample, _loader) == 'fresh'
+
+
+def test_geoglows_symlink_cache_dir_bad_coords_and_rp_periods(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify symlinked cache_dir, invalid fetch_river_id, & bad RP periods."""
+    from openhydronet.maas import geoglows as gg_mod  # noqa: PLC0415
+
+    # 1. Symlinked cache_dir (and symlinked ancestor) are rejected.
+    real_cache = tmp_path / 'real_cache'
+    (real_cache / 'geoglows_v2').mkdir(parents=True)
+    (real_cache / 'geoglows_v2' / 'geoglows_return_periods_v1.npz').write_bytes(
+        b'data'
+    )
+    sym_dir = tmp_path / 'sym_dir'
+    sym_dir.symlink_to(real_cache, target_is_directory=True)
+    assert (
+        _resolve_geoglows_cache_file(sym_dir, 'geoglows_return_periods_v1.npz')
+        is None
+    )
+    assert (
+        _resolve_geoglows_cache_file(
+            sym_dir / 'geoglows_v2', 'geoglows_return_periods_v1.npz'
+        )
+        is None
+    )
+
+    # 2. Invalid lat/lon raises ValueError before reading index or calling REST.
+    net_cache = tmp_path / 'net_cache'
+    net_cache.mkdir()
+    (net_cache / 'geoglows_network_v1.npz').write_bytes(b'placeholder')
+    sess = mock.MagicMock()
+    client = GeoGLOWSClient(session=sess, cache_dir=net_cache)
+    with (
+        caplog.at_level(logging.WARNING, logger='openhydronet.maas'),
+        pytest.raises(ValueError, match='could not convert string to float'),
+    ):
+        client.fetch_river_id('bad', 20.0)  # type: ignore[arg-type]
+    assert 'Ignoring corrupt local GEOGLOWS snap index' not in caplog.text
+    sess.get.assert_not_called()
+
+    # 3. Malformed return_periods arrays are rejected and not cached.
+    bad_cases = [
+        ('len_mismatch', np.array([2, 5, 10]), np.ones((1, 5))),
+        ('zero_d', np.array(2), np.ones((1, 1))),
+        ('two_d', np.array([[2, 5]]), np.ones((1, 2))),
+        ('bool_dtype', np.array([True, False]), np.ones((1, 2))),
+        ('inf_val', np.array([2.0, np.inf]), np.ones((1, 2))),
+        ('nan_val', np.array([2.0, np.nan]), np.ones((1, 2))),
+    ]
+    for name, periods, vals in bad_cases:
+        npz_path = tmp_path / f'bad_{name}.npz'
+        np.savez(
+            npz_path,
+            river_id=np.array([_RIVER_ID], dtype=np.int64),
+            return_periods=periods,
+            gumbel_daily=vals,
+        )
+        with pytest.raises(ValueError, match='return_periods'):
+            gg_mod._load_geoglows_rp_table(npz_path)  # noqa: SLF001
+        with pytest.raises(ValueError, match='return_periods'):
+            gg_mod._load_geoglows_rp_table(npz_path)  # noqa: SLF001
+
+    # 4. fetch_return_periods treats OverflowError from local lookup as corrupt.
+    ov_cache = tmp_path / 'ov_cache'
+    ov_cache.mkdir()
+    (ov_cache / 'geoglows_return_periods_v1.npz').write_bytes(b'data')
+    ov_sess = mock.MagicMock()
+    ov_sess.get.return_value = mock_response(
+        200,
+        json_payload={
+            'return_period_2': 10.0,
+            'return_period_5': 20.0,
+            'return_period_10': 30.0,
+        },
+    )
+    with mock.patch.object(
+        gg_mod,
+        'lookup_cached_geoglows_return_periods',
+        side_effect=OverflowError('cannot convert float infinity'),
+    ):
+        rp = GeoGLOWSClient(
+            session=ov_sess, cache_dir=ov_cache
+        ).fetch_return_periods(_RIVER_ID)
+    assert rp is not None
+    assert rp['return_period_2'] == pytest.approx(10.0)
