@@ -495,6 +495,44 @@ class TestCatchmentBenchmarkModule:
         finally:
             cd_bench._get_cached_river_network.cache_clear()  # noqa: SLF001
 
+    def test_contains_hydrorivers_ignores_gdb_file_and_file_symlinks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ignore regular .gdb files plus live/dangling symlinked sources."""
+        gdb_file_dir = tmp_path / 'gdb_file_dir'
+        gdb_file_dir.mkdir()
+        (gdb_file_dir / 'RiverATLAS_v10.gdb').write_bytes(b'not a dir')
+        assert not cd_bench._contains_hydrorivers_source(gdb_file_dir)  # noqa: SLF001
+
+        real_shp = tmp_path / 'outside.shp'
+        real_shp.write_bytes(b'')
+        sym_shp_dir = tmp_path / 'sym_shp_dir'
+        sym_shp_dir.mkdir()
+        symlink_or_skip(sym_shp_dir / 'RiverATLAS_v10_na.shp', real_shp)
+
+        dangling_dir = tmp_path / 'dangling_dir'
+        dangling_dir.mkdir()
+        symlink_or_skip(
+            dangling_dir / 'HydroRIVERS_v10.geoparquet',
+            tmp_path / 'missing_target.geoparquet',
+        )
+
+        monkeypatch.setattr(
+            RiverNetwork, 'from_hydrorivers', lambda p: ('hydrorivers', Path(p))
+        )
+        monkeypatch.setattr(
+            RiverNetwork, 'from_merit_basins', lambda p: ('merit', Path(p))
+        )
+        cd_bench._get_cached_river_network.cache_clear()  # noqa: SLF001
+        try:
+            for candidate in (gdb_file_dir, sym_shp_dir, dangling_dir):
+                assert not cd_bench._contains_hydrorivers_source(candidate)  # noqa: SLF001
+                assert cd_bench._get_cached_river_network(  # noqa: SLF001
+                    str(candidate), 'merit_hydro_90m'
+                ) == ('merit', candidate)
+        finally:
+            cd_bench._get_cached_river_network.cache_clear()  # noqa: SLF001
+
     def test_gcs_precache_uses_dataset_cache_dir_merit_and_skips_missing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

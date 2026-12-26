@@ -183,6 +183,7 @@ def _get_worker_delineator(
 _HYDRORIVERS_SUFFIXES: frozenset[str] = frozenset(
     {'.gdb', '.geoparquet', '.gpkg', '.parquet', '.shp'}
 )
+_HYDRORIVERS_FILE_SUFFIXES: frozenset[str] = _HYDRORIVERS_SUFFIXES - {'.gdb'}
 _HYDRORIVERS_PREFIXES: tuple[str, ...] = ('riveratlas', 'hydrorivers')
 _MAX_RIVER_PROBE_DEPTH = 3
 
@@ -194,7 +195,7 @@ def _is_hydrorivers_entry_name(name: str, *, is_dir: bool) -> bool:
         return False
     if is_dir:
         return low.endswith('.gdb')
-    return Path(low).suffix in _HYDRORIVERS_SUFFIXES
+    return Path(low).suffix in _HYDRORIVERS_FILE_SUFFIXES
 
 
 def _contains_hydrorivers_source(
@@ -207,6 +208,7 @@ def _contains_hydrorivers_source(
         depth = len(cur.parts) - base_parts
         if any(
             _is_hydrorivers_entry_name(fname, is_dir=False)
+            and not is_link_or_junction(cur / fname)
             for fname in filenames
         ):
             return True
