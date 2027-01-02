@@ -2,7 +2,7 @@ Configuration Arguments
 =======================
 
 This page provides a list of possible configuration arguments. 
-Check out the file `tutorial/configs/train-config.yml` for an example of how a config file could look like.
+Check out the file ``tutorial/configs/train-config.yml`` for an example of what a config file looks like.
 
 General experiment configurations
 ---------------------------------
@@ -97,7 +97,7 @@ Training settings
 -  ``batch_size``: Mini-batch size.
 -  ``epochs``: Number of training epochs.
 -  ``num_workers``: Number of (parallel) threads used in the data loader.
--  ``max_updates_per_epoch``: Optional limit on weight updates per epoch. Use `< 1` to go through all data in every epoch.
+-  ``max_updates_per_epoch``: Optional limit on weight updates per epoch. Use ``< 1`` to go through all data in every epoch.
 -  ``clip_gradient_norm``: Positive float specifying the max norm for gradient
    clipping. Leave empty to disable clipping. When enabled, each epoch logs the
    count and percentage of finite pre-clip (unscaled) gradient norms exceeding
@@ -157,6 +157,7 @@ Data settings
 -  ``custom_normalization``: Optional dictionary mapping feature names to ``{centering: <method>, scaling: <method>}`` overrides (default is ``mean`` centering and ``std`` scaling). Accepted methods (case-insensitive) are ``mean``, ``median``, ``min``, ``max``, ``minmax``, ``std``, and ``none``. For example, ``custom_normalization: {const_flag: {scaling: none}}`` prevents zero-variance static indicators from raising a zero-scale error.
 -  ``forecast_inputs``: Dynamic features for the forecast period (used in forecast models). Accepts a flat list or a ``product: [features]`` mapping (required for ``masked_mean`` and ``attention``).
 -  ``hindcast_inputs``: Dynamic features for the hindcast period (used in forecast models). Accepts a flat list or a ``product: [features]`` mapping (required for ``masked_mean`` and ``attention``).
+-  ``union_mapping``: Optional dictionary mapping ``target_feature: fallback_feature`` (default ``None``). When loading ``multimet`` datasets, missing values in each configured target feature are filled from its mapped fallback feature (fallback features whose target is configured are automatically fetched alongside the primary inputs). When inheriting from a base config that defines ``union_mapping`` (for example, the pre-trained ``google-floodhub-settings-110-epochs`` checkpoint, which gap-fills using ``ERA5_LAND``) and omitting ``ERA5_LAND`` from ``dynamics_data_dir``, set ``union_mapping: {}`` to clear the inherited mapping.
 -  ``target_variables``: List of target variables to predict.
 -  ``static_attributes``: List of global static attributes to use.
 -  ``local_static_attributes``: Optional ``group: [attributes]`` mapping (preferred, so group names match ``finetune_modules`` explicitly) or flat list of local static catchment attributes embedded via zero-initialized residual networks (``local_static_embeddings_fc``) on ``mean_embedding_forecast_lstm`` (replacing all-``NaN`` rows of the residual with ``0.0`` so epoch-0 predictions match the pre-trained model). Supported only by ``mean_embedding_forecast_lstm``.
@@ -170,8 +171,7 @@ Data settings
    -  ``masked_mean`` or ``attention``: Requires ``hindcast_inputs`` and ``forecast_inputs`` grouped by product (flat lists raise ``ValueError``) and a missing-input-capable model (``mean_embedding_forecast_lstm``; ``handoff_forecast_lstm`` only supports ``None``).
       Each hindcast day needs at least one complete hindcast group, each ``forecast_overlap`` day needs at least one complete forecast group at the first lead time, and each forecast issue date needs at least one forecast group complete across all lead times.
       When shared groups (present in both ``hindcast_inputs`` and ``forecast_inputs``) are mixed with forecast-only groups, at least one shared group must be complete across all forecast lead times on the issue date.
--  ``nan_handling_pos_encoding_size``: Size of positional encoding for NaN handling methods.
--  ``lazy_load``: Whether to access data lazily rather than load all in-memory. Each batch is loaded dynamically. Default: `False`.
+-  ``lazy_load``: Whether to access data lazily rather than load all in-memory. Each batch is loaded dynamically. Default: ``False``.
 
 NetCDF input format
 -------------------
@@ -244,7 +244,8 @@ Required NetCDF schema:
 Temporal alignment of forecasts
 -------------------------------
 
-Forecast runs follow the Caravan-MultiMet convention (Shalev et al., 2026,
+Forecast runs follow the Caravan-MultiMet convention (`Shalev & Kratzert, 2024 <https://arxiv.org/abs/2411.09459>`__,
+*Caravan MultiMet: Extending Caravan with Multiple Weather Nowcasts and Forecasts*,
 Section 2.1). All daily data are left-labelled in UTC, so the value stored under
 date ``D`` covers ``[D 00:00, D+1 00:00)``. Forecast products are indexed by
 issue date, and their ``lead_time`` coordinate is 1-indexed: ``lead_time = 1
@@ -405,12 +406,12 @@ Logger settings
    validations.
 
 -  ``log_loss_every_nth_update``: Refresh rate of logging of the loss value
-   every n iterations. For example for `20`, the loss logging would be
+   every n iterations. For example for ``20``, the loss logging would be
    updated every 20 iterations (updates) during training. Logging loss has
    performance cost (waits to transfer memory from GPU to CPU instead of
-   additional iterations). For example, for multimet_mean_embedding_forecast,
+   additional iterations). For example, for ``mean_embedding_forecast_lstm``,
    a value of 5 saves 50ms per iteration on average which translates to 1.5h
-   given 2000 updates for 30 epocs.
+   given 2000 updates for 30 epochs.
 
 -  ``save_git_diff``: If set to True and OpenHydroNet is a git repository
    with uncommitted changes, the git diff will be stored in the run directory.
