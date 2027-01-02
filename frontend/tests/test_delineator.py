@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -543,6 +543,27 @@ class HydroDelineatorTest(unittest.TestCase):
             assert (
                 get_dem_delineator('merit_hydro_90m').tile_fetcher is not None
             )
+
+    def test_delineator_and_login_tab_ui_structure(self) -> None:
+        """Verify top header removal, Account tab, and Delineation UI."""
+        html_path = (
+            Path(__file__).resolve().parent.parent / 'static' / 'index.html'
+        )
+        html = html_path.read_text(encoding='utf-8')
+
+        assert '<header class="hidden" aria-hidden="true">' in html
+        assert 'data-tab="tab-login"' not in html
+        assert 'id="loginTabBtn"' not in html
+        assert '<section id="tab-login"' not in html
+        assert 'data-tab="tab-account"' in html
+        assert '<section id="tab-account"' in html
+        assert 'id="loginTabUsernameInput"' in html
+        assert 'id="loginTabSubmitBtn"' in html
+        assert '1. River Network' in html
+        assert '>River Network</label>' in html
+        assert 'data-alias="demSelect"' in html
+        assert 'data-dem-id="hydrosheds_90m"' in html
+        assert 'data-dem-id="merit_hydro_90m"' in html
 
     def test_late_populated_datasets_recover_without_cache_reset(self) -> None:
         """Verify river, vector, and DEM singletons recover on file arrival."""

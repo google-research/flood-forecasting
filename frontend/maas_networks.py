@@ -269,7 +269,7 @@ def _find_source_dir(
 
 
 def _find_hydrorivers_shp() -> Path | None:
-    """Locate `HydroRIVERS_v10.shp` across configured data/cache directories."""
+    """Locate RiverATLAS v1.0 or `HydroRIVERS_v10.shp` in data/cache dirs."""
     return find_hydrorivers_shp(_extended_search_roots())
 
 

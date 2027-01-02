@@ -14,11 +14,11 @@ OpenHydroNet `v2.0.0` is a major release that renames the package from `googlehy
   - Modeling CLIs renamed from `googlehydrology-run` / `googlehydrology-schedule-runs` to `openhydronet-run` / `openhydronet-schedule-runs`.
   - Default Conda environment renamed to `openhydronet` (`environments/conda.yml`).
 - **Explicit-URI Policy (No Silent Cloud Defaults):**
-  - Runtime CLIs and Python APIs no longer fall back silently to hardcoded `gs://` buckets. Pass explicit URIs or local paths via `--archive-store`, `--gcs-uri`, `--gcs-gdb-uri`, or `--gridded-era5-uri`.
+  - Runtime CLIs and Python APIs no longer fall back silently to hardcoded `gs://` buckets. Pass explicit URIs or local paths via `--archive-store`, `--gcs-uri`, `--gcs-gdb-uri`, `--gridded-era5-uri`, or `OPENHYDRONET_*_URI` environment variables.
 - **Removed Legacy Tools & Alerting:**
   - Removed the legacy top-level `tools/` directory, all email/SMTP alerting code, and `.github/workflows/publish-pypi.yml` (releases are distributed via GitHub Releases).
 - **Repo-Only Directories Excluded from Wheels/SDists:**
-  - `benchmarks/` (canonical verification suite, `python -m benchmarks.<module>`) is a repository-only tool and is not installed into `site-packages`.
+  - `frontend/` (local web UI, `python -m frontend.server`, optional extra `openhydronet[frontend]`) and `benchmarks/` (canonical verification suite, `python -m benchmarks.<module>`) are repository-only tools and are not installed into `site-packages`.
 
 ### Added
 
@@ -26,7 +26,7 @@ OpenHydroNet `v2.0.0` is a major release that renames the package from `googlehy
   - `openhydronet.multimet`: Catchment delineation (`catchment_delineation`), Caravan/HydroATLAS static attribute extraction (`static_extractor`), gridded daily precipitation archive builders (`gridded_archive_builders`), and area-weighted historical + real-time basin weather time-series extractors (`timeseries_extractors`).
   - `openhydronet.return_periods`: USGS Bulletin 17C flood frequency analysis (`MultipleGrubbsBeckTester`, `GEMAFitter`, `ReturnPeriodCalculator`) and causal multi-lead flood-event forecast evaluation (`evaluate_forecast_return_periods`).
   - `openhydronet.maas`: Models-as-a-Service (MaaS) client unifying live and historical river discharge (`m³/s`) forecasts and return-period thresholds across Google FloodHub, Copernicus GloFAS v4, and GEOGLOWS ECMWF v2.
-  - `openhydronet.utils`: Shared file-path, HTTP, locking, atomic-write, and safety helpers (`openhydronet.utils.safety`).
+  - `openhydronet.utils`: Shared file-path, HTTP, locking, atomic-write, and safety helpers (`openhydronet.utils.safety`, shared across `openhydronet` and `frontend`).
 - **14 Registered CLI Entry Points (`pyproject.toml`):**
   - Modeling: `openhydronet-run`, `openhydronet-schedule-runs`
   - Catchment delineation & hydrography: `delineate-catchment`, `download-hydrography`, `download-merit-d8-tiles`, `slice-continental-dems`
@@ -38,7 +38,8 @@ OpenHydroNet `v2.0.0` is a major release that renames the package from `googlehy
   - Added `download-hydrography` CLI (`download-hydrography --list`) to download upstream hydrography datasets directly from their official publishers, including CC-BY-4.0 RiverATLAS v1.0 (`--riveratlas-path` / `RiverNetwork.from_riveratlas`), HydroSHEDS v1 90 m D8 flow-direction GeoTIFFs, GEOGLOWS v2, and local archive installers for MERIT-Basins and GloFAS v4.
 - **Target & Local-Input Fine-Tuning Configs:**
   - Added `example-configs/finetune-target-config.yml` (output head and static embedding adaptation) and `example-configs/finetune-input-config.yml` (local weather forcing adaptation with `nan_handling_method: masked_mean` and optional zero-initialized residual `local_static_embeddings_fc`).
-- **Repository-Only Canonical Benchmarks:**
+- **Repository-Only Interactive Web UI & Canonical Benchmarks:**
+  - `frontend/` local 8-tab browser UI (`python -m frontend.server`), river pyramid builder (`frontend/tools/build_river_pyramids.py`), and keyless `Shaded Relief` basemap alongside `Local DEM`.
   - `benchmarks/` 6-module verification suite (`python -m benchmarks.<module>`) including the 1,200-basin open CC-BY-4.0 `benchmark_basins_1000.parquet` cohort (`1,003` GRDC + `197` CAMELS-IND).
 - **AI-Readable Documentation:**
   - Added `AGENTS.md`, `llms.txt`, and `llms-full.txt` (generated via `docs/tools/build_llms_txt.py`) for coding agents and LLM tools.
@@ -57,7 +58,7 @@ See [`docs/source/usage/migration.rst`](./docs/source/usage/migration.rst) for t
 1. **Update Python & Package Installation:**
    - Upgrade to Python `>= 3.12`.
    - Recreate your Conda environment from `environments/conda.yml` (`conda activate openhydronet`) and install with `pip install --no-deps -e .` (or `pip install -e .` in a pure-pip environment).
-   - Install optional extras if needed: `pip install -e ".[dynamical]"` (Dynamical.org Icechunk & `eccodes`).
+   - Install optional extras if needed: `pip install -e ".[dynamical]"` (Dynamical.org Icechunk & `eccodes`) or `pip install -e ".[frontend]"` (repo-only web UI).
 2. **Update Python Imports:**
    - Replace `googlehydrology.` with `openhydronet.model.` across scripts and notebooks:
      - `from googlehydrology.utils.config import Config` → `from openhydronet.model.utils.config import Config`
@@ -67,7 +68,7 @@ See [`docs/source/usage/migration.rst`](./docs/source/usage/migration.rst) for t
    - `googlehydrology-run` → `openhydronet-run` (supports `train`, `continue_training`, `finetune`, `evaluate`, `infer`, `convert-caravan`).
    - `googlehydrology-schedule-runs` → `openhydronet-schedule-runs`.
 4. **Provide Explicit Data URIs & Paths:**
-   - Pass explicit paths or `gs://` URIs to MultiMet and benchmark CLIs (`--archive-store`, `--tiles-dir` / `--gcs-uri` + `--cache-dir`, `--gdb-path` / `--gcs-gdb-uri`) if reading hosted archives from `gs://open-multimet-public/`.
+   - Pass explicit paths or `gs://` URIs to MultiMet and benchmark CLIs (`--archive-store`, `--tiles-dir` / `--gcs-uri` + `--cache-dir`, `--gdb-path` / `--gcs-gdb-uri`) and configure `OPENHYDRONET_*_URI` environment variables for `frontend/` if reading hosted archives from `gs://open-multimet-public/`.
 5. **Convert or Point to Caravan Data:**
    - Use `openhydronet-run convert-caravan --caravan-dir <nc_dir> --output-dir <zarr_dir>` to generate `streamflow.zarr` and `attributes.zarr` (direct NetCDF reads remain supported).
 6. **Review Removed Features:**

@@ -19,8 +19,9 @@ from __future__ import annotations
 import json
 import math
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from unittest import mock
 
 import numpy as np
@@ -44,9 +45,6 @@ from openhydronet.maas.fetcher import MaaSDataFetcher
 from openhydronet.maas.floodhub import parse_floodhub_forecast_response
 from openhydronet.maas.glofas import parse_glofas_forecast_response
 from openhydronet.multimet.catchment_delineation import VectorCatchment
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 _HTTP_OK = 200
 _N_DAYS = 3
@@ -1537,3 +1535,45 @@ class TestMaaSViewerLifecycleAndWatersheds:
                 river_id='760069805',  # type: ignore[arg-type]
             )
             assert feat_gl['properties']['fabric'] == 'glofas_cell'
+
+
+@pytest.mark.unit
+class TestMaaSReferenceUiHooks:
+    """The MaaS tab exposes the reference selector and cadence tooltips."""
+
+    def test_index_html_has_reference_selector_and_cadence_notes(
+        self,
+    ) -> None:
+        """Verify the selector labels, query parameter, and tooltip hooks."""
+        html_text = (
+            Path(__file__).resolve().parents[1] / 'static' / 'index.html'
+        ).read_text(encoding='utf-8')
+        assert 'id="maasGlofasReferenceSelect"' in html_text
+        assert 'GloFAS Reference:' in html_text
+        for label in (
+            'Control (Unperturbed)',
+            'Ensemble Median',
+            'Ensemble Mean',
+        ):
+            assert label in html_text
+        assert 'setMaaSGlofasReference' in html_text
+        assert '&glofas_reference=' in html_text
+        assert 'maasGlofasReferenceTrace' in html_text
+        assert "geoglows: '3-hourly instantaneous'" in html_text
+        assert "glofas: 'daily mean'" in html_text
+
+    def test_index_html_has_prediction_dots_and_strict_dot_locking(
+        self,
+    ) -> None:
+        """Verify prediction dots on river map and strict dot locking hooks."""
+        html_text = (
+            Path(__file__).resolve().parents[1] / 'static' / 'index.html'
+        ).read_text(encoding='utf-8')
+        assert 'MAAS_PREDICTION_DOTS_MIN_ZOOM = 8' in html_text
+        assert 'maasPredictionPointsByModel' in html_text
+        assert 'deriveMaaSPredictionPointsFromFeatures' in html_text
+        assert 'getMaaSPredictionPointsForModel' in html_text
+        assert 'ensureMaaSPredictionPointsForModel' in html_text
+        assert 'zoom >= MAAS_PREDICTION_DOTS_MIN_ZOOM' in html_text
+        assert 'L.circleMarker([ptLat, ptLon]' in html_text
+        assert 'gProps.prediction_points' in html_text

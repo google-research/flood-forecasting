@@ -5,8 +5,8 @@ v1 to v2 Migration Guide
 OpenHydroNet ``v2.0.0`` renames the package from ``googlehydrology`` to
 ``openhydronet``, expands the library with modular data pipelines
 (``multimet``, ``return_periods``, ``maas``, ``utils``), enforces explicit data
-URIs with no silent cloud fallbacks, and adds a repository-only verification
-benchmark suite.
+URIs with no silent cloud fallbacks, and moves the web UI and verification
+benchmarks into repo-only directories.
 
 This guide summarizes every breaking change and how to update existing v1
 scripts, configs, and workflows.
@@ -34,6 +34,8 @@ Optional extras:
 * ``pip install -e ".[dynamical]"`` — Dynamical.org Icechunk catalogs
   (``AIFS``, ``AIFS_ENS``, ``GFS``, ``GEFS``, ``IFS_ENS``,
   ``DYNAMICAL_IMERG``) and ``eccodes`` GRIB2 decoding.
+* ``pip install -e ".[frontend]"`` — Dependencies for the repository-only local
+  web UI (``python -m frontend.server``).
 
 2. Python Import Changes
 ------------------------
@@ -69,7 +71,8 @@ New v2 subpackages live directly under ``openhydronet``:
 * ``openhydronet.maas`` (Models-as-a-Service clients for Google FloodHub,
   Copernicus GloFAS v4, and GEOGLOWS ECMWF v2)
 * ``openhydronet.utils`` (shared path, HTTP, locking, atomic-write, and safety
-  utilities, including ``openhydronet.utils.safety``)
+  utilities, including ``openhydronet.utils.safety`` shared across
+  ``openhydronet`` and ``frontend``)
 
 3. CLI Command Changes
 ----------------------
@@ -109,6 +112,9 @@ buckets. Always pass data locations explicitly:
   modes.
 * **Static attributes:** pass ``--gdb-path`` (or ``--gcs-gdb-uri``) and
   ``--era5-source`` explicitly.
+* **Local web UI (``frontend/``):** configure ``OPENHYDRONET_*_URI``
+  environment variables to opt into hosted ``gs://open-multimet-public/``
+  archives (see :doc:`frontend`).
 
 5. Fine-Tuning & Caravan Zarr Conversion
 ----------------------------------------
@@ -129,8 +135,9 @@ buckets. Always pass data locations explicitly:
 * **Removed:** The legacy top-level ``tools/`` directory, email/SMTP alert
   utilities, and ``.github/workflows/publish-pypi.yml`` (releases are
   distributed via GitHub Releases) were removed in ``v2.0.0``.
-* **Repo-only:** ``benchmarks/`` (``python -m benchmarks.<module>``) is excluded
-  from built wheels and sdists and is run directly from a repository checkout.
+* **Repo-only:** ``frontend/`` (``python -m frontend.server``) and
+  ``benchmarks/`` (``python -m benchmarks.<module>``) are excluded from built
+  wheels and sdists and are run directly from a repository checkout.
 * **Return-period evaluation:** ``evaluate_forecast_return_periods`` now
   enforces Option A strict causal onset precision by default (``causal=True``).
   Pass ``causal=False`` if you need to reproduce legacy symmetric

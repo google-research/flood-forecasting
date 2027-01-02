@@ -17,6 +17,7 @@
 - [benchmarks.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/benchmarks.rst): Parity benchmarks (Caravan, HydroATLAS, Bulletin 17C).
 - [catchment_delineation.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/catchment_delineation.rst): 90 m D8 watershed delineation guide.
 - [config.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/config.rst): YAML configuration reference for training and eval.
+- [frontend.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/frontend.rst): Repo-only local web UI (weather, MaaS, forecasting).
 - [gridded_archives.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/gridded_archives.rst): Building NOAA CPC and NASA IMERG V07 Zarrs.
 - [maas.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/maas.rst): FloodHub, GloFAS, and GEOGLOWS forecast fetchers.
 - [migration.rst](https://github.com/google-research/flood-forecasting/blob/main/docs/source/usage/migration.rst): Upgrading from googlehydrology v1 to v2.0.0.
@@ -39,4 +40,5 @@
 
 ## Repository-Only Tools
 
+- [frontend/README.md](https://github.com/google-research/flood-forecasting/blob/main/frontend/README.md): Repo-only web UI (python -m frontend.server).
 - [benchmarks/README.md](https://github.com/google-research/flood-forecasting/blob/main/benchmarks/README.md): Repo-only benchmark harnesses and methodology.

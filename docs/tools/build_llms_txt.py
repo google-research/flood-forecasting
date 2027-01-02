@@ -45,6 +45,7 @@ _USAGE_DESCRIPTIONS = {
     'benchmarks.rst': 'Parity benchmarks (Caravan, HydroATLAS, Bulletin 17C).',
     'catchment_delineation.rst': '90 m D8 watershed delineation guide.',
     'config.rst': 'YAML configuration reference for training and eval.',
+    'frontend.rst': 'Repo-only local web UI (weather, MaaS, forecasting).',
     'gridded_archives.rst': 'Building NOAA CPC and NASA IMERG V07 Zarrs.',
     'maas.rst': 'FloodHub, GloFAS, and GEOGLOWS forecast fetchers.',
     'migration.rst': 'Upgrading from googlehydrology v1 to v2.0.0.',
@@ -74,6 +75,7 @@ _CONFIG_DESCRIPTIONS = {
     'template_hot_start_config.yml': 'Incremental Hot-Start state template.',
 }
 _REPO_ONLY_DOCS = (
+    ('frontend/README.md', 'Repo-only web UI (python -m frontend.server).'),
     ('benchmarks/README.md', 'Repo-only benchmark harnesses and methodology.'),
 )
 _APACHE_HEADER_RE = re.compile(
@@ -188,6 +190,7 @@ def build_llms_full_txt(repo_root: Path) -> str:
     tail = (
         *usage,
         'pretrained-models/Pretrained-Models-README.md',
+        'frontend/README.md',
         'benchmarks/README.md',
         'NOTICE',
     )
