@@ -64,7 +64,7 @@ If you prefer not to use Conda, ensure you have **Python >= 3.12** and install t
 Installation
 ------------
 
-Once your Conda environment is active, install the package in **editable mode** without overwriting Conda-managed binaries. This allows you to run the model scripts and have any changes you make to the code reflected immediately.
+Once your Conda environment is active, install the package in **editable mode** using ``--no-deps`` so ``pip`` preserves Conda-managed compiled geospatial and PyTorch binaries. This allows you to run the model scripts and have any changes you make to the code reflected immediately.
 
 .. code-block:: bash
 
@@ -95,6 +95,9 @@ A small amount of data is provided in the ``tutorial/Caravan-nc`` folder of the 
    # Create the directory and unpack the data
    mkdir -p ~/data/
    tar -xvzf Caravan-nc.tar.gz -C ~/data/
+
+   # Convert to Zarr for fast cloud-native training (or read NetCDF directly)
+   openhydronet-run convert-caravan --caravan-dir ~/data/Caravan-nc --output-dir ~/data/Caravan-zarr
 
 MultiMet Data
 ^^^^^^^^^^^^^
