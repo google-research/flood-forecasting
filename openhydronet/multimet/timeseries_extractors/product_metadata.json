@@ -1,0 +1,208 @@
+{
+  "CPC": {
+    "Citation": "(Interpolation algorithm) Xie, P., A. Yatagai, M. Chen, T. Hayasaka, Y. Fukushima, C. Liu, and S. Yang (2007), A gauge-based analysis of daily precipitation over East Asia, J. Hydrometeorol., 8, 607-626.\n(Gauge Algorithm Evaluation) Chen, M., W. Shi, P. Xie, V. B. S. Silva, V. E. Kousky, R. Wayne Higgins, and J. E. Janowiak (2008), Assessing objective techniques for gauge-based analyses of global daily precipitation, J. Geophys. Res., 113, D04110, doi:10.1029/2007JD009132.",
+    "License": "U.S. Government Public Domain Work (17 U.S.C. § 105; Usage Restrictions: None). See https://psl.noaa.gov/data/gridded/data.cpc.globalprecip.html",
+    "Attribution": "CPC Global Unified Gauge-Based Analysis of Daily Precipitation data provided by the NOAA Physical Sciences Laboratory (PSL), Boulder, Colorado, USA, from https://psl.noaa.gov/data/gridded/data.cpc.globalprecip.html",
+    "Product": "CPC",
+    "Sources": "1979-01-01 to present: NOAA Physical Sciences Laboratory (PSL) CPC Global Unified Gauge-Based Analysis of Daily Precipitation yearly NetCDF archive (https://downloads.psl.noaa.gov/Datasets/cpc_global_precip/precip.{year}.nc; landing page: https://psl.noaa.gov/data/gridded/data.cpc.globalprecip.html), or user-supplied gridded Zarr/local archives.",
+    "Upstream_Sources_By_Date_Range": [
+      {
+        "start_date": "1979-01-01",
+        "end_date": "present",
+        "canonical_provider": "NOAA Physical Sciences Laboratory (PSL) / NOAA Climate Prediction Center (CPC)",
+        "dataset_name": "CPC Global Unified Gauge-Based Analysis of Daily Precipitation",
+        "ingested_from": "https://downloads.psl.noaa.gov/Datasets/cpc_global_precip/precip.{year}.nc",
+        "variables": [
+          "cpc_precipitation"
+        ],
+        "spatial_resolution": "0.50 degree x 0.50 degree (360 x 720)"
+      }
+    ],
+    "Code_Repository": "https://github.com/google-research/flood-forecasting",
+    "Code_Package": "https://github.com/google-research/flood-forecasting/tree/main/openhydronet/multimet",
+    "Units": "cpc_precipitation: precipitation [mm/day]\ncpc_num_stations: reporting rain gauge stations [count]"
+  },
+  "IMERG": {
+    "Citation": "Huffman, G.J., E.F. Stocker, D.T. Bolvin, E.J. Nelkin, and Jackson Tan (2023), GPM IMERG Early Precipitation L3 Daily / Half Hourly 0.1 degree x 0.1 degree V07, Greenbelt, MD, Goddard Earth Sciences Data and Information Services Center (GES DISC), DOI: 10.5067/GPM/IMERGDE/DAY/07 and 10.5067/GPM/IMERG/3B-HH-E/07.",
+    "License": "NASA Earth Science Open Data Policy (public domain; attribution requested). See https://gpm.nasa.gov/data/policy",
+    "Attribution": "Data provided by the NASA/Goddard Space Flight Center Goddard Earth Sciences Data and Information Services Center (GES DISC) and the Precipitation Processing System (PPS).",
+    "Secondary_Archive_Notice": "Catchment-aggregated time series extracted with OpenHydroNet MultiMet from NASA GPM IMERG Early Run V07 (10.5067/GPM/IMERGDE/DAY/07; 10.5067/GPM/IMERG/3B-HH-E/07). Users should verify version currency against primary NASA GES DISC archives (https://disc.gsfc.nasa.gov/).",
+    "Product": "IMERG v07 Early",
+    "Sources": "1998-01-01 to present (default build start 2000-06-01): NASA Goddard Earth Sciences Data and Information Services Center (GES DISC) GPM IMERG Early Run V07 Level 3 Daily 0.1 degree x 0.1 degree (GPM_3IMERGDE.07, DOI: 10.5067/GPM/IMERGDE/DAY/07) and Level 3 Half-Hourly 0.1 degree x 0.1 degree (GPM_3IMERGHHE.07, DOI: 10.5067/GPM/IMERG/3B-HH-E/07), or user-supplied gridded Zarr/local archives.",
+    "Upstream_Sources_By_Date_Range": [
+      {
+        "start_date": "1998-01-01",
+        "default_build_start_date": "2000-06-01",
+        "end_date": "present",
+        "canonical_provider": "NASA Goddard Earth Sciences Data and Information Services Center (GES DISC)",
+        "dataset_name": "GPM IMERG Early Precipitation L3 Daily / Half-Hourly 0.1 degree x 0.1 degree V07",
+        "short_names": [
+          "GPM_3IMERGDE.07",
+          "GPM_3IMERGHHE.07"
+        ],
+        "dois": [
+          "10.5067/GPM/IMERGDE/DAY/07",
+          "10.5067/GPM/IMERG/3B-HH-E/07"
+        ],
+        "canonical_urls": [
+          "https://gpm1.gesdisc.eosdis.nasa.gov/data/GPM_L3/GPM_3IMERGDE.07/",
+          "https://cmr.earthdata.nasa.gov/search/granules.json"
+        ],
+        "ingested_from": [
+          "https://gpm1.gesdisc.eosdis.nasa.gov/data/GPM_L3/GPM_3IMERGDE.07/",
+          "https://cmr.earthdata.nasa.gov/search/granules.json"
+        ],
+        "variables": [
+          "imerg_precipitation"
+        ],
+        "spatial_resolution": "0.10 degree x 0.10 degree (1800 x 3600)"
+      }
+    ],
+    "Code_Repository": "https://github.com/google-research/flood-forecasting",
+    "Code_Package": "https://github.com/google-research/flood-forecasting/tree/main/openhydronet/multimet",
+    "Units": "imerg_precipitation: precipitation [mm/day]"
+  },
+  "ERA5_LAND": {
+    "Citation": "Muñoz Sabater, J. (2019): ERA5-Land hourly data from 1950 to present. Copernicus Climate Change Service (C3S) Climate Data Store (CDS). DOI: 10.24381/cds.e2161bac",
+    "License": "CC BY 4.0 (migrated by ECMWF / Copernicus Climate Data Store in July 2025; attribution required)",
+    "Attribution": "Contains modified Copernicus Climate Change Service information. Generated using Copernicus Climate Change Service information (ERA5-Land, DOI: 10.24381/cds.e2161bac).",
+    "Disclaimer": "Neither the European Commission nor ECMWF is responsible for any use that may be made of the Copernicus information or data it contains.",
+    "Modification_Notice": "Modified from native ECMWF ERA5-Land hourly 0.1-degree reanalysis (DOI: 10.24381/cds.e2161bac) by aggregating/de-accumulating hourly steps to daily UTC means, minimums, maximums, and totals, and spatially averaging over catchment polygons.",
+    "Product": "ERA5-Land",
+    "Sources": "ECMWF / Copernicus Climate Change Service (C3S) Climate Data Store (CDS) ERA5-Land Hourly 0.1 degree x 0.1 degree Global Reanalysis (reanalysis-era5-land, https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land, DOI: 10.24381/cds.e2161bac), extracted from a user-supplied gridded Zarr archive.",
+    "Upstream_Sources_By_Date_Range": [
+      {
+        "start_date": "1950-01-01",
+        "end_date": "present",
+        "canonical_provider": "ECMWF / Copernicus Climate Change Service (C3S) Climate Data Store (CDS)",
+        "dataset_name": "ERA5-Land hourly data from 1950 to present (reanalysis-era5-land)",
+        "dois": [
+          "10.24381/cds.e2161bac"
+        ],
+        "canonical_urls": [
+          "https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land",
+          "https://doi.org/10.24381/cds.e2161bac"
+        ],
+        "ingested_from": "User-supplied gridded Zarr archive derived from ECMWF / Copernicus CDS ERA5-Land hourly 0.1-degree reanalysis",
+        "spatial_resolution": "0.10 degree x 0.10 degree (1801 x 3600)"
+      }
+    ],
+    "Code_Repository": "https://github.com/google-research/flood-forecasting",
+    "Code_Package": "https://github.com/google-research/flood-forecasting/tree/main/openhydronet/multimet",
+    "Units": "dewpoint_temperature_2m: Dew point temperature [°C]\npotential_evaporation_DEPRECATED: Potential Evaporation [mm] (original potential_evaporation from ERA5-Land)\npotential_evaporation_FAO_PENMAN_MONTEITH: Potential Evaporation [mm] (FAO Penman-Monteith computed from ERA5-Land inputs)\nsnow_depth_water_equivalent: Snow-Water-Equivalent [mm]\nsurface_net_solar_radiation: Surface net solar radiation [W/m2]\nsurface_net_thermal_radiation: Surface net thermal radiation [W/m2]\nsurface_pressure: Surface pressure [kPa]\ntemperature_2m: Daily mean 2m air temperature [°C]\ntemperature_2m_max: Daily maximum 2m air temperature [°C]\ntemperature_2m_min: Daily minimum 2m air temperature [°C]\nu_component_of_wind_10m: U-component of wind at 10m [m/s]\nv_component_of_wind_10m: V-component of wind at 10m [m/s]\nvolumetric_soil_water_layer_1: Volumetric soil water layer 1 (0-7cm) [m3/m3]\nvolumetric_soil_water_layer_2: Volumetric soil water layer 2 (7-28cm) [m3/m3]\nvolumetric_soil_water_layer_3: Volumetric soil water layer 3 (28-100cm) [m3/m3]\nvolumetric_soil_water_layer_4: Volumetric soil water layer 4 (100-289cm) [m3/m3]\ntotal_precipitation: Total precipitation [mm]"
+  },
+  "HRES": {
+    "Citation": "ECMWF (2024): IFS High-Resolution (HRES) Operational Atmospheric Model Forecasts. European Centre for Medium-Range Weather Forecasts.",
+    "License": "Creative Commons Attribution 4.0 International (CC BY 4.0) (https://creativecommons.org/licenses/by/4.0/) and ECMWF Open Data Terms of Use (https://www.ecmwf.int/en/forecasts/datasets/open-data).",
+    "Attribution": "Based on data and products of the European Centre for Medium-Range Weather Forecasts (ECMWF), licensed under CC BY 4.0 (ECMWF Open Data and WeatherBench 2 redistribution).",
+    "Copyright_Statement": "Copyright © European Centre for Medium-Range Weather Forecasts (ECMWF). This data is based on data and products of the European Centre for Medium-Range Weather Forecasts (ECMWF).",
+    "Licence_Statement": "This ECMWF data is published under a Creative Commons Attribution 4.0 International (CC BY 4.0) licence: https://creativecommons.org/licenses/by/4.0/",
+    "Disclaimer": "ECMWF does not accept any liability whatsoever for any error or omission in the data, their availability, or for any loss or damage arising from their use.",
+    "Modification_Notice": "Modified from native ECMWF IFS HRES forecasts (0.25-degree in WeatherBench 2 and ECMWF Open Data, or user-supplied gridded Zarr archives) by aggregating/de-accumulating sub-daily steps into daily surface forecast increments (lead days 1..10) and spatially averaging over catchment polygons.",
+    "Product": "ECMWF IFS HRES (10-day forecast)",
+    "Sources": "European Centre for Medium-Range Weather Forecasts (ECMWF) Operational IFS High-Resolution (HRES) 00Z Forecasts (lead days 1..10). Supported sources include:\n1. WeatherBench 2 ECMWF IFS HRES 0.25-degree Public Zarr Archive (gs://weatherbench2/datasets/hres/2016-2022-0012-1440x721.zarr, 2016-01-01 to 2023-01-10, CC BY 4.0; provides temperature_2m, surface_pressure, and total_precipitation; surface_net_solar_radiation and surface_net_thermal_radiation are unavailable in WeatherBench 2).\n2. ECMWF Open Data Operational IFS HRES 0.25-degree GRIB2 Archive (gs://ecmwf-open-data/<YYYYMMDD>/00z/ifs/0p25/oper/, CC BY 4.0; ifs/0p25 starts 2024-02-29, with surface net solar/thermal radiation ssr/str starting 2024-03-06).\n3. User-supplied gridded Zarr archives.",
+    "Upstream_Sources_By_Date_Range": [
+      {
+        "start_date": "2016-01-01",
+        "end_date": "2023-01-10",
+        "canonical_provider": "European Centre for Medium-Range Weather Forecasts (ECMWF)",
+        "archive_provider": "WeatherBench 2 (Google Research / ECMWF; CC BY 4.0)",
+        "dataset_name": "WeatherBench 2 ECMWF IFS HRES 0.25-degree Archive (00Z initialization, lead days 1..10)",
+        "ingested_from": "gs://weatherbench2/datasets/hres/2016-2022-0012-1440x721.zarr",
+        "variables_present": [
+          "temperature_2m",
+          "surface_pressure",
+          "total_precipitation"
+        ],
+        "variables_unavailable_nan": [
+          "surface_net_solar_radiation",
+          "surface_net_thermal_radiation"
+        ],
+        "spatial_resolution": "0.25 degree x 0.25 degree (721 x 1440)"
+      },
+      {
+        "start_date": "2024-02-29",
+        "end_date": "present",
+        "canonical_provider": "European Centre for Medium-Range Weather Forecasts (ECMWF)",
+        "archive_provider": "ECMWF Open Data on Google Cloud Storage (CC BY 4.0)",
+        "dataset_name": "ECMWF Open Data Operational IFS HRES 0.25-degree GRIB2 Forecasts (00Z initialization, lead days 1..10)",
+        "ingested_from": [
+          "gs://ecmwf-open-data/<YYYYMMDD>/00z/ifs/0p25/oper/ (ifs/0p25 from 2024-02-29; ssr/str radiation from 2024-03-06)",
+          "https://www.ecmwf.int/en/forecasts/datasets/open-data"
+        ],
+        "variables_present": [
+          "temperature_2m",
+          "surface_pressure",
+          "total_precipitation",
+          "surface_net_solar_radiation",
+          "surface_net_thermal_radiation"
+        ],
+        "variables_unavailable_nan": [],
+        "spatial_resolution": "0.25 degree x 0.25 degree (721 x 1440)"
+      }
+    ],
+    "Code_Repository": "https://github.com/google-research/flood-forecasting",
+    "Code_Package": "https://github.com/google-research/flood-forecasting/tree/main/openhydronet/multimet",
+    "Units": "surface_net_solar_radiation: Surface net solar radiation [W/m2]\nsurface_net_thermal_radiation: Surface net thermal radiation [W/m2]\nsurface_pressure: Surface pressure [kPa]\ntemperature_2m: 2m air temperature [°C]\ntotal_precipitation: Total precipitation [mm]"
+  },
+  "AIFS": {
+    "Citation": "Lang, S., Alexe, M., Chantry, M., Dramsch, J., Pinault, F., Raoult, B., Clare, M. C. A., Lessig, C., Maier-Gerber, M., Magnusson, L., Ben Bouallègue, Z., Prieto Nemesio, A., Dueben, P. D., Brown, A., Pappenberger, F., & Rabier, F. (2024). AIFS — ECMWF's data-driven forecasting system. arXiv:2406.01465.",
+    "License": "Creative Commons Attribution 4.0 International (CC BY 4.0) (https://creativecommons.org/licenses/by/4.0/).",
+    "Attribution": "Based on ECMWF AIFS operational forecast data (CC BY 4.0), accessed via dynamical.org (CC BY 4.0).",
+    "Product": "ECMWF AIFS Single (10-day forecast via dynamical.org)",
+    "Sources": "ECMWF Artificial Intelligence Forecasting System (AIFS) deterministic 0.25-degree forecasts via dynamical.org (ecmwf-aifs-single-forecast).",
+    "Code_Repository": "https://github.com/google-research/flood-forecasting",
+    "Code_Package": "https://github.com/google-research/flood-forecasting/tree/main/openhydronet/multimet",
+    "Units": "aifs_dewpoint_temperature_2m: Dew point temperature [°C]\naifs_downward_long_wave_radiation: Downward long-wave radiation flux [W/m2]\naifs_downward_short_wave_radiation: Downward short-wave radiation flux [W/m2]\naifs_surface_pressure: Surface pressure [kPa]\naifs_temperature_2m: 2m air temperature [°C]\naifs_total_precipitation: Total precipitation [mm/day]\naifs_u_component_of_wind_10m: U-component of wind at 10m [m/s]\naifs_v_component_of_wind_10m: V-component of wind at 10m [m/s]"
+  },
+  "AIFS_ENS": {
+    "Citation": "Lang, S., Alexe, M., Clare, M. C. A., Roberts, C., Adewoyin, R., Ben Bouallègue, Z., Chantry, M., Dramsch, J., Dueben, P. D., Hahner, S., Maciel, P., Prieto-Nemesio, A., O'Brien, C., Pinault, F., Polster, J., Raoult, B., Tietsche, S., & Leutbecher, M. (2024). AIFS-CRPS: Ensemble forecasting using a model trained with a loss function based on the Continuous Ranked Probability Score. arXiv:2412.15832.",
+    "License": "Creative Commons Attribution 4.0 International (CC BY 4.0) (https://creativecommons.org/licenses/by/4.0/).",
+    "Attribution": "Based on ECMWF AIFS-ENS operational forecast data (CC BY 4.0), accessed via dynamical.org (CC BY 4.0).",
+    "Product": "ECMWF AIFS Ensemble (51-member 10-day forecast via dynamical.org)",
+    "Sources": "ECMWF Artificial Intelligence Forecasting System Ensemble (AIFS-ENS) 51-member 0.25-degree forecasts via dynamical.org (ecmwf-aifs-ens-forecast).",
+    "Code_Repository": "https://github.com/google-research/flood-forecasting",
+    "Code_Package": "https://github.com/google-research/flood-forecasting/tree/main/openhydronet/multimet",
+    "Units": "Summary statistics (mean, std, min, max, p10, p50, p90) across 51 ensemble members for aifs_ens_dewpoint_temperature_2m [°C], aifs_ens_downward_long_wave_radiation [W/m2], aifs_ens_downward_short_wave_radiation [W/m2], aifs_ens_surface_pressure [kPa], aifs_ens_temperature_2m [°C], aifs_ens_total_precipitation [mm/day], aifs_ens_u_component_of_wind_10m [m/s], aifs_ens_v_component_of_wind_10m [m/s]"
+  },
+  "GFS": {
+    "Citation": "National Centers for Environmental Prediction / National Weather Service / NOAA / U.S. Department of Commerce (2015). NCEP GFS 0.25 Degree Global Forecast Grids Historical Archive.",
+    "License": "U.S. Government Public Domain Work (17 U.S.C. § 105); redistributed via dynamical.org under CC BY 4.0.",
+    "Attribution": "NOAA NCEP Global Forecast System (GFS) data, accessed via dynamical.org (CC BY 4.0).",
+    "Product": "NOAA GFS (10-day forecast via dynamical.org)",
+    "Sources": "NOAA Global Forecast System (GFS) 0.25-degree operational forecasts via dynamical.org (noaa-gfs-forecast).",
+    "Code_Repository": "https://github.com/google-research/flood-forecasting",
+    "Code_Package": "https://github.com/google-research/flood-forecasting/tree/main/openhydronet/multimet",
+    "Units": "gfs_downward_long_wave_radiation: Downward long-wave radiation flux [W/m2]\ngfs_downward_short_wave_radiation: Downward short-wave radiation flux [W/m2]\ngfs_surface_pressure: Surface pressure [kPa]\ngfs_temperature_2m: Daily mean 2m air temperature [°C]\ngfs_temperature_2m_max: Daily maximum 2m air temperature [°C]\ngfs_temperature_2m_min: Daily minimum 2m air temperature [°C]\ngfs_total_precipitation: Total precipitation [mm/day]\ngfs_u_component_of_wind_10m: U-component of wind at 10m [m/s]\ngfs_v_component_of_wind_10m: V-component of wind at 10m [m/s]"
+  },
+  "GEFS": {
+    "Citation": "Zhou, X., Zhu, Y., Hou, D., Luo, Y., Peng, J., & Wobus, R. (2017). Performance of the New NCEP Global Ensemble Forecast System in a Parallel Experiment. Weather and Forecasting, 32(5), 1989-2004.",
+    "License": "U.S. Government Public Domain Work (17 U.S.C. § 105); redistributed via dynamical.org under CC BY 4.0.",
+    "Attribution": "NOAA NCEP Global Ensemble Forecast System (GEFS) data, accessed via dynamical.org (CC BY 4.0).",
+    "Product": "NOAA GEFS (31-member 10-day forecast via dynamical.org)",
+    "Sources": "NOAA Global Ensemble Forecast System (GEFS) 31-member 0.25-degree forecasts via dynamical.org (noaa-gefs-forecast-35-day).",
+    "Code_Repository": "https://github.com/google-research/flood-forecasting",
+    "Code_Package": "https://github.com/google-research/flood-forecasting/tree/main/openhydronet/multimet",
+    "Units": "Summary statistics (mean, std, min, max, p10, p50, p90) across 31 ensemble members for gefs_downward_long_wave_radiation [W/m2], gefs_downward_short_wave_radiation [W/m2], gefs_surface_pressure [kPa], gefs_temperature_2m [°C], gefs_temperature_2m_max [°C], gefs_temperature_2m_min [°C], gefs_total_precipitation [mm/day], gefs_u_component_of_wind_10m [m/s], gefs_v_component_of_wind_10m [m/s]"
+  },
+  "IFS_ENS": {
+    "Citation": "ECMWF (2024): IFS Ensemble (ENS) Operational Atmospheric Model Forecasts. European Centre for Medium-Range Weather Forecasts.",
+    "License": "Creative Commons Attribution 4.0 International (CC BY 4.0) (https://creativecommons.org/licenses/by/4.0/).",
+    "Attribution": "Based on ECMWF IFS ENS operational forecast data (CC BY 4.0), accessed via dynamical.org (CC BY 4.0).",
+    "Product": "ECMWF IFS ENS (51-member 10-day forecast via dynamical.org)",
+    "Sources": "ECMWF Integrated Forecasting System Ensemble (IFS ENS) 51-member 0.25-degree forecasts via dynamical.org (ecmwf-ifs-ens-forecast-15-day-0-25-degree).",
+    "Code_Repository": "https://github.com/google-research/flood-forecasting",
+    "Code_Package": "https://github.com/google-research/flood-forecasting/tree/main/openhydronet/multimet",
+    "Units": "Summary statistics (mean, std, min, max, p10, p50, p90) across 51 ensemble members for ifs_ens_dewpoint_temperature_2m [°C], ifs_ens_downward_long_wave_radiation [W/m2], ifs_ens_downward_short_wave_radiation [W/m2], ifs_ens_surface_pressure [kPa], ifs_ens_temperature_2m [°C], ifs_ens_total_precipitation [mm/day], ifs_ens_u_component_of_wind_10m [m/s], ifs_ens_v_component_of_wind_10m [m/s]"
+  },
+  "DYNAMICAL_IMERG": {
+    "Citation": "Huffman, G.J., E.F. Stocker, D.T. Bolvin, E.J. Nelkin, and Jackson Tan (2023), GPM IMERG Early Precipitation L3 Half Hourly 0.1 degree x 0.1 degree V07, Greenbelt, MD, Goddard Earth Sciences Data and Information Services Center (GES DISC), DOI: 10.5067/GPM/IMERG/3B-HH-E/07.",
+    "License": "NASA Earth Science Open Data Policy (public domain; attribution requested). See https://gpm.nasa.gov/data/policy",
+    "Attribution": "Upstream NASA GPM IMERG Early Run V07 data provided by NASA GES DISC / PPS; Icechunk redistribution accessed via dynamical.org (CC BY 4.0).",
+    "Product": "NASA GPM IMERG Early (via dynamical.org Icechunk)",
+    "Sources": "NASA GPM IMERG Early Run V07 0.1-degree half-hourly precipitation rate via dynamical.org (nasa-imerg-analysis-early), aggregated to daily UTC precipitation depth [mm/day].",
+    "Code_Repository": "https://github.com/google-research/flood-forecasting",
+    "Code_Package": "https://github.com/google-research/flood-forecasting/tree/main/openhydronet/multimet",
+    "Units": "dynamical_imerg_precipitation: precipitation [mm/day]"
+  }
+}
