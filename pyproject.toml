@@ -47,6 +47,7 @@ dependencies = [
     "geopandas>=1.0",
     "google-auth>=2.0",
     "h5netcdf>=1.4",
+    "h5py>=3.12",
     "matplotlib>=3.9",
     "more-itertools>=10.0",
     "netCDF4>=1.7",
