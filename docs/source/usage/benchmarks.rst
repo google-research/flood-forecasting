@@ -118,7 +118,7 @@ Key CLI flags (run ``python -m benchmarks.catchment_delineation --help`` for all
 .. code-block:: bash
 
    python -m benchmarks.catchment_delineation \
-     --dataset /path/to/benchmark_basins_500.parquet \
+     --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet \
      --tiles-dir /path/to/tiles_5deg \
      --workers 16 \
      --save-geometries \
@@ -162,7 +162,7 @@ Key CLI flags (run ``python -m benchmarks.static_extractor --help`` for all opti
 .. code-block:: bash
 
    python -m benchmarks.static_extractor \
-     --dataset /path/to/benchmark_basins_500.parquet \
+     --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet \
      --gdb-path /path/to/BasinATLAS_v10.gdb \
      --era5-source hybas \
      --era5-cache-dir /path/to/era5_climate \
@@ -211,7 +211,7 @@ For ``IMERG``, supply NASA Earthdata credentials via ``~/.netrc`` or ``EARTHDATA
      --product CPC \
      --start-date 2020-01-01 \
      --end-date 2020-01-31 \
-     --reference-zarr /path/to/cpc_daily_surface.zarr \
+     --reference-zarr gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
      --output-dir ./benchmark_out/cpc_archive_bench
 
 4. ``benchmarks.timeseries_extractors``
@@ -251,9 +251,9 @@ Key CLI flags (run ``python -m benchmarks.timeseries_extractors --help`` for all
 .. code-block:: bash
 
    python -m benchmarks.timeseries_extractors \
-     --dataset /path/to/benchmark_basins_500.parquet \
+     --dataset gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_500.parquet \
      --canonical-dir gs://caravan-multimet/v1.1 \
-     --archive-store CPC=/path/to/cpc_daily_surface.zarr \
+     --archive-store CPC=gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr \
      --date-windows 2016-01-01:2023-12-31 \
      --output-dir ./benchmark_out/timeseries_bench \
      --num-workers 8

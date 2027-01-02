@@ -55,6 +55,7 @@ from openhydronet.multimet.timeseries_extractors.era5_land import (
     ERA5LandExtractor,
 )
 from openhydronet.multimet.timeseries_extractors.gridded_archive import (
+    format_archive_uri_hint,
     precheck_archive_source,
 )
 from openhydronet.multimet.timeseries_extractors.hres import HRESExtractor
@@ -135,10 +136,11 @@ def resolve_product_source_and_uri(
             "catalog and does not support source='archive'."
         )
     if resolved == 'archive' and not data_uri:
+        hint = format_archive_uri_hint(prod_name)
         raise ValueError(
             f'Product {prod_name} in archive mode requires an explicit store '
             f'URI via archive_stores[{prod_name!r}] or --archive-store '
-            f'{prod_name}=<URI>.'
+            f'{prod_name}=<URI>{hint}.'
         )
     return resolved, data_uri
 

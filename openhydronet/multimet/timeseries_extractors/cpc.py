@@ -44,6 +44,7 @@ from openhydronet.multimet.timeseries_extractors.config import (
 )
 from openhydronet.multimet.timeseries_extractors.gridded_archive import (
     extract_nowcast_from_archive,
+    format_archive_uri_hint,
 )
 from openhydronet.multimet.utils.cpc import (
     NOAA_PSL_URL_TEMPLATE,
@@ -211,9 +212,10 @@ class CPCExtractor(BaseExtractor):
         )
         if self.source == 'archive':
             if data_dir is None or not str(data_dir).strip():
+                hint = format_archive_uri_hint('CPC')
                 raise ValueError(
                     "CPCExtractor with source='archive' requires an explicit "
-                    'Zarr store URI or path via data_dir.'
+                    f'Zarr store URI or path via data_dir{hint}.'
                 )
             self.data_dir = str(data_dir)
         elif self.source == 'binary':
