@@ -244,7 +244,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ag.add_argument(
         '--hydrorivers-shp',
-        help='Explicit path to HydroRIVERS_v10.shp (for hybrid/vector modes).',
+        '--riveratlas-path',
+        dest='hydrorivers_shp',
+        type=str,
+        default=None,
+        help=(
+            'Explicit path to CC-BY-4.0 RiverATLAS v1.0 (.gpkg/.gdb/.shp or '
+            'directory) or HydroRIVERS_v10.shp (for hybrid/vector modes).'
+        ),
     )
     for flag, help_text in (
         ('--tiles-dir', 'Local dir or gs:// URI with 5x5 deg DEM .npy tiles.'),
@@ -323,7 +330,8 @@ def _build_hydrography_for_cli(
         cat_flag = '--merit-catchments-dir (or --merit-rivers-dir)'
         label = 'MERIT-Hydro'
     else:
-        riv_path, riv_flag = args.hydrorivers_shp, '--hydrorivers-shp'
+        riv_path = args.hydrorivers_shp
+        riv_flag = '--riveratlas-path (or --hydrorivers-shp)'
         riv_factory = RiverNetwork.from_hydrorivers
         cat_path, cat_flag = args.hydrobasins_dir, '--hydrobasins-dir'
         label = 'HydroSHEDS'

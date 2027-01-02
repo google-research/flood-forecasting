@@ -26,6 +26,20 @@ delineate-catchment \
   -o basins.geoparquet
 ```
 
+To obtain upstream DEMs, flow-direction grids, or vector river networks directly from their official publishers (without OpenHydroNet redistributing restricted files), use `download-hydrography`:
+
+```bash
+# List all supported upstream datasets and license terms
+download-hydrography --list
+
+# Download CC-BY-4.0 RiverATLAS v1.0 global river network from Figshare
+download-hydrography --dataset riveratlas --output-dir ~/.cache/openhydronet/data
+
+# Download HydroSHEDS v1 3s flow direction for North America (after reviewing terms)
+download-hydrography --dataset hydrosheds-dir-3s --regions na \
+  --accept-hydrosheds-license --output-dir /path/to/raw_hydrosheds
+```
+
 To prepare 5°×5° `.npy` tiles from raw GeoTIFFs or Google Earth Engine, use `slice-continental-dems` or `download-merit-d8-tiles --bbox -90 35 -80 45` (`MIN_LON MIN_LAT MAX_LON MAX_LAT` order).
 
 ## Quickstart (Python)
@@ -48,7 +62,8 @@ feature = delineator.delineate(
 )
 print(feature['properties']['catchment_id'], feature['properties']['area_km2'])
 
-network = RiverNetwork.from_hydrorivers('/path/to/HydroRIVERS_v10.shp')
+# Works with CC-BY-4.0 RiverATLAS v1.0 (.gpkg, .gdb, .shp, or regional dir) or HydroRIVERS_v10.shp
+network = RiverNetwork.from_riveratlas('/path/to/RiverATLAS_v10.gdb')
 hybrid = delineate_hybrid(
     dem=delineator, network=network, lat=39.6828, lon=-88.7729
 )
@@ -70,6 +85,7 @@ For tile preparation, hybrid/vector modes, Caravan folder output layout, GCS str
 
 OpenHydroNet does not bundle or redistribute third-party hydrography or elevation datasets (aside from a tiny 5-basin unit-test fixture under `openhydronet/multimet/tests/test_data/`). Obtain raw datasets directly from upstream providers and follow their license terms:
 
+- **RiverATLAS v1.0 / HydroATLAS** (Linke et al., 2019, `DOI: 10.6084/m9.figshare.9890531.v1`): **CC BY 4.0** via [hydrosheds.org/hydroatlas](https://www.hydrosheds.org/hydroatlas).
 - **HydroSHEDS / HydroBASINS / HydroRIVERS** (Lehner et al., 2008; Lehner & Grill, 2013): HydroSHEDS License Agreement (and CC BY 4.0 for newer v2 products).
 - **MERIT Hydro** (Yamazaki et al., 2019): **CC BY-NC 4.0 / ODbL 1.0**; programmatic downloads via `download-merit-d8-tiles` are additionally subject to the Google Earth Engine Terms of Service.
 - **MERIT-Basins** (Lin et al., 2019): **CC BY-NC-SA 4.0** via [reachhydro.org](https://www.reachhydro.org/home/params/merit-basins).
