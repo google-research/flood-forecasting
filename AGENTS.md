@@ -13,7 +13,7 @@ engineering invariants, and verification commands for **OpenHydroNet**
 ## 1. Repository Layout & Packaging Boundary
 
 OpenHydroNet separates its installable Python package from repository-only
-benchmark harnesses and documentation:
+applications and benchmark harnesses:
 
 - **`openhydronet/`** *(installable Python wheel & sdist)*
   - `openhydronet.model` — PyTorch flood forecasting models
@@ -33,6 +33,9 @@ benchmark harnesses and documentation:
     GEOGLOWS ECMWF).
   - `openhydronet.utils` — Shared path, HTTP, locking, and security helpers
     (`safety`, `file_paths`, `http`, `locks`).
+- **`frontend/`** *(repository-only; excluded from built wheel/sdist)* — Local
+  interactive web server (`python -m frontend.server`, optional extra
+  `.[frontend]`).
 - **`benchmarks/`** *(repository-only; excluded from built wheel/sdist)* —
   Canonical benchmark suite (`python -m benchmarks.<module>`) verifying
   numerical parity against Caravan, Caravan-MultiMet v1.1, HydroATLAS v1.0, and
@@ -41,7 +44,7 @@ benchmark harnesses and documentation:
   **`tutorial/`**, **`environments/`** — Documentation, reference YAML configs,
   pretrained checkpoints, tutorials, and Conda specs.
 
-**Strict boundary rule:** Never import `benchmarks` from inside
+**Strict boundary rule:** Never import `frontend` or `benchmarks` from inside
 `openhydronet/`. Installed wheels must remain completely self-contained.
 
 ---
@@ -172,7 +175,8 @@ Do not violate these invariants when modifying or extending the codebase:
      indexing, transposition, or weight-normalization bugs.
 
 9. **Security & open-source hygiene:**
-   - Use `openhydronet.utils.safety` for SSRF defense and IP pinning
+   - Use `openhydronet.utils.safety` (shared across `openhydronet` and
+     `frontend`) for SSRF defense and IP pinning
      (`validate_public_https_url`, `resolve_public_https_ips`), symlink and
      NTFS-junction rejection (`is_link_or_junction`,
      `assert_no_symlink_components`, `validate_safe_directory`), and
@@ -197,9 +201,9 @@ pytest -m "not gpu and not canary"
 
 # Linting and formatting (Ruff: line-length=80, single quotes, LF endings)
 # Matches .github/workflows/pytest-ci.yml (legacy openhydronet/model uses a reduced rule set)
-ruff check --select E9,F63,F7,F82,S602,S605 openhydronet benchmarks
-ruff check openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks docs/tools
-ruff format --check openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks docs/tools
+ruff check --select E9,F63,F7,F82,S602,S605 openhydronet benchmarks frontend
+ruff check openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks frontend docs/tools
+ruff format --check openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks frontend docs/tools
 
 # Sphinx documentation build (warnings treated as errors)
 SPHINXOPTS="-W" make -C docs html

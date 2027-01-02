@@ -33,9 +33,9 @@ The deep learning architectures in this repository (`MeanEmbeddingForecastLSTM` 
 - **Release Notes & v1 → v2 Migration Guide:** [`CHANGELOG.md`](./CHANGELOG.md)
 - **AI / Coding-Agent Documentation:** [`AGENTS.md`](./AGENTS.md), [`llms.txt`](./llms.txt), [`llms-full.txt`](./llms-full.txt)
 - **Pre-Built Caravan-MultiMet Dataset:** `gs://caravan-multimet/v1.1` ([Shalev & Kratzert, 2024](https://arxiv.org/abs/2411.09459), *Caravan MultiMet: Extending Caravan with Multiple Weather Nowcasts and Forecasts*)
-- **Public Gridded Archives & Ancillary Data (explicit opt-in URIs):** `gs://open-multimet-public/` — pass URIs explicitly via `--archive-store`, `--gcs-uri`, or `--gcs-gdb-uri` (no silent runtime defaults; see `gs://open-multimet-public/LICENSE` and [`NOTICE`](./NOTICE) for per-dataset license terms):
+- **Public Gridded Archives & Ancillary Data (explicit opt-in URIs):** `gs://open-multimet-public/` — pass URIs explicitly via `--archive-store`, `--gcs-gdb-uri`, or `OPENHYDRONET_*_URI` (no silent runtime defaults; see `gs://open-multimet-public/LICENSE` and [`NOTICE`](./NOTICE) for per-dataset license terms):
   - Gridded weather archives: `gridded-data-archives/{CPC,IMERG,ERA5_LAND}/daily_surface.zarr` (redistribution clearance is pending for the hosted `0.1°` `HRES` staging snapshot; use CC-BY-4.0 `0.25°` ECMWF Open Data / WeatherBench 2 via `--source open_data` / `--source wb2`)
-  - Hydrography & MaaS networks: `ancillary-data/hydroatlas/` (including `ancillary-data/hydroatlas/riveratlas/` CC-BY-4.0 RiverATLAS v1.0), `ancillary-data/glofas/glofas_v4/`, and `ancillary-data/geoglows/geoglows_v2/`
+  - Hydrography & MaaS networks: `ancillary-data/hydroatlas/` (including `ancillary-data/hydroatlas/riveratlas/` CC-BY-4.0 RiverATLAS v1.0), `ancillary-data/glofas/glofas_v4/`, `ancillary-data/geoglows/geoglows_v2/`, and `ancillary-data/ui-pyramids/`
   - Benchmark cohorts: `ancillary-data/benchmarks/benchmark_basins_1000.parquet` (`1,200` open CC-BY-4.0 basins: `1,003` GRDC + `197` CAMELS-IND) and `benchmark_basins_500.parquet` (`490` Caravan basins)
   - Caravan Extensions streamflow: `caravan-new/caravan-extensions/timeseries/streamflow.zarr` (contains `337` CC-BY-NC-4.0 basins — `camelscz` `249` + `lamahice` `88`; filter out gauge IDs starting with `camelscz_` or `lamahice_` when strictly commercial licensing is required)
 - **Pre-Trained Global Model Checkpoint:** [`pretrained-models/Pretrained-Models-README.md`](./pretrained-models/Pretrained-Models-README.md)
@@ -56,6 +56,7 @@ All installable Python modules live under the single `openhydronet` namespace:
 | **External Flood Forecasts (MaaS)** | [`openhydronet/maas/`](./openhydronet/maas/) | Queries, aligns, and compares operational river forecasts and return-period thresholds across Google FloodHub, Copernicus GloFAS v4, and GEOGLOWS ECMWF v2 (`fetch-maas-forecast`). | [`openhydronet/maas/README.md`](./openhydronet/maas/README.md) |
 | **Flood Return Periods** | [`openhydronet/return_periods/`](./openhydronet/return_periods/) | Computes flood return periods using the official USGS Bulletin 17C methodology (`MultipleGrubbsBeckTester` + `GEMAFitter` Expected Moments Algorithm) and causal flood-event forecast evaluation. | [`openhydronet/return_periods/README.md`](./openhydronet/return_periods/README.md) |
 | **Verification Benchmarks** *(repo-only)* | [`benchmarks/`](./benchmarks/) | Standalone verification suite (run via `python -m benchmarks.<module>`, not installed into `site-packages`) checking numerical parity against Caravan, Caravan-MultiMet v1.1, HydroATLAS, and USGS `peakfqr`/`MGBT`. | [`benchmarks/README.md`](./benchmarks/README.md) |
+| **Interactive Web UI** *(repo-only)* | [`frontend/`](./frontend/) | Local browser platform (run via `python -m frontend.server`, not packaged into wheels) for weather maps, MaaS flood comparison, basin delineation, static attributes, fine-tuning, and live forecasting with data assimilation; includes keyless `Shaded Relief` vs. `Local DEM` basemaps and `frontend/tools/build_river_pyramids.py` for building UI/MaaS river pyramids. | [`frontend/README.md`](./frontend/README.md) |
 
 ---
 
@@ -190,7 +191,7 @@ engineering invariants, and verification commands for **OpenHydroNet**
 ## 1. Repository Layout & Packaging Boundary
 
 OpenHydroNet separates its installable Python package from repository-only
-benchmark harnesses and documentation:
+applications and benchmark harnesses:
 
 - **`openhydronet/`** *(installable Python wheel & sdist)*
   - `openhydronet.model` — PyTorch flood forecasting models
@@ -210,6 +211,9 @@ benchmark harnesses and documentation:
     GEOGLOWS ECMWF).
   - `openhydronet.utils` — Shared path, HTTP, locking, and security helpers
     (`safety`, `file_paths`, `http`, `locks`).
+- **`frontend/`** *(repository-only; excluded from built wheel/sdist)* — Local
+  interactive web server (`python -m frontend.server`, optional extra
+  `.[frontend]`).
 - **`benchmarks/`** *(repository-only; excluded from built wheel/sdist)* —
   Canonical benchmark suite (`python -m benchmarks.<module>`) verifying
   numerical parity against Caravan, Caravan-MultiMet v1.1, HydroATLAS v1.0, and
@@ -218,7 +222,7 @@ benchmark harnesses and documentation:
   **`tutorial/`**, **`environments/`** — Documentation, reference YAML configs,
   pretrained checkpoints, tutorials, and Conda specs.
 
-**Strict boundary rule:** Never import `benchmarks` from inside
+**Strict boundary rule:** Never import `frontend` or `benchmarks` from inside
 `openhydronet/`. Installed wheels must remain completely self-contained.
 
 ---
@@ -349,7 +353,8 @@ Do not violate these invariants when modifying or extending the codebase:
      indexing, transposition, or weight-normalization bugs.
 
 9. **Security & open-source hygiene:**
-   - Use `openhydronet.utils.safety` for SSRF defense and IP pinning
+   - Use `openhydronet.utils.safety` (shared across `openhydronet` and
+     `frontend`) for SSRF defense and IP pinning
      (`validate_public_https_url`, `resolve_public_https_ips`), symlink and
      NTFS-junction rejection (`is_link_or_junction`,
      `assert_no_symlink_components`, `validate_safe_directory`), and
@@ -374,9 +379,9 @@ pytest -m "not gpu and not canary"
 
 # Linting and formatting (Ruff: line-length=80, single quotes, LF endings)
 # Matches .github/workflows/pytest-ci.yml (legacy openhydronet/model uses a reduced rule set)
-ruff check --select E9,F63,F7,F82,S602,S605 openhydronet benchmarks
-ruff check openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks docs/tools
-ruff format --check openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks docs/tools
+ruff check --select E9,F63,F7,F82,S602,S605 openhydronet benchmarks frontend
+ruff check openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks frontend docs/tools
+ruff format --check openhydronet/utils openhydronet/return_periods openhydronet/multimet openhydronet/maas openhydronet/model/tests/test_forecast_evaluation_integration.py benchmarks frontend docs/tools
 
 # Sphinx documentation build (warnings treated as errors)
 SPHINXOPTS="-W" make -C docs html
@@ -408,11 +413,11 @@ OpenHydroNet `v2.0.0` is a major release that renames the package from `googlehy
   - Modeling CLIs renamed from `googlehydrology-run` / `googlehydrology-schedule-runs` to `openhydronet-run` / `openhydronet-schedule-runs`.
   - Default Conda environment renamed to `openhydronet` (`environments/conda.yml`).
 - **Explicit-URI Policy (No Silent Cloud Defaults):**
-  - Runtime CLIs and Python APIs no longer fall back silently to hardcoded `gs://` buckets. Pass explicit URIs or local paths via `--archive-store`, `--gcs-uri`, `--gcs-gdb-uri`, or `--gridded-era5-uri`.
+  - Runtime CLIs and Python APIs no longer fall back silently to hardcoded `gs://` buckets. Pass explicit URIs or local paths via `--archive-store`, `--gcs-uri`, `--gcs-gdb-uri`, `--gridded-era5-uri`, or `OPENHYDRONET_*_URI` environment variables.
 - **Removed Legacy Tools & Alerting:**
   - Removed the legacy top-level `tools/` directory, all email/SMTP alerting code, and `.github/workflows/publish-pypi.yml` (releases are distributed via GitHub Releases).
 - **Repo-Only Directories Excluded from Wheels/SDists:**
-  - `benchmarks/` (canonical verification suite, `python -m benchmarks.<module>`) is a repository-only tool and is not installed into `site-packages`.
+  - `frontend/` (local web UI, `python -m frontend.server`, optional extra `openhydronet[frontend]`) and `benchmarks/` (canonical verification suite, `python -m benchmarks.<module>`) are repository-only tools and are not installed into `site-packages`.
 
 ### Added
 
@@ -420,7 +425,7 @@ OpenHydroNet `v2.0.0` is a major release that renames the package from `googlehy
   - `openhydronet.multimet`: Catchment delineation (`catchment_delineation`), Caravan/HydroATLAS static attribute extraction (`static_extractor`), gridded daily precipitation archive builders (`gridded_archive_builders`), and area-weighted historical + real-time basin weather time-series extractors (`timeseries_extractors`).
   - `openhydronet.return_periods`: USGS Bulletin 17C flood frequency analysis (`MultipleGrubbsBeckTester`, `GEMAFitter`, `ReturnPeriodCalculator`) and causal multi-lead flood-event forecast evaluation (`evaluate_forecast_return_periods`).
   - `openhydronet.maas`: Models-as-a-Service (MaaS) client unifying live and historical river discharge (`m³/s`) forecasts and return-period thresholds across Google FloodHub, Copernicus GloFAS v4, and GEOGLOWS ECMWF v2.
-  - `openhydronet.utils`: Shared file-path, HTTP, locking, atomic-write, and safety helpers (`openhydronet.utils.safety`).
+  - `openhydronet.utils`: Shared file-path, HTTP, locking, atomic-write, and safety helpers (`openhydronet.utils.safety`, shared across `openhydronet` and `frontend`).
 - **14 Registered CLI Entry Points (`pyproject.toml`):**
   - Modeling: `openhydronet-run`, `openhydronet-schedule-runs`
   - Catchment delineation & hydrography: `delineate-catchment`, `download-hydrography`, `download-merit-d8-tiles`, `slice-continental-dems`
@@ -432,7 +437,8 @@ OpenHydroNet `v2.0.0` is a major release that renames the package from `googlehy
   - Added `download-hydrography` CLI (`download-hydrography --list`) to download upstream hydrography datasets directly from their official publishers, including CC-BY-4.0 RiverATLAS v1.0 (`--riveratlas-path` / `RiverNetwork.from_riveratlas`), HydroSHEDS v1 90 m D8 flow-direction GeoTIFFs, GEOGLOWS v2, and local archive installers for MERIT-Basins and GloFAS v4.
 - **Target & Local-Input Fine-Tuning Configs:**
   - Added `example-configs/finetune-target-config.yml` (output head and static embedding adaptation) and `example-configs/finetune-input-config.yml` (local weather forcing adaptation with `nan_handling_method: masked_mean` and optional zero-initialized residual `local_static_embeddings_fc`).
-- **Repository-Only Canonical Benchmarks:**
+- **Repository-Only Interactive Web UI & Canonical Benchmarks:**
+  - `frontend/` local 8-tab browser UI (`python -m frontend.server`), river pyramid builder (`frontend/tools/build_river_pyramids.py`), and keyless `Shaded Relief` basemap alongside `Local DEM`.
   - `benchmarks/` 6-module verification suite (`python -m benchmarks.<module>`) including the 1,200-basin open CC-BY-4.0 `benchmark_basins_1000.parquet` cohort (`1,003` GRDC + `197` CAMELS-IND).
 - **AI-Readable Documentation:**
   - Added `AGENTS.md`, `llms.txt`, and `llms-full.txt` (generated via `docs/tools/build_llms_txt.py`) for coding agents and LLM tools.
@@ -451,7 +457,7 @@ See [`docs/source/usage/migration.rst`](./docs/source/usage/migration.rst) for t
 1. **Update Python & Package Installation:**
    - Upgrade to Python `>= 3.12`.
    - Recreate your Conda environment from `environments/conda.yml` (`conda activate openhydronet`) and install with `pip install --no-deps -e .` (or `pip install -e .` in a pure-pip environment).
-   - Install optional extras if needed: `pip install -e ".[dynamical]"` (Dynamical.org Icechunk & `eccodes`).
+   - Install optional extras if needed: `pip install -e ".[dynamical]"` (Dynamical.org Icechunk & `eccodes`) or `pip install -e ".[frontend]"` (repo-only web UI).
 2. **Update Python Imports:**
    - Replace `googlehydrology.` with `openhydronet.model.` across scripts and notebooks:
      - `from googlehydrology.utils.config import Config` → `from openhydronet.model.utils.config import Config`
@@ -461,7 +467,7 @@ See [`docs/source/usage/migration.rst`](./docs/source/usage/migration.rst) for t
    - `googlehydrology-run` → `openhydronet-run` (supports `train`, `continue_training`, `finetune`, `evaluate`, `infer`, `convert-caravan`).
    - `googlehydrology-schedule-runs` → `openhydronet-schedule-runs`.
 4. **Provide Explicit Data URIs & Paths:**
-   - Pass explicit paths or `gs://` URIs to MultiMet and benchmark CLIs (`--archive-store`, `--tiles-dir` / `--gcs-uri` + `--cache-dir`, `--gdb-path` / `--gcs-gdb-uri`) if reading hosted archives from `gs://open-multimet-public/`.
+   - Pass explicit paths or `gs://` URIs to MultiMet and benchmark CLIs (`--archive-store`, `--tiles-dir` / `--gcs-uri` + `--cache-dir`, `--gdb-path` / `--gcs-gdb-uri`) and configure `OPENHYDRONET_*_URI` environment variables for `frontend/` if reading hosted archives from `gs://open-multimet-public/`.
 5. **Convert or Point to Caravan Data:**
    - Use `openhydronet-run convert-caravan --caravan-dir <nc_dir> --output-dir <zarr_dir>` to generate `streamflow.zarr` and `attributes.zarr` (direct NetCDF reads remain supported).
 6. **Review Removed Features:**
@@ -496,6 +502,7 @@ See [`docs/source/usage/migration.rst`](./docs/source/usage/migration.rst) for t
 - `dev`: `pytest>=8.0`, `pytest-cov>=5.0`, `pytest-xdist>=3.6`, `ruff>=0.9`
 - `docs`: `ipython`, `nbsphinx>=0.9`, `seaborn>=0.13`, `sphinx>=8.0`, `sphinx-rtd-theme>=3.0`
 - `dynamical`: `dynamical-catalog`, `eccodes`, `icechunk`, `pystac`
+- `frontend`: `Pillow>=10.0`
 
 ---
 
@@ -1641,6 +1648,138 @@ Logger settings
 
 ---
 
+<!-- Source: docs/source/usage/frontend.rst -->
+
+======================================================
+Interactive Web UI (``python -m frontend.server``)
+======================================================
+
+The repository-only ``frontend`` package provides a local, browser-based user interface for exploring global weather forecasts, comparing external global flood models, delineating watersheds, extracting static attributes, building historical weather archives, fine-tuning models, and running live flood forecasts with data assimilation.
+
+.. note::
+   ``frontend/`` is repository-only and excluded from the PyPI wheel. Run it from a clone of the repository after installing with ``pip install -e ".[frontend]"``.
+
+.. warning::
+   Forecasts displayed by the web UI are for **research and exploratory analysis only** and must not be used for operational flood warnings or life-safety decisions.
+
+.. contents:: On this page
+   :local:
+   :depth: 2
+
+Overview: The 8 Workflow Tabs
+-----------------------------
+
+``python -m frontend.server`` starts a local HTTP server with eight interactive tabs in one browser window:
+
+1. **Weather Viewer:** Browse operational weather forecasts and recent precipitation observations synchronized by ``python -m frontend.weather_fetcher.cli --data-dir <dir>`` (``--data-dir`` is required; supports ``ecmwf_hres``, ``ecmwf_ifs``, ``ecmwf_aifs``, ``noaa_gfs``, ``noaa_gefs``, ``noaa_hrrr``, ``nasa_imerg``, and ``noaa_cpc``). All products are shown on one global ``0.25°`` (``EPSG:4326``) grid, for up to 10 days in 3-hour steps, with precipitation in ``mm/h`` (rate) and ``mm`` (accumulation). Includes animated wind particles, timeline playback, and click-anywhere point forecasts.
+2. **Models-as-a-Service:** Compare live river discharge (``m³/s``) forecasts from Google FloodHub, Copernicus GloFAS v4, and GEOGLOWS ECMWF v2. River reaches are colored by flood return period, using each model's own color scheme (for GloFAS: ``Normal < 2-yr``, ``>= 2-yr Medium``, ``>= 5-yr High``, ``>= 20-yr Severe``). The forecast view includes symmetric reference selectors for both GloFAS (``Control``, ``Median``, ``Mean``) and GEOGLOWS (``Median``, ``Mean``, ``High-Res (HRES)``), along with ensemble toggles (``+ Ensemble``, ``+ Range``) for each.
+3. **Basin Delineation:** Click any river outlet on the map (using HydroRIVERS / HydroSHEDS 90m DEM or MERIT-Basins / MERIT-Hydro 90m DEM) or upload a custom GeoJSON file to trace upstream watershed boundaries and calculate drainage area (``km²``).
+4. **Geographical Features:** Extract, inspect, search, export (CSV/JSON), and map the 216 Caravan and HydroATLAS v1.0 (``BasinATLAS_v10.gdb``) static attributes for your delineated watersheds.
+5. **Historical Archives (Training Tab):** Extract multi-year historical weather time series for your basins from configured local or GCS Zarr archives into one multi-basin Zarr archive (``historical_training_master.zarr``) and browse saved local archives. Full multi-basin model training runs from the CLI via ``openhydronet-run train``.
+6. **Fine Tuning:** Adapt the shipped pre-trained global checkpoint (``google-floodhub-settings-110-epochs``, pretrained on historical 1982–2023 MultiMet forcings and handling absent live inputs via masked mean-embedding dropout) or a saved profile checkpoint to a local watershed. Training uses an uploaded streamflow gauge CSV (in ``m³/s`` or ``mm/day``) together with global forcings extracted for the basin, optional local precipitation/temperature CSVs, or both. Includes an epoch scrubber, KPI cards, an input-forcing chart, and a streamflow hydrograph. You can save any epoch to the model inventory.
+7. **Forecasting and Data Assimilation:** Run Cold-Start (365-day lookback) or Hot-Start (``t0 - 1d`` cached state) research flood forecasts, assimilate live streamflow observations using Nudging (Persistence) or Embedding Variational data assimilation, and drag future rainfall/temperature values on the chart to run interactive What-If weather scenarios.
+8. **Account:** Create or switch local user accounts, see how much data each account holds (six summary cards, including total disk use), and rename or delete basins across all stores from one table. The default ``Guest`` account is emptied every time the server starts.
+
+Starting the Server
+-------------------
+
+After installing the package with the optional frontend extra (``pip install -e ".[frontend]"``), start the web server from the repository root:
+
+.. code-block:: bash
+
+   python -m frontend.server --host 127.0.0.1 --port 8080
+
+Then open ``http://127.0.0.1:8080`` in your browser. If you leave out ``--port``, the server uses port ``8080``, or the value of the ``PORT`` environment variable if it is set.
+
+.. warning::
+   Do **not** pass ``--host 0.0.0.0`` on an untrusted or shared network. Profile and workspace endpoints accept a client-supplied username without password authentication; keep the default ``127.0.0.1`` loopback binding unless the server is protected behind an authenticated proxy or SSH tunnel. Even when bound to ``0.0.0.0`` or ``::``, the server defaults to allowing only loopback ``Host`` headers (``localhost``, ``127.0.0.1``, ``::1``); when bound to a specific non-loopback address, only that bound address is allowed unless overridden with ``--allowed-hosts`` or ``OPENHYDRONET_ALLOWED_HOSTS``.
+
+HTTP Host, CORS, CSRF, and Header Checks
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+* **Allowed ``Host`` headers:** Controlled by ``--allowed-hosts`` (or ``OPENHYDRONET_ALLOWED_HOSTS``). Defaults to loopback-only (``localhost``, ``127.0.0.1``, ``::1``) on loopback or wildcard (``0.0.0.0``, ``::``) bindings, and to the bound IP alone when bound to a specific non-loopback interface.
+* **Exact-port single-``Origin`` CORS & CSRF:** ``Access-Control-Allow-Origin`` reflects only a single, exact-port loopback ``http(s)`` ``Origin`` header, and only when the server is bound to a loopback address or that loopback hostname appears in the effective allowed-hosts list (non-loopback bindings, and wildcard bindings whose allowed-hosts omit loopback, do not reflect loopback origins). Mutating ``POST`` requests also enforce a matching ``Origin`` / ``Referer`` header (exact-port loopback on loopback bindings; same-host on non-loopback bindings) and ``Content-Type: application/json``.
+* **Duplicate single-value header rejection:** Requests containing more than one ``Host``, ``Origin``, ``Referer``, ``Sec-Fetch-Site``, ``Content-Type``, ``Content-Length``, ``Transfer-Encoding``, or ``X-User-Profile`` header are rejected with HTTP ``400``.
+
+Command-Line Options
+^^^^^^^^^^^^^^^^^^^^
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 18 60
+
+   * - Flag
+     - Default
+     - Description
+   * - ``--host``
+     - ``127.0.0.1``
+     - Network interface to bind. Keep ``127.0.0.1`` for local use; do not expose ``0.0.0.0`` on an untrusted network.
+   * - ``--port``, ``-p``
+     - ``8080`` (or ``$PORT``)
+     - TCP port for the HTTP server.
+   * - ``--allowed-hosts``
+     - Loopback-only (or bound non-loopback IP)
+     - Comma-separated list of allowed ``Host`` header hostnames (overrides ``OPENHYDRONET_ALLOWED_HOSTS``).
+
+Environment Variables & Data Paths
+----------------------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 25 45
+
+   * - Variable
+     - Default
+     - What it controls
+   * - ``OPENHYDRONET_DATA_DIR``
+     - ``<repo>/frontend/data``
+     - Root folder for the server's local data, including user accounts (``profiles/``).
+   * - ``OPENHYDRONET_ALLOWED_HOSTS``
+     - Not set (loopback-only, or bound non-loopback IP)
+     - Comma-separated list of allowed ``Host`` header hostnames used when ``--allowed-hosts`` is not supplied.
+   * - ``OPENHYDRONET_PROFILES_DIR``
+     - ``profiles/`` inside the data folder
+     - Folder for user accounts. Each account is stored in ``<folder>/<username>/``.
+   * - ``FLOOD_FORECASTING_REPO_DIR``
+     - The repository root (the folder that contains ``frontend/``)
+     - OpenHydroNet repository used to find the pre-trained models in ``pretrained-models/``.
+   * - ``OPENHYDRONET_WEATHER_DATA_DIR``
+     - ``~/.cache/openhydronet/weather``
+     - Weather runs downloaded by ``python -m frontend.weather_fetcher.cli --data-dir <dir>`` (``--data-dir`` is required; see ``frontend/weather_fetcher/README.md``). The **Weather Viewer** tab reads them from here.
+   * - ``FLOODHUB_API_KEY``
+     - Not set
+     - Google Flood Forecasting API key for FloodHub forecasts in the **Models-as-a-Service** tab. If it is not set, the server reads the key from ``~/.cache/openhydronet/floodhub_api_key``. Without a key, FloodHub forecasts are not downloaded from the API.
+   * - ``HYDROATLAS_GDB_PATH``
+     - ``~/.cache/openhydronet/data/hydroatlas``
+     - Local path to HydroATLAS v1.0 (``BasinATLAS_v10.gdb``) or directory of Level-12 GeoParquet files for static attribute extraction.
+   * - ``ERA5_CLIMATE_CACHE_DIR``
+     - ``~/.cache/openhydronet/data/era5_climate``
+     - Local cache directory for pre-computed ERA5-Land 1981–2020 catchment climate indices.
+   * - ``OPENHYDRONET_EE_PROJECT``
+     - Not set
+     - Optional Google Cloud project ID for Google Earth Engine when downloading missing MERIT-Hydro 90 m D8 tiles on demand.
+   * - ``OPENHYDRONET_*_URI``
+     - Not set (explicit opt-in)
+     - Explicit local or GCS archive URIs: ``OPENHYDRONET_HYDROATLAS_GCS_URI``, ``OPENHYDRONET_ERA5_CLIMATE_GCS_URI``, ``OPENHYDRONET_ERA5_ARCHIVE_URI``, ``OPENHYDRONET_CPC_ARCHIVE_URI``, ``OPENHYDRONET_IMERG_ARCHIVE_URI``, and ``OPENHYDRONET_HRES_ARCHIVE_URI``. There is no silent runtime fallback to public buckets.
+
+DEM tiles, river networks (CC-BY-4.0 ``RiverATLAS_v10`` or ``HydroRIVERS_v10.shp``), and HydroATLAS tables cached locally by the server are stored in ``~/.cache/openhydronet/data/``. Use ``download-hydrography`` to download upstream hydrography and Models-as-a-Service (MaaS) static files directly from their official publishers (run ``download-hydrography --list`` to see supported datasets and license terms). This cache folder is fixed: ``OPENHYDRONET_DATA_DIR`` does not change it. Publicly redistributable archives hosted in ``gs://open-multimet-public/`` (including ``ancillary-data/hydroatlas/riveratlas/``, ``ancillary-data/ui-pyramids/``, ``ancillary-data/glofas/glofas_v4/``, ``ancillary-data/geoglows/geoglows_v2/``, and ``gridded-data-archives/{CPC,IMERG,ERA5_LAND}/daily_surface.zarr``; note that redistribution clearance is pending for the hosted ``0.1°`` ``HRES`` staging snapshot) require explicit opt-in via the ``OPENHYDRONET_*_URI`` environment variables above; review ``gs://open-multimet-public/LICENSE`` and the repository ``NOTICE`` file for per-dataset license terms.
+
+Basemaps & Building River Pyramids
+----------------------------------
+
+* **Shaded Relief vs. Local DEM basemaps:** The map picker includes a keyless **Shaded Relief** basemap (Esri ``World_Shaded_Relief``, requires no API key or local DEM tiles) alongside **Local DEM** (``/api/tiles/dem/{z}/{x}/{y}.png``, rendered on demand from locally cached HydroSHEDS 90 m elevation tiles).
+* **Building UI GeoJSON & MaaS ``.npz`` river pyramids:** Pre-built UI pyramids are hosted at ``gs://open-multimet-public/ancillary-data/ui-pyramids/`` (sync them directly into ``frontend/data/base_layers/river_networks/`` — or ``$OPENHYDRONET_DATA_DIR/base_layers/river_networks/`` — as real files, not symlinks; the server does not search a nested ``ui-pyramids/`` subfolder). You can also generate them locally from CC-BY-4.0 RiverATLAS v1.0, HydroRIVERS, MERIT-Basins, and MaaS network directories using ``frontend/tools/build_river_pyramids.py``:
+
+.. code-block:: bash
+
+   python -m frontend.tools.build_river_pyramids \
+     --output-dir frontend/data/base_layers/river_networks \
+     --riveratlas-path ~/.cache/openhydronet/data/riveratlas/RiverATLAS_v10.gdb \
+     --river-networks-dir ~/.cache/openhydronet/data \
+     --models glofas,geoglows
+
+---
+
 <!-- Source: docs/source/usage/gridded_archives.rst -->
 
 ========================
@@ -2394,8 +2533,8 @@ v1 to v2 Migration Guide
 OpenHydroNet ``v2.0.0`` renames the package from ``googlehydrology`` to
 ``openhydronet``, expands the library with modular data pipelines
 (``multimet``, ``return_periods``, ``maas``, ``utils``), enforces explicit data
-URIs with no silent cloud fallbacks, and adds a repository-only verification
-benchmark suite.
+URIs with no silent cloud fallbacks, and moves the web UI and verification
+benchmarks into repo-only directories.
 
 This guide summarizes every breaking change and how to update existing v1
 scripts, configs, and workflows.
@@ -2423,6 +2562,8 @@ Optional extras:
 * ``pip install -e ".[dynamical]"`` — Dynamical.org Icechunk catalogs
   (``AIFS``, ``AIFS_ENS``, ``GFS``, ``GEFS``, ``IFS_ENS``,
   ``DYNAMICAL_IMERG``) and ``eccodes`` GRIB2 decoding.
+* ``pip install -e ".[frontend]"`` — Dependencies for the repository-only local
+  web UI (``python -m frontend.server``).
 
 2. Python Import Changes
 ------------------------
@@ -2458,7 +2599,8 @@ New v2 subpackages live directly under ``openhydronet``:
 * ``openhydronet.maas`` (Models-as-a-Service clients for Google FloodHub,
   Copernicus GloFAS v4, and GEOGLOWS ECMWF v2)
 * ``openhydronet.utils`` (shared path, HTTP, locking, atomic-write, and safety
-  utilities, including ``openhydronet.utils.safety``)
+  utilities, including ``openhydronet.utils.safety`` shared across
+  ``openhydronet`` and ``frontend``)
 
 3. CLI Command Changes
 ----------------------
@@ -2498,6 +2640,9 @@ buckets. Always pass data locations explicitly:
   modes.
 * **Static attributes:** pass ``--gdb-path`` (or ``--gcs-gdb-uri``) and
   ``--era5-source`` explicitly.
+* **Local web UI (``frontend/``):** configure ``OPENHYDRONET_*_URI``
+  environment variables to opt into hosted ``gs://open-multimet-public/``
+  archives (see :doc:`frontend`).
 
 5. Fine-Tuning & Caravan Zarr Conversion
 ----------------------------------------
@@ -2518,8 +2663,9 @@ buckets. Always pass data locations explicitly:
 * **Removed:** The legacy top-level ``tools/`` directory, email/SMTP alert
   utilities, and ``.github/workflows/publish-pypi.yml`` (releases are
   distributed via GitHub Releases) were removed in ``v2.0.0``.
-* **Repo-only:** ``benchmarks/`` (``python -m benchmarks.<module>``) is excluded
-  from built wheels and sdists and is run directly from a repository checkout.
+* **Repo-only:** ``frontend/`` (``python -m frontend.server``) and
+  ``benchmarks/`` (``python -m benchmarks.<module>``) are excluded from built
+  wheels and sdists and are run directly from a repository checkout.
 * **Return-period evaluation:** ``evaluate_forecast_return_periods`` now
   enforces Option A strict causal onset precision by default (``causal=True``).
   Pass ``causal=False`` if you need to reproduce legacy symmetric
@@ -4156,6 +4302,140 @@ Outputs are written next to the regular results with the suffix `_data_assimilat
 
 ---
 
+<!-- Source: frontend/README.md -->
+
+# OpenHydroNet Interactive Web Platform (`frontend`)
+
+> **Do you need these tools?**
+> If you only want to train or evaluate flood forecasting models on existing basins, you do **not** need to run the interactive web server. Pre-built basin datasets are available in `gs://caravan-multimet/v1.1`, and publicly redistributable archives (`CPC`, `IMERG`, `ERA5_LAND`, HydroATLAS v1.0, and ERA5-Land climate indices) are hosted in `gs://open-multimet-public/` as **explicit opt-in URIs** (there are no silent runtime defaults; see `gs://open-multimet-public/LICENSE` and [`NOTICE`](../NOTICE) for per-dataset license terms). You can run models directly from the command line with `openhydronet-run` (see the top-level [`README.md`](../README.md)). Use the repo-only `frontend` web server (`python -m frontend.server`) when you want a browser interface to view weather forecasts, compare external river forecasts, delineate new watershed boundaries on a map, extract basin attributes, or run interactive forecasts.
+
+> **Research & Experimental Only:** Forecasts shown in this web platform are for research and exploratory analysis only and must **not** be used for operational flood warnings or life-safety decisions.
+
+---
+
+## Overview
+
+The `frontend` package runs a local web server and browser interface for OpenHydroNet. All spatial coordinates use `EPSG:4326` latitude and longitude degrees, and all dates use UTC (`YYYY-MM-DD`).
+
+| Browser Tab | Module | What It Does | Resolution & Units |
+| :--- | :--- | :--- | :--- |
+| **Weather Viewer** (`#tab-weather`) | `frontend.weather_engine`, `frontend.weather_viewer` | Displays global weather forecast maps, wind particle animations, point values, and basin time series across all 8 supported products: **ECMWF** (`HRES`, `IFS ENS`, `AIFS`), **NOAA** (`GFS`, `GEFS`, `HRRR`, `CPC`), and **NASA** (`IMERG`). | `0.25°` unified global grid; precipitation in `mm/h` (rate) and `mm` (accumulation), temperature in `°C`, pressure in `hPa`, wind in `m/s` |
+| **Models-as-a-Service (MaaS) Hub** (`#tab-maas`) | `frontend.maas_engine`, `frontend.maas_viewer` | Compares live river discharge forecasts from three global providers: **Google FloodHub**, **Copernicus GloFAS** (with a **GloFAS Reference** selector — `Control (Unperturbed)`, `Ensemble Median`, or `Ensemble Mean` — driving both the plotted line and the consensus / return-period exceedance summary, plus `+ Ensemble` 50-member trajectories and `+ Range` `Min–Max` envelope toggles in Forecast View), and **GEOGLOWS ECMWF** (with a symmetric **GEOGLOWS** reference selector — `Ensemble Median`, `Ensemble Mean`, or `High-Res (HRES)` — plus `+ Ensemble` 51-member trajectories and `+ Range` `Min–Max` envelope toggles), plotting points at each model's native prediction cadence (daily or 3-hourly) with USGS Bulletin 17C flood return period thresholds (`return_periods`). | River reaches (`EPSG:4326`); discharge in `m³/s` ($\text{m}^3/\text{s}$) |
+| **Basin Delineation** (`#tab-delineation`) | `frontend.delineator`, `frontend.river_indexer` | Traces upstream watershed boundaries (`Polygon` / `MultiPolygon`) from any map click using 90 m D8 flow-direction grids (**HydroSHEDS 90 m DEM ↔ HydroRIVERS** or **MERIT-Hydro 90 m DEM ↔ MERIT-Basins**) or custom GeoJSON uploads. | `3 arc-second` (~`90 m`); drainage area in $\text{km}^2$ |
+| **Geographical Features** (`#tab-geo-features`) | `frontend.static_attributes` | Computes and maps 216 Caravan static catchment attributes from HydroATLAS v1.0 (`BasinATLAS_v10.gdb`) Level-12 sub-basins and ERA5-Land (1981–2020) climate averages. | Level-12 sub-basins; area-weighted averages ($\ge 80\%$ valid coverage) |
+| **Historical Archives** (`#tab-training`) | `frontend.historical_zarr`, `frontend.jobs` | Extracts historical basin meteorological time series from configured local or GCS Zarr archives into a unified multi-basin Zarr store (`historical_training_master.zarr`) and browses saved local archives. For multi-basin model training use `openhydronet-run train` from the CLI; for interactive single-basin adaptation use the **Fine-Tuning** tab. | Daily (`1D`) UTC steps; precipitation in `mm/day`, radiation in `W/m²`, pressure in `kPa` |
+| **Fine-Tuning** (`#tab-finetuning`) | `frontend.finetune_service` | Fine-tunes pretrained or user `BaseModel` checkpoints on local catchment CSV data (`precip`, `temp`, `streamflow`) with interactive module freeze/unfreeze controls and train/validation hydrograph diagnostics. | Daily (`1D`) UTC steps; precipitation in `mm/day`, temperature in `°C`, discharge in `mm/day` or `m³/s` |
+| **Forecasting & Data Assimilation** (`#tab-forecasting`) | `frontend.realtime_forecast_service`, `frontend.forecast_zarr` | Runs 365-day Cold-Start spin-up (saving LSTM hidden/cell state via `save_state`) and incremental Hot-Start updates (loading prior state via `load_state_from_disk`), Nudging or Embedding Variational data assimilation, and interactive What-If weather scaling. | Daily (`1D`) UTC lead steps; discharge in `m³/s` and `mm/day` |
+| **Account & Profile Workspace** (`#tab-account`) | `frontend.profile_manager` | Manages isolated per-user workspaces (`catchments/`, `statics/`, `dynamics/`, `realtime/`, `targets/`, `assimilation/`, `models/`, `forecasts/`, `maas/`, `jobs/`). | Local directory tree under `frontend/data/profiles/<username>/` |
+
+---
+
+## Prerequisites & Optional Environment Variables
+
+Activate the Conda environment and install the package with the optional `frontend` extra (which installs `Pillow`):
+
+```bash
+conda activate openhydronet
+pip install -e ".[frontend]"
+```
+
+If you also plan to download operational gridded weather feeds for the Weather Viewer with `frontend.weather_fetcher.cli` (Dynamical.org Icechunk catalogs and native GRIB2 decoding), include the `dynamical` extra as well:
+
+```bash
+pip install -e ".[frontend,dynamical]"
+```
+
+You can configure local dataset caches, explicit opt-in GCS archive URIs, and API credentials using the following optional environment variables:
+
+| Environment Variable | Default Path / Value | Purpose |
+| :--- | :--- | :--- |
+| `OPENHYDRONET_DATA_DIR` | `<repo>/frontend/data` | Root directory for local server data, including user profiles (`profiles/`), shared layers, and archives. |
+| `OPENHYDRONET_PROFILES_DIR` | `frontend/data/profiles` | Root directory where per-user profile workspaces (`<dir>/<username>/`) and user model runs are stored. |
+| `FLOOD_FORECASTING_REPO_DIR` | Repository root containing `frontend/` | Repository root used to locate pre-trained checkpoints in `pretrained-models/`. |
+| `OPENHYDRONET_WEATHER_DATA_DIR` | `~/.cache/openhydronet/weather` | Local directory where `python -m frontend.weather_fetcher.cli --data-dir <dir>` stores global weather forecast grids for the Weather Viewer. |
+| `FLOODHUB_API_KEY` | `~/.cache/openhydronet/floodhub_api_key` | Google FloodHub API key required to query live FloodHub discharge forecasts in the MaaS Hub. |
+| `HYDROATLAS_GDB_PATH` | `~/.cache/openhydronet/data/hydroatlas` | Local path to HydroATLAS v1.0 (`BasinATLAS_v10.gdb`) or directory of `hybas_*_lev12_v1c.geoparquet` files for static attribute extraction. |
+| `ERA5_CLIMATE_CACHE_DIR` | `~/.cache/openhydronet/data/era5_climate` | Local cache directory for pre-computed ERA5-Land 1981–2020 catchment climate indices. |
+| `OPENHYDRONET_EE_PROJECT` | *(none)* | Google Cloud project ID for Google Earth Engine when downloading missing MERIT-Hydro 90 m D8 tiles on demand. |
+| `OPENHYDRONET_HYDROATLAS_GCS_URI` | *(unset; explicit opt-in)* | Explicit GCS URI for HydroATLAS v1.0 ancillary data (e.g., `gs://open-multimet-public/ancillary-data/hydroatlas/BasinATLAS_v10.gdb`). Never falls back silently. |
+| `OPENHYDRONET_ERA5_CLIMATE_GCS_URI` | *(unset; explicit opt-in)* | Explicit GCS URI for pre-computed ERA5-Land climate indices (e.g., `gs://open-multimet-public/ancillary-data/hydroatlas/era5_climate`). |
+| `OPENHYDRONET_ERA5_ARCHIVE_URI`, `OPENHYDRONET_CPC_ARCHIVE_URI`, `OPENHYDRONET_IMERG_ARCHIVE_URI`, `OPENHYDRONET_HRES_ARCHIVE_URI` | *(unset; explicit opt-in)* | Explicit local or GCS Zarr archive URIs for historical extraction (`CPC`, `IMERG`, `ERA5_LAND` public examples live in `gs://open-multimet-public/`; redistribution clearance is pending for the hosted `0.1°` `HRES` staging snapshot — use CC-BY-4.0 `0.25°` ECMWF Open Data / WeatherBench 2 via `--source open_data` / `--source wb2`; see `gs://open-multimet-public/LICENSE` and [`NOTICE`](../NOTICE)). |
+
+---
+
+## Quick Start Examples
+
+### 1. Start the Local Web Server
+
+The interactive frontend is **repository-only** (not packaged in the PyPI wheel). Run it directly from a checkout of this repository:
+
+```bash
+# Start the local web server (listens on http://127.0.0.1:8080 by default):
+python -m frontend.server --host 127.0.0.1 --port 8080
+```
+
+Open `http://127.0.0.1:8080` in your browser.
+
+### 2. Build River Network Vector Pyramids (Optional)
+
+To pre-build simplified river network `.geojson` overview files and MaaS `.npz` spatial pyramids for fast map rendering:
+
+```bash
+python -m frontend.tools.build_river_pyramids --output-dir frontend/data/base_layers/river_networks
+```
+
+Pass `--river-networks-dir`, `--riveratlas-path` (CC-BY-4.0 RiverATLAS v1.0 `.gpkg`/`.gdb`/`.shp` or directory; alias `--hydrorivers-shp`), or `--merit-rivers-dir` to specify source river network files.
+
+### 3. Python API Usage
+
+```python
+from frontend.server import OpenHydroNetHandler, run_server
+from frontend.delineator import HydroDelineator
+from frontend.static_attributes import get_attributes_extractor
+from frontend import realtime_forecast_service
+
+# Initialize the 90 m D8 watershed delineator:
+delineator = HydroDelineator('hydroatlas')
+
+# Start the local HTTP server programmatically:
+run_server(host='127.0.0.1', port=8080)
+```
+
+---
+
+## What to Watch Out For
+
+- **Localhost binding (`127.0.0.1`) & `Host`/CORS/header hardening:** The server binds to `127.0.0.1` by default because profile and workspace endpoints accept a client-supplied username without password authentication. Do not pass `--host 0.0.0.0` on an untrusted network. By default, the server accepts only loopback `Host` headers (`localhost`, `127.0.0.1`, `::1`) even when bound to `0.0.0.0` or `::`, and only the bound address when bound to a specific non-loopback IP; pass `--allowed-hosts` or set `OPENHYDRONET_ALLOWED_HOSTS` to authorize additional `Host` hostnames. CORS (`Access-Control-Allow-Origin`) reflects only a single, exact-port loopback `http(s)` `Origin`, and only when bound to loopback or when that loopback host is in the effective allowed-hosts list (so non-loopback bindings do not reflect loopback origins); mutating `POST` requests also enforce matching `Origin`/`Referer` and `Content-Type: application/json`. Requests with duplicate single-value headers (`Host`, `Origin`, `Referer`, `Sec-Fetch-Site`, `Content-Type`, `Content-Length`, `Transfer-Encoding`, or `X-User-Profile`) are rejected with HTTP `400`.
+- **Explicit opt-in public archives & licensing:** OpenHydroNet never silently falls back to `gs://open-multimet-public/` at runtime. Set the desired `OPENHYDRONET_*_URI` environment variables explicitly and review `gs://open-multimet-public/LICENSE` and [`NOTICE`](../NOTICE) for per-dataset license terms (including non-commercial restrictions on the free Open-Meteo Flood API and MERIT datasets).
+- **80% valid spatial coverage threshold:** Area-weighted catchment aggregation requires at least **80%** of the polygon's area to have finite (non-`NaN`) values. If fewer than 80% of a basin is covered by valid data on a given date, the extracted value is set to `NaN`.
+- **Cold-Start before Hot-Start:** Before running a Hot-Start forecast for a basin, run a Cold-Start forecast first so the model executes the 365-day historical spin-up and writes a saved `(h, c)` state file (`save_state`) to `models/hot_start/`.
+- **Default forecast model:** The Forecasting tab uses the pre-trained checkpoint in `pretrained-models/google-floodhub-settings-110-epochs` by default (or any fine-tuned checkpoint saved in the active user profile's model inventory). It is a former operational architecture trained on historical 1982–2023 MultiMet forcings and handles absent live inputs via masked mean-embedding dropout. Your basin must have every static attribute listed under `static_attributes` in that run's `config.yml`; otherwise the forecast stops with a `KeyError` that names the missing attributes.
+- **Local 90 m DEM tiles & upstream hydrography:** Exact 90 m D8 watershed delineation requires 5° × 5° flow-direction `.npy` tiles in `frontend/data/base_layers/dem/<dem_id>/tiles_5deg` or `~/.cache/openhydronet/data/`. Use `download-merit-d8-tiles` (MERIT-Hydro via Earth Engine) or `download-hydrography` (for HydroSHEDS v1 90 m D8 tiles, run `download-hydrography --dataset hydrosheds-dir-3s ...` **followed by** `slice-continental-dems` to create the 5° × 5° `.npy` tiles; `download-hydrography` also downloads CC-BY-4.0 RiverATLAS v1.0, GEOGLOWS v2, and installs MERIT-Basins / GloFAS v4 archives) before running offline. The frontend automatically discovers CC-BY-4.0 `RiverATLAS_v10` before falling back to `HydroRIVERS_v10.shp`.
+
+---
+
+## Command-Line Arguments Reference (`python -m frontend.server`)
+
+| Flag / Variable | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--host` | `str` | `127.0.0.1` | Host interface address to bind the HTTP server to. Use `127.0.0.1` for local use. |
+| `--port`, `-p` | `int` | `8080` | TCP port number for the HTTP server (overrides the `PORT` environment variable). |
+| `--allowed-hosts` | `str` | loopback-only (or bound non-loopback IP) | Comma-separated list of allowed `Host` header hostnames (overrides `OPENHYDRONET_ALLOWED_HOSTS`). |
+| `PORT` | env var (`int`) | `8080` | Fallback TCP port used when `--port` / `-p` is not passed on the command line. |
+| `OPENHYDRONET_ALLOWED_HOSTS` | env var (`str`) | Not set | Fallback comma-separated list of allowed `Host` header hostnames when `--allowed-hosts` is omitted. Defaults to loopback-only (`localhost`, `127.0.0.1`, `::1`) on loopback or wildcard (`0.0.0.0`, `::`) bindings, or the bound IP on a specific non-loopback binding. |
+
+---
+
+## Running Tests
+
+Run the frontend unit and integration test suite with `pytest`:
+
+```bash
+pytest frontend/tests
+```
+
+---
+
 <!-- Source: benchmarks/README.md -->
 
 # OpenHydroNet Canonical Benchmark Suite (`benchmarks/`)
@@ -4584,8 +4864,11 @@ U.S. Geological Survey Bulletin 17B Appendix 4, Interagency Advisory Committee
 on Water Data, 1982).
 License: U.S. Government Public Domain Work (17 U.S.C. § 105).
 
-16. External APIs & Catalogs (Optional Fetchers)
-------------------------------------------------
+16. External APIs & Catalogs (Repo-Only Frontend / Optional Fetchers)
+---------------------------------------------------------------------
+- Esri World_Shaded_Relief (repo-only frontend): Optional public shaded-relief
+  basemap tile service queried directly by the local frontend, subject to
+  Esri's terms of service.
 - Google FloodHub API (https://floodforecasting.googleapis.com): Optional
   operational flood-forecasting API accessed when a user configures an API key
   (e.g., `FLOODHUB_API_KEY`), subject to Google FloodHub / Google APIs terms of
@@ -4594,7 +4877,10 @@ License: U.S. Government Public Domain Work (17 U.S.C. § 105).
   access is non-commercial only under the Open-Meteo Terms of Use
   (https://open-meteo.com/en/terms; CC BY 4.0 attribution; rate-limited).
   Commercial use requires a paid license or direct Copernicus CEMS access.
-- dynamical.org & NOAA (https://dynamical.org/; optional
+- RainViewer (https://api.rainviewer.com; repo-only frontend): Optional radar
+  and precipitation map tile API queried directly by the local frontend subject
+  to RainViewer's API terms of service.
+- dynamical.org & NOAA (https://dynamical.org/; repo-only frontend and optional
   `openhydronet[dynamical]` extractors): dynamical.org Icechunk catalog
   metadata is provided under CC BY 4.0 attribution alongside each upstream
   weather agency's terms. NOAA NCEP operational forecast products (GFS, GEFS,

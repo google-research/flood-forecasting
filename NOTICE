@@ -195,8 +195,11 @@ U.S. Geological Survey Bulletin 17B Appendix 4, Interagency Advisory Committee
 on Water Data, 1982).
 License: U.S. Government Public Domain Work (17 U.S.C. § 105).
 
-16. External APIs & Catalogs (Optional Fetchers)
-------------------------------------------------
+16. External APIs & Catalogs (Repo-Only Frontend / Optional Fetchers)
+---------------------------------------------------------------------
+- Esri World_Shaded_Relief (repo-only frontend): Optional public shaded-relief
+  basemap tile service queried directly by the local frontend, subject to
+  Esri's terms of service.
 - Google FloodHub API (https://floodforecasting.googleapis.com): Optional
   operational flood-forecasting API accessed when a user configures an API key
   (e.g., `FLOODHUB_API_KEY`), subject to Google FloodHub / Google APIs terms of
@@ -205,7 +208,10 @@ License: U.S. Government Public Domain Work (17 U.S.C. § 105).
   access is non-commercial only under the Open-Meteo Terms of Use
   (https://open-meteo.com/en/terms; CC BY 4.0 attribution; rate-limited).
   Commercial use requires a paid license or direct Copernicus CEMS access.
-- dynamical.org & NOAA (https://dynamical.org/; optional
+- RainViewer (https://api.rainviewer.com; repo-only frontend): Optional radar
+  and precipitation map tile API queried directly by the local frontend subject
+  to RainViewer's API terms of service.
+- dynamical.org & NOAA (https://dynamical.org/; repo-only frontend and optional
   `openhydronet[dynamical]` extractors): dynamical.org Icechunk catalog
   metadata is provided under CC BY 4.0 attribution alongside each upstream
   weather agency's terms. NOAA NCEP operational forecast products (GFS, GEFS,

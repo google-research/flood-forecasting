@@ -111,6 +111,7 @@ Pre-extracted MultiMet Zarr time series for global Caravan basins are available 
 - `gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr` (ECMWF ERA5-Land reanalysis, `0.1°`, 39 daily variables)
 - `gs://open-multimet-public/ancillary-data/hydroatlas` (HydroATLAS v1.0 `BasinATLAS_v10.gdb`, Parquet, `era5_climate/` tables, and `ancillary-data/hydroatlas/riveratlas/` CC-BY-4.0 RiverATLAS v1.0)
 - `gs://open-multimet-public/ancillary-data/glofas/glofas_v4/` and `gs://open-multimet-public/ancillary-data/geoglows/geoglows_v2/` (CC-BY-4.0 MaaS static river network assets)
+- `gs://open-multimet-public/ancillary-data/ui-pyramids/` (pre-built GeoJSON and MaaS `.npz` river pyramids for the local web UI)
 - `gs://open-multimet-public/ancillary-data/benchmarks/benchmark_basins_1000.parquet` (`1,200` open CC-BY-4.0 basins: `1,003` GRDC + `197` CAMELS-IND) and `benchmark_basins_500.parquet` (`490` Caravan basins)
 - `gs://open-multimet-public/caravan-new/caravan-extensions/timeseries/streamflow.zarr` (Caravan Extensions streamflow; includes `337` CC-BY-NC-4.0 basins — `camelscz` `249` + `lamahice` `88`). For strictly commercial workflows, filter those two prefixes out when opening the store:
 
@@ -846,3 +847,25 @@ python -m benchmarks.model \
   --output-dir ./benchmark_out/model_bench
 ```
 
+---
+
+### 2.9 Local Interactive Web UI (`frontend/`, repo-only)
+
+After installing the optional frontend extra (`pip install -e ".[frontend]"`), launch the 8-tab local browser UI from the repository root:
+
+```bash
+python -m frontend.server --host 127.0.0.1 --port 8080
+```
+
+- **Basemaps:** Switch between the keyless **Shaded Relief** basemap (Esri `World_Shaded_Relief`, no API key or local DEM tiles required) and **Local DEM** (`/api/tiles/dem/{z}/{x}/{y}.png`, served from locally cached HydroSHEDS 90 m elevation tiles).
+- **Building River Pyramids:** Sync pre-built pyramids from `gs://open-multimet-public/ancillary-data/ui-pyramids/` directly into `frontend/data/base_layers/river_networks/` (or `$OPENHYDRONET_DATA_DIR/base_layers/river_networks/`) as real files, not symlinks, or build local `z2`/`z4` GeoJSON and MaaS `.npz` river pyramids from CC-BY-4.0 RiverATLAS v1.0 and MaaS network directories with `frontend/tools/build_river_pyramids.py`:
+
+```bash
+python -m frontend.tools.build_river_pyramids \
+  --output-dir frontend/data/base_layers/river_networks \
+  --riveratlas-path ~/.cache/openhydronet/data/riveratlas/RiverATLAS_v10.gdb \
+  --river-networks-dir ~/.cache/openhydronet/data \
+  --models glofas,geoglows
+```
+
+See [`docs/source/usage/frontend.rst`](./docs/source/usage/frontend.rst) for all environment variables and workflow tabs.
