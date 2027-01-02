@@ -31,6 +31,7 @@ import xarray as xr
 from frontend import config
 from frontend import profile_manager as pm
 from frontend.profile_manager import ProfileManager, find_zarr_dirs
+from frontend.tests.conftest import make_symlink
 
 _EXPECTED_BASINS_COUNT = 3
 _EXPECTED_INVENTORY_POLYGONS = 2
@@ -72,15 +73,6 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.profiles_root = Path(self.temp_dir.name) / 'users'
         self.pm = ProfileManager(profiles_dir=self.profiles_root)
-
-    def _make_symlink(
-        self, link: Path, target: Path, *, target_is_directory: bool = False
-    ) -> None:
-        """Create a symlink or skip the test when unsupported by the OS."""
-        try:
-            link.symlink_to(target, target_is_directory=target_is_directory)
-        except OSError as exc:
-            self.skipTest(f'Symlinks unsupported in this environment: {exc}')
 
     def test_config_shared_and_legacy_constants_preserved(self) -> None:
         """Verify shared and legacy directory constants in frontend.config."""
@@ -815,10 +807,8 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         ) as rolled_back:
             assert len(rolled_back.coords['basin']) == 2
 
-    def test_zarr_v3_cache_invalidation_and_find_zarr_no_symlink_follow(
-        self,
-    ) -> None:
-        """Verify v3 mtime invalidates cache and symlinks are not traversed."""
+    def test_zarr_v3_cache_invalidation_and_eviction(self) -> None:
+        """Verify v3 nested mtime invalidates cache and mutations evict it."""
         self.pm.login_profile('cache_user')
         p_dir = self.pm.get_profile_dir('cache_user')
         v3_path = self.pm.get_dynamics_zarr_path('cache_user', 'IMERG')
@@ -840,7 +830,7 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         sig2 = pm.zarr_cache_signature(v3_path)
         assert sig2 != sig1
 
-        # Verify prune_basin_data, clear_guest_data, delete_account evict cache
+        # Verify prune_basin_data and delete_account evict cache entries
         self.pm.inspect_zarr_store(v3_path, p_dir)
         resolved_v3 = str(v3_path.resolve())
         assert resolved_v3 in pm._ZARR_INSPECT_CACHE  # noqa: SLF001
@@ -852,19 +842,15 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         self.pm.delete_account('cache_user')
         assert resolved_v3 not in pm._ZARR_INSPECT_CACHE  # noqa: SLF001
 
-        # Re-create user for symlink non-traversal check
-        self.pm.login_profile('cache_user')
-        # find_zarr_dirs ignores symlinks & cyclic directory links
+    def test_find_zarr_dirs_ignores_symlinks_and_loops(self) -> None:
+        """Verify find_zarr_dirs ignores symlinked stores and dir loops."""
+        self.pm.login_profile('symlink_user')
         external_zarr = Path(self.temp_dir.name) / 'external.zarr'
         external_zarr.mkdir(parents=True, exist_ok=True)
         (external_zarr / '.zgroup').write_text('{}', encoding='utf-8')
-        hist_dir = self.pm.get_historical_dir('cache_user')
-        self._make_symlink(
-            hist_dir / 'linked.zarr', external_zarr, target_is_directory=True
-        )
-        self._make_symlink(
-            hist_dir / 'loop_link', hist_dir, target_is_directory=True
-        )
+        hist_dir = self.pm.get_historical_dir('symlink_user')
+        make_symlink(hist_dir / 'linked.zarr', external_zarr)
+        make_symlink(hist_dir / 'loop_link', hist_dir)
         assert find_zarr_dirs(hist_dir) == []
 
     def test_data_integrity_2d_valid_time_nan_inf_corrupt_and_dupes(
@@ -930,6 +916,36 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         assert fc_stores[0]['end_date'] == '2024-05-05'
         assert fc_stores[0]['n_timesteps'] == 5
         assert p_dir.is_dir()
+
+    def test_account_tab_dom_elements_in_index_html(self) -> None:
+        """Verify required Account tab DOM elements exist in index.html."""
+        index_path = config.STATIC_DIR / 'index.html'
+        html = index_path.read_text(encoding='utf-8')
+        required_snippets = [
+            'data-tab="tab-account"',
+            'id="accountTabBtn"',
+            'id="navAccountBadge"',
+            'id="tab-account"',
+            'id="accountTabProfileSelect"',
+            'id="accountBasinsSection"',
+            'id="accountClearAllBasinsBtn"',
+            'id="accountBasinCoverageTableBody"',
+            'id="accountPolygonsContainer"',
+            'id="accountAttributesContainer"',
+            'id="accountHistoricalContainer"',
+            'id="accountRealtimeAndModelsContainer"',
+            'async function loadAccountSummary(',
+            'function renderAccountSummaryUI(',
+            'function deleteAccountBasin(',
+            'function clearAccountBasins(',
+        ]
+        for snippet in required_snippets:
+            assert snippet in html, (
+                f'Missing Account Tab element in index.html: {snippet}'
+            )
+        assert '>0 models</dd>' in html
+        assert "countLabel(uniqueUserModelsCount, 'model', 'models')" in html
+        assert '>0 model runs</dd>' not in html
 
     def test_global_vs_user_models_storage_and_unique_count(self) -> None:
         """Verify global vs per-account models and (slug, id) deduplication."""
@@ -1015,6 +1031,60 @@ class ProfileStorageArchitectureTest(unittest.TestCase):
         assert bob_summary['totals']['models_count'] == 0
         assert bob_summary['totals']['user_models_count'] == 0
         assert bob_summary['totals']['global_models_count'] == 1
+        self._assert_tuning_and_forecast_model_selectors()
+
+    def _assert_tuning_and_forecast_model_selectors(self) -> None:
+        """Verify tuning and forecast selectors list global and user models."""
+        from frontend import (  # noqa: PLC0415
+            finetune_service,
+            realtime_forecast_service,
+        )
+
+        with (
+            mock.patch.object(
+                finetune_service,
+                'get_profile_manager',
+                return_value=self.pm,
+            ),
+            mock.patch.object(
+                realtime_forecast_service.profile_manager,
+                'get_profile_manager',
+                return_value=self.pm,
+            ),
+        ):
+            alice_ft_ids = {
+                str(m['model_id'])
+                for m in finetune_service.list_finetune_models('alice')
+            }
+            assert {
+                'global_pretrained_v1',
+                'user_tuned_basin_a',
+                'user_tuned_basin_b',
+            } <= alice_ft_ids
+
+            alice_fc_ids = {
+                str(m['id'])
+                for m in realtime_forecast_service.list_forecast_models('alice')
+            }
+            assert {
+                'global_pretrained_v1',
+                'user_tuned_basin_a',
+                'user_tuned_basin_b',
+            } <= alice_fc_ids
+
+            bob_ft_ids = {
+                str(m['model_id'])
+                for m in finetune_service.list_finetune_models('bob')
+            }
+            assert 'global_pretrained_v1' in bob_ft_ids
+            assert 'user_tuned_basin_a' not in bob_ft_ids
+
+            bob_fc_ids = {
+                str(m['id'])
+                for m in realtime_forecast_service.list_forecast_models('bob')
+            }
+            assert 'global_pretrained_v1' in bob_fc_ids
+            assert 'user_tuned_basin_a' not in bob_fc_ids
 
     def test_get_account_summary_readonly_and_zarr_v3_statics_clean(
         self,
