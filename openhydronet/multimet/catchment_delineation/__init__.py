@@ -18,8 +18,8 @@ Scientific watershed delineation and hydrography package supporting:
 
 - Multi-DEM 90m D8 flow-direction rasters (HydroSHEDS 90m and MERIT-Hydro 90m
   up to 90°N) with seamless cross-tile boundary routing.
-- Vector river network querying and pour-point snapping (HydroRIVERS v1.0 and
-  MERIT-Basins).
+- Vector river network querying and pour-point snapping (RiverATLAS v1.0
+  CC-BY-4.0, HydroRIVERS v1.0, and MERIT-Basins).
 - Official unit-catchment ridgeline and exact pour-point delineation
   (HydroBASINS Level 12 and MERIT-Basins).
 - Hybrid vector-guided + 90m D8 raster delineation.
@@ -70,6 +70,13 @@ if TYPE_CHECKING:
         delineate_hybrid,
     )
     from openhydronet.multimet.catchment_delineation.hydrography import (
+        HYDRORIVERS_FILENAME,
+        PARQUET_VECTOR_SUFFIXES,
+        RIVERATLAS_FILENAMES,
+        RIVERATLAS_NESTED_GLOBS,
+        RIVERATLAS_PREFERRED_NAMES,
+        RIVERATLAS_REGIONAL_GLOBS,
+        SUPPORTED_VECTOR_FILE_SUFFIXES,
         BaseUnitCatchmentLayer,
         HydroBasinsLayer,
         MeritBasinsLayer,
@@ -80,6 +87,9 @@ if TYPE_CHECKING:
         RiverSnapError,
         UnitCatchment,
         UnitCatchmentLayer,
+        extract_parquet_geom_col,
+        is_readable_vector_source,
+        list_river_layers,
     )
     from openhydronet.multimet.catchment_delineation.merit import (
         MERIT_HYDRO_EE_ASSET,
@@ -140,6 +150,13 @@ _MODULE_EXPORTS: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(
         ),
         'hybrid': ('delineate_hybrid',),
         'hydrography': (
+            'HYDRORIVERS_FILENAME',
+            'PARQUET_VECTOR_SUFFIXES',
+            'RIVERATLAS_FILENAMES',
+            'RIVERATLAS_NESTED_GLOBS',
+            'RIVERATLAS_PREFERRED_NAMES',
+            'RIVERATLAS_REGIONAL_GLOBS',
+            'SUPPORTED_VECTOR_FILE_SUFFIXES',
             'BaseUnitCatchmentLayer',
             'HydroBasinsLayer',
             'MeritBasinsLayer',
@@ -150,6 +167,9 @@ _MODULE_EXPORTS: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(
             'RiverSnapError',
             'UnitCatchment',
             'UnitCatchmentLayer',
+            'extract_parquet_geom_col',
+            'is_readable_vector_source',
+            'list_river_layers',
         ),
         'merit': (
             'MERIT_HYDRO_EE_ASSET',
@@ -190,11 +210,18 @@ __all__ = [
     'DEM_MAX_LON',
     'DEM_MIN_LAT',
     'DEM_MIN_LON',
+    'HYDRORIVERS_FILENAME',
     'HYDROSHEDS_90M',
     'INFLOW_MAP',
     'MERIT_HYDRO_90M',
     'MERIT_HYDRO_EE_ASSET',
+    'PARQUET_VECTOR_SUFFIXES',
     'RES_DEG',
+    'RIVERATLAS_FILENAMES',
+    'RIVERATLAS_NESTED_GLOBS',
+    'RIVERATLAS_PREFERRED_NAMES',
+    'RIVERATLAS_REGIONAL_GLOBS',
+    'SUPPORTED_VECTOR_FILE_SUFFIXES',
     'TILE_CELLS',
     'TILE_DEG',
     'BaseUnitCatchmentLayer',
@@ -221,15 +248,18 @@ __all__ = [
     'delineate_hybrid',
     'download_merit_d8_tile',
     'download_tile_from_gcs',
+    'extract_parquet_geom_col',
     'fetch_merit_d8_half_tile',
     'filename_to_tile_key',
     'get_c_bfs_lib',
     'get_required_tiles_for_bbox',
     'is_coord_in_coverage',
+    'is_readable_vector_source',
     'is_tile_available',
     'is_tile_in_coverage',
     'latlon_to_tile_key',
     'list_available_tiles',
+    'list_river_layers',
     'precache_tiles_for_coords',
     'resolve_dem_dataset',
     'tile_key_to_filename',
