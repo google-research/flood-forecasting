@@ -18,12 +18,15 @@ gridded precipitation data and save it in standardized daily Zarr archives.
    NOAA or NASA and build or update your own local or cloud (e.g.,
    ``gs://<your-bucket>/gridded-data-archives/CPC/daily_surface.zarr``) Zarr
    archives. Static read-only historical snapshots are also hosted at
-   ``gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr``
+   ``gs://open-multimet-public/gridded-data-archives/CPC/daily_surface.zarr``,
+   ``gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr``,
    and
-   ``gs://open-multimet-public/gridded-data-archives/IMERG/daily_surface.zarr``
+   ``gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr``
    (see ``gs://open-multimet-public/LICENSE`` and ``NOTICE`` for dataset
-   terms); use ``build-cpc-archive`` / ``build-imerg-archive`` when you need a
-   writable archive or continuous updates.
+   terms; redistribution clearance is still pending for the hosted ``0.1°``
+   ``HRES`` staging snapshot); use ``build-cpc-archive`` /
+   ``build-imerg-archive`` when you need a writable archive or continuous
+   updates.
 
 --------
 Overview
@@ -52,7 +55,11 @@ run ``pip install -e .`` from the repository root:
 Each tool downloads raw files from the upstream weather agency, validates
 coordinates and dimensions, converts them to a consistent daily
 ``(time, latitude, longitude)`` grid, replaces missing values with ``NaN``, and
-saves the result to the ``--target-zarr`` location you provide.
+saves the result to the ``--target-zarr`` location you provide. Under the
+default Zarr v3 configuration, both tools write Zarr v3 archives **without**
+consolidated metadata (``consolidated=True`` is applied only when writing or
+appending to a Zarr v2 store, in contrast to ``MultiMetZarrWriter`` which
+explicitly writes Zarr v2 with ``consolidated=True``).
 
 -------------
 Prerequisites
@@ -138,12 +145,12 @@ All multi-word flags use ``--kebab-case`` as the primary spelling (legacy
    written to the Zarr archive. Recommended to save disk space.
 -  ``--overwrite``: Deletes the existing Zarr archive at ``--target-zarr`` and
    rebuilds it from scratch. If not set, the tool resumes and appends only new
-   dates.
+   dates. Mutually exclusive with ``--extend-archive``.
 -  ``--extend-archive``: Extends an existing archive in place without reusing
    any pre-cached NetCDF files; raises an error if ``--target-zarr`` does not
-   already exist.
+   already exist. Mutually exclusive with ``--overwrite``.
 -  ``--num-workers``: Number of years to download and process in parallel
-   (integer, default: number of CPU cores up to ``32``). Set to ``1`` to run
+   (integer, default: number of CPU cores up to ``8``). Set to ``1`` to run
    one year at a time.
 -  ``--gcp-project`` (or ``--project``): Google Cloud project ID used for
    billing and authentication when ``--target-zarr`` is a ``gs://`` bucket
@@ -235,10 +242,110 @@ Command-Line Arguments (``build-imerg-archive``)
 -  ``--extend-archive``: Extends an existing archive in place without reusing
    any pre-cached files; raises an error if ``--target-zarr`` does not already
    exist.
+
+   .. note::
+      ``--overwrite``, ``--in-place``, and ``--extend-archive`` are **pairwise
+      mutually exclusive**; combining any two raises an error.
 -  ``--gcp-project`` (or ``--project``): Google Cloud project ID used when
    writing to a ``gs://`` bucket (default: ``None``).
 -  ``--gesdisc-url``: Custom HTTPS base URL for NASA GES DISC IMERG V07 daily
    files.
+
+------------------------------------------
+3. ECMWF ERA5-Land Daily Surface Archive
+------------------------------------------
+
+OpenHydroNet does **not** ship a standalone builder CLI for ERA5-Land. Instead,
+a pre-built ``0.1°`` daily archive is hosted at
+``gs://open-multimet-public/gridded-data-archives/ERA5_LAND/daily_surface.zarr``,
+derived from Copernicus Climate Change Service (C3S) Climate Data Store (CDS)
+``reanalysis-era5-land`` (``DOI: 10.24381/cds.e2161bac``).
+
+* **3D Zarr schema:** Every data variable has dimensions
+  ``("time", "latitude", "longitude")`` on the canonical ``0.1°`` grid
+  (``1801 × 3600``: ``latitude`` from ``-90.0`` to ``+90.0`` and ``longitude``
+  from ``-180.0`` to ``+179.9``).
+* **No 0.25° ERA5 fallback:** :py:class:`~openhydronet.multimet.timeseries_extractors.era5_land.ERA5LandExtractor`
+  reads exclusively from a user-supplied ``0.1°`` ERA5-Land Zarr archive and
+  **intentionally rejects** falling back to ``0.25°`` atmospheric ERA5 stores
+  (such as WeatherBench 2 ERA5) to prevent silent model or resolution
+  substitution.
+
+All **39 exact ERA5-Land variables** (as defined in
+``openhydronet.multimet.timeseries_extractors.config.PRODUCT_BANDS`` and
+``product_metadata.json``):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 52 14 34
+
+   * - Variable Name(s)
+     - Unit
+     - Description
+   * - ``era5land_dewpoint_temperature_2m``, ``_min``, ``_max``
+     - ``°C``
+     - Daily mean, min, and max 2 m dew point temperature (3 variables)
+   * - ``era5land_potential_evaporation_DEPRECATED``
+     - ``mm``
+     - Original ``potential_evaporation`` from ERA5-Land (1 variable)
+   * - ``era5land_potential_evaporation_FAO_PENMAN_MONTEITH``
+     - ``mm``
+     - FAO Penman-Monteith potential evaporation computed from ERA5-Land inputs (1 variable)
+   * - ``era5land_snow_depth_water_equivalent``, ``_min``, ``_max``
+     - ``mm``
+     - Daily mean, min, and max snow water equivalent (3 variables)
+   * - ``era5land_surface_net_solar_radiation``, ``_min``, ``_max``
+     - ``W/m2``
+     - Daily mean, min, and max surface net solar radiation (3 variables)
+   * - ``era5land_surface_net_thermal_radiation``, ``_min``, ``_max``
+     - ``W/m2``
+     - Daily mean, min, and max surface net thermal radiation (3 variables)
+   * - ``era5land_surface_pressure``, ``_min``, ``_max``
+     - ``kPa``
+     - Daily mean, min, and max surface pressure (3 variables)
+   * - ``era5land_temperature_2m``, ``_min``, ``_max``
+     - ``°C``
+     - Daily mean, min, and max 2 m air temperature (3 variables)
+   * - ``era5land_total_precipitation``
+     - ``mm``
+     - Daily total precipitation (1 variable)
+   * - ``era5land_u_component_of_wind_10m``, ``_min``, ``_max``
+     - ``m/s``
+     - Daily mean, min, and max 10 m U-wind component (3 variables)
+   * - ``era5land_v_component_of_wind_10m``, ``_min``, ``_max``
+     - ``m/s``
+     - Daily mean, min, and max 10 m V-wind component (3 variables)
+   * - ``era5land_volumetric_soil_water_layer_1``, ``_min``, ``_max``
+     - ``m3/m3``
+     - Daily mean, min, and max volumetric soil water, layer 1 (0–7 cm; 3 variables)
+   * - ``era5land_volumetric_soil_water_layer_2``, ``_min``, ``_max``
+     - ``m3/m3``
+     - Daily mean, min, and max volumetric soil water, layer 2 (7–28 cm; 3 variables)
+   * - ``era5land_volumetric_soil_water_layer_3``, ``_min``, ``_max``
+     - ``m3/m3``
+     - Daily mean, min, and max volumetric soil water, layer 3 (28–100 cm; 3 variables)
+   * - ``era5land_volumetric_soil_water_layer_4``, ``_min``, ``_max``
+     - ``m3/m3``
+     - Daily mean, min, and max volumetric soil water, layer 4 (100–289 cm; 3 variables)
+
+------------------------------------------
+4. ECMWF IFS HRES (0.1° Archive vs. 0.25°)
+------------------------------------------
+
+OpenHydroNet also does not ship a standalone builder CLI for ECMWF IFS HRES.
+For ``HRES`` time-series extraction (see :doc:`multimet_extractor`):
+
+* **0.1° gridded Zarr archive (``--source archive``):** Supports user-supplied
+  ``0.1°`` (``1801 × 3600``) daily forecast Zarr archives. Note that
+  redistribution clearance is currently **pending** for the hosted ``0.1°``
+  ``HRES`` staging snapshot on ``gs://open-multimet-public/``.
+* **0.25° public CC-BY-4.0 fallback:** Use WeatherBench 2
+  (``gs://weatherbench2/datasets/hres/2016-2022-0012-1440x721.zarr``,
+  ``2016-01-01`` to ``2023-01-10``, solar/thermal radiation unavailable) via
+  ``--source wb2`` / ``--source public`` and ECMWF Open Data
+  (``gs://ecmwf-open-data``, ``2024-02-29`` to present; ``ssr``/``str``
+  radiation from ``2024-03-06``) via ``--source open_data``. Public ``0.25°``
+  feeds have a coverage gap from ``2023-01-11`` through ``2024-02-28``.
 
 ----------------------------------------------
 What to Watch Out For (Common Questions)
@@ -294,3 +401,10 @@ Users are responsible for honoring each provider's license and attribution terms
   NASA GES DISC under NASA's Earth Science Open Data Policy (Huffman et al.,
   2023; DOI year 2023; free NASA Earthdata Login required; cite the IMERG V07
   dataset DOI in published work).
+* **Copernicus C3S ERA5-Land (** ``reanalysis-era5-land`` **):** Licensed
+  under **CC BY 4.0** / Copernicus C3S License v1.2
+  (``DOI: 10.24381/cds.e2161bac``; Muñoz Sabater, 2019). Neither the European
+  Commission nor ECMWF is responsible for any use made of the data.
+* **ECMWF IFS HRES:** ``0.25°`` ECMWF Open Data and WeatherBench 2 are licensed
+  under **CC BY 4.0**; redistribution clearance for the hosted ``0.1°`` staging
+  snapshot is pending. ECMWF accepts no liability for use of the data.

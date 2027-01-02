@@ -42,6 +42,8 @@ jobs:
           python -m pip install
           --extra-index-url https://download.pytorch.org/whl/cpu
           -e ".[docs]"
+      - name: Check llms.txt and llms-full.txt
+        run: python docs/tools/build_llms_txt.py --check
       - name: Build Sphinx docs
         working-directory: docs/
         env:
